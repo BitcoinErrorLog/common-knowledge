@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import stat
@@ -14,6 +15,12 @@ from ck_core.constants import BANNED_ARTIFACT_EXTENSIONS, SAFETENSORS_HEADER_HAR
 from ck_core.jcs import JsonContractError, loads_strict_ijson
 from ck_core.paths import PathContractError, check_bundle_path_collisions, validate_relative_path
 from ck_core.spdx import SpdxError, validate_spdx_expression
+
+MAX_SOURCE_FILE_BYTES = 1_048_576
+MAX_SOURCE_TREE_BYTES = 16_777_216
+MAX_SOURCE_TREE_FILES = 4_096
+MAX_GGUF_METADATA_BYTES = 67_108_864
+MAX_TENSOR_NUMEL = 1 << 62
 
 BANNED_MAGIC_PREFIXES: tuple[tuple[bytes, str], ...] = (
     (b"PK\x03\x04", "ZIP archive"),
@@ -41,62 +48,46 @@ BANNED_MAGIC_PREFIXES: tuple[tuple[bytes, str], ...] = (
 )
 
 SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
-    "BOOL": 1,
-    "U8": 1,
-    "I8": 1,
-    "F8_E5M2": 1,
-    "F8_E4M3": 1,
-    "I16": 2,
-    "U16": 2,
-    "F16": 2,
-    "BF16": 2,
-    "I32": 4,
-    "U32": 4,
-    "F32": 4,
-    "I64": 8,
-    "U64": 8,
-    "F64": 8,
+    "BOOL": 1, "U8": 1, "I8": 1, "F8_E5M2": 1, "F8_E4M3": 1,
+    "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
+    "I32": 4, "U32": 4, "F32": 4,
+    "I64": 8, "U64": 8, "F64": 8,
 }
 
-# GGML tensor type table: type_id -> (name, block_elements, block_bytes).
 GGML_TYPES: dict[int, tuple[str, int, int]] = {
-    0: ("F32", 1, 4),
-    1: ("F16", 1, 2),
-    2: ("Q4_0", 32, 18),
-    3: ("Q4_1", 32, 20),
-    6: ("Q5_0", 32, 22),
-    7: ("Q5_1", 32, 24),
-    8: ("Q8_0", 32, 34),
-    9: ("Q8_1", 32, 36),
-    10: ("Q2_K", 256, 84),
-    11: ("Q3_K", 256, 110),
-    12: ("Q4_K", 256, 144),
-    13: ("Q5_K", 256, 176),
-    14: ("Q6_K", 256, 210),
-    15: ("Q8_K", 256, 292),
-    24: ("I8", 1, 1),
-    25: ("I16", 1, 2),
-    26: ("I32", 1, 4),
-    27: ("I64", 1, 8),
-    28: ("F64", 1, 8),
-    30: ("BF16", 1, 2),
-    34: ("TQ1_0", 256, 54),
-    35: ("TQ2_0", 256, 66),
+    0: ("F32", 1, 4), 1: ("F16", 1, 2), 2: ("Q4_0", 32, 18), 3: ("Q4_1", 32, 20),
+    6: ("Q5_0", 32, 22), 7: ("Q5_1", 32, 24), 8: ("Q8_0", 32, 34), 9: ("Q8_1", 32, 36),
+    10: ("Q2_K", 256, 84), 11: ("Q3_K", 256, 110), 12: ("Q4_K", 256, 144),
+    13: ("Q5_K", 256, 176), 14: ("Q6_K", 256, 210), 15: ("Q8_K", 256, 292),
+    24: ("I8", 1, 1), 25: ("I16", 1, 2), 26: ("I32", 1, 4), 27: ("I64", 1, 8),
+    28: ("F64", 1, 8), 30: ("BF16", 1, 2), 34: ("TQ1_0", 256, 54), 35: ("TQ2_0", 256, 66),
 }
 
-GGUF_SCALAR_SIZES: dict[int, int] = {
-    0: 1,   # UINT8
-    1: 1,   # INT8
-    2: 2,   # UINT16
-    3: 2,   # INT16
-    4: 4,   # UINT32
-    5: 4,   # INT32
-    6: 4,   # FLOAT32
-    7: 1,   # BOOL
-    10: 8,  # UINT64
-    11: 8,  # INT64
-    12: 8,  # FLOAT64
+# Allowed per-tensor ggml_type IDs for each llama.cpp general.file_type profile.
+GGUF_FILE_TYPE_ALLOWED_TENSORS: dict[int, frozenset[int]] = {
+    0: frozenset({0}),                          # ALL_F32
+    1: frozenset({0, 1}),                       # MOSTLY_F16
+    2: frozenset({0, 1, 2, 30}),                # MOSTLY_Q4_0 (pure Q4_0 + F32/F16/BF16 norms)
+    3: frozenset({0, 1, 3, 30}),                # MOSTLY_Q4_1
+    7: frozenset({0, 1, 8, 30}),                # MOSTLY_Q8_0
+    8: frozenset({0, 1, 6, 30}),                # MOSTLY_Q5_0
+    9: frozenset({0, 1, 7, 30}),                # MOSTLY_Q5_1
+    10: frozenset({0, 1, 10, 11, 14, 30}),      # MOSTLY_Q2_K
+    11: frozenset({0, 1, 11, 12, 14, 30}),      # MOSTLY_Q3_K_S
+    12: frozenset({0, 1, 11, 12, 14, 30}),      # MOSTLY_Q3_K_M
+    13: frozenset({0, 1, 11, 12, 13, 14, 30}),  # MOSTLY_Q3_K_L
+    14: frozenset({0, 1, 12, 13, 14, 30}),      # MOSTLY_Q4_K_S
+    15: frozenset({0, 1, 12, 13, 14, 30}),      # MOSTLY_Q4_K_M
+    16: frozenset({0, 1, 13, 14, 30}),          # MOSTLY_Q5_K_S
+    17: frozenset({0, 1, 13, 14, 30}),          # MOSTLY_Q5_K_M
+    18: frozenset({0, 1, 14, 30}),              # MOSTLY_Q6_K
+    32: frozenset({0, 30}),                     # MOSTLY_BF16
+    36: frozenset({0, 1, 30, 34}),              # MOSTLY_TQ1_0
+    37: frozenset({0, 1, 30, 35}),              # MOSTLY_TQ2_0
 }
+PURE_TRAINING_GGML_TYPES: frozenset[int] = frozenset({0, 1, 2, 8, 30, 34, 35})
+
+GGUF_SCALAR_SIZES: dict[int, int] = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
 
 class ArtifactValidationError(ValueError):
@@ -110,21 +101,30 @@ def reject_banned_magic_and_polyglots(data: bytes) -> None:
             raise ArtifactValidationError(f"rejected banned magic header ({label})")
     if len(data) >= 262 and data[257:262] == b"ustar":
         raise ArtifactValidationError("rejected TAR archive (ustar signature at offset 257)")
-    tail_window = data[max(0, len(data) - 65_557) :]
-    if b"PK\x05\x06" in tail_window:
+    if b"PK\x05\x06" in data[max(0, len(data) - 65_557) :]:
         raise ArtifactValidationError("rejected trailing ZIP EOCD polyglot marker")
 
 
-def _max_json_depth(obj: Any, current: int = 0) -> int:
-    if isinstance(obj, dict):
-        if not obj:
-            return current + 1
-        return max(_max_json_depth(v, current + 1) for v in obj.values())
-    if isinstance(obj, list):
-        if not obj:
-            return current + 1
-        return max(_max_json_depth(v, current + 1) for v in obj)
-    return current
+def _max_json_depth(obj: Any, limit: int = 4) -> int:
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    best = 0
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, dict):
+            nd = depth + 1
+            if nd > limit:
+                return nd
+            best = max(best, nd)
+            for v in cur.values():
+                stack.append((v, nd))
+        elif isinstance(cur, list):
+            nd = depth + 1
+            if nd > limit:
+                return nd
+            best = max(best, nd)
+            for v in cur:
+                stack.append((v, nd))
+    return best
 
 
 def _check_finite_floats(dtype: str, raw: memoryview) -> None:
@@ -145,13 +145,11 @@ def _check_finite_floats(dtype: str, raw: memoryview) -> None:
             if (bits & 0x7F80) == 0x7F80:
                 raise ArtifactValidationError("non-finite BF16 value (NaN or Inf) detected")
     elif dtype == "F8_E5M2":
-        for b in raw:
-            if (b & 0x7C) == 0x7C:
-                raise ArtifactValidationError("non-finite F8_E5M2 value (NaN or Inf) detected")
+        if any((b & 0x7C) == 0x7C for b in raw):
+            raise ArtifactValidationError("non-finite F8_E5M2 value (NaN or Inf) detected")
     elif dtype == "F8_E4M3":
-        for b in raw:
-            if (b & 0x7F) == 0x7F:
-                raise ArtifactValidationError("non-finite F8_E4M3 value (NaN or Inf) detected")
+        if any((b & 0x7F) == 0x7F for b in raw):
+            raise ArtifactValidationError("non-finite F8_E4M3 value (NaN or Inf) detected")
 
 
 def validate_safetensors_bytes(
@@ -164,21 +162,18 @@ def validate_safetensors_bytes(
         raise ArtifactValidationError("safetensors file too short (< 10 bytes)")
     header_len = struct.unpack_from("<Q", data, 0)[0]
     if header_len < 2 or header_len > min(max_header_bytes, SAFETENSORS_HEADER_HARD_CAP):
-        raise ArtifactValidationError(
-            f"safetensors header length {header_len} outside [2, {SAFETENSORS_HEADER_HARD_CAP}]"
-        )
+        raise ArtifactValidationError(f"safetensors header length {header_len} outside [2, {SAFETENSORS_HEADER_HARD_CAP}]")
     if 8 + header_len > len(data):
         raise ArtifactValidationError("safetensors header_len exceeds file size")
 
-    header_bytes = data[8 : 8 + header_len]
     try:
-        header = loads_strict_ijson(header_bytes)
-    except JsonContractError as exc:
+        header = loads_strict_ijson(data[8 : 8 + header_len])
+    except (JsonContractError, RecursionError, OverflowError, ValueError) as exc:
         raise ArtifactValidationError(f"invalid safetensors JSON header: {exc}") from exc
 
     if not isinstance(header, dict):
         raise ArtifactValidationError("safetensors header must be a JSON object")
-    if _max_json_depth(header) > 4:
+    if _max_json_depth(header, limit=4) > 4:
         raise ArtifactValidationError("safetensors header exceeds max JSON nesting depth of 4")
 
     data_region = memoryview(data)[8 + header_len :]
@@ -188,13 +183,10 @@ def validate_safetensors_bytes(
 
     for key, val in header.items():
         if key == "__metadata__":
-            if not isinstance(val, dict) or not all(
-                isinstance(mk, str) and isinstance(mv, str) for mk, mv in val.items()
-            ):
+            if not isinstance(val, dict) or not all(isinstance(mk, str) and isinstance(mv, str) for mk, mv in val.items()):
                 raise ArtifactValidationError("safetensors __metadata__ must be flat string-to-string")
-            meta_bytes = sum(len(mk.encode("utf-8")) + len(mv.encode("utf-8")) for mk, mv in val.items())
-            if meta_bytes > 65_536:
-                raise ArtifactValidationError("safetensors __metadata__ exceeds 65,536 bytes")
+            if len(json.dumps(val, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 65_536:
+                raise ArtifactValidationError("safetensors __metadata__ serialized JSON exceeds 65,536 bytes")
             continue
 
         tensor_count += 1
@@ -203,20 +195,12 @@ def validate_safetensors_bytes(
         if not isinstance(val, dict) or set(val.keys()) != {"dtype", "shape", "data_offsets"}:
             raise ArtifactValidationError(f"malformed tensor descriptor for {key!r}")
 
-        dtype = val["dtype"]
-        shape = val["shape"]
-        offsets = val["data_offsets"]
-        if dtype not in SAFETENSORS_DTYPE_BYTES:
+        dtype, shape, offsets = val["dtype"], val["shape"], val["data_offsets"]
+        if not isinstance(dtype, str) or dtype not in SAFETENSORS_DTYPE_BYTES:
             raise ArtifactValidationError(f"disallowed safetensors dtype {dtype!r}")
-        if not isinstance(shape, list) or any(
-            not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in shape
-        ):
+        if not isinstance(shape, list) or any(not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in shape):
             raise ArtifactValidationError(f"invalid tensor shape for {key!r}")
-        if (
-            not isinstance(offsets, list)
-            or len(offsets) != 2
-            or any(not isinstance(o, int) or isinstance(o, bool) or o < 0 for o in offsets)
-        ):
+        if not isinstance(offsets, list) or len(offsets) != 2 or any(not isinstance(o, int) or isinstance(o, bool) or o < 0 for o in offsets):
             raise ArtifactValidationError(f"invalid data_offsets for {key!r}")
 
         begin, end = offsets
@@ -226,13 +210,11 @@ def validate_safetensors_bytes(
         numel = 1
         for d in shape:
             numel *= d
-            if numel > (1 << 62):
-                raise ArtifactValidationError(f"tensor element count overflow for {key!r}")
+            if numel > MAX_TENSOR_NUMEL:
+                raise ArtifactValidationError(f"tensor element count exceeds 2^62 ceiling for {key!r}")
         expected_bytes = numel * SAFETENSORS_DTYPE_BYTES[dtype]
         if end - begin != expected_bytes:
-            raise ArtifactValidationError(
-                f"tensor {key!r} byte length {end - begin} != shape*dtype ({expected_bytes})"
-            )
+            raise ArtifactValidationError(f"tensor {key!r} byte length {end - begin} != shape*dtype ({expected_bytes})")
         intervals.append((begin, end, dtype, key))
 
     intervals.sort(key=lambda item: (item[0], item[1]))
@@ -246,10 +228,7 @@ def validate_safetensors_bytes(
         cursor = end
 
     if cursor != data_len:
-        raise ArtifactValidationError(
-            f"safetensors trailing unreferenced bytes ({data_len - cursor} B)"
-        )
-
+        raise ArtifactValidationError(f"safetensors trailing unreferenced bytes ({data_len - cursor} B)")
     return {"tensor_count": tensor_count, "header_bytes": header_len, "data_bytes": data_len}
 
 
@@ -257,10 +236,11 @@ class _BinReader:
     def __init__(self, data: bytes) -> None:
         self.data = data
         self.pos = 0
+        self.bound = len(data)
 
     def take(self, n: int) -> bytes:
-        if n < 0 or self.pos + n > len(self.data):
-            raise ArtifactValidationError("unexpected EOF while parsing GGUF")
+        if n < 0 or self.pos + n > self.bound:
+            raise ArtifactValidationError("unexpected EOF or metadata budget exceeded while parsing GGUF")
         chunk = self.data[self.pos : self.pos + n]
         self.pos += n
         return chunk
@@ -288,16 +268,15 @@ def _read_gguf_value(reader: _BinReader, vtype: int, depth: int = 0) -> Any:
     if vtype == 8:
         return reader.string()
     if vtype == 9:
-        elem_type = reader.u32()
-        count = reader.u64()
+        elem_type, count = reader.u32(), reader.u64()
         if count > 1_048_576:
             raise ArtifactValidationError(f"GGUF array length {count} exceeds 1,048,576")
-        if elem_type not in GGUF_SCALAR_SIZES and elem_type not in {8, 9}:
-            raise ArtifactValidationError(f"unknown GGUF array element type {elem_type}")
         if elem_type in GGUF_SCALAR_SIZES:
             reader.take(count * GGUF_SCALAR_SIZES[elem_type])
             return f"<array[{count}]>"
-        return [_read_gguf_value(reader, elem_type, depth + 1) for _ in range(count)]
+        if elem_type in {8, 9}:
+            return [_read_gguf_value(reader, elem_type, depth + 1) for _ in range(count)]
+        raise ArtifactValidationError(f"unknown GGUF array element type {elem_type}")
     if vtype not in GGUF_SCALAR_SIZES:
         raise ArtifactValidationError(f"unknown GGUF KV value type {vtype}")
     raw = reader.take(GGUF_SCALAR_SIZES[vtype])
@@ -314,8 +293,12 @@ def _read_gguf_value(reader: _BinReader, vtype: int, depth: int = 0) -> Any:
     return raw
 
 
-def validate_gguf_bytes(data: bytes, require_v3: bool = True) -> dict[str, Any]:
-    """Validate GGUF binary structure, bounds, alignment, padding, and finite float payloads."""
+def validate_gguf_bytes(
+    data: bytes,
+    require_v3: bool = True,
+    pure_training_profile: bool = False,
+) -> dict[str, Any]:
+    """Validate GGUF binary structure, general.file_type compatibility, incremental metadata cap, and alignment."""
     reject_banned_magic_and_polyglots(data)
     if len(data) < 24:
         raise ArtifactValidationError("GGUF file shorter than 24-byte header")
@@ -324,31 +307,32 @@ def validate_gguf_bytes(data: bytes, require_v3: bool = True) -> dict[str, Any]:
     if reader.take(4) != b"GGUF":
         raise ArtifactValidationError("invalid GGUF magic bytes (expected b'GGUF')")
     version = reader.u32()
-    allowed_versions = {3} if require_v3 else {2, 3}
-    if version not in allowed_versions:
-        raise ArtifactValidationError(f"unsupported GGUF version {version} (allowed: {sorted(allowed_versions)})")
+    if version != 3 and (require_v3 or version != 2):
+        raise ArtifactValidationError(f"unsupported GGUF version {version}")
 
-    tensor_count = reader.u64()
-    kv_count = reader.u64()
-    if tensor_count > 65_536:
-        raise ArtifactValidationError(f"GGUF tensor_count {tensor_count} exceeds 65,536")
-    if kv_count > 65_536:
-        raise ArtifactValidationError(f"GGUF metadata_kv_count {kv_count} exceeds 65,536")
+    tensor_count, kv_count = reader.u64(), reader.u64()
+    if tensor_count > 65_536 or kv_count > 65_536:
+        raise ArtifactValidationError("GGUF tensor_count or metadata_kv_count exceeds 65,536")
 
+    # Enforce 64 MiB metadata cap incrementally BEFORE any string/array allocation.
     kv_start = reader.pos
+    reader.bound = min(len(data), kv_start + MAX_GGUF_METADATA_BYTES)
     kv: dict[str, Any] = {}
     for _ in range(kv_count):
         key = reader.string()
         if key in kv:
             raise ArtifactValidationError(f"duplicate GGUF metadata key: {key!r}")
-        vtype = reader.u32()
-        kv[key] = _read_gguf_value(reader, vtype)
-        if reader.pos - kv_start > 67_108_864:
-            raise ArtifactValidationError("GGUF metadata section exceeds 67,108,864 bytes")
+        kv[key] = _read_gguf_value(reader, reader.u32())
+    reader.bound = len(data)
 
     arch = kv.get("general.architecture")
     if not isinstance(arch, str) or not arch:
         raise ArtifactValidationError("GGUF missing required string key 'general.architecture'")
+
+    file_type = kv.get("general.file_type")
+    if not isinstance(file_type, int) or isinstance(file_type, bool) or file_type not in GGUF_FILE_TYPE_ALLOWED_TENSORS:
+        raise ArtifactValidationError(f"GGUF missing or unsupported 'general.file_type': {file_type!r}")
+    allowed_ggml = GGUF_FILE_TYPE_ALLOWED_TENSORS[file_type]
 
     if "general.license" in kv:
         lic = kv["general.license"]
@@ -360,12 +344,7 @@ def validate_gguf_bytes(data: bytes, require_v3: bool = True) -> dict[str, Any]:
             raise ArtifactValidationError(f"GGUF general.license rejected under OL9: {exc}") from exc
 
     alignment = kv.get("general.alignment", 32)
-    if (
-        not isinstance(alignment, int)
-        or alignment < 32
-        or alignment > 4096
-        or (alignment & (alignment - 1)) != 0
-    ):
+    if not isinstance(alignment, int) or isinstance(alignment, bool) or alignment < 32 or alignment > 4096 or (alignment & (alignment - 1)) != 0:
         raise ArtifactValidationError(f"invalid GGUF general.alignment {alignment!r}")
 
     seen_tensors: set[str] = set()
@@ -381,19 +360,26 @@ def validate_gguf_bytes(data: bytes, require_v3: bool = True) -> dict[str, Any]:
         dims = [reader.u64() for _ in range(n_dims)]
         if any(d == 0 for d in dims):
             raise ArtifactValidationError(f"GGUF tensor {name!r} has zero dimension")
+        numel = 1
+        for d in dims:
+            numel *= d
+            if numel > MAX_TENSOR_NUMEL:
+                raise ArtifactValidationError(f"GGUF tensor {name!r} element count exceeds 2^62")
+
         ggml_type = reader.u32()
         if ggml_type not in GGML_TYPES:
             raise ArtifactValidationError(f"unknown GGUF ggml_type {ggml_type} for {name!r}")
+        if ggml_type not in allowed_ggml:
+            raise ArtifactValidationError(f"GGUF tensor {name!r} ggml_type={ggml_type} incompatible with general.file_type={file_type}")
+        if pure_training_profile and ggml_type not in PURE_TRAINING_GGML_TYPES:
+            raise ArtifactValidationError(f"GGUF tensor {name!r} ggml_type={ggml_type} disallowed in pure-training profile")
+
         offset = reader.u64()
         if offset % alignment != 0:
-            raise ArtifactValidationError(
-                f"GGUF tensor {name!r} offset {offset} not aligned to {alignment}"
-            )
+            raise ArtifactValidationError(f"GGUF tensor {name!r} offset {offset} not aligned to {alignment}")
         tname, blk_elems, blk_bytes = GGML_TYPES[ggml_type]
         if dims[0] % blk_elems != 0:
-            raise ArtifactValidationError(
-                f"GGUF tensor {name!r} dim0={dims[0]} not divisible by {tname} block size {blk_elems}"
-            )
+            raise ArtifactValidationError(f"GGUF tensor {name!r} dim0={dims[0]} not divisible by {tname} block size {blk_elems}")
         n_rows = 1
         for d in dims[1:]:
             n_rows *= d
@@ -401,10 +387,8 @@ def validate_gguf_bytes(data: bytes, require_v3: bool = True) -> dict[str, Any]:
         tensor_descs.append((offset, offset + n_bytes, tname, name))
 
     data_start = ((reader.pos + alignment - 1) // alignment) * alignment
-    if data_start > len(data):
-        raise ArtifactValidationError("GGUF alignment padding past EOF")
-    if any(b != 0 for b in data[reader.pos : data_start]):
-        raise ArtifactValidationError("GGUF header alignment padding contains non-zero bytes")
+    if data_start > len(data) or any(b != 0 for b in data[reader.pos : data_start]):
+        raise ArtifactValidationError("GGUF header alignment padding past EOF or non-zero")
 
     data_region = memoryview(data)[data_start:]
     data_len = len(data_region)
@@ -419,18 +403,12 @@ def validate_gguf_bytes(data: bytes, require_v3: bool = True) -> dict[str, Any]:
             _check_finite_floats(tname, data_region[start:end])
         cursor = end
 
-    if any(b != 0 for b in data_region[cursor:data_len]):
-        raise ArtifactValidationError("GGUF trailing padding contains non-zero bytes")
-    if data_len - cursor >= alignment:
-        raise ArtifactValidationError("GGUF contains unreferenced trailing bytes")
+    # Allow only exact unpadded tensor end OR exact next alignment boundary filled with 0x00.
+    aligned_end = ((cursor + alignment - 1) // alignment) * alignment
+    if data_len not in (cursor, aligned_end) or any(b != 0 for b in data_region[cursor:data_len]):
+        raise ArtifactValidationError("GGUF trailing bytes violate exact zero-padded alignment")
 
-    return {
-        "version": version,
-        "architecture": arch,
-        "alignment": alignment,
-        "kv_count": kv_count,
-        "tensor_count": tensor_count,
-    }
+    return {"version": version, "architecture": arch, "file_type": file_type, "alignment": alignment, "kv_count": kv_count, "tensor_count": tensor_count}
 
 
 def validate_tok16_bytes(
@@ -438,18 +416,15 @@ def validate_tok16_bytes(
     vocab_size: int,
     expected_token_count: int | None = None,
 ) -> dict[str, int]:
-    """Validate .tok16 (uint16_le) pre-tokenized dataset shard per common-knowledge-v1.md Sec 3.2."""
+    """Validate .tok16 (uint16_le) token shard including common banned-magic/polyglot checks."""
+    reject_banned_magic_and_polyglots(data)
     if vocab_size < 1 or vocab_size > 65_536:
         raise ArtifactValidationError(f"invalid vocab_size for .tok16: {vocab_size}")
-    if len(data) == 0:
-        raise ArtifactValidationError(".tok16 shard must not be empty")
-    if len(data) % 2 != 0:
-        raise ArtifactValidationError(f".tok16 byte length {len(data)} is not even")
+    if len(data) == 0 or len(data) % 2 != 0:
+        raise ArtifactValidationError(".tok16 shard must be non-empty with even byte length")
     token_count = len(data) // 2
     if expected_token_count is not None and token_count != expected_token_count:
-        raise ArtifactValidationError(
-            f".tok16 token_count {token_count} != expected {expected_token_count}"
-        )
+        raise ArtifactValidationError(f".tok16 token_count {token_count} != expected {expected_token_count}")
     max_tok = -1
     for (tok,) in struct.iter_unpack("<H", data):
         if tok >= vocab_size:
@@ -479,7 +454,6 @@ def validate_archive_entry_paths(
         except PathContractError as exc:
             raise ArtifactValidationError(str(exc)) from exc
         rel_paths.append(rel_path)
-
     try:
         check_bundle_path_collisions(rel_paths, safe_only=True)
     except PathContractError as exc:
@@ -487,29 +461,69 @@ def validate_archive_entry_paths(
     return sorted(rel_paths)
 
 
+def _read_regular_nofollow_fd(path: Path, allow_executables: bool, max_bytes: int) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ArtifactValidationError(f"refused to open {path}: {exc}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ArtifactValidationError(f"non-regular file (FIFO/device/socket/dir) rejected: {path}")
+        if fst.st_nlink > 1:
+            raise ArtifactValidationError(f"hardlinked file (st_nlink={fst.st_nlink}) rejected: {path}")
+        if not allow_executables and (fst.st_mode & 0o111) != 0:
+            raise ArtifactValidationError(f"executable file disallowed: {path}")
+        if fst.st_size > max_bytes:
+            raise ArtifactValidationError(f"file exceeds {max_bytes}-byte per-file cap: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65_536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ArtifactValidationError(f"file exceeded {max_bytes}-byte cap during read: {path}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def validate_unpacked_source_tree(
     root_dir: Path,
     allow_executables: bool = False,
+    max_file_bytes: int = MAX_SOURCE_FILE_BYTES,
+    max_total_bytes: int = MAX_SOURCE_TREE_BYTES,
+    max_files: int = MAX_SOURCE_TREE_FILES,
 ) -> list[str]:
-    """Validate an unpacked source-tree directory for zero symlinks, FIFOs, traversal, executables, or binaries."""
-    root = root_dir.resolve()
-    if not root.is_dir():
-        raise ArtifactValidationError(f"unpacked source root is not a directory: {root}")
+    """TOCTOU-safe, symlink/hardlink-rejecting, byte-capped validator for unpacked UTF-8 source trees."""
+    try:
+        root_st = os.lstat(root_dir)
+    except OSError as exc:
+        raise ArtifactValidationError(f"unpacked source root inaccessible: {exc}") from exc
+    if stat.S_ISLNK(root_st.st_mode):
+        raise ArtifactValidationError(f"symlinked root directory rejected: {root_dir}")
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise ArtifactValidationError(f"unpacked source root is not a directory: {root_dir}")
 
-    collected_paths: list[str] = []
-    for cur_root, dirnames, filenames in os.walk(root, followlinks=False):
+    collected: list[str] = []
+    total_bytes = 0
+    for cur_root, dirnames, filenames in os.walk(root_dir, followlinks=False):
         cur_path = Path(cur_root)
         for dname in sorted(dirnames):
             dpath = cur_path / dname
-            st = os.lstat(dpath)
-            if stat.S_ISLNK(st.st_mode):
-                raise ArtifactValidationError(f"symlink directory rejected: {dpath.relative_to(root)}")
-            if not stat.S_ISDIR(st.st_mode):
-                raise ArtifactValidationError(f"non-directory entry rejected: {dpath.relative_to(root)}")
+            dst = os.lstat(dpath)
+            if stat.S_ISLNK(dst.st_mode):
+                raise ArtifactValidationError(f"symlink directory rejected: {dpath.relative_to(root_dir)}")
+            if not stat.S_ISDIR(dst.st_mode):
+                raise ArtifactValidationError(f"non-directory entry rejected: {dpath.relative_to(root_dir)}")
 
         for fname in sorted(filenames):
             fpath = cur_path / fname
-            rel = fpath.relative_to(root).as_posix()
+            rel = fpath.relative_to(root_dir).as_posix()
             st = os.lstat(fpath)
             if stat.S_ISLNK(st.st_mode):
                 raise ArtifactValidationError(f"symlink file rejected: {rel}")
@@ -517,19 +531,22 @@ def validate_unpacked_source_tree(
                 raise ArtifactValidationError(f"FIFO/device/socket rejected: {rel}")
             if not stat.S_ISREG(st.st_mode):
                 raise ArtifactValidationError(f"non-regular file rejected: {rel}")
-            if not allow_executables and (st.st_mode & 0o111) != 0:
-                raise ArtifactValidationError(f"executable file disallowed in unpacked source tree: {rel}")
+            if st.st_nlink > 1:
+                raise ArtifactValidationError(f"hardlinked file rejected: {rel}")
 
             try:
                 validate_relative_path(rel, safe_only=True)
             except PathContractError as exc:
                 raise ArtifactValidationError(str(exc)) from exc
+            if fpath.suffix.lower() in BANNED_ARTIFACT_EXTENSIONS:
+                raise ArtifactValidationError(f"banned extension in unpacked source tree: {rel}")
 
-            ext = fpath.suffix.lower()
-            if ext in BANNED_ARTIFACT_EXTENSIONS:
-                raise ArtifactValidationError(f"banned extension {ext!r} in unpacked source tree: {rel}")
-
-            raw = fpath.read_bytes()
+            if len(collected) >= max_files:
+                raise ArtifactValidationError(f"unpacked source tree exceeds {max_files}-file cap")
+            raw = _read_regular_nofollow_fd(fpath, allow_executables=allow_executables, max_bytes=max_file_bytes)
+            total_bytes += len(raw)
+            if total_bytes > max_total_bytes:
+                raise ArtifactValidationError(f"unpacked source tree exceeds {max_total_bytes}-byte cap")
             reject_banned_magic_and_polyglots(raw)
             if b"\x00" in raw:
                 raise ArtifactValidationError(f"NUL byte rejected in unpacked UTF-8 source file: {rel}")
@@ -537,12 +554,10 @@ def validate_unpacked_source_tree(
                 raw.decode("utf-8", errors="strict")
             except UnicodeDecodeError as exc:
                 raise ArtifactValidationError(f"invalid UTF-8 in unpacked source file {rel}: {exc}") from exc
-
-            collected_paths.append(rel)
+            collected.append(rel)
 
     try:
-        check_bundle_path_collisions(collected_paths, safe_only=True)
+        check_bundle_path_collisions(collected, safe_only=True)
     except PathContractError as exc:
         raise ArtifactValidationError(str(exc)) from exc
-
-    return sorted(collected_paths)
+    return sorted(collected)

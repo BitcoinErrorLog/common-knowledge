@@ -5,31 +5,45 @@
   "$defs": {
     "PubkyId": {
       "type": "string",
-      "pattern": "^[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]$"
+      "pattern": "^[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]$",
+      "minLength": 52,
+      "maxLength": 52
     },
     "TimestampId": {
       "type": "string",
-      "pattern": "^[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]$"
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]$",
+      "minLength": 13,
+      "maxLength": 13
     },
     "HashId": {
       "type": "string",
-      "pattern": "^[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]$"
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]$",
+      "minLength": 26,
+      "maxLength": 26
     },
     "SlugId": {
       "type": "string",
-      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+      "minLength": 1,
+      "maxLength": 64
     },
     "StepBucket": {
       "type": "string",
-      "pattern": "^s[0-9]{12}$"
+      "pattern": "^s[0-9]{12}$",
+      "minLength": 13,
+      "maxLength": 13
     },
     "DayBucket": {
       "type": "string",
-      "pattern": "^d[0-9]{8}$"
+      "pattern": "^d[0-9]{8}$",
+      "minLength": 9,
+      "maxLength": 9
     },
     "DeviceId": {
       "type": "string",
-      "pattern": "^[a-f0-9]{16,64}$"
+      "pattern": "^[a-f0-9]{16,64}$",
+      "minLength": 16,
+      "maxLength": 64
     },
     "Uint53": {
       "type": "integer",
@@ -38,11 +52,15 @@
     },
     "Hex64": {
       "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
     },
     "CommitSha40": {
       "type": "string",
-      "pattern": "^[0-9a-f]{40}$"
+      "pattern": "^[0-9a-f]{40}$",
+      "minLength": 40,
+      "maxLength": 40
     },
     "UnixMicros": {
       "type": "integer",
@@ -137,7 +155,9 @@
     },
     "CanonicalEd25519Sig": {
       "type": "string",
-      "pattern": "^[A-Za-z0-9_-]{85}[AEIMQUYcgkosw048]$"
+      "pattern": "^[A-Za-z0-9_-]{85}[AEIMQUYcgkosw048]$",
+      "minLength": 86,
+      "maxLength": 86
     },
     "SignatureEnvelope": {
       "type": "object",
@@ -465,7 +485,9 @@
     },
     "PaykitAppId": {
       "type": "string",
-      "pattern": "^[ybndrfg8ejkmcpqxot1uwisza345h769]{25}[acehorwy]$"
+      "pattern": "^[ybndrfg8ejkmcpqxot1uwisza345h769]{25}[acehorwy]$",
+      "minLength": 26,
+      "maxLength": 26
     },
     "PaykitEndpointIdentifier": {
       "type": "string",

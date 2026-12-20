@@ -5,15 +5,17 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
+from jsonschema.validators import extend as extend_validator
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
@@ -46,27 +48,27 @@ EXPECTED_SCHEMA_FILENAMES: tuple[str, ...] = (
     "common-knowledge.priv.fsm_state.v1.schema.json",
 )
 
+# Deterministic defense-in-depth length bounds on fixed-width $defs (patterns remain pure ECMA-262).
+FIXED_WIDTH_BOUNDS: dict[str, tuple[int, int]] = {
+    "PubkyId": (52, 52),
+    "TimestampId": (13, 13),
+    "HashId": (26, 26),
+    "SlugId": (1, 64),
+    "StepBucket": (13, 13),
+    "DayBucket": (9, 9),
+    "DeviceId": (16, 64),
+    "Hex64": (64, 64),
+    "CommitSha40": (40, 40),
+    "CanonicalEd25519Sig": (86, 86),
+    "PaykitAppId": (26, 26),
+}
+
 TEST_SEEDS: dict[str, dict[str, str]] = {
-    "coordinator": {
-        "seed_hex": "11" * 32,
-        "pubkey_z32": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
-    },
-    "authorized_delegate": {
-        "seed_hex": "22" * 32,
-        "pubkey_z32": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay",
-    },
-    "volunteer_contributor": {
-        "seed_hex": "33" * 32,
-        "pubkey_z32": "n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y",
-    },
-    "independent_verifier": {
-        "seed_hex": "44" * 32,
-        "pubkey_z32": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry",
-    },
-    "fork_coordinator": {
-        "seed_hex": "55" * 32,
-        "pubkey_z32": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
-    },
+    "coordinator": {"seed_hex": "11" * 32, "pubkey_z32": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"},
+    "authorized_delegate": {"seed_hex": "22" * 32, "pubkey_z32": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay"},
+    "volunteer_contributor": {"seed_hex": "33" * 32, "pubkey_z32": "n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y"},
+    "independent_verifier": {"seed_hex": "44" * 32, "pubkey_z32": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry"},
+    "fork_coordinator": {"seed_hex": "55" * 32, "pubkey_z32": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby"},
     "coordinator_paykit_app": {
         "seed_hex": "66" * 32,
         "pubkey_z32": "g14p1bbtk5fs5uam7cfn11pzksqjedjm3ps57dnuig3or68dw7dy",
@@ -86,19 +88,56 @@ class ContractGenError(RuntimeError):
     """Raised when schema extraction, invariant verification, or parity check fails."""
 
 
+def ecma262_pattern_to_python(pattern: str) -> str:
+    """Translate ECMA-262 unescaped ^ and $ anchors outside [...] to Python \\A and \\Z (rejecting trailing \\n)."""
+    out: list[str] = []
+    in_class = False
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if ch == "[" and not in_class:
+            in_class = True
+            out.append(ch)
+        elif ch == "]" and in_class:
+            in_class = False
+            out.append(ch)
+        elif ch == "^" and not in_class:
+            out.append(r"\A")
+        elif ch == "$" and not in_class:
+            out.append(r"\Z")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _ecma_pattern_validator(validator: Any, pat: str, instance: Any, schema: Any) -> Iterator[ValidationError]:
+    if not validator.is_type(instance, "string"):
+        return
+    if not re.search(ecma262_pattern_to_python(pat), instance):
+        yield ValidationError(f"{instance!r} does not match ECMA-262 pattern {pat!r}")
+
+
+EcmaDraft202012Validator = extend_validator(Draft202012Validator, {"pattern": _ecma_pattern_validator})
+
+
+def make_ecma_validator(schema: dict[str, Any], registry: Registry[Any]) -> Any:
+    """Construct a Draft 2020-12 validator with exact ECMA-262 $ end-of-string semantics."""
+    return EcmaDraft202012Validator(schema, registry=registry)
+
+
 def extract_json_blocks_strict(spec_path: Path) -> list[tuple[str, Any]]:
-    """Extract and strictly parse every ```json block from common-knowledge-v1.md."""
     text = spec_path.read_text(encoding="utf-8")
-    heading = ""
-    in_json = False
-    buf: list[str] = []
-    blocks: list[tuple[str, Any]] = []
+    heading, in_json, buf, blocks = "", False, [], []
     for line in text.splitlines():
         if not in_json and line.startswith("#"):
             heading = line.strip()
         if not in_json and line.strip() == "```json":
-            in_json = True
-            buf = []
+            in_json, buf = True, []
         elif in_json and line.strip() == "```":
             in_json = False
             blocks.append((heading, loads_strict_ijson("\n".join(buf))))
@@ -111,7 +150,7 @@ def extract_json_blocks_strict(spec_path: Path) -> list[tuple[str, Any]]:
 
 def _collect_patterns(obj: Any, out: set[str]) -> None:
     if isinstance(obj, dict):
-        if "pattern" in obj and isinstance(obj["pattern"], str):
+        if isinstance(obj.get("pattern"), str):
             out.add(obj["pattern"])
         for v in obj.values():
             _collect_patterns(v, out)
@@ -121,103 +160,93 @@ def _collect_patterns(obj: Any, out: set[str]) -> None:
 
 
 def build_schema_registry(schemas: dict[str, dict[str, Any]]) -> Registry[Any]:
-    resources = [
-        (schema["$id"], Resource.from_contents(schema, default_specification=DRAFT202012))
-        for schema in schemas.values()
-    ]
-    return Registry().with_resources(resources)
+    return Registry().with_resources(
+        [(s["$id"], Resource.from_contents(s, default_specification=DRAFT202012)) for s in schemas.values()]
+    )
+
+
+def _apply_fixed_width_bounds(common_schema: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(common_schema)
+    defs = out["$defs"]
+    for name, (min_len, max_len) in FIXED_WIDTH_BOUNDS.items():
+        if name in defs:
+            defs[name]["minLength"] = min_len
+            defs[name]["maxLength"] = max_len
+    return out
 
 
 def verify_schema_invariants(schemas: dict[str, dict[str, Any]]) -> None:
-    """Assert OL9 enum parity, OL11 schema upgrades, Draft 2020-12 meta-schema, and regex validity."""
     if tuple(schemas.keys()) != EXPECTED_SCHEMA_FILENAMES:
-        raise ContractGenError(
-            f"schema filename set mismatch: got {tuple(schemas.keys())}, expected {EXPECTED_SCHEMA_FILENAMES}"
-        )
-
+        raise ContractGenError(f"schema filename set mismatch: {tuple(schemas.keys())}")
     for fname, schema in schemas.items():
         Draft202012Validator.check_schema(schema)
         if schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
             raise ContractGenError(f"{fname}: must declare Draft 2020-12 $schema")
 
-    common_defs = schemas["common-knowledge.common.v1.schema.json"]["$defs"]
-    if tuple(common_defs["FirstPartyCodeAndWeightsSpdx"]["enum"]) != FIRST_PARTY_SPDX:
-        raise ContractGenError("common schema FirstPartyCodeAndWeightsSpdx drifted from OL9")
-    if tuple(common_defs["ThirdPartyCodeSpdx"]["enum"]) != THIRD_PARTY_CODE_SPDX:
-        raise ContractGenError("common schema ThirdPartyCodeSpdx drifted from OL9")
-    if tuple(common_defs["DatasetAndBaseWeightsSpdx"]["enum"]) != DATASET_AND_BASE_WEIGHTS_SPDX:
-        raise ContractGenError("common schema DatasetAndBaseWeightsSpdx drifted from OL9")
-    if tuple(common_defs["PublicDomainProvenance"]["enum"]) != PUBLIC_DOMAIN_PROVENANCE:
-        raise ContractGenError("common schema PublicDomainProvenance drifted from OL9")
+    common = schemas["common-knowledge.common.v1.schema.json"]
+    cdefs = common["$defs"]
+    if (
+        tuple(cdefs["FirstPartyCodeAndWeightsSpdx"]["enum"]) != FIRST_PARTY_SPDX
+        or tuple(cdefs["ThirdPartyCodeSpdx"]["enum"]) != THIRD_PARTY_CODE_SPDX
+        or tuple(cdefs["DatasetAndBaseWeightsSpdx"]["enum"]) != DATASET_AND_BASE_WEIGHTS_SPDX
+        or tuple(cdefs["PublicDomainProvenance"]["enum"]) != PUBLIC_DOMAIN_PROVENANCE
+    ):
+        raise ContractGenError("common schema OL9 SPDX enums drifted from constants")
 
-    # Verify OL11 DatasetManifest selection_provenance + selection_report_file and role enums.
-    dataset_props = schemas["common-knowledge.dataset.v1.schema.json"]["properties"]
-    if "selection_provenance" not in dataset_props or "selection_report_file" not in dataset_props:
-        raise ContractGenError(
-            "DatasetManifest schema missing OL11 selection_provenance / selection_report_file"
-        )
-    ckpt_roles = (
-        schemas["common-knowledge.checkpoint.v1.schema.json"]["properties"]["files"]["items"][
-            "properties"
-        ]["role"]["enum"]
-    )
-    rel_roles = (
-        schemas["common-knowledge.release.v1.schema.json"]["properties"]["artifacts"]["items"][
-            "properties"
-        ]["role"]["enum"]
-    )
-    if "selection_report" not in ckpt_roles or "selection_report" not in rel_roles:
-        raise ContractGenError("CheckpointManifest / ReleaseRecord role enum missing 'selection_report'")
+    ds_props = schemas["common-knowledge.dataset.v1.schema.json"]["properties"]
+    if "selection_provenance" not in ds_props or "selection_report_file" not in ds_props:
+        raise ContractGenError("DatasetManifest schema missing OL11 selection_provenance / selection_report_file")
+    for sname, key in (("common-knowledge.checkpoint.v1.schema.json", "files"), ("common-knowledge.release.v1.schema.json", "artifacts")):
+        if "selection_report" not in schemas[sname]["properties"][key]["items"]["properties"]["role"]["enum"]:
+            raise ContractGenError(f"{sname} role enum missing 'selection_report'")
 
-    # Verify OL11 ReleaseRecord quantized-copy parent lineage dependentRequired.
-    release_schema = schemas["common-knowledge.release.v1.schema.json"]
-    dep_req = release_schema.get("dependentRequired", {})
-    lineage_fields = {"parent_release_uri", "parent_release_blake3", "parent_artifact_sha256"}
-    for field in lineage_fields:
-        peers = set(dep_req.get(field, []))
-        if peers != (lineage_fields - {field}):
-            raise ContractGenError(f"ReleaseRecord dependentRequired mismatch for {field!r}: {peers}")
+    dep_req = schemas["common-knowledge.release.v1.schema.json"].get("dependentRequired", {})
+    lineage = {"parent_release_uri", "parent_release_blake3", "parent_artifact_sha256"}
+    for field in lineage:
+        if set(dep_req.get(field, [])) != (lineage - {field}):
+            raise ContractGenError(f"ReleaseRecord dependentRequired mismatch for {field!r}")
 
-    # Compile all schema regexes in Python and (when Node is present) ECMA-262 Unicode mode.
     patterns: set[str] = set()
     for schema in schemas.values():
         _collect_patterns(schema, patterns)
     for pat in sorted(patterns):
-        re.compile(pat)
-    node_bin = shutil.which("node")
-    if node_bin is not None:
+        re.compile(ecma262_pattern_to_python(pat))
+    if node_bin := shutil.which("node"):
         proc = subprocess.run(
-            [
-                node_bin,
-                "-e",
-                "const pats = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
-                "for (const p of pats) { new RegExp(p, 'u'); }",
-            ],
-            input=json.dumps(sorted(patterns)),
-            capture_output=True,
-            text=True,
-            check=False,
+            [node_bin, "-e", "for (const p of JSON.parse(require('fs').readFileSync(0,'utf8'))) new RegExp(p,'u');"],
+            input=json.dumps(sorted(patterns)), capture_output=True, text=True, check=False,
         )
         if proc.returncode != 0:
             raise ContractGenError(f"ECMA-262 regex check failed: {proc.stderr.strip()}")
 
+    # Verify trailing '\n' is rejected by EcmaDraft202012Validator on all key string $defs.
+    reg = build_schema_registry(schemas)
+    cid = common["$id"]
+    samples = {
+        "CommitSha40": "a" * 40,
+        "Hex64": "b" * 64,
+        "RelativePath": "model/weights.safetensors",
+        "RelativeSafePath": "model/weights.safetensors",
+        "CanonicalStoragePath": "/pub/common-knowledge/v1/projects/demo-run.json",
+        "SlugId": "demo-run",
+        "DatasetUrn": f"urn:common-knowledge:dataset:{TEST_SEEDS['coordinator']['pubkey_z32']}/demo/B0TPH2V3XMW4TXR3NW030MQHT8",
+    }
+    for def_name, valid_val in samples.items():
+        v = make_ecma_validator({"$ref": f"{cid}#/$defs/{def_name}"}, reg)
+        v.validate(valid_val)
+        if v.is_valid(valid_val + "\n"):
+            raise ContractGenError(f"$defs/{def_name} falsely accepted trailing newline")
 
-def extract_contracts_and_vectors(
-    spec_path: Path,
-) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    """Extract all 13 canonical schemas and all golden/BEP52/adversarial test vectors from v1 spec."""
+
+def extract_contracts_and_vectors(spec_path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     blocks = extract_json_blocks_strict(spec_path)
     schemas: dict[str, dict[str, Any]] = {}
-    public_records: list[dict[str, Any]] = []
-    metadata_torrent: dict[str, Any] | None = None
-    private_records: list[dict[str, Any]] = []
-    bep52_vectors: list[dict[str, Any]] | None = None
-    adversarial_vectors: dict[str, Any] | None = None
+    public_records, private_records = [], []
+    metadata_torrent, bep52_vectors, adversarial_vectors = None, None, None
 
     for heading, obj in blocks:
         if isinstance(obj, dict) and "$schema" in obj and "$id" in obj:
-            fname = str(obj["$id"]).rsplit("/", 1)[-1]
-            schemas[fname] = obj
+            schemas[str(obj["$id"]).rsplit("/", 1)[-1]] = obj
         elif isinstance(obj, dict) and "schema_version" in obj:
             sv = str(obj["schema_version"])
             if sv == "common-knowledge.metadata-torrent.v1":
@@ -231,23 +260,17 @@ def extract_contracts_and_vectors(
         elif isinstance(obj, dict) and "non_bmp_utf16_jcs" in obj:
             adversarial_vectors = obj
 
-    ordered_schemas = {
-        fname: schemas[fname] for fname in EXPECTED_SCHEMA_FILENAMES if fname in schemas
-    }
-    verify_schema_invariants(ordered_schemas)
+    if "common-knowledge.common.v1.schema.json" in schemas:
+        schemas["common-knowledge.common.v1.schema.json"] = _apply_fixed_width_bounds(
+            schemas["common-knowledge.common.v1.schema.json"]
+        )
+    ordered = {f: schemas[f] for f in EXPECTED_SCHEMA_FILENAMES if f in schemas}
+    verify_schema_invariants(ordered)
 
-    if len(public_records) != 16:
-        raise ContractGenError(f"expected 16 public golden records, found {len(public_records)}")
-    if metadata_torrent is None:
-        raise ContractGenError("missing MetadataTorrentDescriptor golden vector")
-    if len(private_records) != 3:
-        raise ContractGenError(f"expected 3 private golden examples, found {len(private_records)}")
-    if bep52_vectors is None or len(bep52_vectors) != 7:
-        raise ContractGenError("expected 7 BEP 52 golden vectors")
-    if adversarial_vectors is None:
-        raise ContractGenError("missing Section 6.21 adversarial vectors")
+    if len(public_records) != 16 or metadata_torrent is None or len(private_records) != 3 or not bep52_vectors or len(bep52_vectors) != 7 or adversarial_vectors is None:
+        raise ContractGenError("incomplete golden/BEP52/adversarial vectors in common-knowledge-v1.md")
 
-    vectors_bundle = {
+    return ordered, {
         "schema_version": "common-knowledge.golden-vectors.v1",
         "test_seeds": TEST_SEEDS,
         "public_records": public_records,
@@ -256,88 +279,49 @@ def extract_contracts_and_vectors(
         "bep52_vectors": bep52_vectors,
         "adversarial_vectors": adversarial_vectors,
     }
-    return ordered_schemas, vectors_bundle
 
 
-def _format_json(obj: Any) -> str:
+def _fmt(obj: Any) -> str:
     return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
 
 
-def generate_or_check(
-    spec_path: Path,
-    schemas_dir: Path,
-    vectors_dir: Path,
-    check_only: bool = False,
-) -> tuple[int, int]:
+def generate_or_check(spec_path: Path, schemas_dir: Path, vectors_dir: Path, check_only: bool = False) -> tuple[int, int]:
     schemas, vectors_bundle = extract_contracts_and_vectors(spec_path)
     vectors_path = vectors_dir / "golden-vectors.v1.json"
+    n_examples = len(vectors_bundle["public_records"]) + 1 + len(vectors_bundle["private_records"])
 
     if check_only:
-        existing_schema_files = sorted(p.name for p in schemas_dir.glob("*.schema.json"))
-        if existing_schema_files != sorted(EXPECTED_SCHEMA_FILENAMES):
-            raise ContractGenError(
-                f"schemas/v1 file set mismatch: {existing_schema_files} != {sorted(EXPECTED_SCHEMA_FILENAMES)}"
-            )
+        if sorted(p.name for p in schemas_dir.glob("*.schema.json")) != sorted(EXPECTED_SCHEMA_FILENAMES):
+            raise ContractGenError("schemas/v1 file set mismatch")
         for fname, schema in schemas.items():
             on_disk = schemas_dir / fname
-            actual = loads_strict_ijson(on_disk.read_text(encoding="utf-8"))
-            if actual != schema or on_disk.read_text(encoding="utf-8") != _format_json(schema):
+            if loads_strict_ijson(on_disk.read_text(encoding="utf-8")) != schema or on_disk.read_text(encoding="utf-8") != _fmt(schema):
                 raise ContractGenError(f"schema drift detected in {on_disk}")
-        if not vectors_path.exists():
-            raise ContractGenError(f"missing golden vectors bundle: {vectors_path}")
-        actual_vec = loads_strict_ijson(vectors_path.read_text(encoding="utf-8"))
-        if actual_vec != vectors_bundle or vectors_path.read_text(encoding="utf-8") != _format_json(vectors_bundle):
+        if not vectors_path.exists() or loads_strict_ijson(vectors_path.read_text(encoding="utf-8")) != vectors_bundle or vectors_path.read_text(encoding="utf-8") != _fmt(vectors_bundle):
             raise ContractGenError(f"golden vectors drift detected in {vectors_path}")
-        return len(schemas), len(vectors_bundle["public_records"]) + 1 + len(vectors_bundle["private_records"])
+        return len(schemas), n_examples
 
     schemas_dir.mkdir(parents=True, exist_ok=True)
     vectors_dir.mkdir(parents=True, exist_ok=True)
     for fname, schema in schemas.items():
-        (schemas_dir / fname).write_text(_format_json(schema), encoding="utf-8")
-    vectors_path.write_text(_format_json(vectors_bundle), encoding="utf-8")
-    return len(schemas), len(vectors_bundle["public_records"]) + 1 + len(vectors_bundle["private_records"])
+        (schemas_dir / fname).write_text(_fmt(schema), encoding="utf-8")
+    vectors_path.write_text(_fmt(vectors_bundle), encoding="utf-8")
+    return len(schemas), n_examples
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="ck-contract-gen",
-        description="Emit or check all 13 canonical Common Knowledge v1 Draft 2020-12 JSON Schemas and golden vectors",
-    )
-    parser.add_argument(
-        "--spec",
-        default=str(DEFAULT_REPO_ROOT / DEFAULT_SPEC_REL),
-        help="Path to docs/spec/common-knowledge-v1.md",
-    )
-    parser.add_argument(
-        "--schemas-dir",
-        default=str(DEFAULT_REPO_ROOT / DEFAULT_SCHEMAS_REL),
-        help="Target directory for emitted schemas/v1/*.schema.json files",
-    )
-    parser.add_argument(
-        "--vectors-dir",
-        default=str(DEFAULT_REPO_ROOT / DEFAULT_VECTORS_REL),
-        help="Target directory for emitted vectors/v1/golden-vectors.v1.json",
-    )
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Assert 100% structural and byte-level equivalence without modifying files",
-    )
-    args = parser.parse_args(argv)
-
+    p = argparse.ArgumentParser(prog="ck-contract-gen", description="Emit or verify Common Knowledge v1 schemas and golden vectors")
+    p.add_argument("--spec", default=str(DEFAULT_REPO_ROOT / DEFAULT_SPEC_REL))
+    p.add_argument("--schemas-dir", default=str(DEFAULT_REPO_ROOT / DEFAULT_SCHEMAS_REL))
+    p.add_argument("--vectors-dir", default=str(DEFAULT_REPO_ROOT / DEFAULT_VECTORS_REL))
+    p.add_argument("--check", action="store_true")
+    a = p.parse_args(argv)
     try:
-        n_schemas, n_examples = generate_or_check(
-            spec_path=Path(args.spec).resolve(),
-            schemas_dir=Path(args.schemas_dir).resolve(),
-            vectors_dir=Path(args.vectors_dir).resolve(),
-            check_only=args.check,
-        )
+        ns, ne = generate_or_check(Path(a.spec).resolve(), Path(a.schemas_dir).resolve(), Path(a.vectors_dir).resolve(), check_only=a.check)
     except ContractGenError as exc:
         print(f"CONTRACT-GEN FAILED: {exc}", file=sys.stderr)
         return 1
-
-    verb = "VERIFIED" if args.check else "GENERATED"
-    print(f"CONTRACT-GEN {verb}: {n_schemas} Draft 2020-12 schemas and {n_examples} golden examples.")
+    print(f"CONTRACT-GEN {'VERIFIED' if a.check else 'GENERATED'}: {ns} Draft 2020-12 schemas and {ne} golden examples.")
     return 0
 
 

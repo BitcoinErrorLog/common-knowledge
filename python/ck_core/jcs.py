@@ -50,6 +50,18 @@ def _check_no_surrogates(obj: Any) -> None:
             _check_no_surrogates(item)
 
 
+def _parse_int_strict(raw: str) -> int:
+    if len(raw) > 310:
+        raise JsonContractError(f"JSON integer exceeds IEEE 754 binary64 range: {len(raw)} digits")
+    val = int(raw)
+    try:
+        if not math.isfinite(float(val)):
+            raise JsonContractError("JSON integer overflows IEEE 754 binary64")
+    except OverflowError as exc:
+        raise JsonContractError("JSON integer overflows IEEE 754 binary64") from exc
+    return val
+
+
 def loads_strict_ijson(raw: str | bytes) -> Any:
     """Parse strict RFC 7493 I-JSON rejecting UTF-8 BOM, duplicate keys, surrogates, and non-finite numbers."""
     if isinstance(raw, (bytes, bytearray, memoryview)):
@@ -71,13 +83,17 @@ def loads_strict_ijson(raw: str | bytes) -> Any:
             object_pairs_hook=_no_duplicate_pairs,
             parse_constant=_reject_constant,
             parse_float=_parse_float_strict,
+            parse_int=_parse_int_strict,
         )
     except JsonContractError:
         raise
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise JsonContractError(f"invalid JSON syntax: {exc}") from exc
+    except (json.JSONDecodeError, ValueError, RecursionError, OverflowError) as exc:
+        raise JsonContractError(f"invalid JSON syntax or nesting: {exc}") from exc
 
-    _check_no_surrogates(parsed)
+    try:
+        _check_no_surrogates(parsed)
+    except RecursionError as exc:
+        raise JsonContractError(f"excessive JSON nesting depth: {exc}") from exc
     return parsed
 
 
@@ -88,7 +104,10 @@ def format_ecma262_number(value: int | float) -> str:
     if isinstance(value, int):
         if MIN_SAFE_INT <= value <= MAX_SAFE_INT:
             return str(value)
-        value = float(value)
+        try:
+            value = float(value)
+        except OverflowError as exc:
+            raise JsonContractError("integer overflows IEEE 754 binary64 in JCS") from exc
 
     if not math.isfinite(value):
         raise JsonContractError(f"non-finite float cannot be serialized in JCS: {value!r}")

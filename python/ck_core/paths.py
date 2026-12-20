@@ -286,7 +286,7 @@ def validate_relative_path(path: str, safe_only: bool = True) -> str:
 
     if safe_only:
         dot = segments[-1].rfind(".")
-        if dot > 0:
+        if dot >= 0:
             ext = segments[-1][dot:].lower()
             if ext in BANNED_ARTIFACT_EXTENSIONS:
                 raise PathContractError(f"banned artifact extension {ext!r} in {path!r}")
