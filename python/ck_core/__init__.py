@@ -7,9 +7,15 @@ from ck_core.constants import (
     PRIV_NAMESPACE,
     PUB_NAMESPACE,
     PUBLIC_DOMAIN_PROVENANCE,
+    PUBLIC_DOMAIN_SPDX,
     THIRD_PARTY_CODE_SPDX,
 )
-from ck_core.spdx import SpdxError, validate_spdx_expression
+from ck_core.spdx import (
+    SpdxError,
+    canonicalize_pep503,
+    evaluate_spdx,
+    validate_spdx_expression,
+)
 
 __version__ = "0.1.0"
 
@@ -18,9 +24,12 @@ __all__ = [
     "FIRST_PARTY_SPDX",
     "THIRD_PARTY_CODE_SPDX",
     "DATASET_AND_BASE_WEIGHTS_SPDX",
+    "PUBLIC_DOMAIN_SPDX",
     "PUBLIC_DOMAIN_PROVENANCE",
     "PUB_NAMESPACE",
     "PRIV_NAMESPACE",
     "SpdxError",
+    "canonicalize_pep503",
+    "evaluate_spdx",
     "validate_spdx_expression",
 ]

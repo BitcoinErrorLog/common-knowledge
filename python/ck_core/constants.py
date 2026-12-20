@@ -17,158 +17,65 @@ COMPACT_RECORD_MAX_BYTES = 65_536
 MANIFEST_RECORD_MAX_BYTES = 524_288
 SAFETENSORS_HEADER_HARD_CAP = 104_857_600
 
-# Ring 1: First-party code and trained weights in BitcoinErrorLog/common-knowledge.
 FIRST_PARTY_SPDX: tuple[str, ...] = ("Apache-2.0",)
 
-# Ring 2A: Exact 12-item third_party_code_spdx allowlist (OL9).
 THIRD_PARTY_CODE_SPDX: tuple[str, ...] = (
-    "Apache-2.0",
-    "MIT",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "ISC",
-    "0BSD",
-    "Zlib",
-    "Unicode-3.0",
-    "BSL-1.0",
-    "PostgreSQL",
-    "PSF-2.0",
-    "curl",
+    "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD",
+    "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl",
 )
 
-# Ring 2B: Exact 12-item dataset_and_base_weights_spdx allowlist (OL9).
 DATASET_AND_BASE_WEIGHTS_SPDX: tuple[str, ...] = (
-    "Apache-2.0",
-    "MIT",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "0BSD",
-    "Unlicense",
-    "CC0-1.0",
-    "PDM-1.0",
-    "CC-BY-3.0",
-    "CC-BY-4.0",
-    "ODC-By-1.0",
-    "CDLA-Permissive-2.0",
+    "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "Unlicense",
+    "CC0-1.0", "PDM-1.0", "CC-BY-3.0", "CC-BY-4.0", "ODC-By-1.0", "CDLA-Permissive-2.0",
 )
 
-# Public-domain provenance codes (separate from SPDX license identifiers).
+PUBLIC_DOMAIN_SPDX: frozenset[str] = frozenset({"CC0-1.0", "PDM-1.0", "Unlicense"})
+
 PUBLIC_DOMAIN_PROVENANCE: tuple[str, ...] = (
-    "us_gov_work",
-    "copyright_expired",
-    "cc0_dedication",
-    "pdm_1_0",
+    "us_gov_work", "copyright_expired", "cc0_dedication", "pdm_1_0",
 )
 
-ALLOWED_SPDX_EXCEPTIONS: frozenset[str] = frozenset({"LLVM-exception"})
+ALLOWED_SPDX_WITH_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {("Apache-2.0", "LLVM-exception")}
+)
 
-# Hard-denied SPDX prefixes (note: BUSL- is banned while Boost BSL-1.0 is permitted).
 HARD_DENIED_SPDX_PREFIXES: tuple[str, ...] = (
-    "MPL-",
-    "GPL-",
-    "LGPL-",
-    "AGPL-",
-    "SSPL-",
-    "EPL-",
-    "CDDL-",
-    "BUSL-",
-    "CC-BY-NC-",
-    "CC-BY-SA-",
-    "CC-BY-ND-",
-    "ODbL-",
-    "GFDL-",
-    "OpenRAIL",
-    "RAIL-",
-    "Llama-",
-    "Gemma-",
-    "Meta-",
-    "LicenseRef-",
+    "MPL-", "GPL-", "LGPL-", "AGPL-", "SSPL-", "EPL-", "CDDL-", "BUSL-",
+    "CC-BY-NC-", "CC-BY-SA-", "CC-BY-ND-", "ODbL-", "GFDL-", "OpenRAIL",
+    "RAIL-", "Llama-", "Gemma-", "Meta-", "LicenseRef-",
 )
 
 HARD_DENIED_SPDX_EXACT: frozenset[str] = frozenset(
-    {
-        "UNLICENSED",
-        "PROPRIETARY",
-        "NOASSERTION",
-        "NONE",
-        "PUBLIC-DOMAIN",
-    }
+    {"UNLICENSED", "PROPRIETARY", "NOASSERTION", "NONE", "PUBLIC-DOMAIN"}
 )
 
-# Explicitly banned packages in Ring 1/2 lockfiles (OL0, OL4, OL5, OL9).
 BANNED_PACKAGE_EXACT: frozenset[str] = frozenset(
     {
-        "tqdm",
-        "certifi",
-        "pynvml",
-        "nvidia-ml-py",
-        "mkl",
-        "mkl-service",
-        "intel-openmp",
-        "forgather",
-        "mergekit",
-        "torf",
-        "mktorrent",
-        "crowdgpt",
-        "hyperswarm",
-        "hyperdrive",
-        "hyperblobs",
-        "corestore",
-        "hyperdht",
-        "rocksdb-native",
-        "udx-native",
-        "sodium-native",
-        "zeroconf",
-        "anthropic",
-        "openai",
+        "tqdm", "certifi", "pynvml", "nvidia-ml-py", "mkl", "mkl-service",
+        "intel-openmp", "forgather", "mergekit", "torf", "mktorrent", "crowdgpt",
+        "hypercore", "hyperswarm", "hyperdrive", "hyperblobs", "hyperbee",
+        "hyperdb", "autobase", "corestore", "hyperdht", "bare", "pear",
+        "rocksdb-native", "udx-native", "sodium-native", "zeroconf",
+        "anthropic", "openai",
     }
 )
 
 BANNED_PACKAGE_PREFIXES: tuple[str, ...] = (
-    "nvidia-",
-    "cupy-",
-    "@qvac/",
-    "intel-mkl",
-    "mkl-",
+    "nvidia-", "cupy-", "@qvac/", "qvac", "intel-mkl", "mkl-",
 )
 
-# Banned native libraries inside Ring 1/2 ELF DT_NEEDED, dlopen, and /proc/self/maps.
 BANNED_NATIVE_LIBRARY_PREFIXES: tuple[str, ...] = (
-    "libcuda",
-    "libcudart",
-    "libnvidia-ml",
-    "libcublas",
-    "libcudnn",
-    "libmkl",
-    "libnccl",
-    "nccl",
-    "libcrypto.so.1",
-    "libssl.so.1",
+    "libcuda", "libcudart", "libnvidia-ml", "libcublas", "libcudnn",
+    "libmkl", "mkl_rt", "libiomp5", "libnccl", "nccl", "amdhip64",
+    "nvml.dll", "nvcuda.dll", "cudart", "cublas", "cudnn",
+    "libcrypto.so.1", "libssl.so.1", "libcrypto.1.1", "libssl.1.1",
 )
 
-# Hard-banned file extensions in repository and release artifact bundles.
 BANNED_ARTIFACT_EXTENSIONS: frozenset[str] = frozenset(
     {
-        ".pkl",
-        ".pickle",
-        ".pt",
-        ".pth",
-        ".ckpt",
-        ".bin",
-        ".joblib",
-        ".dill",
-        ".cloudpickle",
-        ".npz",
-        ".zip",
-        ".tar",
-        ".gz",
-        ".bz2",
-        ".xz",
-        ".zst",
-        ".whl",
-        ".so",
-        ".dll",
-        ".dylib",
-        ".exe",
+        ".pkl", ".pickle", ".pt", ".pth", ".ckpt", ".bin", ".mar",
+        ".joblib", ".dill", ".cloudpickle", ".npy", ".npz",
+        ".zip", ".tar", ".gz", ".bz2", ".xz", ".zst", ".whl",
+        ".so", ".pyd", ".dll", ".dylib", ".exe",
     }
 )

@@ -763,4 +763,3 @@ Every implementation worker PR must pass the following verification gates before
        - `Omega[0, 3] = -0x1.21dfd25ccbb3bp-2` (`-0.28308037463550634`)
 5. **Offline Local Serving, Pinned Jinja, Split Metrics, and Sandboxed `opencode` (`test_offline_serve.py`):**
    - `ck serve` rejects untrusted Jinja template overrides by default, isolates `/metrics` on loopback `127.0.0.1:8788` when `--allow-lan` is enabled, serves `/health`, `/v1/models`, and `/v1/chat/completions` offline with a LoRA adapter attached, and runs `opencode` (`ck-local`) cleanly inside the rootless `--network none --read-only` sandbox.
-

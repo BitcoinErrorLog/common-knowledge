@@ -15,33 +15,46 @@ jobs:
     name: Rust Workspace Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace --locked
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build and test Rust workspace
+        run: |
+          cargo build --workspace --locked
+          cargo test --workspace --locked
+          cargo run --locked -- spdx-check "CC0-1.0" --category dataset_and_base_weights --provenance cc0_dedication
 
   python-and-purity:
     name: Python Tests, Spec Parity, OL9 Purity & SBOM
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
+      - name: Pre-install static OL9 purity gate
+        run: python3 ci/check_purity.py --repo-root . --static-only
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Ring 2 Python dependencies
         run: python3 -m pip install --no-cache-dir -e ".[dev]"
+      - name: Build Rust workspace binaries
+        run: cargo build --workspace --locked
       - name: Run Python test suite
         run: pytest -v
       - name: Verify exported Phase 0 specs
         run: python3 scripts/export_specs.py --check-repo
-      - name: Run OL9 purity gate and emit CycloneDX 1.6 SBOM
+      - name: Run full OL9 purity gate, binary scan, and deterministic CycloneDX 1.6 SBOM
         run: |
-          cargo build --workspace
-          python3 ci/check_purity.py \
-            --emit-sbom /tmp/common-knowledge-sbom.cdx.json \
-            --check-sbom /tmp/common-knowledge-sbom.cdx.json
+          python3 ci/check_purity.py --repo-root . --scan-binaries --sbom-out sbom.cdx.json
+          python3 ci/check_purity.py --repo-root . --validate-sbom sbom.cdx.json
       - name: Verify ck CLI entrypoint
         run: |
           ck --version
           ck spdx-check "CC0-1.0 OR Apache-2.0" --category third_party_code
-          ck purity --repo-root .
+          ck spdx-check "CC0-1.0" --category dataset_and_base_weights --provenance cc0_dedication
+          ck purity --repo-root . --scan-binaries

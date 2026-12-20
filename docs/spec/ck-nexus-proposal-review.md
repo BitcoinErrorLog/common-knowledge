@@ -3,7 +3,7 @@
 - **Review Date:** Dec 20, 2026 (`ET`)
 - **Reviewed Sources:** `uploads/CK-Nexus-Proposal.pdf` (`169,947` B, 4 pages) and `uploads/CK-Nexus-Proposal.docx` (`43,838` B, OOXML)
 - **Baseline Checked:** `preferences.md`, [`docs/decisions.md`](../decisions.md) (`OL0` through `OL10`), [`docs/project-context.md`](../project-context.md), [`docs/spec/common-knowledge-v1.md`](common-knowledge-v1.md), [`docs/spec/pubky-pkarr-architecture-grounding.md`](pubky-pkarr-architecture-grounding.md), [`docs/spec/common-knowledge-runtime-p2p.md`](common-knowledge-runtime-p2p.md), [`docs/spec/phase-0-harnesses.md`](phase-0-harnesses.md), [`plans/common-knowledge-phase-0.plan.md`](../../plans/common-knowledge-phase-0.plan.md)
-- **Read-Only Status:** Zero existing store files were edited; all target updates in Section 4 wait for Kimi Round 2 audit sign-off and John's approval.
+- **Read-Only Status:** Zero existing store files were edited; all target updates in Section 4 wait for Kimi Round 2 audit sign-off and @BitcoinErrorLog's approval.
 
 ---
 
@@ -95,11 +95,11 @@ Direct inspection of GitHub source confirms four grounding facts critical to [`O
 | [`docs/spec/common-knowledge-runtime-p2p.md`](common-knowledge-runtime-p2p.md) | Sec. 4.5.2 (Mode B `quantized_gguf`), Sec. 5.2 (CLI Surface) | **Phase 0:** Populate `parent_artifact_sha256` / `parent_release_blake3` during `ck merge --output-kind merged-model` and `llama-quantize --pure`. **Phase 1+:** Reserve `ck perspective` and `ck volunteer` CLI subcommands. |
 | [`docs/spec/pubky-pkarr-architecture-grounding.md`](pubky-pkarr-architecture-grounding.md) | Sec. 0 (Baseline), Sec. 3.2 (Social & Indexers) | **Phase 1+:** Document verified `pubky/pinakes` (`MIT`, Nexus-fed, repo-level HF only, legacy `pubky-host` fetcher, `ODbL` exclusion) and `pubky/pubky-nexus` (`MIT`, opt-in Nexus Scout boundary). |
 | [`docs/project-context.md`](../project-context.md) | New concise `Phase 1+ Roadmap` subsection | **Stage Phase 1+:** Record gated `Experiment 2B` (forkable Perspectives, "Compare selections", "Follow this problem", dataset-diff short-circuit, replications-per-GPU-hour study, optional Scout/Pinakes adapters, Track C disconnect proof). |
-| [`docs/decisions.md`](../decisions.md) | Coordinator-managed `OL11`..`OL13` | Record John's answers to Section 5 decisions below. |
+| [`docs/decisions.md`](../decisions.md) | Coordinator-managed `OL11`..`OL13` | Record @BitcoinErrorLog's answers to Section 5 decisions below. |
 
 ---
 
-## 5. Open Decisions for John
+## 5. Open Decisions for @BitcoinErrorLog
 
 1. **Decision 1 (Proposed `OL11`): Pubky Perspectives Pilot Timing (`Experiment 2B`)**
    - **Option A (Recommended):** Adopt the 6 lightweight Phase 0 upgrades (Section 3 `#1` to `#7`) after Kimi Round 2 closes; stage the Perspectives pilot ("Compare selections", "Follow this problem", 3-arm ablation, volunteer-matching study, opt-in Scout/Pinakes adapters) as **Phase 1 (`Experiment 2B`)** after Waves 1 through 3 pass.

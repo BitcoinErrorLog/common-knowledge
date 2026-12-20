@@ -1,11 +1,11 @@
 # Common Knowledge v1 Protocol Specification
 
-**Status:** Draft v1.3 (Kimi Phase 0 Round 2 Remediated + `OL11`/`OL13` Aligned, Implementation-Ready)  
-**Repository:** `BitcoinErrorLog/common-knowledge` (`Apache-2.0`)  
-**Unified CLI:** `ck` (`ck fit`, `ck lora`, `ck diloco`, `ck parity`, `ck eval-sandbox`, `ck scrub`, `ck merge`)  
-**Pubky Namespaces:** `/pub/common-knowledge/v1/` (public manifests) and `/priv/common-knowledge/v1/` (encrypted per-device policy, FSM state, and saved index)  
-**Governing Decisions:** [decisions.md](../decisions.md) (`OL0` through `OL14`)  
-**Sibling Specifications:** [pubky-pkarr-architecture-grounding.md](pubky-pkarr-architecture-grounding.md), [common-knowledge-runtime-p2p.md](common-knowledge-runtime-p2p.md), [phase-0-harnesses.md](phase-0-harnesses.md), [ck-nexus-proposal-review.md](ck-nexus-proposal-review.md), [project-context.md](../project-context.md), [common-knowledge-phase-0.plan.md](../../plans/common-knowledge-phase-0.plan.md)  
+**Status:** Draft v1.3 (Kimi Phase 0 Round 2 Remediated + `OL11`/`OL13` Aligned, Implementation-Ready)
+**Repository:** `BitcoinErrorLog/common-knowledge` (`Apache-2.0`)
+**Unified CLI:** `ck` (`ck fit`, `ck lora`, `ck diloco`, `ck parity`, `ck eval-sandbox`, `ck scrub`, `ck merge`)
+**Pubky Namespaces:** `/pub/common-knowledge/v1/` (public manifests) and `/priv/common-knowledge/v1/` (encrypted per-device policy, FSM state, and saved index)
+**Governing Decisions:** [decisions.md](../decisions.md) (`OL0` through `OL14`)
+**Sibling Specifications:** [pubky-pkarr-architecture-grounding.md](pubky-pkarr-architecture-grounding.md), [common-knowledge-runtime-p2p.md](common-knowledge-runtime-p2p.md), [phase-0-harnesses.md](phase-0-harnesses.md), [ck-nexus-proposal-review.md](ck-nexus-proposal-review.md), [project-context.md](../project-context.md), [common-knowledge-phase-0.plan.md](../../plans/common-knowledge-phase-0.plan.md)
 **Export Note (`V1-P3-04`):** Exported from the Common Knowledge Phase 0 design archive with all internal cross-links rewritten to verified repository-relative paths.
 **Historical Note (`OL2`):** Formerly named Mixup during early Phase 0 drafting; all normative paths, schemas, and signatures in v1 use `common-knowledge` exclusively.
 
@@ -183,7 +183,7 @@ Before any runtime opens a downloaded artifact, the standalone pre-load inspecto
    - Stream-verify exact `byte_length`, `sha256`, `blake3`, and per-file BEP 52 `pieces_root` BEFORE parsing.
    - Reject files starting with ZIP (`50 4B 03 04`, `50 4B 05 06`, `50 4B 07 08`), pickle protocols 0 to 5 (`80 02`..`80 05`, `(dp0`, `ccopy_reg`, `cposix`, `cos\n`, `cnt\n`), ELF (`7F 45 4C 46`), Mach-O, PE/MZ (`4D 5A`), WASM (`00 61 73 6D`), GZIP (`1F 8B`), ZSTD (`28 B5 2F FD`), or TAR (`ustar` at offset 257). Scan the last `min(file_size, 65557)` bytes for ZIP EOCD (`50 4B 05 06`) to defeat trailing-ZIP polyglots.
 3. **Hardened `safetensors` Validator (`RP-P1-14`):**
-   - Little-endian `u64` header length `2 <= N <= 16_777_216` (hard cap `104_857_600` = `100 MiB`), `8 + N <= file_size`.
+   - Little-endian `u64` header length `2 <= N <= 104_857_600` (`100 MiB` hard cap, aligned verbatim with `common-knowledge-runtime-p2p.md` Gate 7; `16 MiB` default warning threshold), `8 + N <= file_size`.
    - Strict duplicate-key-rejecting UTF-8 JSON (no BOM, no `NaN`/`Infinity`, max nesting depth `<= 4`, max tensor count `<= 65_536`). Optional `__metadata__` is flat string-to-string `<= 65_536` bytes.
    - Allowed `dtype` enum (`BOOL`, `U8`, `I8`, `F8_E5M2`, `F8_E4M3`, `I16`, `U16`, `F16`, `BF16`, `I32`, `U32`, `F32`, `I64`, `U64`, `F64`), checked 128-bit `numel * bits / 8 == end - start`, sorted non-overlapping intervals covering `[0, file_size - 8 - N)` with zero gaps and zero trailing bytes.
    - **Mandatory Finite-Value Scan:** Scan all floating-point tensors (`F8_*`, `F16`, `BF16`, `F32`, `F64`) and reject any `NaN` or `+/-Inf` value before training, merging, or serving.
@@ -5503,6 +5503,8 @@ Canonical URI: `pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub
 ### 6.5 Standalone Genesis `CheckpointManifest` (`checkpoint_seq: 0`, `global_step: 0`)
 
 Canonical URI: `pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000000/003663Y2HQE00.json`
+
+*Note on parameter tensor precision:* Published wire/release `safetensors` checkpoints in these golden examples store `BF16` weights (`149,059,584 * 2 B = 298,119,168 B` payload plus JSON header), whereas [`phase-0-harnesses.md`](phase-0-harnesses.md) Section 2.8 records `596,238,336 B` (`149,059,584 * 4 B`) as the in-training `FP32` master parameter tensor footprint.
 
 ```json
 {

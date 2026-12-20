@@ -273,7 +273,7 @@ Before any peer update enters round `t` aggregation:
 ### 2.8 Four-Slot Checkpoint Layout and LOCKED Cross-Spec Resume-Parity Matrix
 
 To guarantee exact 4-worker continuation after churn AND on a single outside verifier GPU, every published Experiment 1 `CheckpointManifest` (stored under 12-digit bucket `/pub/common-knowledge/v1/checkpoints/{projectSlug}/{experimentId}/s{global_step // 500 * 500:012d}/{checkpointId}.json`) pins a self-contained, zero-`pickle` bundle verified by **`bundle_merkle_blake3`** (with per-file `pieces_root` and optional `torrent_manifest_uri`) containing:
-- `model.safetensors` (FP32 master weights, `596,238,336 B` / `596.24 MB`, role `model_weights`)
+- `model.safetensors` (in-training `FP32` master parameter tensor footprint `596,238,336 B = 149,059,584 * 4 B` / `596.24 MB`; published wire/release `BF16` `safetensors` checkpoints as illustrated in [`common-knowledge-v1.md`](common-knowledge-v1.md) use `149,059,584 * 2 B = 298,119,168 B` payload plus header, role `model_weights`)
 - `inner_optim_slot_{0..3}.safetensors` (all **4** logical worker slots' FP32 AdamW `exp_avg`, `exp_avg_sq`, and step counters; `4 * 1,192.48 MB = 4,769,906,688 B` / `4,769.91 MB`, role `inner_optimizer_state`)
 - `outer_state.safetensors` (DiLoCo outer Nesterov momentum buffer `596,238,336 B` / `596.24 MB`, or empty sentinel when SparseLoCo is active, role `outer_optimizer_state`)
 - `sparseloco_ef_slot_{0..3}.safetensors` (all **4** logical worker slots' FP32 2D SparseLoCo error-feedback residual buffers; `4 * 596.12 MB = 2,384,461,824 B` / `2,384.46 MB`, role `error_feedback_residuals`, enabling exact churn rejoin and exact outside resumption)
