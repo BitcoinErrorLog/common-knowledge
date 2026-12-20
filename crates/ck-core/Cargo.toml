@@ -4,9 +4,9 @@
 name = "ck-core"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.83"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "Common Knowledge v1 Ring 1 core protocol registry, OL9 SPDX validator, RFC 8785 JCS, strict RFC 8032 Ed25519, and zero-pickle validators"
 
