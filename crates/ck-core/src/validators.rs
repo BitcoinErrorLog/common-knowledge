@@ -1,70 +1,85 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Zero-pickle structural validators for `safetensors`, `GGUF`, `.tok16`, and unpacked source trees.
+//! Overflow-safe zero-pickle structural validators for `safetensors`, `GGUF`, `.tok16`, and unpacked source trees.
+
+#![deny(clippy::cast_possible_truncation)]
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read as _;
 use std::path::Path;
 
-use crate::jcs::{parse_strict_ijson, JsonValue};
+use crate::jcs::{canonicalize_jcs, parse_strict_ijson, JsonValue};
 use crate::paths::validate_relative_path;
 use crate::spdx::{validate_spdx_expression, LicenseCategory};
 use crate::SAFETENSORS_HEADER_HARD_CAP;
 
+pub const MAX_SOURCE_FILE_BYTES: usize = 1_048_576;
+pub const MAX_SOURCE_TREE_BYTES: usize = 16_777_216;
+pub const MAX_SOURCE_TREE_FILES: usize = 4_096;
+pub const MAX_GGUF_METADATA_BYTES: usize = 67_108_864;
+pub const MAX_TENSOR_NUMEL: u128 = 1u128 << 62;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationError(pub String);
-
 impl fmt::Display for ValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
-
 impl std::error::Error for ValidationError {}
 
-const BANNED_MAGICS: &[(&[u8], &str)] = &[
-    (b"PK\x03\x04", "ZIP archive"),
-    (b"PK\x05\x06", "ZIP empty archive"),
-    (b"PK\x07\x08", "ZIP spanned archive"),
-    (b"\x80\x02", "Python pickle v2"),
-    (b"\x80\x03", "Python pickle v3"),
-    (b"\x80\x04", "Python pickle v4"),
-    (b"\x80\x05", "Python pickle v5"),
-    (b"(dp0", "Python pickle v0"),
-    (b"ccopy_reg", "Python pickle global"),
-    (b"cposix", "Python pickle posix"),
-    (b"cos\n", "Python pickle os"),
-    (b"cnt\n", "Python pickle nt"),
-    (b"\x7fELF", "ELF executable"),
-    (b"\xfe\xed\xfa\xce", "Mach-O 32"),
-    (b"\xce\xfa\xed\xfe", "Mach-O 32 LE"),
-    (b"\xfe\xed\xfa\xcf", "Mach-O 64"),
-    (b"\xcf\xfa\xed\xfe", "Mach-O 64 LE"),
-    (b"\xca\xfe\xba\xbe", "Mach-O fat"),
-    (b"MZ", "PE/MZ executable"),
-    (b"\x00asm", "WASM binary"),
-    (b"\x1f\x8b", "GZIP archive"),
-    (b"\x28\xb5\x2f\xfd", "ZSTD archive"),
-];
-
-pub fn reject_banned_magic_and_polyglots(data: &[u8]) -> Result<(), ValidationError> {
-    for &(magic, label) in BANNED_MAGICS {
-        if data.starts_with(magic) {
-            return Err(ValidationError(format!("rejected banned magic ({label})")));
-        }
+fn verr(m: impl Into<String>) -> ValidationError {
+    ValidationError(m.into())
+}
+fn ensure(cond: bool, msg: &str) -> Result<(), ValidationError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(verr(msg))
     }
-    if data.len() >= 262 && &data[257..262] == b"ustar" {
-        return Err(ValidationError("rejected TAR ustar archive".into()));
-    }
-    let tail_start = data.len().saturating_sub(65_557);
-    if data[tail_start..].windows(4).any(|w| w == b"PK\x05\x06") {
-        return Err(ValidationError("rejected trailing ZIP EOCD polyglot".into()));
-    }
-    Ok(())
+}
+fn to_usize(v: u64, label: &str) -> Result<usize, ValidationError> {
+    usize::try_from(v).map_err(|_| verr(format!("{label} overflows usize")))
 }
 
-fn safetensors_dtype_bytes(dtype: &str) -> Option<usize> {
+pub fn reject_banned_magic_and_polyglots(data: &[u8]) -> Result<(), ValidationError> {
+    let (p2, p4) = (data.get(..2).unwrap_or(&[]), data.get(..4).unwrap_or(&[]));
+    let bad = matches!(
+        p2,
+        b"\x80\x02" | b"\x80\x03" | b"\x80\x04" | b"\x80\x05" | b"MZ" | b"\x1f\x8b"
+    ) || matches!(
+        p4,
+        b"PK\x03\x04"
+            | b"PK\x05\x06"
+            | b"PK\x07\x08"
+            | b"(dp0"
+            | b"cos\n"
+            | b"cnt\n"
+            | b"\x7fELF"
+            | b"\xfe\xed\xfa\xce"
+            | b"\xce\xfa\xed\xfe"
+            | b"\xfe\xed\xfa\xcf"
+            | b"\xcf\xfa\xed\xfe"
+            | b"\xca\xfe\xba\xbe"
+            | b"\x00asm"
+            | b"\x28\xb5\x2f\xfd"
+    ) || data.starts_with(b"ccopy_reg")
+        || data.starts_with(b"cposix");
+    ensure(!bad, "rejected banned magic header")?;
+    ensure(
+        !(data.len() >= 262 && &data[257..262] == b"ustar"),
+        "rejected TAR ustar",
+    )?;
+    let tail = &data[data.len().saturating_sub(65_557)..];
+    ensure(
+        !tail.windows(4).any(|w| w == b"PK\x05\x06"),
+        "rejected ZIP EOCD polyglot",
+    )
+}
+
+fn st_dtype_bytes(dtype: &str) -> Option<usize> {
     match dtype {
         "BOOL" | "U8" | "I8" | "F8_E5M2" | "F8_E4M3" => Some(1),
         "I16" | "U16" | "F16" | "BF16" => Some(2),
@@ -74,166 +89,108 @@ fn safetensors_dtype_bytes(dtype: &str) -> Option<usize> {
     }
 }
 
-fn check_finite_floats(dtype: &str, bytes: &[u8]) -> Result<(), ValidationError> {
-    match dtype {
-        "F32" => {
-            for c in bytes.chunks_exact(4) {
-                if !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite() {
-                    return Err(ValidationError("non-finite F32 tensor element".into()));
-                }
-            }
-        }
-        "F64" => {
-            for c in bytes.chunks_exact(8) {
-                let arr: [u8; 8] = c.try_into().unwrap();
-                if !f64::from_le_bytes(arr).is_finite() {
-                    return Err(ValidationError("non-finite F64 tensor element".into()));
-                }
-            }
-        }
-        "F16" => {
-            for c in bytes.chunks_exact(2) {
-                if (u16::from_le_bytes([c[0], c[1]]) & 0x7C00) == 0x7C00 {
-                    return Err(ValidationError("non-finite F16 tensor element".into()));
-                }
-            }
-        }
-        "BF16" => {
-            for c in bytes.chunks_exact(2) {
-                if (u16::from_le_bytes([c[0], c[1]]) & 0x7F80) == 0x7F80 {
-                    return Err(ValidationError("non-finite BF16 tensor element".into()));
-                }
-            }
-        }
-        "F8_E5M2" => {
-            if bytes.iter().any(|&b| (b & 0x7C) == 0x7C) {
-                return Err(ValidationError("non-finite F8_E5M2 tensor element".into()));
-            }
-        }
-        "F8_E4M3" => {
-            if bytes.iter().any(|&b| (b & 0x7F) == 0x7F) {
-                return Err(ValidationError("non-finite F8_E4M3 tensor element".into()));
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+fn check_finite(dtype: &str, b: &[u8]) -> Result<(), ValidationError> {
+    let bad = match dtype {
+        "F32" => b
+            .chunks_exact(4)
+            .any(|c| !f32::from_le_bytes(c.try_into().unwrap()).is_finite()),
+        "F64" => b
+            .chunks_exact(8)
+            .any(|c| !f64::from_le_bytes(c.try_into().unwrap()).is_finite()),
+        "F16" => b
+            .chunks_exact(2)
+            .any(|c| (u16::from_le_bytes(c.try_into().unwrap()) & 0x7C00) == 0x7C00),
+        "BF16" => b
+            .chunks_exact(2)
+            .any(|c| (u16::from_le_bytes(c.try_into().unwrap()) & 0x7F80) == 0x7F80),
+        "F8_E5M2" => b.iter().any(|&x| (x & 0x7C) == 0x7C),
+        "F8_E4M3" => b.iter().any(|&x| (x & 0x7F) == 0x7F),
+        _ => false,
+    };
+    ensure(!bad, "non-finite float tensor element")
 }
 
-/// Validates a `safetensors` byte buffer against Gate 7 & `common-knowledge-v1.md` Section 3.2.
 pub fn validate_safetensors_bytes(data: &[u8]) -> Result<usize, ValidationError> {
     reject_banned_magic_and_polyglots(data)?;
-    if data.len() < 10 {
-        return Err(ValidationError("safetensors file shorter than 10 bytes".into()));
-    }
-    let header_len = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
-    if !(2..=SAFETENSORS_HEADER_HARD_CAP).contains(&header_len) {
-        return Err(ValidationError("safetensors header length outside [2, 100 MiB]".into()));
-    }
-    if 8usize.checked_add(header_len).is_none_or(|end| end > data.len()) {
-        return Err(ValidationError("safetensors header exceeds file length".into()));
-    }
-
-    let header = parse_strict_ijson(&data[8..8 + header_len])
-        .map_err(|e| ValidationError(format!("invalid safetensors header JSON: {e}")))?;
-    if header.max_depth() > 4 {
-        return Err(ValidationError("safetensors header exceeds nesting depth 4".into()));
-    }
-    let entries = header
-        .as_object()
-        .ok_or_else(|| ValidationError("safetensors header must be a JSON object".into()))?;
-
-    let payload = &data[8 + header_len..];
-    let mut intervals: Vec<(usize, usize, String)> = Vec::new();
-    let mut tensor_count = 0usize;
+    ensure(data.len() >= 10, "safetensors < 10 bytes")?;
+    let hlen = to_usize(
+        u64::from_le_bytes(data[..8].try_into().unwrap()),
+        "header_len",
+    )?;
+    let ok_len = (2..=SAFETENSORS_HEADER_HARD_CAP).contains(&hlen)
+        && 8usize.checked_add(hlen).is_some_and(|e| e <= data.len());
+    ensure(ok_len, "safetensors header out of bounds")?;
+    let hdr = parse_strict_ijson(&data[8..8 + hlen]).map_err(|e| verr(e.0))?;
+    ensure(hdr.max_depth() <= 4, "safetensors header depth > 4")?;
+    let entries = hdr.as_object().ok_or_else(|| verr("header not object"))?;
+    let payload = &data[8 + hlen..];
+    let (mut intervals, mut t_cnt) = (Vec::new(), 0usize);
 
     for (key, val) in entries {
         if key == "__metadata__" {
             let meta = val
                 .as_object()
-                .ok_or_else(|| ValidationError("__metadata__ must be flat object".into()))?;
-            let mut meta_bytes = 0usize;
-            for (mk, mv) in meta {
-                let s = mv
-                    .as_str()
-                    .ok_or_else(|| ValidationError("__metadata__ values must be strings".into()))?;
-                meta_bytes = meta_bytes.saturating_add(mk.len() + s.len());
-            }
-            if meta_bytes > 65_536 {
-                return Err(ValidationError("__metadata__ exceeds 65,536 bytes".into()));
-            }
+                .ok_or_else(|| verr("__metadata__ not object"))?;
+            let ok = meta.iter().all(|(_, mv)| mv.as_str().is_some())
+                && canonicalize_jcs(val).map_err(|e| verr(e.0))?.len() <= 65_536;
+            ensure(ok, "invalid or oversized __metadata__")?;
             continue;
         }
-        tensor_count += 1;
-        if tensor_count > 65_536 {
-            return Err(ValidationError("safetensors tensor_count exceeds 65,536".into()));
-        }
+        t_cnt += 1;
+        ensure(t_cnt <= 65_536, "tensor_count > 65,536")?;
         let desc = val
             .as_object()
-            .ok_or_else(|| ValidationError("tensor descriptor must be object".into()))?;
-        if desc.len() != 3 {
-            return Err(ValidationError("tensor descriptor must have exact 3 keys".into()));
-        }
+            .ok_or_else(|| verr("tensor desc not object"))?;
         let dtype = val
             .get("dtype")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| ValidationError("missing tensor dtype".into()))?;
-        let elem_bytes = safetensors_dtype_bytes(dtype)
-            .ok_or_else(|| ValidationError(format!("disallowed dtype '{dtype}'")))?;
+            .ok_or_else(|| verr("no dtype"))?;
+        let elem_b = st_dtype_bytes(dtype).ok_or_else(|| verr("disallowed dtype"))?;
         let shape = val
             .get("shape")
             .and_then(JsonValue::as_array)
-            .ok_or_else(|| ValidationError("missing tensor shape".into()))?;
-        let offsets = val
+            .ok_or_else(|| verr("no shape"))?;
+        let offs = val
             .get("data_offsets")
             .and_then(JsonValue::as_array)
-            .ok_or_else(|| ValidationError("missing data_offsets".into()))?;
-        if offsets.len() != 2 {
-            return Err(ValidationError("data_offsets must have 2 elements".into()));
-        }
-        let begin = offsets[0]
-            .as_u64()
-            .ok_or_else(|| ValidationError("invalid begin offset".into()))? as usize;
-        let end = offsets[1]
-            .as_u64()
-            .ok_or_else(|| ValidationError("invalid end offset".into()))? as usize;
-        if begin > end || end > payload.len() {
-            return Err(ValidationError("out-of-bounds tensor offsets".into()));
-        }
-        let mut numel: u128 = 1;
+            .ok_or_else(|| verr("no offsets"))?;
+        ensure(
+            desc.len() == 3 && offs.len() == 2,
+            "malformed tensor descriptor",
+        )?;
+        let beg = to_usize(offs[0].as_u64().ok_or_else(|| verr("bad begin"))?, "begin")?;
+        let end = to_usize(offs[1].as_u64().ok_or_else(|| verr("bad end"))?, "end")?;
+        ensure(beg <= end && end <= payload.len(), "out-of-bounds offsets")?;
+        let mut numel = 1u128;
         for d in shape {
-            let dim = d
-                .as_u64()
-                .ok_or_else(|| ValidationError("negative or invalid tensor dim".into()))?;
+            let dim = d.as_u64().ok_or_else(|| verr("invalid dim"))?;
             numel = numel
                 .checked_mul(u128::from(dim))
-                .ok_or_else(|| ValidationError("tensor numel overflow".into()))?;
+                .ok_or_else(|| verr("numel overflow"))?;
+            ensure(numel <= MAX_TENSOR_NUMEL, "numel > 2^62")?;
         }
-        let expected_bytes = numel
-            .checked_mul(elem_bytes as u128)
-            .ok_or_else(|| ValidationError("tensor byte length overflow".into()))?;
-        if (end - begin) as u128 != expected_bytes {
-            return Err(ValidationError("tensor byte length != shape * dtype".into()));
-        }
-        intervals.push((begin, end, dtype.to_owned()));
+        let exp = numel
+            .checked_mul(elem_b as u128)
+            .ok_or_else(|| verr("size overflow"))?;
+        ensure((end - beg) as u128 == exp, "byte length != shape * dtype")?;
+        intervals.push((beg, end, dtype.to_owned()));
     }
 
     intervals.sort_by_key(|&(b, e, _)| (b, e));
-    let mut cursor = 0usize;
-    for (begin, end, dtype) in intervals {
-        if begin != cursor {
-            return Err(ValidationError("safetensors offsets must be dense and non-overlapping".into()));
-        }
-        check_finite_floats(&dtype, &payload[begin..end])?;
-        cursor = end;
+    let mut cur = 0usize;
+    for (beg, end, dt) in intervals {
+        ensure(
+            beg == cur,
+            "safetensors offsets must be dense and non-overlapping",
+        )?;
+        check_finite(&dt, &payload[beg..end])?;
+        cur = end;
     }
-    if cursor != payload.len() {
-        return Err(ValidationError("safetensors has trailing unreferenced bytes".into()));
-    }
-    Ok(tensor_count)
+    ensure(cur == payload.len(), "safetensors trailing bytes")?;
+    Ok(t_cnt)
 }
 
-fn ggml_type_info(t: u32) -> Option<(&'static str, u64, u64)> {
+fn ggml_info(t: u32) -> Option<(&'static str, u64, u64)> {
     match t {
         0 => Some(("F32", 1, 4)),
         1 => Some(("F16", 1, 2)),
@@ -261,8 +218,30 @@ fn ggml_type_info(t: u32) -> Option<(&'static str, u64, u64)> {
     }
 }
 
-fn gguf_scalar_size(vtype: u32) -> Option<usize> {
-    match vtype {
+fn gguf_file_type_allowed(ft: u64) -> Option<&'static [u32]> {
+    match ft {
+        0 => Some(&[0]),
+        1 => Some(&[0, 1]),
+        2 => Some(&[0, 1, 2, 30]),
+        3 => Some(&[0, 1, 3, 30]),
+        7 => Some(&[0, 1, 8, 30]),
+        8 => Some(&[0, 1, 6, 30]),
+        9 => Some(&[0, 1, 7, 30]),
+        10 => Some(&[0, 1, 10, 11, 14, 30]),
+        11 | 12 => Some(&[0, 1, 11, 12, 14, 30]),
+        13 => Some(&[0, 1, 11, 12, 13, 14, 30]),
+        14 | 15 => Some(&[0, 1, 12, 13, 14, 30]),
+        16 | 17 => Some(&[0, 1, 13, 14, 30]),
+        18 => Some(&[0, 1, 14, 30]),
+        32 => Some(&[0, 30]),
+        36 => Some(&[0, 1, 30, 34]),
+        37 => Some(&[0, 1, 30, 35]),
+        _ => None,
+    }
+}
+
+fn gguf_scalar_size(vt: u32) -> Option<usize> {
+    match vt {
         0 | 1 | 7 => Some(1),
         2 | 3 => Some(2),
         4..=6 => Some(4),
@@ -271,306 +250,338 @@ fn gguf_scalar_size(vtype: u32) -> Option<usize> {
     }
 }
 
-struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ValidationError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| ValidationError("GGUF offset overflow".into()))?;
-        if end > self.data.len() {
-            return Err(ValidationError("unexpected EOF parsing GGUF".into()));
-        }
-        let s = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(s)
-    }
-
-    fn u32(&mut self) -> Result<u32, ValidationError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn u64(&mut self) -> Result<u64, ValidationError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-
-    fn string(&mut self) -> Result<String, ValidationError> {
-        let len = self.u64()? as usize;
-        if len > 1_048_576 {
-            return Err(ValidationError("GGUF string exceeds 1 MiB".into()));
-        }
-        let raw = self.take(len)?;
-        std::str::from_utf8(raw)
-            .map(ToOwned::to_owned)
-            .map_err(|_| ValidationError("invalid UTF-8 in GGUF string".into()))
-    }
-
-    fn read_value(&mut self, vtype: u32, depth: usize) -> Result<GgufVal, ValidationError> {
-        if depth > 4 {
-            return Err(ValidationError("GGUF nested array depth exceeded".into()));
-        }
-        if vtype == 8 {
-            return Ok(GgufVal::Str(self.string()?));
-        }
-        if vtype == 9 {
-            let elem = self.u32()?;
-            let count = self.u64()? as usize;
-            if count > 1_048_576 {
-                return Err(ValidationError("GGUF array exceeds 1,048,576 elements".into()));
-            }
-            if let Some(sz) = gguf_scalar_size(elem) {
-                let bytes = count
-                    .checked_mul(sz)
-                    .ok_or_else(|| ValidationError("GGUF array size overflow".into()))?;
-                self.take(bytes)?;
-            } else if elem == 8 || elem == 9 {
-                for _ in 0..count {
-                    self.read_value(elem, depth + 1)?;
-                }
-            } else {
-                return Err(ValidationError("unknown GGUF array element type".into()));
-            }
-            return Ok(GgufVal::Other);
-        }
-        let sz = gguf_scalar_size(vtype)
-            .ok_or_else(|| ValidationError(format!("unknown GGUF KV type {vtype}")))?;
-        let raw = self.take(sz)?;
-        match vtype {
-            4 => Ok(GgufVal::Uint(u64::from(u32::from_le_bytes(raw.try_into().unwrap())))),
-            10 => Ok(GgufVal::Uint(u64::from_le_bytes(raw.try_into().unwrap()))),
-            7 if raw[0] > 1 => Err(ValidationError("invalid GGUF bool byte".into())),
-            _ => Ok(GgufVal::Other),
-        }
-    }
-}
-
-enum GgufVal {
+enum GVal {
     Str(String),
     Uint(u64),
     Other,
 }
 
-/// Validates a GGUF binary buffer against Gate 7 & `common-knowledge-v1.md` Section 3.2.
-pub fn validate_gguf_bytes(data: &[u8], require_v3: bool) -> Result<(u32, usize), ValidationError> {
-    reject_banned_magic_and_polyglots(data)?;
-    if data.len() < 24 {
-        return Err(ValidationError("GGUF shorter than 24 bytes".into()));
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bound: usize,
+}
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], ValidationError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| verr("GGUF overflow"))?;
+        ensure(end <= self.bound, "GGUF EOF or metadata budget exceeded")?;
+        let s = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(s)
     }
-    let mut r = Reader { data, pos: 0 };
-    if r.take(4)? != b"GGUF" {
-        return Err(ValidationError("invalid GGUF magic".into()));
+    fn u32(&mut self) -> Result<u32, ValidationError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    let version = r.u32()?;
-    if version != 3 && (require_v3 || version != 2) {
-        return Err(ValidationError(format!("unsupported GGUF version {version}")));
+    fn u64(&mut self) -> Result<u64, ValidationError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
-    let tensor_count = r.u64()? as usize;
-    let kv_count = r.u64()? as usize;
-    if tensor_count > 65_536 || kv_count > 65_536 {
-        return Err(ValidationError("GGUF tensor/kv count exceeds 65,536".into()));
+    fn string(&mut self) -> Result<String, ValidationError> {
+        let len = to_usize(self.u64()?, "str_len")?;
+        ensure(len <= 1_048_576, "GGUF string > 1 MiB")?;
+        std::str::from_utf8(self.take(len)?)
+            .map(ToOwned::to_owned)
+            .map_err(|_| verr("bad UTF-8"))
     }
-
-    let kv_start = r.pos;
-    let mut kv: HashMap<String, GgufVal> = HashMap::new();
-    for _ in 0..kv_count {
-        let key = r.string()?;
-        if kv.contains_key(&key) {
-            return Err(ValidationError(format!("duplicate GGUF KV key '{key}'")));
+    fn read_val(&mut self, vt: u32, depth: usize) -> Result<GVal, ValidationError> {
+        ensure(depth <= 4, "GGUF array depth > 4")?;
+        if vt == 8 {
+            return Ok(GVal::Str(self.string()?));
         }
-        let vtype = r.u32()?;
-        let val = r.read_value(vtype, 0)?;
-        if r.pos - kv_start > 67_108_864 {
-            return Err(ValidationError("GGUF metadata exceeds 64 MiB".into()));
-        }
-        kv.insert(key, val);
-    }
-
-    match kv.get("general.architecture") {
-        Some(GgufVal::Str(s)) if !s.is_empty() => {}
-        _ => return Err(ValidationError("missing GGUF general.architecture".into())),
-    }
-    if let Some(lic_val) = kv.get("general.license") {
-        match lic_val {
-            GgufVal::Str(s) => {
-                validate_spdx_expression(s, LicenseCategory::DatasetAndBaseWeights)
-                    .map_err(|e| ValidationError(format!("GGUF general.license rejected: {e}")))?;
+        if vt == 9 {
+            let (elem, cnt) = (self.u32()?, to_usize(self.u64()?, "arr_cnt")?);
+            ensure(cnt <= 1_048_576, "GGUF array > 1,048,576")?;
+            if let Some(sz) = gguf_scalar_size(elem) {
+                self.take(cnt.checked_mul(sz).ok_or_else(|| verr("arr overflow"))?)?;
+            } else if elem == 8 || elem == 9 {
+                for _ in 0..cnt {
+                    self.read_val(elem, depth + 1)?;
+                }
+            } else {
+                return Err(verr("unknown GGUF array elem type"));
             }
-            _ => return Err(ValidationError("GGUF general.license must be string".into())),
+            return Ok(GVal::Other);
+        }
+        let raw = self.take(gguf_scalar_size(vt).ok_or_else(|| verr("unknown KV type"))?)?;
+        match vt {
+            4 => Ok(GVal::Uint(u64::from(u32::from_le_bytes(
+                raw.try_into().unwrap(),
+            )))),
+            10 => Ok(GVal::Uint(u64::from_le_bytes(raw.try_into().unwrap()))),
+            7 if raw[0] > 1 => Err(verr("bad GGUF bool")),
+            _ => Ok(GVal::Other),
         }
     }
-    let alignment = match kv.get("general.alignment") {
+}
+
+pub fn validate_gguf_bytes(
+    data: &[u8],
+    require_v3: bool,
+    pure_train: bool,
+) -> Result<(u32, usize), ValidationError> {
+    reject_banned_magic_and_polyglots(data)?;
+    ensure(data.len() >= 24, "GGUF < 24 bytes")?;
+    let mut r = Reader {
+        data,
+        pos: 0,
+        bound: data.len(),
+    };
+    ensure(r.take(4)? == b"GGUF", "invalid GGUF magic")?;
+    let ver = r.u32()?;
+    ensure(
+        ver == 3 || (!require_v3 && ver == 2),
+        "unsupported GGUF version",
+    )?;
+    let (t_cnt, kv_cnt) = (to_usize(r.u64()?, "t_cnt")?, to_usize(r.u64()?, "kv_cnt")?);
+    ensure(t_cnt <= 65_536 && kv_cnt <= 65_536, "GGUF counts > 65,536")?;
+
+    r.bound = data
+        .len()
+        .min(r.pos.saturating_add(MAX_GGUF_METADATA_BYTES));
+    let mut kv = HashMap::new();
+    for _ in 0..kv_cnt {
+        let key = r.string()?;
+        ensure(!kv.contains_key(&key), "duplicate GGUF KV key")?;
+        let vt = r.u32()?;
+        kv.insert(key, r.read_val(vt, 0)?);
+    }
+    r.bound = data.len();
+
+    ensure(
+        matches!(kv.get("general.architecture"), Some(GVal::Str(s)) if !s.is_empty()),
+        "no architecture",
+    )?;
+    let ft = match kv.get("general.file_type") {
+        Some(GVal::Uint(v)) => *v,
+        _ => return Err(verr("missing general.file_type")),
+    };
+    let allowed =
+        gguf_file_type_allowed(ft).ok_or_else(|| verr("unsupported general.file_type"))?;
+    if let Some(lic) = kv.get("general.license") {
+        match lic {
+            GVal::Str(s) => {
+                validate_spdx_expression(s, LicenseCategory::DatasetAndBaseWeights)
+                    .map_err(|e| verr(e.message))?;
+            }
+            _ => return Err(verr("general.license not string")),
+        }
+    }
+    let align = match kv.get("general.alignment") {
         None => 32usize,
-        Some(GgufVal::Uint(a)) if (32..=4096).contains(a) && a.is_power_of_two() => *a as usize,
-        _ => return Err(ValidationError("invalid GGUF general.alignment".into())),
+        Some(GVal::Uint(a)) if (32..=4096).contains(a) && a.is_power_of_two() => {
+            to_usize(*a, "align")?
+        }
+        _ => return Err(verr("invalid general.alignment")),
     };
 
-    let mut seen_tensors = HashSet::new();
-    let mut descs: Vec<(usize, usize, &'static str)> = Vec::new();
-    for _ in 0..tensor_count {
-        let name = r.string()?;
-        if !seen_tensors.insert(name.clone()) {
-            return Err(ValidationError(format!("duplicate GGUF tensor '{name}'")));
-        }
-        let n_dims = r.u32()?;
-        if !(1..=4).contains(&n_dims) {
-            return Err(ValidationError("GGUF n_dims outside [1, 4]".into()));
-        }
-        let mut dims = Vec::with_capacity(n_dims as usize);
-        for _ in 0..n_dims {
+    let (mut seen, mut descs) = (HashSet::new(), Vec::with_capacity(t_cnt));
+    for _ in 0..t_cnt {
+        ensure(seen.insert(r.string()?), "duplicate GGUF tensor")?;
+        let nd = r.u32()?;
+        ensure((1..=4).contains(&nd), "GGUF n_dims outside [1, 4]")?;
+        let (mut dims, mut numel) = (Vec::with_capacity(nd as usize), 1u128);
+        for _ in 0..nd {
             let d = r.u64()?;
-            if d == 0 {
-                return Err(ValidationError("GGUF tensor has zero dimension".into()));
-            }
+            ensure(d > 0, "zero GGUF dim")?;
+            numel = numel
+                .checked_mul(u128::from(d))
+                .ok_or_else(|| verr("GGUF numel overflow"))?;
+            ensure(numel <= MAX_TENSOR_NUMEL, "GGUF numel > 2^62")?;
             dims.push(d);
         }
-        let ggml_type = r.u32()?;
-        let (tname, blk_elems, blk_bytes) = ggml_type_info(ggml_type)
-            .ok_or_else(|| ValidationError(format!("unknown ggml_type {ggml_type}")))?;
-        let offset = r.u64()? as usize;
-        if offset % alignment != 0 {
-            return Err(ValidationError("GGUF tensor offset not aligned".into()));
-        }
-        if dims[0] % blk_elems != 0 {
-            return Err(ValidationError("GGUF dim0 not divisible by block size".into()));
-        }
-        let mut rows: u128 = 1;
+        let gt = r.u32()?;
+        let (tname, blk_e, blk_b) = ggml_info(gt).ok_or_else(|| verr("unknown ggml_type"))?;
+        let compat =
+            allowed.contains(&gt) && (!pure_train || matches!(gt, 0 | 1 | 2 | 8 | 30 | 34 | 35));
+        ensure(compat, "GGUF ggml_type incompatible with general.file_type")?;
+        let off = to_usize(r.u64()?, "tensor offset")?;
+        ensure(
+            off % align == 0 && dims[0] % blk_e == 0,
+            "GGUF alignment or block error",
+        )?;
+        let mut rows = 1u128;
         for &d in &dims[1..] {
             rows = rows
                 .checked_mul(u128::from(d))
-                .ok_or_else(|| ValidationError("GGUF rows overflow".into()))?;
+                .ok_or_else(|| verr("GGUF rows overflow"))?;
         }
-        let n_bytes = u128::from(dims[0] / blk_elems)
-            .checked_mul(u128::from(blk_bytes))
+        let nb = u128::from(dims[0] / blk_e)
+            .checked_mul(u128::from(blk_b))
             .and_then(|v| v.checked_mul(rows))
-            .ok_or_else(|| ValidationError("GGUF tensor byte size overflow".into()))?
-            as usize;
-        let end = offset
-            .checked_add(n_bytes)
-            .ok_or_else(|| ValidationError("GGUF tensor end overflow".into()))?;
-        descs.push((offset, end, tname));
+            .ok_or_else(|| verr("GGUF size overflow"))?;
+        let nb_u = usize::try_from(nb).map_err(|_| verr("GGUF n_bytes overflows usize"))?;
+        descs.push((
+            off,
+            off.checked_add(nb_u)
+                .ok_or_else(|| verr("GGUF end overflow"))?,
+            tname,
+        ));
     }
 
-    let data_start = r.pos.div_ceil(alignment) * alignment;
-    if data_start > data.len() {
-        return Err(ValidationError("GGUF header padding exceeds EOF".into()));
-    }
-    if data[r.pos..data_start].iter().any(|&b| b != 0) {
-        return Err(ValidationError("non-zero GGUF header alignment padding".into()));
-    }
-
-    let payload = &data[data_start..];
+    let dstart = r
+        .pos
+        .div_ceil(align)
+        .checked_mul(align)
+        .ok_or_else(|| verr("dstart overflow"))?;
+    ensure(
+        dstart <= data.len() && data[r.pos..dstart].iter().all(|&b| b == 0),
+        "bad GGUF header pad",
+    )?;
+    let payload = &data[dstart..];
     descs.sort_by_key(|&(s, e, _)| (s, e));
-    let mut cursor = 0usize;
-    for (start, end, tname) in descs {
-        if start < cursor || end > payload.len() {
-            return Err(ValidationError("GGUF tensor overlaps or exceeds EOF".into()));
-        }
-        if payload[cursor..start].iter().any(|&b| b != 0) {
-            return Err(ValidationError("non-zero GGUF inter-tensor padding".into()));
-        }
+    let mut cur = 0usize;
+    for (s, e, tname) in descs {
+        ensure(
+            s >= cur && e <= payload.len() && payload[cur..s].iter().all(|&b| b == 0),
+            "bad GGUF tensor layout",
+        )?;
         if matches!(tname, "F16" | "BF16" | "F32" | "F64") {
-            check_finite_floats(tname, &payload[start..end])?;
+            check_finite(tname, &payload[s..e])?;
         }
-        cursor = end;
+        cur = e;
     }
-    if payload[cursor..].iter().any(|&b| b != 0) || payload.len() - cursor >= alignment {
-        return Err(ValidationError("GGUF trailing bytes or non-zero padding".into()));
-    }
-    Ok((version, tensor_count))
+    let aend = cur
+        .div_ceil(align)
+        .checked_mul(align)
+        .ok_or_else(|| verr("aend overflow"))?;
+    ensure(
+        (payload.len() == cur || payload.len() == aend) && payload[cur..].iter().all(|&b| b == 0),
+        "bad GGUF EOF pad",
+    )?;
+    Ok((ver, t_cnt))
 }
 
-/// Validates a `.tok16` (`uint16_le`) token shard buffer.
 pub fn validate_tok16_bytes(
     data: &[u8],
-    vocab_size: u32,
-    expected_token_count: Option<usize>,
+    vocab: u32,
+    expected: Option<usize>,
 ) -> Result<usize, ValidationError> {
-    if vocab_size == 0 || vocab_size > 65_536 {
-        return Err(ValidationError("invalid vocab_size for .tok16".into()));
-    }
-    if data.is_empty() || data.len() % 2 != 0 {
-        return Err(ValidationError(".tok16 must be non-empty with even byte length".into()));
-    }
-    let count = data.len() / 2;
-    if let Some(exp) = expected_token_count {
-        if count != exp {
-            return Err(ValidationError(".tok16 token_count mismatch".into()));
-        }
-    }
-    for pair in data.chunks_exact(2) {
-        let tok = u32::from(u16::from_le_bytes([pair[0], pair[1]]));
-        if tok >= vocab_size {
-            return Err(ValidationError(format!(".tok16 token {tok} >= vocab_size {vocab_size}")));
-        }
-    }
-    Ok(count)
+    reject_banned_magic_and_polyglots(data)?;
+    ensure(
+        (1..=65_536).contains(&vocab) && !data.is_empty() && data.len() % 2 == 0,
+        "invalid .tok16",
+    )?;
+    let cnt = data.len() / 2;
+    let ok = expected.is_none_or(|e| e == cnt)
+        && data
+            .chunks_exact(2)
+            .all(|p| u32::from(u16::from_le_bytes([p[0], p[1]])) < vocab);
+    ensure(ok, ".tok16 count or vocab violation")?;
+    Ok(cnt)
 }
 
-/// Validates an unpacked UTF-8 source tree (rejecting symlinks, FIFOs/devices, traversal, executables, binaries).
+pub fn validate_archive_entry_paths(
+    entries: &[(&str, u32)],
+    allow_exec: bool,
+) -> Result<Vec<String>, ValidationError> {
+    ensure(!entries.is_empty(), "empty archive entry list")?;
+    let (mut seen, mut out) = (HashSet::new(), Vec::with_capacity(entries.len()));
+    for &(rel, mode) in entries {
+        ensure(
+            (mode & 0o170_000) == 0o100_000 && (allow_exec || (mode & 0o111) == 0),
+            "bad entry mode",
+        )?;
+        validate_relative_path(rel, true).map_err(|e| verr(e.0))?;
+        ensure(seen.insert(rel.to_ascii_lowercase()), "case-fold collision")?;
+        out.push(rel.to_owned());
+    }
+    out.sort();
+    Ok(out)
+}
+
 pub fn validate_unpacked_source_tree(
     root: &Path,
-    allow_executables: bool,
+    allow_exec: bool,
 ) -> Result<Vec<String>, ValidationError> {
-    if !root.is_dir() {
-        return Err(ValidationError("source tree root is not a directory".into()));
-    }
-    let mut paths = Vec::new();
-    let mut seen_fold = HashSet::new();
-    let mut stack = vec![root.to_path_buf()];
+    validate_unpacked_source_tree_with_limits(
+        root,
+        allow_exec,
+        MAX_SOURCE_FILE_BYTES,
+        MAX_SOURCE_TREE_BYTES,
+        MAX_SOURCE_TREE_FILES,
+    )
+}
 
+pub fn validate_unpacked_source_tree_with_limits(
+    root: &Path,
+    allow_exec: bool,
+    max_file: usize,
+    max_total: usize,
+    max_files: usize,
+) -> Result<Vec<String>, ValidationError> {
+    let rmeta = fs::symlink_metadata(root).map_err(|e| verr(e.to_string()))?;
+    ensure(
+        !rmeta.file_type().is_symlink() && rmeta.file_type().is_dir(),
+        "root must be non-symlink dir",
+    )?;
+    let (mut paths, mut seen, mut total, mut stack) =
+        (Vec::new(), HashSet::new(), 0usize, vec![root.to_path_buf()]);
     while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).map_err(|e| ValidationError(e.to_string()))? {
-            let entry = entry.map_err(|e| ValidationError(e.to_string()))?;
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path).map_err(|e| ValidationError(e.to_string()))?;
-            let ftype = meta.file_type();
-            if ftype.is_symlink() {
-                return Err(ValidationError(format!("symlink rejected: {}", path.display())));
-            }
-            if ftype.is_dir() {
+        for entry in fs::read_dir(&dir).map_err(|e| verr(e.to_string()))? {
+            let path = entry.map_err(|e| verr(e.to_string()))?.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| verr(e.to_string()))?;
+            let ft = meta.file_type();
+            if ft.is_dir() {
                 stack.push(path);
                 continue;
             }
-            if !ftype.is_file() {
-                return Err(ValidationError(format!(
-                    "FIFO/device/socket rejected: {}",
-                    path.display()
-                )));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                if !allow_executables && (meta.permissions().mode() & 0o111) != 0 {
-                    return Err(ValidationError(format!(
-                        "executable file disallowed: {}",
-                        path.display()
-                    )));
-                }
-            }
+            ensure(
+                !ft.is_symlink() && ft.is_file(),
+                "symlink/FIFO/device rejected",
+            )?;
             let rel = path
                 .strip_prefix(root)
-                .map_err(|e| ValidationError(e.to_string()))?
+                .map_err(|e| verr(e.to_string()))?
                 .to_string_lossy()
                 .replace('\\', "/");
-            validate_relative_path(&rel, true).map_err(|e| ValidationError(e.0))?;
-            if !seen_fold.insert(rel.to_ascii_lowercase()) {
-                return Err(ValidationError(format!("case-fold collision on '{rel}'")));
+            validate_relative_path(&rel, true).map_err(|e| verr(e.0))?;
+            ensure(
+                seen.insert(rel.to_ascii_lowercase()) && paths.len() < max_files,
+                "collision or file cap",
+            )?;
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.custom_flags(libc::O_NOFOLLOW);
             }
-            let raw = fs::read(&path).map_err(|e| ValidationError(e.to_string()))?;
+            let file = opts.open(&path).map_err(|e| verr(e.to_string()))?;
+            let fm = file.metadata().map_err(|e| verr(e.to_string()))?;
+            ensure(fm.is_file(), "opened non-regular file")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                let safe = fm.nlink() == 1
+                    && fm.dev() == meta.dev()
+                    && fm.ino() == meta.ino()
+                    && (allow_exec || (fm.permissions().mode() & 0o111) == 0);
+                ensure(safe, "hardlink, TOCTOU swap, or executable rejected")?;
+            }
+            let lim = u64::try_from(max_file).map_err(|_| verr("bad max_file"))?;
+            ensure(fm.len() <= lim, "file exceeds per-file cap")?;
+            let mut raw = Vec::new();
+            file.take(lim.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|e| verr(e.to_string()))?;
+            total = total
+                .checked_add(raw.len())
+                .ok_or_else(|| verr("byte overflow"))?;
+            ensure(
+                raw.len() <= max_file && total <= max_total,
+                "source tree byte cap exceeded",
+            )?;
             reject_banned_magic_and_polyglots(&raw)?;
-            if raw.contains(&0) || std::str::from_utf8(&raw).is_err() {
-                return Err(ValidationError(format!("non-UTF-8 or NUL byte in '{rel}'")));
-            }
+            ensure(
+                !raw.contains(&0) && std::str::from_utf8(&raw).is_ok(),
+                "non-UTF-8 or NUL byte",
+            )?;
             paths.push(rel);
         }
     }
-    if paths.is_empty() {
-        return Err(ValidationError("unpacked source tree must not be empty".into()));
-    }
+    ensure(!paths.is_empty(), "empty source tree")?;
     paths.sort();
     Ok(paths)
 }

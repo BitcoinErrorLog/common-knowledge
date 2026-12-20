@@ -3,6 +3,8 @@
 //! Common Knowledge v1 Ring 1 core protocol constants, OL9 SPDX policy, RFC 8785 JCS,
 //! strict RFC 8032 Ed25519 verification, canonical paths, and zero-pickle validators.
 
+#![forbid(unsafe_code)]
+
 pub mod crypto;
 pub mod jcs;
 pub mod paths;
