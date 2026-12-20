@@ -58,10 +58,14 @@ fn ensure(cond: bool, msg: &str) -> Result<(), CryptoError> {
         Err(cerr(msg))
     }
 }
+fn req_val<'a>(v: &'a JsonValue, k: &str) -> Result<&'a JsonValue, CryptoError> {
+    v.get(k).ok_or_else(|| cerr(format!("missing '{k}'")))
+}
+fn opt_str<'a>(v: &'a JsonValue, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(JsonValue::as_str)
+}
 fn req_str<'a>(v: &'a JsonValue, k: &str) -> Result<&'a str, CryptoError> {
-    v.get(k)
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| cerr(format!("missing '{k}'")))
+    opt_str(v, k).ok_or_else(|| cerr(format!("missing '{k}'")))
 }
 fn req_u64(v: &JsonValue, k: &str) -> Result<u64, CryptoError> {
     v.get(k)
@@ -184,9 +188,9 @@ fn check_compact_sig(sig_obj: &JsonValue, expected_signer: &str) -> Result<[u8; 
         .as_object()
         .ok_or_else(|| cerr("signature must be object"))?;
     let ok = entries.len() == 4
-        && sig_obj.get("alg").and_then(JsonValue::as_str) == Some("Ed25519")
-        && sig_obj.get("canonicalization").and_then(JsonValue::as_str) == Some("JCS-RFC8785")
-        && sig_obj.get("signer").and_then(JsonValue::as_str) == Some(expected_signer);
+        && opt_str(sig_obj, "alg") == Some("Ed25519")
+        && opt_str(sig_obj, "canonicalization") == Some("JCS-RFC8785")
+        && opt_str(sig_obj, "signer") == Some(expected_signer);
     ensure(ok, "signature metadata or signer mismatch")?;
     decode_canonical_ed25519_sig(req_str(sig_obj, "sig")?)
 }
@@ -200,13 +204,10 @@ pub fn record_canonical_blake3(record: &JsonValue) -> Result<String, CryptoError
 }
 
 fn record_uri(record: &JsonValue) -> Result<String, CryptoError> {
-    let sig = record
-        .get("signature")
-        .ok_or_else(|| cerr("missing signature"))?;
     Ok(format!(
         "pubky://{}{}",
         req_str(record, "author_pubkey")?,
-        req_str(sig, "canonical_storage_path")?
+        req_str(req_val(record, "signature")?, "canonical_storage_path")?
     ))
 }
 
@@ -215,9 +216,7 @@ pub fn verify_public_record_signature(
     fetched_uri: Option<&str>,
     now_unix_us: Option<u64>,
 ) -> Result<String, CryptoError> {
-    let sig = record
-        .get("signature")
-        .ok_or_else(|| cerr("missing signature"))?;
+    let sig = req_val(record, "signature")?;
     ensure(
         req_str(sig, "alg")? == "Ed25519" && req_str(sig, "canonicalization")? == "JCS-RFC8785",
         "bad sig alg/jcs",
@@ -235,14 +234,11 @@ pub fn verify_public_record_signature(
 
     let parsed = parse_canonical_storage_path(path).map_err(|e| cerr(e.0))?;
     ensure(
-        record.get("schema_version").and_then(JsonValue::as_str) == Some(parsed.schema_version),
+        opt_str(record, "schema_version") == Some(parsed.schema_version),
         "path schema mismatch",
     )?;
     for (k, v) in &parsed.params {
-        ensure(
-            record.get(k).and_then(JsonValue::as_str) == Some(v.as_str()),
-            "path param != body",
-        )?;
+        ensure(opt_str(record, k) == Some(v.as_str()), "path param != body")?;
     }
 
     let created = req_u64(record, "created_at")?;
@@ -349,9 +345,8 @@ pub fn verify_publisher_delegation(
         && del.get("experiment_record_blake3") == record.get("experiment_record_blake3");
     ensure(bound, "PublisherDelegation binding mismatch")?;
 
-    let roles = del
-        .get("allowed_roles")
-        .and_then(JsonValue::as_array)
+    let roles = req_val(del, "allowed_roles")?
+        .as_array()
         .ok_or_else(|| cerr("missing allowed_roles"))?;
     let mut rset = HashSet::new();
     for r in roles {
@@ -376,131 +371,163 @@ pub fn verify_publisher_delegation(
         "created_at outside delegation window",
     )?;
 
-    let csig = del
-        .get("coordinator_signature")
-        .ok_or_else(|| cerr("missing coordinator_signature"))?;
-    let sig_arr = check_compact_sig(csig, expected_coord)?;
+    let sig_arr = check_compact_sig(req_val(del, "coordinator_signature")?, expected_coord)?;
     let jcs = canonicalize_jcs(&del.without_key("coordinator_signature").unwrap())
         .map_err(|e| cerr(e.0))?;
     verify_domain_sig(expected_coord, &sig_arr, DELEGATION_SIG_DOMAIN, &jcs)
 }
 
-pub fn verify_publisher_authorization(
-    record: &JsonValue,
-    project: &JsonValue,
-    experiment: Option<&JsonValue>,
-    parent_checkpoint: Option<&JsonValue>,
-    allow_cross_project_fork_anchor: bool,
+#[derive(Default, Clone, Copy)]
+pub struct ParentAuthContext<'a> {
+    pub project: Option<&'a JsonValue>,
+    pub experiment: Option<&'a JsonValue>,
+    pub delegation: Option<&'a JsonValue>,
+    pub release: Option<&'a JsonValue>,
+}
+
+fn verify_proj_binding(
+    rec: &JsonValue,
+    proj: &JsonValue,
     now_unix_us: Option<u64>,
-) -> Result<(), CryptoError> {
-    verify_public_record_signature(record, None, now_unix_us)?;
+) -> Result<(String, String, String), CryptoError> {
     ensure(
-        req_str(project, "schema_version")? == "common-knowledge.project.v1",
+        req_str(proj, "schema_version")? == "common-knowledge.project.v1",
         "ProjectRecord required",
     )?;
-    let (proj_b3, proj_uri) = (
-        verify_public_record_signature(project, None, now_unix_us)?,
-        record_uri(project)?,
+    let (b3, uri) = (
+        verify_public_record_signature(proj, None, now_unix_us)?,
+        record_uri(proj)?,
     );
     ensure(
-        req_str(record, "project_uri")? == proj_uri
-            && req_str(record, "project_record_blake3")? == proj_b3,
-        "project context mismatch",
+        req_str(rec, "project_uri")? == uri && req_str(rec, "project_record_blake3")? == b3,
+        "project mismatch",
     )?;
+    Ok((uri, b3, req_str(proj, "author_pubkey")?.to_owned()))
+}
 
-    let verify_exp = |exp_opt: Option<&JsonValue>| -> Result<String, CryptoError> {
-        let exp = exp_opt.ok_or_else(|| cerr("ExperimentRecord required (fail-closed)"))?;
-        ensure(
-            req_str(exp, "schema_version")? == "common-knowledge.experiment.v1",
-            "ExperimentRecord schema invalid",
-        )?;
-        let (exp_b3, exp_uri) = (
-            verify_public_record_signature(exp, None, now_unix_us)?,
-            record_uri(exp)?,
-        );
-        let ok = req_str(exp, "project_uri")? == proj_uri
-            && req_str(exp, "project_record_blake3")? == proj_b3
-            && req_str(record, "experiment_uri")? == exp_uri
-            && req_str(record, "experiment_record_blake3")? == exp_b3;
-        ensure(ok, "ExperimentRecord binding mismatch")?;
-        Ok(req_str(exp, "coordinator_pubkey")?.to_owned())
-    };
+fn verify_exp_binding(
+    rec: &JsonValue,
+    proj_uri: &str,
+    proj_b3: &str,
+    exp_opt: Option<&JsonValue>,
+    now_unix_us: Option<u64>,
+) -> Result<String, CryptoError> {
+    let exp = exp_opt.ok_or_else(|| cerr("ExperimentRecord required (fail-closed)"))?;
+    ensure(
+        req_str(exp, "schema_version")? == "common-knowledge.experiment.v1",
+        "ExperimentRecord schema invalid",
+    )?;
+    let (eb3, euri) = (
+        verify_public_record_signature(exp, None, now_unix_us)?,
+        record_uri(exp)?,
+    );
+    let ok = req_str(exp, "project_uri")? == proj_uri
+        && req_str(exp, "project_record_blake3")? == proj_b3
+        && req_str(rec, "experiment_uri")? == euri
+        && req_str(rec, "experiment_record_blake3")? == eb3;
+    ensure(ok, "ExperimentRecord binding mismatch")?;
+    Ok(req_str(exp, "coordinator_pubkey")?.to_owned())
+}
 
-    let author = req_str(record, "author_pubkey")?;
-    let del = record
+fn verify_checkpoint_signer(
+    ckpt: &JsonValue,
+    coord: &str,
+    explicit_del: Option<&JsonValue>,
+) -> Result<(), CryptoError> {
+    let embedded = ckpt
         .get("publisher_delegation")
         .filter(|v| !matches!(v, JsonValue::Null));
+    let deleg = match (explicit_del, embedded) {
+        (Some(ed), Some(em)) => {
+            ensure(em == ed, "parent_delegation disagrees with embedded")?;
+            Some(ed)
+        }
+        (Some(ed), None) => Some(ed),
+        (None, em) => em,
+    };
+    match (req_str(ckpt, "author_pubkey")? == coord, deleg) {
+        (true, None) => Ok(()),
+        (_, Some(d)) => verify_publisher_delegation(d, coord, ckpt, "checkpoint"),
+        _ => Err(cerr("unauthorized CheckpointManifest publisher")),
+    }
+}
 
-    match req_str(record, "schema_version")? {
+pub fn verify_publisher_authorization(
+    rec: &JsonValue,
+    proj: &JsonValue,
+    exp: Option<&JsonValue>,
+    par_ckpt: Option<&JsonValue>,
+    allow_fork: bool,
+    now: Option<u64>,
+    pctx: ParentAuthContext<'_>,
+) -> Result<(), CryptoError> {
+    verify_public_record_signature(rec, None, now)?;
+    let (p_uri, p_b3, p_auth) = verify_proj_binding(rec, proj, now)?;
+    let author = req_str(rec, "author_pubkey")?;
+    let nn = |k: &str| rec.get(k).filter(|x| !matches!(x, JsonValue::Null));
+    let del = nn("publisher_delegation");
+
+    match req_str(rec, "schema_version")? {
         "common-knowledge.checkpoint.v1" => {
-            let coord = verify_exp(experiment)?;
-            match (author == coord.as_str(), del) {
-                (true, None) => {}
-                (_, Some(d)) => verify_publisher_delegation(d, &coord, record, "checkpoint")?,
-                _ => return Err(cerr("unauthorized CheckpointManifest publisher")),
-            }
+            let coord = verify_exp_binding(rec, &p_uri, &p_b3, exp, now)?;
+            verify_checkpoint_signer(rec, &coord, None)?;
             let (seq, step) = (
-                req_u64(record, "checkpoint_seq")?,
-                req_u64(record, "global_step")?,
+                req_u64(rec, "checkpoint_seq")?,
+                req_u64(rec, "global_step")?,
             );
-            let p_uri = record
-                .get("parent_checkpoint_uri")
-                .and_then(JsonValue::as_str);
-            let p_b3 = record
-                .get("parent_checkpoint_blake3")
-                .and_then(JsonValue::as_str);
-            let p_m = record
-                .get("parent_bundle_merkle_blake3")
-                .and_then(JsonValue::as_str);
+            let pu = opt_str(rec, "parent_checkpoint_uri");
+            let pb = opt_str(rec, "parent_checkpoint_blake3");
+            let pm = opt_str(rec, "parent_bundle_merkle_blake3");
             if seq == 0 {
-                ensure(
-                    step == 0
-                        && p_uri.is_none()
-                        && p_b3.is_none()
-                        && p_m.is_none()
-                        && parent_checkpoint.is_none(),
-                    "invalid genesis checkpoint",
-                )?;
+                let ok =
+                    step == 0 && pu.is_none() && pb.is_none() && pm.is_none() && par_ckpt.is_none();
+                ensure(ok, "invalid genesis checkpoint")?;
                 return Ok(());
             }
-            let par =
-                parent_checkpoint.ok_or_else(|| cerr("parent_checkpoint required for seq > 0"))?;
+            let par = par_ckpt.ok_or_else(|| cerr("parent_checkpoint required for seq > 0"))?;
             ensure(
                 req_str(par, "schema_version")? == "common-knowledge.checkpoint.v1",
-                "invalid parent_checkpoint",
+                "bad parent",
             )?;
-            let (ap_b3, ap_uri) = (
-                verify_public_record_signature(par, None, now_unix_us)?,
+            let (ab3, auri) = (
+                verify_public_record_signature(par, None, now)?,
                 record_uri(par)?,
             );
             ensure(
-                p_uri == Some(ap_uri.as_str()) && p_b3 == Some(ap_b3.as_str()),
-                "parent URI/blake3 mismatch",
+                pu == Some(auri.as_str()) && pb == Some(ab3.as_str()),
+                "parent URI/b3 mismatch",
             )?;
+            let pm_s = pm.ok_or_else(|| cerr("parent_bundle_merkle_blake3 required"))?;
             ensure(
-                p_m.is_none_or(|pm| {
-                    par.get("bundle_merkle_blake3").and_then(JsonValue::as_str) == Some(pm)
-                }),
-                "parent bundle merkle mismatch",
+                opt_str(par, "bundle_merkle_blake3") == Some(pm_s),
+                "parent merkle mismatch",
             )?;
-            let (p_seq, p_step) = (
+            let (ps, pst) = (
                 req_u64(par, "checkpoint_seq")?,
                 req_u64(par, "global_step")?,
             );
-            let same = par.get("project_uri") == record.get("project_uri")
-                && par.get("experiment_uri") == record.get("experiment_uri");
+            let same = par.get("project_uri") == rec.get("project_uri")
+                && par.get("experiment_uri") == rec.get("experiment_uri");
             if same {
+                let (u, b, _) = verify_proj_binding(par, proj, now)?;
+                let pc = verify_exp_binding(par, &u, &b, exp, now)?;
+                verify_checkpoint_signer(par, &pc, pctx.delegation)?;
                 ensure(
-                    p_seq.checked_add(1) == Some(seq) && step > p_step,
-                    "checkpoint monotonicity violation",
+                    ps.checked_add(1) == Some(seq) && step > pst,
+                    "checkpoint monotonicity",
                 )
-            } else if allow_cross_project_fork_anchor {
+            } else if allow_fork {
                 ensure(
-                    par.get("project_uri") != record.get("project_uri")
-                        && seq == 1
-                        && step >= p_step,
-                    "invalid fork anchor lineage",
-                )
+                    par.get("project_uri") != rec.get("project_uri"),
+                    "distinct parent project",
+                )?;
+                let pp = pctx
+                    .project
+                    .ok_or_else(|| cerr("fork anchor requires parent_project"))?;
+                let (u, b, _) = verify_proj_binding(par, pp, now)?;
+                let pc = verify_exp_binding(par, &u, &b, pctx.experiment, now)?;
+                verify_checkpoint_signer(par, &pc, pctx.delegation)?;
+                ensure(seq == 1 && step >= pst, "invalid fork anchor lineage")
             } else {
                 Err(cerr(
                     "parent_checkpoint belongs to different project/experiment",
@@ -508,27 +535,49 @@ pub fn verify_publisher_authorization(
             }
         }
         "common-knowledge.release.v1" => {
-            if record
-                .get("experiment_uri")
-                .is_some_and(|v| !matches!(v, JsonValue::Null))
-            {
-                let coord = verify_exp(experiment)?;
-                match (author == coord.as_str(), del) {
+            let pru = nn("parent_release_uri");
+            let prb = nn("parent_release_blake3");
+            let prs = nn("parent_artifact_sha256");
+            if let Some(u) = pru.and_then(JsonValue::as_str) {
+                let b3 = prb
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| cerr("parent_release_blake3"))?;
+                let sha = prs
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| cerr("parent_artifact_sha256"))?;
+                if let Some(pr) = pctx.release {
+                    ensure(
+                        req_str(pr, "schema_version")? == "common-knowledge.release.v1",
+                        "bad parent_release",
+                    )?;
+                    let (ab3, auri) = (
+                        verify_public_record_signature(pr, None, now)?,
+                        record_uri(pr)?,
+                    );
+                    let arts = pr.get("artifacts").and_then(JsonValue::as_array);
+                    let has =
+                        arts.is_some_and(|a| a.iter().any(|x| opt_str(x, "sha256") == Some(sha)));
+                    ensure(u == auri && b3 == ab3 && has, "parent_release mismatch")?;
+                }
+            } else {
+                let ok = pru.is_none() && prb.is_none() && prs.is_none() && pctx.release.is_none();
+                ensure(ok, "orphaned parent_release fields")?;
+            }
+            if nn("experiment_uri").is_some() {
+                let coord = verify_exp_binding(rec, &p_uri, &p_b3, exp, now)?;
+                match ((author == p_auth.as_str() || author == coord.as_str()), del) {
                     (true, None) => Ok(()),
-                    (_, Some(d)) => verify_publisher_delegation(d, &coord, record, "release"),
+                    (_, Some(d)) => verify_publisher_delegation(d, &coord, rec, "release"),
                     _ => Err(cerr("unauthorized trained ReleaseRecord publisher")),
                 }
             } else {
                 ensure(
-                    record
-                        .get("experiment_record_blake3")
-                        .is_none_or(|v| matches!(v, JsonValue::Null)),
-                    "untrained release has experiment_record_blake3",
+                    nn("experiment_record_blake3").is_none(),
+                    "untrained has exp blake3",
                 )?;
-                let p_auth = req_str(project, "author_pubkey")?;
-                match (author == p_auth, del) {
+                match (author == p_auth.as_str(), del) {
                     (true, None) => Ok(()),
-                    (_, Some(d)) => verify_publisher_delegation(d, p_auth, record, "release"),
+                    (_, Some(d)) => verify_publisher_delegation(d, &p_auth, rec, "release"),
                     _ => Err(cerr("unauthorized untrained ReleaseRecord publisher")),
                 }
             }
@@ -542,101 +591,70 @@ pub fn verify_metadata_torrent_descriptor(
     authorized: &HashSet<&str>,
 ) -> Result<(), CryptoError> {
     let pub_key = req_str(desc, "publisher_pubkey")?;
-    ensure(
-        authorized.contains(pub_key),
-        "unauthorized MetadataTorrentDescriptor publisher",
-    )?;
+    ensure(authorized.contains(pub_key), "unauthorized MTD publisher")?;
     let recs = desc
         .get("records")
         .and_then(JsonValue::as_array)
         .filter(|a| !a.is_empty())
-        .ok_or_else(|| cerr("empty MTD records"))?;
+        .ok_or_else(|| cerr("empty MTD"))?;
     let mut prev: Option<&[u8]> = None;
     for entry in recs {
         let p = req_str(entry, "canonical_storage_path")?.as_bytes();
         ensure(
             prev.is_none_or(|pr| p > pr),
-            "MTD records must be strictly ascending unique",
+            "MTD paths not ascending unique",
         )?;
         prev = Some(p);
     }
-    let topic = Sha256::new()
-        .chain_update(b"common-knowledge-project-dht-v1\0")
-        .chain_update(req_str(desc, "project_uri")?.as_bytes())
-        .finalize();
+    let mut sh = Sha256::new();
+    sh.update(b"common-knowledge-project-dht-v1\0");
+    sh.update(req_str(desc, "project_uri")?.as_bytes());
+    let hex_t = hex::encode(&sh.finalize()[..20]);
     ensure(
-        req_str(desc, "project_dht_topic_hex")? == hex::encode(&topic[..20]),
-        "project_dht_topic_hex mismatch",
+        req_str(desc, "project_dht_topic_hex")? == hex_t,
+        "MTD topic mismatch",
     )?;
-    let psig = desc
-        .get("publisher_signature")
-        .ok_or_else(|| cerr("missing publisher_signature"))?;
-    let sig_arr = check_compact_sig(psig, pub_key)?;
-    let jcs = canonicalize_jcs(&desc.without_key("publisher_signature").unwrap())
-        .map_err(|e| cerr(e.0))?;
+    let sig_arr = check_compact_sig(req_val(desc, "publisher_signature")?, pub_key)?;
+    let body = desc.without_key("publisher_signature").unwrap();
+    let jcs = canonicalize_jcs(&body).map_err(|e| cerr(e.0))?;
     verify_domain_sig(pub_key, &sig_arr, METADATA_TORRENT_SIG_DOMAIN, &jcs)
 }
 
-pub fn verify_mirror_challenge_proof(record: &JsonValue) -> Result<(), CryptoError> {
+pub fn verify_mirror_challenge_proof(rec: &JsonValue) -> Result<(), CryptoError> {
+    let sv_ok = req_str(rec, "schema_version")? == "common-knowledge.contribution.v1";
     ensure(
-        req_str(record, "schema_version")? == "common-knowledge.contribution.v1"
-            && req_str(record, "kind")? == "mirror_receipt",
+        sv_ok && req_str(rec, "kind")? == "mirror_receipt",
         "not mirror_receipt",
     )?;
-    let proof = record
-        .get("bep52_challenge_proof")
-        .ok_or_else(|| cerr("missing bep52_challenge_proof"))?;
-    let challenger = req_str(proof, "challenger_pubkey")?;
+    let proof = req_val(rec, "bep52_challenge_proof")?;
+    let ch = req_str(proof, "challenger_pubkey")?;
+    let diff = req_str(rec, "author_pubkey")? != ch && req_str(rec, "mirror_operator")? != ch;
+    ensure(diff, "self-challenged mirror_receipt")?;
+    let pt = req_str(proof, "target_record_blake3")?;
     ensure(
-        req_str(record, "author_pubkey")? != challenger
-            && req_str(record, "mirror_operator")? != challenger,
-        "self-challenged mirror_receipt",
+        pt == req_str(rec, "target_record_blake3")?,
+        "target_record_blake3 mismatch",
     )?;
-    let p_target = req_str(proof, "target_record_blake3")?;
-    ensure(
-        p_target == req_str(record, "target_record_blake3")?,
-        "challenge target_record_blake3 mismatch",
-    )?;
-    let (issued, expires, created) = (
+    let (iss, exp, cre) = (
         req_u64(proof, "issued_at")?,
         req_u64(proof, "expires_at")?,
-        req_u64(record, "created_at")?,
+        req_u64(rec, "created_at")?,
     );
-    ensure(
-        expires > issued
-            && expires - issued <= 3_600_000_000
-            && created >= issued
-            && created <= expires,
-        "invalid challenge window",
-    )?;
+    let win = exp > iss && exp - iss <= 3_600_000_000 && cre >= iss && cre <= exp;
+    ensure(win, "invalid challenge window")?;
+    let js = |s: &str| JsonValue::String(s.to_owned());
     let obj = JsonValue::Object(vec![
-        (
-            "challenger_pubkey".into(),
-            JsonValue::String(challenger.into()),
-        ),
+        ("challenger_pubkey".into(), js(ch)),
         (
             "challenge_nonce".into(),
-            JsonValue::String(req_str(proof, "challenge_nonce")?.into()),
+            js(req_str(proof, "challenge_nonce")?),
         ),
-        (
-            "target_record_blake3".into(),
-            JsonValue::String(p_target.into()),
-        ),
-        (
-            "endpoint_uri".into(),
-            JsonValue::String(req_str(proof, "endpoint_uri")?.into()),
-        ),
-        ("issued_at".into(), JsonValue::Uint(issued)),
-        ("expires_at".into(), JsonValue::Uint(expires)),
+        ("target_record_blake3".into(), js(pt)),
+        ("endpoint_uri".into(), js(req_str(proof, "endpoint_uri")?)),
+        ("issued_at".into(), JsonValue::Uint(iss)),
+        ("expires_at".into(), JsonValue::Uint(exp)),
     ]);
-    let csig = proof
-        .get("challenger_signature")
-        .ok_or_else(|| cerr("missing challenger_signature"))?;
-    let sig_arr = check_compact_sig(csig, challenger)?;
-    verify_domain_sig(
-        challenger,
-        &sig_arr,
-        MIRROR_CHALLENGE_SIG_DOMAIN,
-        &canonicalize_jcs(&obj).map_err(|e| cerr(e.0))?,
-    )
+    let sig_arr = check_compact_sig(req_val(proof, "challenger_signature")?, ch)?;
+    let jcs = canonicalize_jcs(&obj).map_err(|e| cerr(e.0))?;
+    verify_domain_sig(ch, &sig_arr, MIRROR_CHALLENGE_SIG_DOMAIN, &jcs)
 }

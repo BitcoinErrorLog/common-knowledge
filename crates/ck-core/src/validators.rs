@@ -40,25 +40,90 @@ fn ensure(cond: bool, msg: &str) -> Result<(), ValidationError> {
         Err(verr(msg))
     }
 }
+fn some_or<T>(o: Option<T>, m: &str) -> Result<T, ValidationError> {
+    o.ok_or_else(|| verr(m))
+}
 fn to_usize(v: u64, label: &str) -> Result<usize, ValidationError> {
     usize::try_from(v).map_err(|_| verr(format!("{label} overflows usize")))
 }
 
+fn is_pickle_ident(b: &[u8]) -> bool {
+    !b.is_empty()
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
+}
+
+fn read_nl<'a>(s: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let rel = s[*pos..].iter().position(|&b| b == b'\n')?;
+    let line = &s[*pos..*pos + rel];
+    *pos += rel + 1;
+    Some(line.strip_suffix(b"\r").unwrap_or(line))
+}
+
+fn skip_n(s: &[u8], pos: &mut usize, n: usize) -> bool {
+    let Some(end) = pos.checked_add(n).filter(|&e| e <= s.len()) else {
+        return false;
+    };
+    *pos = end;
+    true
+}
+
+fn skip_lp(s: &[u8], pos: &mut usize, w: usize) -> bool {
+    let n = match w {
+        1 => s.get(*pos).map(|&b| usize::from(b)),
+        _ => s
+            .get(*pos..*pos + 4)
+            .and_then(|b| usize::try_from(u32::from_le_bytes(b.try_into().unwrap())).ok()),
+    };
+    n.and_then(|v| v.checked_add(w))
+        .is_some_and(|t| skip_n(s, pos, t))
+}
+
+fn is_executable_ascii_pickle(data: &[u8]) -> bool {
+    let s = &data[..data.len().min(65_536)];
+    let (mut pos, mut ops, mut str_pushes, mut has_exec) = (0usize, 0usize, 0usize, false);
+    while pos < s.len() && ops < 512 {
+        ops += 1;
+        let op = s[pos];
+        pos += 1;
+        match op {
+            b'.' => return has_exec,
+            b'c' | b'i' => {
+                let (Some(m), Some(n)) = (read_nl(s, &mut pos), read_nl(s, &mut pos)) else {
+                    return false;
+                };
+                has_exec |= is_pickle_ident(m) && is_pickle_ident(n);
+            }
+            0x93 => has_exec |= str_pushes >= 2,
+            b'S' | b'V' if read_nl(s, &mut pos).is_some() => str_pushes += 1,
+            b'U' | 0x8C if skip_lp(s, &mut pos, 1) => str_pushes += 1,
+            b'T' | b'X' if skip_lp(s, &mut pos, 4) => str_pushes += 1,
+            b'(' | b't' | b'R' | b'o' | b'b' | b')' | b']' | b'}' | b'a' | b'e' | b's' | b'u'
+            | b'd' | b'l' | b'0' | b'1' | b'2' | b'N' | 0x81 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89
+            | 0x92 | 0x94 => {}
+            b'I' | b'F' | b'L' | b'g' | b'p' if read_nl(s, &mut pos).is_some() => {}
+            b'K' | b'h' | b'q' | 0x80 if skip_n(s, &mut pos, 1) => {}
+            b'M' if skip_n(s, &mut pos, 2) => {}
+            b'J' | b'j' | b'r' if skip_n(s, &mut pos, 4) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub fn reject_banned_magic_and_polyglots(data: &[u8]) -> Result<(), ValidationError> {
-    let (p2, p4) = (data.get(..2).unwrap_or(&[]), data.get(..4).unwrap_or(&[]));
+    let p2 = data.get(..2).unwrap_or(&[]);
+    let p4 = data.get(..4).unwrap_or(&[]);
     let bad = matches!(
         p2,
         b"\x80\x02" | b"\x80\x03" | b"\x80\x04" | b"\x80\x05" | b"MZ" | b"\x1f\x8b"
     ) || matches!(
         p4,
-        b"PK\x03\x04"
-            | b"PK\x05\x06"
-            | b"PK\x07\x08"
-            | b"(dp0"
-            | b"cos\n"
-            | b"cnt\n"
-            | b"\x7fELF"
-            | b"\xfe\xed\xfa\xce"
+        b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08" | b"(dp0" | b"cos\n" | b"cnt\n" | b"\x7fELF"
+    ) || matches!(
+        p4,
+        b"\xfe\xed\xfa\xce"
             | b"\xce\xfa\xed\xfe"
             | b"\xfe\xed\xfa\xcf"
             | b"\xcf\xfa\xed\xfe"
@@ -68,6 +133,10 @@ pub fn reject_banned_magic_and_polyglots(data: &[u8]) -> Result<(), ValidationEr
     ) || data.starts_with(b"ccopy_reg")
         || data.starts_with(b"cposix");
     ensure(!bad, "rejected banned magic header")?;
+    ensure(
+        !is_executable_ascii_pickle(data),
+        "rejected executable protocol-0/1 pickle",
+    )?;
     ensure(
         !(data.len() >= 262 && &data[257..262] == b"ustar"),
         "rejected TAR ustar",
@@ -128,9 +197,7 @@ pub fn validate_safetensors_bytes(data: &[u8]) -> Result<usize, ValidationError>
 
     for (key, val) in entries {
         if key == "__metadata__" {
-            let meta = val
-                .as_object()
-                .ok_or_else(|| verr("__metadata__ not object"))?;
+            let meta = some_or(val.as_object(), "__metadata__ not object")?;
             let ok = meta.iter().all(|(_, mv)| mv.as_str().is_some())
                 && canonicalize_jcs(val).map_err(|e| verr(e.0))?.len() <= 65_536;
             ensure(ok, "invalid or oversized __metadata__")?;
@@ -138,40 +205,28 @@ pub fn validate_safetensors_bytes(data: &[u8]) -> Result<usize, ValidationError>
         }
         t_cnt += 1;
         ensure(t_cnt <= 65_536, "tensor_count > 65,536")?;
-        let desc = val
-            .as_object()
-            .ok_or_else(|| verr("tensor desc not object"))?;
-        let dtype = val
-            .get("dtype")
-            .and_then(JsonValue::as_str)
-            .ok_or_else(|| verr("no dtype"))?;
-        let elem_b = st_dtype_bytes(dtype).ok_or_else(|| verr("disallowed dtype"))?;
-        let shape = val
-            .get("shape")
-            .and_then(JsonValue::as_array)
-            .ok_or_else(|| verr("no shape"))?;
-        let offs = val
-            .get("data_offsets")
-            .and_then(JsonValue::as_array)
-            .ok_or_else(|| verr("no offsets"))?;
+        let desc = some_or(val.as_object(), "tensor desc not object")?;
+        let dtype = some_or(val.get("dtype").and_then(JsonValue::as_str), "no dtype")?;
+        let elem_b = some_or(st_dtype_bytes(dtype), "disallowed dtype")?;
+        let shape = some_or(val.get("shape").and_then(JsonValue::as_array), "no shape")?;
+        let offs = some_or(
+            val.get("data_offsets").and_then(JsonValue::as_array),
+            "no offsets",
+        )?;
         ensure(
             desc.len() == 3 && offs.len() == 2,
             "malformed tensor descriptor",
         )?;
-        let beg = to_usize(offs[0].as_u64().ok_or_else(|| verr("bad begin"))?, "begin")?;
-        let end = to_usize(offs[1].as_u64().ok_or_else(|| verr("bad end"))?, "end")?;
+        let beg = to_usize(some_or(offs[0].as_u64(), "bad begin")?, "begin")?;
+        let end = to_usize(some_or(offs[1].as_u64(), "bad end")?, "end")?;
         ensure(beg <= end && end <= payload.len(), "out-of-bounds offsets")?;
         let mut numel = 1u128;
         for d in shape {
-            let dim = d.as_u64().ok_or_else(|| verr("invalid dim"))?;
-            numel = numel
-                .checked_mul(u128::from(dim))
-                .ok_or_else(|| verr("numel overflow"))?;
+            let dim = some_or(d.as_u64(), "invalid dim")?;
+            numel = some_or(numel.checked_mul(u128::from(dim)), "numel overflow")?;
             ensure(numel <= MAX_TENSOR_NUMEL, "numel > 2^62")?;
         }
-        let exp = numel
-            .checked_mul(elem_b as u128)
-            .ok_or_else(|| verr("size overflow"))?;
+        let exp = some_or(numel.checked_mul(elem_b as u128), "size overflow")?;
         ensure((end - beg) as u128 == exp, "byte length != shape * dtype")?;
         intervals.push((beg, end, dtype.to_owned()));
     }
@@ -218,26 +273,51 @@ fn ggml_info(t: u32) -> Option<(&'static str, u64, u64)> {
     }
 }
 
-fn gguf_file_type_allowed(ft: u64) -> Option<&'static [u32]> {
+fn gguf_file_type_profile(ft: u64) -> Option<(u32, &'static [u32])> {
     match ft {
-        0 => Some(&[0]),
-        1 => Some(&[0, 1]),
-        2 => Some(&[0, 1, 2, 30]),
-        3 => Some(&[0, 1, 3, 30]),
-        7 => Some(&[0, 1, 8, 30]),
-        8 => Some(&[0, 1, 6, 30]),
-        9 => Some(&[0, 1, 7, 30]),
-        10 => Some(&[0, 1, 10, 11, 14, 30]),
-        11 | 12 => Some(&[0, 1, 11, 12, 14, 30]),
-        13 => Some(&[0, 1, 11, 12, 13, 14, 30]),
-        14 | 15 => Some(&[0, 1, 12, 13, 14, 30]),
-        16 | 17 => Some(&[0, 1, 13, 14, 30]),
-        18 => Some(&[0, 1, 14, 30]),
-        32 => Some(&[0, 30]),
-        36 => Some(&[0, 1, 30, 34]),
-        37 => Some(&[0, 1, 30, 35]),
+        0 => Some((0, &[0])),
+        1 => Some((1, &[0, 1])),
+        2 => Some((2, &[0, 1, 2, 30])),
+        3 => Some((3, &[0, 1, 3, 30])),
+        7 => Some((8, &[0, 1, 8, 30])),
+        8 => Some((6, &[0, 1, 6, 30])),
+        9 => Some((7, &[0, 1, 7, 30])),
+        10 => Some((10, &[0, 1, 10, 11, 14, 30])),
+        11 | 12 => Some((11, &[0, 1, 11, 12, 14, 30])),
+        13 => Some((11, &[0, 1, 11, 12, 13, 14, 30])),
+        14 | 15 => Some((12, &[0, 1, 12, 13, 14, 30])),
+        16 | 17 => Some((13, &[0, 1, 13, 14, 30])),
+        18 => Some((14, &[0, 1, 14, 30])),
+        32 => Some((30, &[0, 30])),
+        36 => Some((34, &[0, 1, 30, 34])),
+        37 => Some((35, &[0, 1, 30, 35])),
         _ => None,
     }
+}
+
+fn is_gguf_utility(low: &str, nd: u32) -> bool {
+    const P: &[&str] = &[
+        "norm",
+        ".bias",
+        "rope_freqs",
+        "ffn_gate_inp",
+        "pos_embd",
+        "scale",
+    ];
+    nd == 1 || P.iter().any(|p| low.contains(p))
+}
+
+fn is_gguf_fallback_role(low: &str) -> bool {
+    const R: &[&str] = &[
+        "token_embd",
+        "output",
+        "attn_v",
+        "attn_output",
+        "ffn_down",
+        "ffn_down_exps",
+        "ssm_out",
+    ];
+    low.split('.').any(|s| R.contains(&s))
 }
 
 fn gguf_scalar_size(vt: u32) -> Option<usize> {
@@ -263,11 +343,8 @@ struct Reader<'a> {
 }
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], ValidationError> {
-        let end = self
-            .pos
-            .checked_add(n)
-            .ok_or_else(|| verr("GGUF overflow"))?;
-        ensure(end <= self.bound, "GGUF EOF or metadata budget exceeded")?;
+        let end = some_or(self.pos.checked_add(n), "GGUF overflow")?;
+        ensure(end <= self.bound, "GGUF EOF or metadata cap")?;
         let s = &self.data[self.pos..end];
         self.pos = end;
         Ok(s)
@@ -294,17 +371,17 @@ impl<'a> Reader<'a> {
             let (elem, cnt) = (self.u32()?, to_usize(self.u64()?, "arr_cnt")?);
             ensure(cnt <= 1_048_576, "GGUF array > 1,048,576")?;
             if let Some(sz) = gguf_scalar_size(elem) {
-                self.take(cnt.checked_mul(sz).ok_or_else(|| verr("arr overflow"))?)?;
+                self.take(some_or(cnt.checked_mul(sz), "arr overflow")?)?;
             } else if elem == 8 || elem == 9 {
                 for _ in 0..cnt {
                     self.read_val(elem, depth + 1)?;
                 }
             } else {
-                return Err(verr("unknown GGUF array elem type"));
+                return Err(verr("unknown GGUF array elem"));
             }
             return Ok(GVal::Other);
         }
-        let raw = self.take(gguf_scalar_size(vt).ok_or_else(|| verr("unknown KV type"))?)?;
+        let raw = self.take(some_or(gguf_scalar_size(vt), "unknown KV type")?)?;
         match vt {
             4 => Ok(GVal::Uint(u64::from(u32::from_le_bytes(
                 raw.try_into().unwrap(),
@@ -349,24 +426,20 @@ pub fn validate_gguf_bytes(
     }
     r.bound = data.len();
 
-    ensure(
-        matches!(kv.get("general.architecture"), Some(GVal::Str(s)) if !s.is_empty()),
-        "no architecture",
-    )?;
+    let has_arch = matches!(kv.get("general.architecture"), Some(GVal::Str(s)) if !s.is_empty());
+    ensure(has_arch, "no architecture")?;
     let ft = match kv.get("general.file_type") {
         Some(GVal::Uint(v)) => *v,
         _ => return Err(verr("missing general.file_type")),
     };
-    let allowed =
-        gguf_file_type_allowed(ft).ok_or_else(|| verr("unsupported general.file_type"))?;
+    let (primary, allowed) = some_or(gguf_file_type_profile(ft), "unsupported general.file_type")?;
+    let is_mixed_k = (10..=17).contains(&ft);
     if let Some(lic) = kv.get("general.license") {
-        match lic {
-            GVal::Str(s) => {
-                validate_spdx_expression(s, LicenseCategory::DatasetAndBaseWeights)
-                    .map_err(|e| verr(e.message))?;
-            }
-            _ => return Err(verr("general.license not string")),
-        }
+        let GVal::Str(s) = lic else {
+            return Err(verr("general.license not string"));
+        };
+        validate_spdx_expression(s, LicenseCategory::DatasetAndBaseWeights)
+            .map_err(|e| verr(e.message))?;
     }
     let align = match kv.get("general.alignment") {
         None => 32usize,
@@ -377,25 +450,43 @@ pub fn validate_gguf_bytes(
     };
 
     let (mut seen, mut descs) = (HashSet::new(), Vec::with_capacity(t_cnt));
+    let (mut w2d_total, mut w2d_primary) = (0usize, 0usize);
     for _ in 0..t_cnt {
-        ensure(seen.insert(r.string()?), "duplicate GGUF tensor")?;
+        let t_key = r.string()?;
+        ensure(seen.insert(t_key.clone()), "duplicate GGUF tensor")?;
         let nd = r.u32()?;
         ensure((1..=4).contains(&nd), "GGUF n_dims outside [1, 4]")?;
         let (mut dims, mut numel) = (Vec::with_capacity(nd as usize), 1u128);
         for _ in 0..nd {
             let d = r.u64()?;
             ensure(d > 0, "zero GGUF dim")?;
-            numel = numel
-                .checked_mul(u128::from(d))
-                .ok_or_else(|| verr("GGUF numel overflow"))?;
+            numel = some_or(numel.checked_mul(u128::from(d)), "GGUF numel overflow")?;
             ensure(numel <= MAX_TENSOR_NUMEL, "GGUF numel > 2^62")?;
             dims.push(d);
         }
         let gt = r.u32()?;
-        let (tname, blk_e, blk_b) = ggml_info(gt).ok_or_else(|| verr("unknown ggml_type"))?;
+        let (tname, blk_e, blk_b) = some_or(ggml_info(gt), "unknown ggml_type")?;
         let compat =
             allowed.contains(&gt) && (!pure_train || matches!(gt, 0 | 1 | 2 | 8 | 30 | 34 | 35));
         ensure(compat, "GGUF ggml_type incompatible with general.file_type")?;
+        let low = t_key.to_ascii_lowercase();
+        if !is_gguf_utility(&low, nd) {
+            w2d_total += 1;
+            if gt == primary {
+                w2d_primary += 1;
+            } else if is_mixed_k {
+                ensure(
+                    is_gguf_fallback_role(&low),
+                    "GGUF fallback quant disallowed on core weight",
+                )?;
+            } else {
+                let eo = low.split('.').any(|s| matches!(s, "token_embd" | "output"));
+                ensure(
+                    !pure_train && matches!(gt, 0 | 1 | 30) && eo,
+                    "GGUF pure profile requires primary",
+                )?;
+            }
+        }
         let off = to_usize(r.u64()?, "tensor offset")?;
         ensure(
             off % align == 0 && dims[0] % blk_e == 0,
@@ -403,28 +494,28 @@ pub fn validate_gguf_bytes(
         )?;
         let mut rows = 1u128;
         for &d in &dims[1..] {
-            rows = rows
-                .checked_mul(u128::from(d))
-                .ok_or_else(|| verr("GGUF rows overflow"))?;
+            rows = some_or(rows.checked_mul(u128::from(d)), "GGUF rows overflow")?;
         }
-        let nb = u128::from(dims[0] / blk_e)
-            .checked_mul(u128::from(blk_b))
-            .and_then(|v| v.checked_mul(rows))
-            .ok_or_else(|| verr("GGUF size overflow"))?;
+        let nb = some_or(
+            u128::from(dims[0] / blk_e)
+                .checked_mul(u128::from(blk_b))
+                .and_then(|v| v.checked_mul(rows)),
+            "GGUF size overflow",
+        )?;
         let nb_u = usize::try_from(nb).map_err(|_| verr("GGUF n_bytes overflows usize"))?;
         descs.push((
             off,
-            off.checked_add(nb_u)
-                .ok_or_else(|| verr("GGUF end overflow"))?,
+            some_or(off.checked_add(nb_u), "GGUF end overflow")?,
             tname,
         ));
     }
-
-    let dstart = r
-        .pos
-        .div_ceil(align)
-        .checked_mul(align)
-        .ok_or_else(|| verr("dstart overflow"))?;
+    if is_mixed_k && w2d_total > 0 {
+        ensure(
+            w2d_primary.saturating_mul(2) >= w2d_total,
+            "GGUF mixed K-quant <50% primary 2D weights",
+        )?;
+    }
+    let dstart = some_or(r.pos.div_ceil(align).checked_mul(align), "dstart overflow")?;
     ensure(
         dstart <= data.len() && data[r.pos..dstart].iter().all(|&b| b == 0),
         "bad GGUF header pad",
@@ -435,17 +526,14 @@ pub fn validate_gguf_bytes(
     for (s, e, tname) in descs {
         ensure(
             s >= cur && e <= payload.len() && payload[cur..s].iter().all(|&b| b == 0),
-            "bad GGUF tensor layout",
+            "bad GGUF layout",
         )?;
         if matches!(tname, "F16" | "BF16" | "F32" | "F64") {
             check_finite(tname, &payload[s..e])?;
         }
         cur = e;
     }
-    let aend = cur
-        .div_ceil(align)
-        .checked_mul(align)
-        .ok_or_else(|| verr("aend overflow"))?;
+    let aend = some_or(cur.div_ceil(align).checked_mul(align), "aend overflow")?;
     ensure(
         (payload.len() == cur || payload.len() == aend) && payload[cur..].iter().all(|&b| b == 0),
         "bad GGUF EOF pad",
@@ -461,7 +549,7 @@ pub fn validate_tok16_bytes(
     reject_banned_magic_and_polyglots(data)?;
     ensure(
         (1..=65_536).contains(&vocab) && !data.is_empty() && data.len() % 2 == 0,
-        "invalid .tok16",
+        "bad .tok16",
     )?;
     let cnt = data.len() / 2;
     let ok = expected.is_none_or(|e| e == cnt)
@@ -481,7 +569,7 @@ pub fn validate_archive_entry_paths(
     for &(rel, mode) in entries {
         ensure(
             (mode & 0o170_000) == 0o100_000 && (allow_exec || (mode & 0o111) == 0),
-            "bad entry mode",
+            "bad mode",
         )?;
         validate_relative_path(rel, true).map_err(|e| verr(e.0))?;
         ensure(seen.insert(rel.to_ascii_lowercase()), "case-fold collision")?;
@@ -504,6 +592,10 @@ pub fn validate_unpacked_source_tree(
     )
 }
 
+fn io_err<T, E: fmt::Display>(r: Result<T, E>) -> Result<T, ValidationError> {
+    r.map_err(|e| verr(e.to_string()))
+}
+
 pub fn validate_unpacked_source_tree_with_limits(
     root: &Path,
     allow_exec: bool,
@@ -511,17 +603,18 @@ pub fn validate_unpacked_source_tree_with_limits(
     max_total: usize,
     max_files: usize,
 ) -> Result<Vec<String>, ValidationError> {
-    let rmeta = fs::symlink_metadata(root).map_err(|e| verr(e.to_string()))?;
+    let rmeta = io_err(fs::symlink_metadata(root))?;
+    let rft = rmeta.file_type();
     ensure(
-        !rmeta.file_type().is_symlink() && rmeta.file_type().is_dir(),
+        !rft.is_symlink() && rft.is_dir(),
         "root must be non-symlink dir",
     )?;
     let (mut paths, mut seen, mut total, mut stack) =
         (Vec::new(), HashSet::new(), 0usize, vec![root.to_path_buf()]);
     while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).map_err(|e| verr(e.to_string()))? {
-            let path = entry.map_err(|e| verr(e.to_string()))?.path();
-            let meta = fs::symlink_metadata(&path).map_err(|e| verr(e.to_string()))?;
+        for entry in io_err(fs::read_dir(&dir))? {
+            let path = io_err(entry)?.path();
+            let meta = io_err(fs::symlink_metadata(&path))?;
             let ft = meta.file_type();
             if ft.is_dir() {
                 stack.push(path);
@@ -531,16 +624,12 @@ pub fn validate_unpacked_source_tree_with_limits(
                 !ft.is_symlink() && ft.is_file(),
                 "symlink/FIFO/device rejected",
             )?;
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| verr(e.to_string()))?
+            let rel = io_err(path.strip_prefix(root))?
                 .to_string_lossy()
                 .replace('\\', "/");
             validate_relative_path(&rel, true).map_err(|e| verr(e.0))?;
-            ensure(
-                seen.insert(rel.to_ascii_lowercase()) && paths.len() < max_files,
-                "collision or file cap",
-            )?;
+            let ok_cap = seen.insert(rel.to_ascii_lowercase()) && paths.len() < max_files;
+            ensure(ok_cap, "collision or file cap")?;
             let mut opts = OpenOptions::new();
             opts.read(true);
             #[cfg(unix)]
@@ -548,35 +637,31 @@ pub fn validate_unpacked_source_tree_with_limits(
                 use std::os::unix::fs::OpenOptionsExt as _;
                 opts.custom_flags(libc::O_NOFOLLOW);
             }
-            let file = opts.open(&path).map_err(|e| verr(e.to_string()))?;
-            let fm = file.metadata().map_err(|e| verr(e.to_string()))?;
+            let file = io_err(opts.open(&path))?;
+            let fm = io_err(file.metadata())?;
             ensure(fm.is_file(), "opened non-regular file")?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-                let safe = fm.nlink() == 1
+                let ok = fm.nlink() == 1
                     && fm.dev() == meta.dev()
                     && fm.ino() == meta.ino()
                     && (allow_exec || (fm.permissions().mode() & 0o111) == 0);
-                ensure(safe, "hardlink, TOCTOU swap, or executable rejected")?;
+                ensure(ok, "hardlink, TOCTOU swap, or executable rejected")?;
             }
             let lim = u64::try_from(max_file).map_err(|_| verr("bad max_file"))?;
             ensure(fm.len() <= lim, "file exceeds per-file cap")?;
             let mut raw = Vec::new();
-            file.take(lim.saturating_add(1))
-                .read_to_end(&mut raw)
-                .map_err(|e| verr(e.to_string()))?;
-            total = total
-                .checked_add(raw.len())
-                .ok_or_else(|| verr("byte overflow"))?;
+            io_err(file.take(lim.saturating_add(1)).read_to_end(&mut raw))?;
+            total = some_or(total.checked_add(raw.len()), "byte overflow")?;
             ensure(
                 raw.len() <= max_file && total <= max_total,
-                "source tree byte cap exceeded",
+                "source byte cap",
             )?;
             reject_banned_magic_and_polyglots(&raw)?;
             ensure(
                 !raw.contains(&0) && std::str::from_utf8(&raw).is_ok(),
-                "non-UTF-8 or NUL byte",
+                "bad UTF-8/NUL",
             )?;
             paths.push(rel);
         }

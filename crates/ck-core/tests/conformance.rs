@@ -7,6 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ed25519_dalek::{Signer as _, SigningKey};
 use sha2::{Digest, Sha256};
 
@@ -14,7 +15,7 @@ use ck_core::crypto::{
     decode_canonical_ed25519_sig, derive_paykit_app_id, ed25519_verify_strict,
     record_canonical_blake3, verify_fetched_public_record, verify_metadata_torrent_descriptor,
     verify_mirror_challenge_proof, verify_public_record_signature, verify_publisher_authorization,
-    verify_publisher_delegation, z32_encode,
+    verify_publisher_delegation, z32_encode, ParentAuthContext,
 };
 use ck_core::jcs::{canonicalize_jcs, parse_strict_ijson, JsonValue};
 use ck_core::paths::{
@@ -40,8 +41,11 @@ fn golden() -> JsonValue {
     parse_strict_ijson(&fs::read(root().join("vectors/v1/golden-vectors.v1.json")).unwrap())
         .unwrap()
 }
+fn go<'a>(v: &'a JsonValue, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(JsonValue::as_str)
+}
 fn gs<'a>(v: &'a JsonValue, k: &str) -> &'a str {
-    v.get(k).unwrap().as_str().unwrap()
+    go(v, k).unwrap()
 }
 fn gu(v: &JsonValue, k: &str) -> u64 {
     v.get(k).unwrap().as_u64().unwrap()
@@ -57,6 +61,46 @@ fn wf(obj: &JsonValue, key: &str, val: JsonValue) -> JsonValue {
     }
     JsonValue::Object(e)
 }
+fn wfs(obj: &JsonValue, pairs: &[(&str, JsonValue)]) -> JsonValue {
+    pairs
+        .iter()
+        .fold(obj.clone(), |acc, (k, v)| wf(&acc, k, v.clone()))
+}
+fn ruri(r: &JsonValue) -> String {
+    build_common_knowledge_uri(
+        gs(r, "author_pubkey"),
+        gs(r.get("signature").unwrap(), "canonical_storage_path"),
+    )
+    .unwrap()
+}
+fn js(s: &str) -> JsonValue {
+    JsonValue::String(s.to_owned())
+}
+fn resign(rec: &JsonValue, seed_byte: u8) -> JsonValue {
+    let sk = SigningKey::from_bytes(&[seed_byte; 32]);
+    let pk = z32_encode(&sk.verifying_key().to_bytes());
+    let path = gs(rec.get("signature").unwrap(), "canonical_storage_path").to_owned();
+    let body = wf(
+        &rec.without_key("signature").unwrap(),
+        "author_pubkey",
+        js(&pk),
+    );
+    let jcs = canonicalize_jcs(&body).unwrap();
+    let pre = [ck_core::RECORD_SIG_DOMAIN, path.as_bytes(), b"\0", &jcs].concat();
+    let sig = JsonValue::Object(vec![
+        ("alg".into(), js("Ed25519")),
+        ("signer".into(), js(&pk)),
+        ("canonicalization".into(), js("JCS-RFC8785")),
+        ("canonical_storage_path".into(), js(&path)),
+        ("payload_blake3".into(), js(&blake3::hash(&jcs).to_hex())),
+        (
+            "sig".into(),
+            js(&URL_SAFE_NO_PAD.encode(sk.sign(&pre).to_bytes())),
+        ),
+    ]);
+    wf(&body, "signature", sig)
+}
+
 fn gstr(s: &str) -> Vec<u8> {
     [&(s.len() as u64).to_le_bytes()[..], s.as_bytes()].concat()
 }
@@ -70,18 +114,16 @@ fn gguf_v3(
     out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
     out.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
     for (k, vt, val) in kvs {
-        out.extend_from_slice(&gstr(k));
-        out.extend_from_slice(&vt.to_le_bytes());
-        out.extend_from_slice(val);
+        out.extend([gstr(k), vt.to_le_bytes().to_vec(), val.clone()].concat());
     }
     for (name, dims, gt, off) in tensors {
-        out.extend_from_slice(&gstr(name));
-        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        out.extend(gstr(name));
+        out.extend((dims.len() as u32).to_le_bytes());
         for d in *dims {
-            out.extend_from_slice(&d.to_le_bytes());
+            out.extend(d.to_le_bytes());
         }
-        out.extend_from_slice(&gt.to_le_bytes());
-        out.extend_from_slice(&off.to_le_bytes());
+        out.extend(gt.to_le_bytes());
+        out.extend(off.to_le_bytes());
     }
     out.resize(out.len().div_ceil(32) * 32, 0);
     out.extend_from_slice(body);
@@ -160,34 +202,42 @@ fn verifies_13_schemas_7_seeds_16_sigs_full_auth_mtd_and_49_pins() {
                 mks.insert(uri.clone(), m.clone());
                 if lk == "shards" {
                     let did = compute_dataset_id(author, gs(r, "project_slug"), &m).unwrap();
-                    assert_eq!(did, gs(r, "dataset_id"));
                     assert_eq!(
-                        compute_dataset_urn(author, gs(r, "project_slug"), &did).unwrap(),
-                        gs(r, "dataset_urn")
+                        (
+                            did.as_str(),
+                            compute_dataset_urn(author, gs(r, "project_slug"), &did)
+                                .unwrap()
+                                .as_str()
+                        ),
+                        (gs(r, "dataset_id"), gs(r, "dataset_urn"))
                     );
                 }
             }
         }
-        if r.get("kind").and_then(JsonValue::as_str) == Some("mirror_receipt") {
+        if go(r, "kind") == Some("mirror_receipt") {
             verify_mirror_challenge_proof(r).unwrap();
         }
     }
 
     let mut del_n = 0usize;
     for r in recs {
-        let sv = gs(r, "schema_version");
-        if sv == "common-knowledge.checkpoint.v1" || sv == "common-knowledge.release.v1" {
-            let proj = by_uri[gs(r, "project_uri")];
-            let exp = r
-                .get("experiment_uri")
-                .and_then(JsonValue::as_str)
-                .map(|u| by_uri[u]);
-            let par = r
-                .get("parent_checkpoint_uri")
-                .and_then(JsonValue::as_str)
-                .map(|u| by_uri[u]);
+        if matches!(
+            gs(r, "schema_version"),
+            "common-knowledge.checkpoint.v1" | "common-knowledge.release.v1"
+        ) {
+            let (proj, exp, par) = (
+                by_uri[gs(r, "project_uri")],
+                go(r, "experiment_uri").map(|u| by_uri[u]),
+                go(r, "parent_checkpoint_uri").map(|u| by_uri[u]),
+            );
             let fa = par.is_some_and(|p| p.get("project_uri") != r.get("project_uri"));
-            verify_publisher_authorization(r, proj, exp, par, fa, None).unwrap();
+            let pctx = ParentAuthContext {
+                project: fa.then(|| by_uri[gs(par.unwrap(), "project_uri")]),
+                experiment: fa.then(|| by_uri[gs(par.unwrap(), "experiment_uri")]),
+                delegation: None,
+                release: go(r, "parent_release_uri").map(|u| by_uri[u]),
+            };
+            verify_publisher_authorization(r, proj, exp, par, fa, None, pctx).unwrap();
             del_n += usize::from(r.get("publisher_delegation").is_some());
         }
     }
@@ -223,28 +273,18 @@ fn verifies_13_schemas_7_seeds_16_sigs_full_auth_mtd_and_49_pins() {
     ) {
         if let Some(entries) = n.as_object() {
             for &(uk, hk) in PAIRS {
-                if let (Some(u), Some(h)) = (
-                    n.get(uk).and_then(JsonValue::as_str),
-                    n.get(hk).and_then(JsonValue::as_str),
-                ) {
-                    assert_eq!(
-                        h,
-                        if hk.contains("bundle_merkle") {
-                            &mk[u]
-                        } else {
-                            &d[u]
-                        }
-                    );
+                if let (Some(u), Some(h)) = (go(n, uk), go(n, hk)) {
+                    let map = if hk.contains("bundle_merkle") { mk } else { d };
+                    assert_eq!(h, map[u]);
                     *c += 1;
                 }
             }
-            if let (Some(pu), Some(psha)) = (
-                n.get("parent_release_uri").and_then(JsonValue::as_str),
-                n.get("parent_artifact_sha256").and_then(JsonValue::as_str),
-            ) {
+            if let (Some(pu), Some(ps)) =
+                (go(n, "parent_release_uri"), go(n, "parent_artifact_sha256"))
+            {
                 assert!(ga(by_u[pu], "artifacts")
                     .iter()
-                    .any(|a| gs(a, "sha256") == psha));
+                    .any(|a| gs(a, "sha256") == ps));
                 *c += 1;
             }
             if let Some(cp) = n.get("bep52_challenge_proof") {
@@ -255,43 +295,30 @@ fn verifies_13_schemas_7_seeds_16_sigs_full_auth_mtd_and_49_pins() {
                 assert_eq!(gs(cur, "dataset_manifest_blake3"), ds);
                 *c += 1;
             }
-            for (_, v) in entries {
-                walk(v, by_u, d, mk, ds, c);
-            }
+            entries
+                .iter()
+                .for_each(|(_, v)| walk(v, by_u, d, mk, ds, c));
         } else if let Some(items) = n.as_array() {
-            for item in items {
-                walk(item, by_u, d, mk, ds, c);
-            }
+            items.iter().for_each(|i| walk(i, by_u, d, mk, ds, c));
         }
     }
     let (ds_dig, mut pins) = (record_canonical_blake3(&recs[1]).unwrap(), 0usize);
-    for r in recs {
-        walk(r, &by_uri, &digs, &mks, &ds_dig, &mut pins);
-    }
+    recs.iter()
+        .for_each(|r| walk(r, &by_uri, &digs, &mks, &ds_dig, &mut pins));
     assert_eq!(pins, 49);
 
     let mtd = b.get("metadata_torrent_descriptor").unwrap();
-    verify_metadata_torrent_descriptor(
-        mtd,
-        &HashSet::from([gs(by_uri[gs(mtd, "project_uri")], "author_pubkey")]),
-    )
-    .unwrap();
+    let auths = HashSet::from([gs(by_uri[gs(mtd, "project_uri")], "author_pubkey")]);
+    verify_metadata_torrent_descriptor(mtd, &auths).unwrap();
     for m in ga(mtd, "records") {
         let jcs = canonicalize_jcs(by_path[gs(m, "canonical_storage_path")]).unwrap();
+        let b3 = blake3::hash(&jcs).to_hex();
         let sha = hex::encode(Sha256::digest(&jcs));
+        assert_eq!(gu(m, "byte_length"), jcs.len() as u64);
+        assert_eq!(gs(m, "blake3"), b3.as_str());
         assert_eq!(
-            (
-                gu(m, "byte_length"),
-                gs(m, "blake3"),
-                gs(m, "sha256"),
-                gs(m, "pieces_root")
-            ),
-            (
-                jcs.len() as u64,
-                blake3::hash(&jcs).to_hex().as_str(),
-                sha.as_str(),
-                sha.as_str()
-            )
+            (gs(m, "sha256"), gs(m, "pieces_root")),
+            (sha.as_str(), sha.as_str())
         );
     }
 }
@@ -304,40 +331,90 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
         &recs[0], &recs[2], &recs[3], &recs[5], &recs[7], &recs[9], &recs[12], &recs[13], &recs[14],
     );
 
-    // P1 #2, #3, #4, #5 crypto & authorization regressions
-    let bad_mir1 = wf(
-        mir,
-        "target_record_blake3",
-        JsonValue::String("0".repeat(64)),
+    let bad_mir1 = wf(mir, "target_record_blake3", js(&"0".repeat(64)));
+    let bad_mir2 = wf(mir, "kind", js("eval_result"));
+    assert!(
+        verify_mirror_challenge_proof(&bad_mir1).is_err()
+            && verify_mirror_challenge_proof(&bad_mir2).is_err()
     );
-    let bad_mir2 = wf(mir, "kind", JsonValue::String("eval_result".into()));
-    assert!(verify_mirror_challenge_proof(&bad_mir1).is_err());
-    assert!(verify_mirror_challenge_proof(&bad_mir2).is_err());
     let spoof = "pubky://n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json";
     assert!(verify_fetched_public_record(proj, spoof, None).is_err());
-    let early = Some(gu(proj, "created_at") - 7_200_000_001);
-    assert!(verify_public_record_signature(proj, None, early).is_err());
+    assert!(verify_public_record_signature(
+        proj,
+        None,
+        Some(gu(proj, "created_at") - 7_200_000_001)
+    )
+    .is_err());
 
-    let empty = JsonValue::Object(vec![]);
-    for (rec, pr, ex, pa) in [
-        (gen, &empty, Some(exp), None),
-        (rel, proj, None, None),
-        (s500, proj, Some(exp), None),
-        (fckpt, fproj, Some(fexp), Some(s500)),
+    let vpa = verify_publisher_authorization;
+    let (empty, no_p) = (JsonValue::Object(vec![]), ParentAuthContext::default());
+    let fp = ParentAuthContext {
+        project: Some(proj),
+        experiment: Some(exp),
+        ..no_p
+    };
+    for (r, pr, ex, pa, fa) in [
+        (gen, &empty, Some(exp), None, false),
+        (rel, proj, None, None, false),
+        (s500, proj, Some(exp), None, false),
+        (fckpt, fproj, Some(fexp), Some(s500), false),
+        (fckpt, fproj, Some(fexp), Some(s500), true),
     ] {
-        assert!(verify_publisher_authorization(rec, pr, ex, pa, false, None).is_err());
+        assert!(vpa(r, pr, ex, pa, fa, None, no_p).is_err());
     }
-    assert!(
-        verify_publisher_authorization(fckpt, fproj, Some(fexp), Some(s500), true, None).is_ok()
+    assert!(vpa(fckpt, fproj, Some(fexp), Some(s500), true, None, fp).is_ok());
+
+    let ndel = |r: &JsonValue| r.without_key("publisher_delegation").unwrap();
+    let vol_pk = z32_encode(
+        &SigningKey::from_bytes(&[0x33; 32])
+            .verifying_key()
+            .to_bytes(),
     );
+    let exp_alt = resign(&wf(exp, "coordinator_pubkey", js(&vol_pk)), 0x11);
+    let ea_b3 = record_canonical_blake3(&exp_alt).unwrap();
+    let d_rel = resign(
+        &wfs(
+            &ndel(rel),
+            &[
+                ("experiment_uri", js(&ruri(&exp_alt))),
+                ("experiment_record_blake3", js(&ea_b3)),
+            ],
+        ),
+        0x11,
+    );
+    assert!(vpa(&d_rel, proj, Some(&exp_alt), None, false, None, no_p).is_ok());
+
+    let rogue_p = resign(&ndel(gen), 0x33);
+    let (ru, rb) = (ruri(&rogue_p), record_canonical_blake3(&rogue_p).unwrap());
+    let rpair = [
+        ("parent_checkpoint_uri", js(&ru)),
+        ("parent_checkpoint_blake3", js(&rb)),
+    ];
+    let child_r = resign(&wfs(&ndel(s500), &rpair), 0x11);
+    let fork_r = resign(&wfs(fckpt, &rpair), 0x55);
+    let null_m = resign(
+        &wf(&ndel(s500), "parent_bundle_merkle_blake3", JsonValue::Null),
+        0x11,
+    );
+    let bad_q = resign(
+        &wf(&recs[11], "parent_artifact_sha256", js(&"0".repeat(64))),
+        0x11,
+    );
+    let rel_p = ParentAuthContext {
+        release: Some(rel),
+        ..no_p
+    };
+    assert!(vpa(&child_r, proj, Some(exp), Some(&rogue_p), false, None, no_p).is_err());
+    assert!(vpa(&fork_r, fproj, Some(fexp), Some(&rogue_p), true, None, fp).is_err());
+    assert!(vpa(&null_m, proj, Some(exp), Some(gen), false, None, no_p).is_err());
+    assert!(vpa(&bad_q, proj, Some(exp), None, false, None, rel_p).is_err());
 
     let del = s500.get("publisher_delegation").unwrap();
-    let bad_cs = wf(
-        del.get("coordinator_signature").unwrap(),
-        "alg",
-        JsonValue::String("none".into()),
+    let bad_del = wf(
+        del,
+        "coordinator_signature",
+        wf(del.get("coordinator_signature").unwrap(), "alg", js("none")),
     );
-    let bad_del = wf(del, "coordinator_signature", bad_cs);
     assert!(verify_publisher_delegation(
         &bad_del,
         gs(exp, "coordinator_pubkey"),
@@ -349,56 +426,49 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
     let mut rev = ga(mtd, "records").to_vec();
     rev.reverse();
     let bad_mtd = wf(mtd, "records", JsonValue::Array(rev));
-    let auths = HashSet::from([gs(proj, "author_pubkey")]);
-    assert!(verify_metadata_torrent_descriptor(&bad_mtd, &auths).is_err());
+    assert!(verify_metadata_torrent_descriptor(
+        &bad_mtd,
+        &HashSet::from([gs(proj, "author_pubkey")])
+    )
+    .is_err());
 
     let mut non_canon_y = [0xFFu8; 32];
     (non_canon_y[0], non_canon_y[31]) = (0xED, 0x7F);
     assert!(ed25519_verify_strict(&non_canon_y, &[0u8; 64], b"x").is_err());
     let adv = b.get("adversarial_vectors").unwrap();
     let nb_in = JsonValue::Object(vec![
-        (
-            "\u{E000}".into(),
-            JsonValue::String("bmp_private_use".into()),
-        ),
-        (
-            "\u{10000}".into(),
-            JsonValue::String("non_bmp_surrogate".into()),
-        ),
+        ("\u{E000}".into(), js("bmp_private_use")),
+        ("\u{10000}".into(), js("non_bmp_surrogate")),
     ]);
-    let exp_nb = gs(
-        adv.get("non_bmp_utf16_jcs").unwrap(),
-        "expected_rfc8785_jcs_hex",
+    assert_eq!(
+        hex::encode(canonicalize_jcs(&nb_in).unwrap()),
+        gs(
+            adv.get("non_bmp_utf16_jcs").unwrap(),
+            "expected_rfc8785_jcs_hex"
+        )
     );
-    assert_eq!(hex::encode(canonicalize_jcs(&nb_in).unwrap()), exp_nb);
     assert!(parse_strict_ijson(br#"{"a":1,"a":2}"#).is_err());
-    let bad_sig = gs(
+    assert!(decode_canonical_ed25519_sig(gs(
         adv.get("non_canonical_base64url_pad_bits").unwrap(),
-        "mutated_non_canonical_sig",
-    );
-    assert!(decode_canonical_ed25519_sig(bad_sig).is_err());
+        "mutated_non_canonical_sig"
+    ))
+    .is_err());
     let sk = SigningKey::from_bytes(&[0x11u8; 32]);
     let mut mal = sk.sign(b"m").to_bytes();
     mal[32..64].fill(0xFF);
     assert!(ed25519_verify_strict(&sk.verifying_key().to_bytes(), &mal, b"m").is_err());
 
-    // BEP 52 vectors, buckets, canonical paths, dotfiles
     for v in ga(&b, "bep52_vectors") {
-        let (sz, pl) = (
-            usize::try_from(gu(v, "file_size_bytes")).unwrap(),
-            usize::try_from(gu(v, "piece_length")).unwrap(),
-        );
-        let data = v
-            .get("fill_byte_hex")
-            .and_then(JsonValue::as_str)
+        let sz = usize::try_from(gu(v, "file_size_bytes")).unwrap();
+        let pl = usize::try_from(gu(v, "piece_length")).unwrap();
+        let data = go(v, "fill_byte_hex")
             .map(|h| vec![hex::decode(h).unwrap()[0]; sz])
             .unwrap_or_default();
         let (rt, layers) = compute_bep52_merkle(&data, pl).unwrap();
         assert_eq!(
-            rt.as_deref(),
-            v.get("pieces_root").and_then(JsonValue::as_str)
+            (rt.as_deref(), layers.len()),
+            (go(v, "pieces_root"), ga(v, "piece_layers").len())
         );
-        assert_eq!(layers.len(), ga(v, "piece_layers").len());
     }
     assert_eq!(
         (
@@ -411,9 +481,9 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
         build_project_path("demo"),
         build_experiment_path("demo", "003663WYSAB00"),
         build_dataset_path("demo", "B0TPH2V3XMW4TXR3NW030MQHT8"),
+        build_release_path("demo", "v1-0-0"),
         build_checkpoint_path("demo", "003663WYSAB00", 500, "0036643NBRX00"),
         build_attestation_path("demo", 1_797_773_400_000_000, "0036645WWK300"),
-        build_release_path("demo", "v1-0-0"),
         build_fork_path("demo", "003664FYR8Y00"),
     ] {
         assert!(p.is_ok());
@@ -425,7 +495,6 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
         );
     }
 
-    // P1 #1 & P1 #6: Safetensors, GGUF u128 overflow + file_type, .tok16 ZIP magic, bounded source tree
     let hdr = br#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#;
     let st = [
         &(hdr.len() as u64).to_le_bytes()[..],
@@ -441,17 +510,53 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
             ("general.file_type", 4, ft.to_le_bytes().to_vec()),
         ]
     };
-    let (f32_kv, q4_kv) = (kv(0), kv(2));
+    let (f32_kv, q4_kv, q2k_kv, q4km_kv) = (kv(0), kv(2), kv(10), kv(15));
     let good_q4 = gguf_v3(&q4_kv, &[("blk.0.w", &[32, 1], 2, 0)], &[0u8; 18]);
     assert_eq!(validate_gguf_bytes(&good_q4, true, true).unwrap(), (3, 1));
+    let mut m_body = vec![0u8; 544];
+    m_body.extend_from_slice(&1.0f32.to_le_bytes());
+    m_body.extend_from_slice(&2.0f32.to_le_bytes());
+    let m_ts: &[(&str, &[u64], u32, u64)] = &[
+        ("blk.0.attn_q.weight", &[256, 1], 12, 0),
+        ("blk.0.attn_k.weight", &[256, 1], 12, 160),
+        ("output.weight", &[256, 1], 14, 320),
+        ("output_norm.weight", &[2], 0, 544),
+    ];
+    assert_eq!(
+        validate_gguf_bytes(&gguf_v3(&q4km_kv, m_ts, &m_body), true, false).unwrap(),
+        (3, 4)
+    );
+    let b_all_q6: &[(&str, &[u64], u32, u64)] = &[
+        ("output.weight", &[256, 1], 14, 0),
+        ("token_embd.weight", &[256, 1], 14, 224),
+    ];
+    let b_attnq: &[(&str, &[u64], u32, u64)] = &[
+        ("blk.0.ffn_up.weight", &[256, 1], 10, 0),
+        ("blk.0.ffn_gate.weight", &[256, 1], 10, 96),
+        ("blk.0.attn_q.weight", &[256, 1], 14, 192),
+    ];
     for bad in [
         gguf_v3(&f32_kv, &[("wrap", &[1u64 << 62, 2], 0, 0)], &[]),
         gguf_v3(&q4_kv, &[("blk.0.w", &[256], 14, 0)], &[0u8; 210]),
         gguf_v3(&[("general.architecture", 8, gstr("qwen3"))], &[], &[]),
+        gguf_v3(&q2k_kv, b_all_q6, &[0u8; 434]),
+        gguf_v3(&q2k_kv, b_attnq, &[0u8; 402]),
     ] {
         assert!(validate_gguf_bytes(&bad, true, false).is_err());
     }
-    assert!(validate_tok16_bytes(b"PK\x03\x04", 65_536, Some(2)).is_err());
+    for bad_t in [
+        b"PK\x03\x04".as_slice(),
+        b"cbuiltins\neval\n(S'1+1'\ntR.",
+        b"i__main__\nEvil\n.",
+    ] {
+        assert!(validate_tok16_bytes(bad_t, 65_536, None).is_err());
+    }
+    for tok in [0x2E62u16, 0x2E52, 0x2E6F, 0x2E93] {
+        assert_eq!(
+            validate_tok16_bytes(&tok.to_le_bytes(), 32_000, Some(1)).unwrap(),
+            1
+        );
+    }
     assert_eq!(
         validate_tok16_bytes(&[10, 0, 20, 0], 32_000, Some(2)).unwrap(),
         2
@@ -459,14 +564,14 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
 
     let srcs = validate_unpacked_source_tree(&root().join("crates/ck-core/src"), false).unwrap();
     assert!(srcs.contains(&"lib.rs".to_owned()));
-    let tmp = std::env::temp_dir().join(format!(
-        "ck-rust-src-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let tree = tmp.join("tree");
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let (tmp, tree) = (
+        std::env::temp_dir().join(format!("ck-rust-{ns}")),
+        std::env::temp_dir().join(format!("ck-rust-{ns}/tree")),
+    );
     fs::create_dir_all(&tree).unwrap();
     fs::write(
         tree.join("train.rs"),
@@ -476,12 +581,10 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
     assert!(validate_unpacked_source_tree_with_limits(&tree, false, 10, 1024, 10).is_err());
     #[cfg(unix)]
     {
-        let sym = tmp.join("sym_root");
-        std::os::unix::fs::symlink(&tree, &sym).unwrap();
-        assert!(validate_unpacked_source_tree(&sym, false).is_err());
-        let outside = tmp.join("outside.rs");
-        fs::write(&outside, "secret\n").unwrap();
-        fs::hard_link(&outside, tree.join("hard.rs")).unwrap();
+        std::os::unix::fs::symlink(&tree, tmp.join("sym")).unwrap();
+        assert!(validate_unpacked_source_tree(&tmp.join("sym"), false).is_err());
+        fs::write(tmp.join("out.rs"), "secret\n").unwrap();
+        fs::hard_link(tmp.join("out.rs"), tree.join("hard.rs")).unwrap();
         assert!(validate_unpacked_source_tree(&tree, false).is_err());
     }
     let _ = fs::remove_dir_all(&tmp);

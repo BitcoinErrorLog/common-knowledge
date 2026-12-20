@@ -23,9 +23,10 @@ pub enum JsonValue {
 
 impl JsonValue {
     pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
-        match self {
-            Self::Object(e) => Some(e),
-            _ => None,
+        if let Self::Object(e) = self {
+            Some(e)
+        } else {
+            None
         }
     }
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
@@ -35,9 +36,10 @@ impl JsonValue {
             .map(|(_, v)| v)
     }
     pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(s) => Some(s),
-            _ => None,
+        if let Self::String(s) = self {
+            Some(s)
+        } else {
+            None
         }
     }
     pub fn as_u64(&self) -> Option<u64> {
@@ -48,19 +50,20 @@ impl JsonValue {
         }
     }
     pub fn as_array(&self) -> Option<&[JsonValue]> {
-        match self {
-            Self::Array(a) => Some(a),
-            _ => None,
+        if let Self::Array(a) = self {
+            Some(a)
+        } else {
+            None
         }
     }
     pub fn without_key(&self, removed: &str) -> Option<JsonValue> {
-        Some(JsonValue::Object(
-            self.as_object()?
-                .iter()
-                .filter(|(k, _)| k != removed)
-                .cloned()
-                .collect(),
-        ))
+        let e = self
+            .as_object()?
+            .iter()
+            .filter(|(k, _)| k != removed)
+            .cloned()
+            .collect();
+        Some(JsonValue::Object(e))
     }
     pub fn max_depth(&self) -> usize {
         match self {

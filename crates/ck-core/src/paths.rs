@@ -54,6 +54,13 @@ impl std::error::Error for PathError {}
 fn perr(m: impl Into<String>) -> PathError {
     PathError(m.into())
 }
+fn ensure_p(cond: bool, msg: &str) -> Result<(), PathError> {
+    if cond {
+        Ok(())
+    } else {
+        Err(perr(msg))
+    }
+}
 fn is_b32(s: &str, n: usize, alpha: &[u8], tail: &[u8]) -> bool {
     let b = s.as_bytes();
     b.len() == n && b[..n - 1].iter().all(|c| alpha.contains(c)) && tail.contains(&b[n - 1])
@@ -168,67 +175,59 @@ pub fn parse_canonical_storage_path(path: &str) -> Result<ParsedPath, PathError>
     let ok = path.len() <= MAX_STORAGE_PATH_BYTES
         && path.starts_with(PUB_NAMESPACE)
         && path.ends_with(".json");
-    if !ok {
-        return Err(perr("invalid canonical storage path"));
-    }
+    ensure_p(ok, "invalid canonical storage path")?;
     let segs: Vec<&str> = path[PUB_NAMESPACE.len()..path.len() - 5]
         .split('/')
         .collect();
     let (sl, ts, hs) = (is_valid_slug_id, is_valid_timestamp_id, is_valid_hash_id);
+    let (ps, ei, sbk, dbk, ti) = (
+        "project_slug",
+        "experiment_id",
+        "step_bucket",
+        "day_bucket",
+        "timestamp_id",
+    );
     match segs.as_slice() {
-        ["projects", s] if sl(s) => ok_p("common-knowledge.project.v1", &[("project_slug", s)]),
-        ["experiments", s, e] if sl(s) && ts(e) => ok_p(
-            "common-knowledge.experiment.v1",
-            &[("project_slug", s), ("experiment_id", e)],
-        ),
-        ["datasets", s, d] if sl(s) && hs(d) => ok_p(
-            "common-knowledge.dataset.v1",
-            &[("project_slug", s), ("dataset_id", d)],
-        ),
+        ["projects", s] if sl(s) => ok_p("common-knowledge.project.v1", &[(ps, s)]),
+        ["experiments", s, e] if sl(s) && ts(e) => {
+            ok_p("common-knowledge.experiment.v1", &[(ps, s), (ei, e)])
+        }
+        ["datasets", s, d] if sl(s) && hs(d) => {
+            ok_p("common-knowledge.dataset.v1", &[(ps, s), ("dataset_id", d)])
+        }
         ["checkpoints", s, e, sb, c] if sl(s) && ts(e) && is_bkt(sb, b's', 13) && ts(c) => ok_p(
             "common-knowledge.checkpoint.v1",
-            &[
-                ("project_slug", s),
-                ("experiment_id", e),
-                ("step_bucket", sb),
-                ("checkpoint_id", c),
-            ],
+            &[(ps, s), (ei, e), (sbk, sb), ("checkpoint_id", c)],
         ),
         ["contributions", s, e, sb, t] if sl(s) && ts(e) && is_bkt(sb, b's', 13) && ts(t) => ok_p(
             "common-knowledge.contribution.v1",
-            &[
-                ("project_slug", s),
-                ("experiment_id", e),
-                ("step_bucket", sb),
-                ("timestamp_id", t),
-            ],
+            &[(ps, s), (ei, e), (sbk, sb), (ti, t)],
         ),
         ["attestations", s, db, t] if sl(s) && is_bkt(db, b'd', 9) && ts(t) => ok_p(
             "common-knowledge.attestation.v1",
-            &[("project_slug", s), ("day_bucket", db), ("timestamp_id", t)],
+            &[(ps, s), (dbk, db), (ti, t)],
         ),
-        ["releases", s, r] if sl(s) && sl(r) => ok_p(
-            "common-knowledge.release.v1",
-            &[("project_slug", s), ("release_id", r)],
-        ),
-        ["forks", ps, t] if sl(ps) && ts(t) => ok_p(
+        ["releases", s, r] if sl(s) && sl(r) => {
+            ok_p("common-knowledge.release.v1", &[(ps, s), ("release_id", r)])
+        }
+        ["forks", p, t] if sl(p) && ts(t) => ok_p(
             "common-knowledge.fork.v1",
-            &[("parent_project_slug", ps), ("timestamp_id", t)],
+            &[("parent_project_slug", p), (ti, t)],
         ),
         _ => Err(perr("unrecognized canonical storage path")),
     }
 }
 
 pub fn parse_common_knowledge_uri(uri: &str) -> Result<(String, ParsedPath), PathError> {
-    if uri.chars().count() > MAX_URI_CODEPOINTS {
-        return Err(perr("URI exceeds 1,024 code points"));
-    }
+    ensure_p(
+        uri.chars().count() <= MAX_URI_CODEPOINTS,
+        "URI > 1,024 chars",
+    )?;
     let rest = uri
         .strip_prefix("pubky://")
         .ok_or_else(|| perr("missing pubky://"))?;
-    if rest.len() < 53 || !rest.is_char_boundary(52) || !is_valid_pubky_id(&rest[..52]) {
-        return Err(perr("invalid PubkyId host in URI"));
-    }
+    let ok = rest.len() >= 53 && rest.is_char_boundary(52) && is_valid_pubky_id(&rest[..52]);
+    ensure_p(ok, "invalid PubkyId host in URI")?;
     Ok((
         rest[..52].to_owned(),
         parse_canonical_storage_path(&rest[52..])?,
@@ -236,36 +235,37 @@ pub fn parse_common_knowledge_uri(uri: &str) -> Result<(String, ParsedPath), Pat
 }
 
 pub fn validate_relative_path(path: &str, safe_only: bool) -> Result<(), PathError> {
-    if path.is_empty()
+    let bad = path.is_empty()
         || path.len() > 512
         || path.starts_with('/')
         || path.ends_with('/')
-        || path.contains("//")
-    {
-        return Err(perr("invalid relative path"));
-    }
+        || path.contains("//");
+    ensure_p(!bad, "invalid relative path")?;
     let mut last = "";
     for seg in path.split('/') {
+        let ok_b = seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
         let bad_seg = seg.is_empty()
             || seg == "."
             || seg == ".."
             || seg.len() > 255
             || seg.ends_with('.')
             || seg.ends_with(' ')
-            || !seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            || !ok_b;
         let stem = seg.split('.').next().unwrap_or("").to_ascii_uppercase();
-        if bad_seg || WIN_RESERVED.contains(&stem.as_str()) {
-            return Err(perr(format!("invalid path segment '{seg}'")));
-        }
+        ensure_p(
+            !bad_seg && !WIN_RESERVED.contains(&stem.as_str()),
+            "invalid path segment",
+        )?;
         last = seg;
     }
     if safe_only {
         if let Some(dot) = last.rfind('.') {
-            if BANNED_EXTS.contains(&last[dot..].to_ascii_lowercase().as_str()) {
-                return Err(perr("banned artifact extension"));
-            }
+            ensure_p(
+                !BANNED_EXTS.contains(&last[dot..].to_ascii_lowercase().as_str()),
+                "banned ext",
+            )?;
         }
     }
     Ok(())
@@ -274,15 +274,14 @@ pub fn validate_relative_path(path: &str, safe_only: bool) -> Result<(), PathErr
 pub fn compute_bundle_merkle_blake3(
     entries: &[(&str, u64, &str, &str)],
 ) -> Result<String, PathError> {
-    if entries.is_empty() {
-        return Err(perr("bundle entries must not be empty"));
-    }
+    ensure_p(!entries.is_empty(), "bundle entries must not be empty")?;
     let mut seen = HashSet::new();
     for &(rel, ..) in entries {
         validate_relative_path(rel, false)?;
-        if !seen.insert(rel.to_ascii_lowercase()) {
-            return Err(perr("duplicate or case-fold collision"));
-        }
+        ensure_p(
+            seen.insert(rel.to_ascii_lowercase()),
+            "duplicate or case-fold collision",
+        )?;
     }
     let mut sorted = entries.to_vec();
     sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -314,13 +313,19 @@ pub fn compute_dataset_id(
     slug: &str,
     shards_merkle_hex: &str,
 ) -> Result<String, PathError> {
-    if !is_valid_pubky_id(author) || !is_valid_slug_id(slug) {
-        return Err(perr("invalid author_pubkey or project_slug"));
-    }
+    ensure_p(
+        is_valid_pubky_id(author) && is_valid_slug_id(slug),
+        "invalid author or slug",
+    )?;
+    let hex_ok = shards_merkle_hex.len() == 64
+        && shards_merkle_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    ensure_p(
+        hex_ok,
+        "shards_merkle_blake3 must be 64 lowercase hex chars",
+    )?;
     let raw = hex::decode(shards_merkle_hex).map_err(|e| perr(e.to_string()))?;
-    if raw.len() != 32 {
-        return Err(perr("shards_merkle_blake3 must be 32 bytes"));
-    }
     let mut h = blake3::Hasher::new();
     for p in [
         b"common-knowledge-dataset-id-v1\0".as_slice(),
@@ -338,9 +343,10 @@ pub fn compute_dataset_id(
 }
 
 pub fn compute_dataset_urn(author: &str, slug: &str, did: &str) -> Result<String, PathError> {
-    if !is_valid_pubky_id(author) || !is_valid_slug_id(slug) || !is_valid_hash_id(did) {
-        return Err(perr("invalid dataset URN components"));
-    }
+    ensure_p(
+        is_valid_pubky_id(author) && is_valid_slug_id(slug) && is_valid_hash_id(did),
+        "invalid dataset URN",
+    )?;
     Ok(format!(
         "urn:common-knowledge:dataset:{author}/{slug}/{did}"
     ))
