@@ -1,0 +1,5 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Hash-bound Ring 2 SPDX metadata overrides for upstream packages whose wheel or package metadata omits a canonical SPDX expression despite a verified permissive COPYING/LICENSE file.",
+  "overrides": []
+}

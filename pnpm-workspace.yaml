@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Workspace layout for upcoming TypeScript packages (packages/*) and the Ring 1
+# Apache-2.0 promotional product website (apps/site, Wave 1F per OL15).
+packages:
+  - "packages/*"
+  - "apps/site"

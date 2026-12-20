@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Common Knowledge CI
+
+on:
+  push:
+    branches: ["main", "cursor/**"]
+  pull_request:
+    branches: ["main", "cursor/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust Workspace Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --locked
+
+  python-and-purity:
+    name: Python Tests, Spec Parity, OL9 Purity & SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Ring 2 Python dependencies
+        run: python3 -m pip install --no-cache-dir -e ".[dev]"
+      - name: Run Python test suite
+        run: pytest -v
+      - name: Verify exported Phase 0 specs
+        run: python3 scripts/export_specs.py --check-repo
+      - name: Run OL9 purity gate and emit CycloneDX 1.6 SBOM
+        run: |
+          cargo build --workspace
+          python3 ci/check_purity.py \
+            --emit-sbom /tmp/common-knowledge-sbom.cdx.json \
+            --check-sbom /tmp/common-knowledge-sbom.cdx.json
+      - name: Verify ck CLI entrypoint
+        run: |
+          ck --version
+          ck spdx-check "CC0-1.0 OR Apache-2.0" --category third_party_code
+          ck purity --repo-root .
