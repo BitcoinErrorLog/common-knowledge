@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Common Knowledge: Project Context
 
 Durable reference for mission, three-ring open-source purity invariants (`OL9`), architecture constraints, protocol surface, safety posture, and Phase 0 / Phase 1 scope (`OL0` through `OL15`).
@@ -8,8 +10,6 @@ Durable reference for mission, three-ring open-source purity invariants (`OL9`),
   - [`docs/spec/pubky-pkarr-architecture-grounding.md`](spec/pubky-pkarr-architecture-grounding.md) (code-verified Pubky Homeserver `0.20.0`, PKARR v9, `mainline` v8, `pubky-social-specs` v1, `@synonymdev/pubky-indexer` v0.3, `paykit-rs` v0.2 wire rules)
   - [`docs/spec/common-knowledge-runtime-p2p.md`](spec/common-knowledge-runtime-p2p.md) (BitTorrent v2 `BEP 52` + shared `mainline::AsyncDht` + `BEP 19` HTTPS engine, dual-engine LoRA training, header-only fit, full-delta TIES/DARE merge, unified CLI `ck`)
   - [`docs/spec/phase-0-harnesses.md`](spec/phase-0-harnesses.md) (Experiment 1 `149,059,584`-param DiLoCo/SparseLoCo, Experiment 2 `OL10` 320-task `Qwen3 4B` `pubky-testnet` sandbox, Track C disconnect launch gate)
-  - `docs/spec/kimi-phase-0-design-review.md` (Kimi `moonshot/kimi-k3.1-pro` Round 1 4-session Phase 0 design audit and remediation register)
-  - `docs/spec/kimi-phase-0-round-2-review.md` (Kimi `moonshot/kimi-k3.1-pro` Round 2 verification review and final closure checklist)
 - **Historical seed archive (non-normative, superseded):** `docs/open-lab/pubky-open-lab-handoff.md`
 
 ---
@@ -17,7 +17,7 @@ Durable reference for mission, three-ring open-source purity invariants (`OL9`),
 ## Mission and Identity
 
 - **Project Name:** **Common Knowledge** (Synonym's fourth pillar: **Independent Intelligence**, alongside Bitkit and Paykit, Pubky Core and App, and Pubky Market and Dispatch; per `OL2`, renamed from the initial seed Pubky Open Lab and temporary codename Mixup).
-- **Repository, CLI, and Namespace (`OL2`):** Canonical public repository `BitcoinErrorLog/common-knowledge` (`Apache-2.0`; because the automated fine-grained PAT lacks GitHub `Administration` scope, Wave 1 branches push to `BitcoinErrorLog/mixup` with 100% Common Knowledge internal naming until @BitcoinErrorLog renames the repository slug to `common-knowledge` in GitHub Settings, preserving all commits, branches, and PRs), unified CLI `ck`, publishing 8 public `common-knowledge.*.v1` record types under `/pub/common-knowledge/v1/` and client-encrypted local policies/state under `/priv/common-knowledge/v1/`.
+- **Repository, CLI, and Namespace (`OL2`):** Canonical public repository `BitcoinErrorLog/common-knowledge` (`Apache-2.0`), unified CLI `ck`, publishing 8 public `common-knowledge.*.v1` record types under `/pub/common-knowledge/v1/` and client-encrypted local policies/state under `/priv/common-knowledge/v1/`.
 - **Promotional Product Website (`OL15`, Wave 1F `apps/site/`):** Ring 1 `Apache-2.0` Common Knowledge promotional website inside `BitcoinErrorLog/common-knowledge` using strictly `OL9` Ring 2 permissive dependencies, zero trackers, analytics, proprietary fonts, or external CDNs, clean product-first copy with zero raw capability/hash dumps or self-inserted prototype/pre-production disclaimer banners, showcasing the Independent Intelligence thesis, verifiable Pubky provenance, BitTorrent v2 + HTTPS artifact distribution, interactive `ck` quickstart, three-ring open-source pledge, and Credible-Exit guarantee, gated by `ci/check_purity.py`, CycloneDX SBOM checks, and real Chromium Playwright desktop and mobile visual/interaction proofs.
 - **Fundamental Objective:** Humanity retains the ability to create, train, modify, distribute, and operate competitive AI independently of any particular corporation, government, or research institution.
 - **Unilateral Open-Source Posture and `OL9` Three-Ring License Boundary (`OL0`, `OL1`, `OL4`, `OL9`):** Common Knowledge operates 100% open source from top to bottom without contacting or waiting on Tether/QVAC, enforcing a strict three-ring packaging boundary:

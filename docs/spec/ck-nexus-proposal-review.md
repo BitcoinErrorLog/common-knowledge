@@ -1,9 +1,11 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Common Knowledge Inclusion Review: `CK-Nexus-Proposal` ("Pubky Perspectives for Common Knowledge")
 
 - **Review Date:** Dec 20, 2026 (`ET`)
 - **Reviewed Sources:** `uploads/CK-Nexus-Proposal.pdf` (`169,947` B, 4 pages) and `uploads/CK-Nexus-Proposal.docx` (`43,838` B, OOXML)
 - **Baseline Checked:** `preferences.md`, [`docs/decisions.md`](../decisions.md) (`OL0` through `OL10`), [`docs/project-context.md`](../project-context.md), [`docs/spec/common-knowledge-v1.md`](common-knowledge-v1.md), [`docs/spec/pubky-pkarr-architecture-grounding.md`](pubky-pkarr-architecture-grounding.md), [`docs/spec/common-knowledge-runtime-p2p.md`](common-knowledge-runtime-p2p.md), [`docs/spec/phase-0-harnesses.md`](phase-0-harnesses.md), [`plans/common-knowledge-phase-0.plan.md`](../../plans/common-knowledge-phase-0.plan.md)
-- **Read-Only Status:** Zero existing store files were edited; all target updates in Section 4 wait for Kimi Round 2 audit sign-off and @BitcoinErrorLog's approval.
+- **Read-Only Status:** Zero existing store files were edited; all target updates in Section 4 wait for Phase 0 Round 2 audit sign-off and @BitcoinErrorLog's approval.
 
 ---
 
@@ -86,7 +88,7 @@ Direct inspection of GitHub source confirms four grounding facts critical to [`O
 
 ---
 
-## 4. Concrete Integration Map (If Approved, Post-Kimi Round 2)
+## 4. Concrete Integration Map (If Approved, Post-Round 2)
 
 | Target File | Exact Section(s) | Surgical Integration Scope |
 | --- | --- | --- |
@@ -99,10 +101,10 @@ Direct inspection of GitHub source confirms four grounding facts critical to [`O
 
 ---
 
-## 5. Open Decisions for @BitcoinErrorLog
+## 5. Open Decisions for Maintainer Sign-Off
 
 1. **Decision 1 (Proposed `OL11`): Pubky Perspectives Pilot Timing (`Experiment 2B`)**
-   - **Option A (Recommended):** Adopt the 6 lightweight Phase 0 upgrades (Section 3 `#1` to `#7`) after Kimi Round 2 closes; stage the Perspectives pilot ("Compare selections", "Follow this problem", 3-arm ablation, volunteer-matching study, opt-in Scout/Pinakes adapters) as **Phase 1 (`Experiment 2B`)** after Waves 1 through 3 pass.
+   - **Option A (Recommended):** Adopt the 6 lightweight Phase 0 upgrades (Section 3 `#1` to `#7`) after Phase 0 Round 2 closes; stage the Perspectives pilot ("Compare selections", "Follow this problem", 3-arm ablation, volunteer-matching study, opt-in Scout/Pinakes adapters) as **Phase 1 (`Experiment 2B`)** after Waves 1 through 3 pass.
    - **Option B:** Expand Wave 2B now to recruit maintainers and run the 3-arm Perspective ablation alongside [`OL10`](../decisions.md) before Track C.
 2. **Decision 2 (Proposed `OL12`): Contingency if `base + docs` Wins Phase 0 Experiment 2**
    - **Option A (Recommended):** Under [`OL10`](../decisions.md)'s honesty rule, pivot Phase 1 Perspectives to curate **versioned BM25 doc/retrieval packs and held-out coding benchmarks** instead of LoRA training sets.

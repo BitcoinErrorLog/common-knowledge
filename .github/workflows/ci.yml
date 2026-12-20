@@ -19,9 +19,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build and test Rust workspace
+      - name: Format, lint, build, and test Rust workspace
         run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
           cargo build --workspace --locked
           cargo test --workspace --locked
           cargo run --locked -- spdx-check "CC0-1.0" --category dataset_and_base_weights --provenance cc0_dedication
@@ -40,8 +44,10 @@ jobs:
         run: python3 ci/check_purity.py --repo-root . --static-only
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install Ring 2 Python dependencies
-        run: python3 -m pip install --no-cache-dir -e ".[dev]"
+      - name: Install hash-pinned Ring 2 Python dependencies
+        run: |
+          python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r ci/requirements-ci.lock
+          python3 -m pip install --no-cache-dir --no-build-isolation --no-deps -e .
       - name: Build Rust workspace binaries
         run: cargo build --workspace --locked
       - name: Run Python test suite

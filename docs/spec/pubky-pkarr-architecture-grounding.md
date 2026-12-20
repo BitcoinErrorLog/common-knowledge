@@ -1,7 +1,9 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Pubky and PKARR Architecture Grounding for Common Knowledge
 
 Code-verified engineering reference grounding **Common Knowledge** (`BitcoinErrorLog/common-knowledge`, CLI `ck`, `/pub/common-knowledge/v1/`, `/priv/common-knowledge/v1/`, `common-knowledge.*.v1`; per `OL2`, renamed from the initial seed Pubky Open Lab and temporary codename Mixup) in the live Pubky, PKARR, Mainline DHT, Indexer, Social/Market specs, and Paykit v0.2 source trees. Every crate name, version, commit SHA, struct, function signature, URI pattern, wire format, and constant below is verified directly against source code.
-- **Related normative specifications:** [`docs/spec/common-knowledge-v1.md`](common-knowledge-v1.md), [`docs/spec/common-knowledge-runtime-p2p.md`](common-knowledge-runtime-p2p.md), [`docs/spec/phase-0-harnesses.md`](phase-0-harnesses.md), [`plans/common-knowledge-phase-0.plan.md`](../../plans/common-knowledge-phase-0.plan.md), `docs/spec/kimi-phase-0-design-review.md`, [`docs/decisions.md`](../decisions.md)
+- **Related normative specifications:** [`docs/spec/common-knowledge-v1.md`](common-knowledge-v1.md), [`docs/spec/common-knowledge-runtime-p2p.md`](common-knowledge-runtime-p2p.md), [`docs/spec/phase-0-harnesses.md`](phase-0-harnesses.md), [`plans/common-knowledge-phase-0.plan.md`](../../plans/common-knowledge-phase-0.plan.md), [`docs/decisions.md`](../decisions.md)
 
 ## 0. Audited Repository Baseline
 

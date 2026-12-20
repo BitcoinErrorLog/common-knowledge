@@ -1,6 +1,8 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Common Knowledge v1 Protocol Specification
 
-**Status:** Draft v1.3 (Kimi Phase 0 Round 2 Remediated + `OL11`/`OL13` Aligned, Implementation-Ready)
+**Status:** Draft v1.3 (Phase 0 0 Round 2 Remediated + `OL11`/`OL13` Aligned, Implementation-Ready)
 **Repository:** `BitcoinErrorLog/common-knowledge` (`Apache-2.0`)
 **Unified CLI:** `ck` (`ck fit`, `ck lora`, `ck diloco`, `ck parity`, `ck eval-sandbox`, `ck scrub`, `ck merge`)
 **Pubky Namespaces:** `/pub/common-knowledge/v1/` (public manifests) and `/priv/common-knowledge/v1/` (encrypted per-device policy, FSM state, and saved index)
@@ -7661,7 +7663,7 @@ Common Knowledge integrates with `pubky/paykit-rs` (`v0.2.0-rc1`) strictly throu
    - Phase 0 clients enforce the strict Phase 0 network profile rejecting `network_mode` values outside `["regtest", "signet"]` (`mainnet` unlocks only after Track C passes per `OL8`).
    - **Lightning Network Binding:** Because `btc-lightning-bolt11` and `btc-lightning-bolt12` identifiers omit network in their identifier string, clients MUST parse every BOLT11 invoice HRP (`lnbc` mainnet, `lntb` testnet, `lntbs` signet, `lnbcrt` regtest) and BOLT12 offer `chains` TLV (genesis block hash) and reject any mismatch against `network_mode` BEFORE signing or paying.
 4. **Hard Local Executor Spend Ceilings (`V1-P1-06`, `PG-P1-07`):**
-   - `allowance_policy_hint` on public records is purely advisory. Before accepting any `paykit.allowance_proposal` AND before every automatic execution, every authorized sponsor executor MUST verify the accepted Paykit Allowance `terms` against the locally stored `PrivateSponsorAllowances` bounds: `max_per_payment_sats`, **`max_total_sats_per_period`**, `max_executions_per_period`, `lifetime_sats_cap`, `allowance_expires_at`, `bound_payee_pubkey`, `bound_project_uri`, `bound_network_mode`, and `bound_asset == "btc"`. Fail closed on any mismatch.
+   - `allowance_policy_hint` on public records is purely advisory. Before accepting any `paykit.allowance_proposal` AND before every automatic execution, every authorized sponsor executor MUST verify the accepted Paykit Allowance `terms` against the locally stored `PrivateSponsorAllowances` bounds: `max_per_payment_sats`, **`max_total_sats_per_period`**, `max_executions_per_period`, `lifetime_sats_cap`, `allowance_expires_at`, `bound_payee_pubkey`, `project_uri`, `bound_network_mode`, and `bound_asset == "btc"`. Fail closed on any mismatch.
    - Explicitly note that FSM pause gating is local executor policy (neither Dispatch nor Paykit reads Common Knowledge FSM state): every authorized executor key MUST run the Common Knowledge FSM gate, and hard revocation requires emitting `paykit.allowance_end`.
 
 ---
@@ -7728,9 +7730,9 @@ Let `latest_authorized` denote the highest-`checkpoint_seq` authorized `Checkpoi
 
 ---
 
-## 9. Kimi Phase 0 Design-Review Remediation Crosswalk (Round 1 and Round 2)
+## 9. Phase 0 0 Design-Review Remediation Crosswalk (Round 1 and Round 2)
 
-Every `v1-protocol` and `pubky-governance` finding affecting this specification across `kimi-phase-0-design-review.md` and `kimi-phase-0-round-2-review.md` is closed as follows:
+Every `v1-protocol` and `pubky-governance` finding affecting this specification across Phase 0 Round 1 and Round 2 design reviews is closed below:
 
 | Finding IDs | Closure Section(s) | Summary of Remediated Contract |
 | --- | --- | --- |

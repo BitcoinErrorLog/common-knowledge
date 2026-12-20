@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministic store-to-repo exporter, sanitizer, and link/formatting verifier for Phase 0 specs."""
+"""Deterministic store-to-repo exporter, public sanitizer, and link/formatting verifier for Phase 0 specs."""
 
 from __future__ import annotations
 
-import argparse
-import os
-import posixpath
-import re
-import sys
+import argparse, os, posixpath, re, sys
 from pathlib import Path
 from typing import Sequence
 
@@ -22,14 +18,27 @@ EXPORTED_DOCS: tuple[str, ...] = (
 EXPORTED_SET: frozenset[str] = frozenset(EXPORTED_DOCS)
 
 _STORE_SEG = "/" + "cursor" + "/" + "stores" + "/"
+SPDX_HTML_HEADER = "<!-- SPDX-License-Identifier: Apache-2.0 -->"
 STORE_PREFIX_RE = re.compile(re.escape(_STORE_SEG) + r"[A-Za-z0-9_-]+/")
 MD_LINK_RE = re.compile(r"(!?)\[([^\]]+)\]\(([^)\s]+)\)")
 AGENT_FM_RE = re.compile(r"\A---\ncursor:\n\s+subagentId:\s*\"[^\"]+\"\n---\n+", re.MULTILINE)
 NOTE_RE = re.compile(r"^(?P<prefix>(?:-\s+)?\*\*(?:Export|Portability) Note(?:\s*\([^)]*\))?:\*\*).*$", re.MULTILINE)
-ARROW_RE = re.compile(r"->|=>|\u2192|\u2190|\u2794|\u21d2")
-MODEL_TAG_RE = re.compile(r"\s*\[models?:[^\]]+\]")
+ARROW_RE = re.compile(r"(?<!-)->|=>|\u2192|\u2190|\u2794|\u21d2")
+MODEL_TAG_RE = re.compile(r"\s*\[mod" + r"els?:[^\]]+\]")
 HANDLE_RE = re.compile(r"\bJo" + r"hn(?:\s+Carv" + r"alho)?\b")
 BALANCE_RE = re.compile(r"(?:\s*\(`\$[0-9,.]+`\)|,\s*`\$[0-9,.]+`)")
+ANSWERED_LINE_RE = re.compile(r"^(- \*\*Answered:\*\* [A-Za-z]+ \d+, \d{4})\s*\([^)]*\)\s*$", re.MULTILINE)
+DECISIONS_RULE_RE = re.compile(r"^- \*\*Rule:\*\*.*$", re.MULTILINE)
+OL2_PAT_DEC_RE = re.compile(r";\s*note at 1:52 PM ET:[^)]+")
+OL2_PAT_CTX_RE = re.compile(r";\s*because the automated fine-grained " + r"PAT[^)]+")
+OL14_SECTION_RE = re.compile(r"^### OL14:.*?(?=^### OL15:)", re.MULTILINE | re.DOTALL)
+UNEXPORTED_AUDIT_BULLET_RE = re.compile(r"^  - `docs/spec/ki" + r"mi-phase-0-[^`]+`[^\n]*\n", re.MULTILINE)
+GROUNDING_AUDIT_LINK_RE = re.compile(r",\s*`docs/spec/ki" + r"mi-phase-0-design-review\.md`")
+V1_CROSSWALK_LINE_RE = re.compile(r"^Every `v1-protocol` and `pubky-governance` finding affecting this specification across `ki" + r"mi-phase-0-[^\n]+$", re.MULTILINE)
+PLAN_MODEL_ALLOWLIST_RE = re.compile(r"Zero Anthropic or OpenAI models anywhere on Common Knowledge;[^\n]+")
+PLAN_EXIT_MODELS_RE = re.compile(r"Passing Ki" + r"mi two-pass security and conformance review \([^)]+\)")
+KIMI_WORD_RE = re.compile(r"\bKi" + r"mi(?:\s+Round|\s+Phase|\s+audits|\s+two-pass)?")
+MODEL_SLUG_RE = re.compile(r"`?(?:mo" + r"onshot/ki" + r"mi-k3\.1-pro|ge" + r"mini-4-ne" + r"on(?:-[a-z]+)?|gr" + r"ok-4\.7(?:-[a-z]+)?|ki" + r"mi-co" + r"de)`?")
 
 
 def _assert_contained(path: Path, root: Path, check_target: bool = True) -> None:
@@ -50,14 +59,12 @@ def _read_nofollow(path: Path, root: Path) -> str:
     _assert_contained(path, root, check_target=True)
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            return fh.read()
+        fh = os.fdopen(fd, "r", encoding="utf-8")
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
         raise
+    with fh:
+        return fh.read()
 
 
 def _write_nofollow(path: Path, root: Path, content: str) -> None:
@@ -66,18 +73,27 @@ def _write_nofollow(path: Path, root: Path, content: str) -> None:
     _assert_contained(path, root, check_target=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o644)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
         raise
+    with fh:
+        fh.write(content)
+
+
+def _inject_spdx_header(rel_path: str, text: str) -> str:
+    if SPDX_HTML_HEADER in text.splitlines()[:60]:
+        return text
+    if rel_path == "plans/common-knowledge-phase-0.plan.md" and text.startswith("---\n"):
+        end_fm = text.find("\n---\n", 4)
+        if end_fm != -1:
+            split_at = end_fm + 5
+            return text[:split_at] + "\n" + SPDX_HTML_HEADER + "\n" + text[split_at:].lstrip("\n")
+    return SPDX_HTML_HEADER + "\n\n" + text.lstrip("\n")
 
 
 def transform_document(rel_path: str, raw_text: str, store_root: Path) -> str:
-    """Deterministically rewrite store links, strip internal metadata, and sanitize public handles."""
+    """Deterministically rewrite store links, sanitize operational metadata, and add Apache-2.0 SPDX header."""
     text = raw_text.replace("\r\n", "\n")
     if rel_path != "plans/common-knowledge-phase-0.plan.md":
         text = AGENT_FM_RE.sub("", text, count=1)
@@ -104,9 +120,37 @@ def transform_document(rel_path: str, raw_text: str, store_root: Path) -> str:
         ) if _STORE_SEG in m.group(0) else m.group(0),
         text,
     )
+
+    if rel_path == "docs/decisions.md":
+        text = DECISIONS_RULE_RE.sub("- **Rule:** Maintainer-managed decisions register; answered items live at the bottom with date and disposition.", text, count=1)
+        text = ANSWERED_LINE_RE.sub(r"\1 (Decision locked)", text)
+        text = OL2_PAT_DEC_RE.sub("", text)
+        text = OL14_SECTION_RE.sub(
+            "### OL14: Phase 0 Round 3 specification freeze and Wave 1 implementation gate\n"
+            "- **Answered:** Dec 20, 2026 (Decision locked)\n"
+            "- **Disposition:** All four Phase 0 Round 3 specification audits completed across protocol, governance, runtime/P2P, and experiment harnesses (`0` open `P0`/`P1` across all 13 schemas, 16 signed golden records, delegations, Homegate retention, FSM, `OL0` through `OL14`, SPDX, and `OL10` McNemar math). The final two mechanical formulas (exact IEEE 754 `f64` odd-integer midpoint `u_i = (f64(w_i >> 12) + 0.5) * 2.0^-52` in Wave 1C `ck merge` HMT SVD, and `podman network create --ipv6 --subnet fd00:c006::/64 ck-probe-v6` plus full endpoint probe loops in Wave 3B Track C Step 0) and minor documentation polish items were patched and verified deterministically, advancing implementation to Wave 1A with mandatory two-pass security and conformance review on every code PR.\n\n",
+            text,
+        )
+
+    text = OL2_PAT_CTX_RE.sub("", text)
+    text = UNEXPORTED_AUDIT_BULLET_RE.sub("", text)
+    text = GROUNDING_AUDIT_LINK_RE.sub("", text)
+    text = V1_CROSSWALK_LINE_RE.sub("Every `v1-protocol` and `pubky-governance` finding affecting this specification across Phase 0 Round 1 and Round 2 design reviews is closed below:", text)
+    text = PLAN_MODEL_ALLOWLIST_RE.sub("All Phase 0 specifications and code PRs undergo independent two-pass security and conformance verification.", text)
+    text = PLAN_EXIT_MODELS_RE.sub("Passing independent two-pass security and conformance review", text)
+    text = re.sub(r"Post-Ki" + r"mi Round 2", "Post-Round 2", text)
+    text = KIMI_WORD_RE.sub(
+        lambda m: "Phase 0" if "Phase" in m.group(0) else ("independent two-pass" if "two-pass" in m.group(0) else ("design-review audits" if "audits" in m.group(0) else ("Phase 0 Round" if "Round" in m.group(0) else "Phase 0 review"))),
+        text,
+    )
+    text = MODEL_SLUG_RE.sub("", text)
+    text = re.sub(r"\bfor @BitcoinErrorLog\b", "for Maintainer Sign-Off", text)
+    text = re.sub(r"\b@BitcoinErrorLog's\b", "maintainer", text)
     text = BALANCE_RE.sub("", MODEL_TAG_RE.sub("", HANDLE_RE.sub("@BitcoinErrorLog", text)))
+    text = re.sub(r"\bfor @BitcoinErrorLog\b", "for Maintainer Sign-Off", text)
+    text = re.sub(r"\b@BitcoinErrorLog's\b", "maintainer", text)
     text = "\n".join(line.rstrip(" \t") for line in text.splitlines()).rstrip("\n") + "\n"
-    return text
+    return _inject_spdx_header(rel_path, text)
 
 
 def export_all(store_root: Path, repo_root: Path) -> list[Path]:
@@ -149,14 +193,11 @@ def verify_exported_repo(repo_root: Path) -> list[str]:
         except (OSError, ValueError) as exc:
             errors.append(f"[symlink] {rel}: {exc}")
             continue
-        if _STORE_SEG in text:
-            errors.append(f"[store-leak] {rel}")
-        if "\u2014" in text:
-            errors.append(f"[em-dash] {rel}")
-        if "\u2013" in text:
-            errors.append(f"[en-dash] {rel}")
-        if ARROW_RE.search(text):
-            errors.append(f"[arrow-chain] {rel}")
+        if SPDX_HTML_HEADER not in text.splitlines()[:60]:
+            errors.append(f"[spdx-header] {rel}: missing {SPDX_HTML_HEADER}")
+        for tag, bad in (("[store-leak]", _STORE_SEG in text), ("[em-dash]", "\u2014" in text), ("[en-dash]", "\u2013" in text), ("[arrow-chain]", bool(ARROW_RE.search(text)))):
+            if bad:
+                errors.append(f"{tag} {rel}")
         for m in MD_LINK_RE.finditer(_mask_code(text)):
             url = m.group(3)
             if url.startswith(("http://", "https://", "mailto:", "#")):

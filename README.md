@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Common Knowledge
 
 **Common Knowledge** (`BitcoinErrorLog/common-knowledge`) is an open-source, vendor-neutral protocol and toolchain for Independent Intelligence: decentralized model training, reproducible verification, and credible-exit artifact distribution built natively on Pubky, PKARR, BitTorrent v2 (`BEP 52`) over Mainline DHT, and `BEP 19` HTTPS mirrors.

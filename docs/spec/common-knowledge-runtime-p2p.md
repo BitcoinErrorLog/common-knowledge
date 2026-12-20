@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Common Knowledge Runtime, LoRA, and P2P Distribution Engineering Specification
 
 - **Repository Target:** `BitcoinErrorLog/common-knowledge` (`Apache-2.0`)

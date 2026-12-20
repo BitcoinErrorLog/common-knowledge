@@ -4,21 +4,8 @@
 
 from __future__ import annotations
 
-import argparse
-import ast
-import base64
-import hashlib
+import argparse, ast, base64, hashlib, io, json, os, pickletools, re, shutil, subprocess, sys, tempfile, tokenize, tomllib, uuid, zipfile
 import importlib.metadata as importlib_metadata
-import io
-import json
-import os
-import re
-import shutil
-import subprocess
-import sys
-import tomllib
-import uuid
-import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -30,39 +17,39 @@ for _p in (_REPO_ROOT_DEFAULT / "python", Path(__file__).resolve().parent):
 
 from binary_scan import is_banned_native_lib, is_native_binary_bytes, scan_binary_artifact  # noqa: E402
 from ck_core.constants import (  # noqa: E402
-    BANNED_ARTIFACT_EXTENSIONS,
-    BANNED_NATIVE_LIBRARY_PREFIXES,
-    BANNED_PACKAGE_EXACT,
-    BANNED_PACKAGE_PREFIXES,
-    FIRST_PARTY_SPDX,
+    BANNED_ARTIFACT_EXTENSIONS, BANNED_NATIVE_LIBRARY_PREFIXES, BANNED_PACKAGE_EXACT,
+    BANNED_PACKAGE_PREFIXES, FIRST_PARTY_SPDX, PUBLIC_DOMAIN_SPDX,
 )
-from ck_core.spdx import LicenseCategory, SpdxError, canonicalize_pep503, evaluate_spdx  # noqa: E402
+from ck_core.spdx import LicenseCategory, SpdxError, canonicalize_pep503, evaluate_spdx, evaluate_spdx_with_leaves  # noqa: E402
 
 UNTRACKED_PRUNE_DIRS = frozenset({".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build"})
-RING1_SPDX_EXTS = frozenset({".rs", ".py", ".pyi", ".mjs", ".js", ".ts", ".tsx", ".css", ".html", ".sh", ".bash", ".zsh", ".c", ".h", ".cc", ".cpp", ".hpp", ".yml", ".yaml"})
+RING1_SPDX_EXTS = frozenset({".rs", ".py", ".pyi", ".pyx", ".pxd", ".pyw", ".mjs", ".cjs", ".js", ".ts", ".tsx", ".css", ".html", ".sh", ".bash", ".zsh", ".c", ".h", ".cc", ".cpp", ".hpp", ".yml", ".yaml"})
+PURE_TEXT_EXTS = RING1_SPDX_EXTS | {".md", ".lock"}
 PY_SCAN_EXTS = frozenset({".py", ".pyi", ".pyx", ".pyw", ".pxd"})
 SHELL_EXTS = frozenset({".sh", ".bash", ".zsh"})
 NON_PY_CODE_EXTS = frozenset({".rs", ".c", ".cc", ".cpp", ".h", ".hpp", ".ts", ".tsx", ".js", ".mjs", ".cjs"})
 BANNED_IMPORT_MODS = frozenset({"pickle", "_pickle", "cPickle", "dill", "shelve", "cloudpickle", "jsonpickle"})
-BANNED_CALL_TARGETS = frozenset(
-    {
-        "joblib.load", "torch.load", "torch.jit.load", "torch.export.load", "torch.package.PackageImporter",
-        "marshal.load", "marshal.loads", "pandas.read_pickle", "keras.models.load_model",
-        "tf.keras.models.load_model", "tensorflow.keras.models.load_model", "mlflow.pyfunc.load_model",
-        "yaml.unsafe_load", "yaml.full_load",
-    }
-)
+BANNED_CALL_TARGETS = frozenset({
+    "joblib.load", "torch.load", "torch.jit.load", "torch.export.load", "torch.package.PackageImporter",
+    "marshal.load", "marshal.loads", "pandas.read_pickle", "keras.models.load_model",
+    "tf.keras.models.load_model", "tensorflow.keras.models.load_model", "mlflow.pyfunc.load_model",
+    "yaml.unsafe_load", "yaml.full_load",
+})
 BANNED_REFLECT_ATTRS = frozenset({"load", "loads", "Unpickler", "read_pickle", "unsafe_load", "full_load", "load_model"})
-FFI_LOADERS = frozenset(
-    {
-        "ctypes.CDLL", "ctypes.PyDLL", "ctypes.WinDLL", "ctypes.OleDLL",
-        "ctypes.cdll.LoadLibrary", "ctypes.windll.LoadLibrary", "ctypes.oledll.LoadLibrary",
-        "ctypes.pydll.LoadLibrary", "ctypes.util.find_library",
-    }
-)
+SENSITIVE_SUBSCRIPT_MODS = frozenset({"torch", "pandas", "numpy", "np", "yaml", "ctypes", "cffi", "keras", "builtins", "importlib", "pickle", "joblib", "marshal"})
+SENSITIVE_SUBSCRIPT_KEYS = BANNED_REFLECT_ATTRS | {"CDLL", "PyDLL", "WinDLL", "OleDLL", "dlopen", "__import__", "import_module"}
+FFI_LOADERS = frozenset({
+    "ctypes.CDLL", "ctypes.PyDLL", "ctypes.WinDLL", "ctypes.OleDLL",
+    "ctypes.cdll.LoadLibrary", "ctypes.windll.LoadLibrary", "ctypes.oledll.LoadLibrary",
+    "ctypes.pydll.LoadLibrary", "ctypes.util.find_library",
+})
 DYNAMIC_IMPORTERS = frozenset({"__import__", "builtins.__import__", "importlib.import_module"})
 CYCLONEDX_TYPES = frozenset({"application", "framework", "library", "container", "platform", "operating-system", "device", "device-driver", "firmware", "file", "machine-learning-model", "data"})
-PICKLE_MAGICS = (b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05", b"(dp0", b"ccopy_reg", b"cposix", b"cos\n", b"cnt\n")
+BINARY_PICKLE_MAGICS = (b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")
+DISGUISED_BIN_MAGICS = (b"\x7fELF", b"MZ", b"\x00asm", b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd")
+DANGEROUS_PICKLE_OPS = frozenset({"GLOBAL", "STACK_GLOBAL", "INST", "OBJ", "NEWOBJ", "NEWOBJ_EX", "REDUCE", "BUILD"})
+OVERRIDE_KEYS = frozenset({"ecosystem", "name", "version", "spdx", "sha256", "artifact_filename", "copying_commit", "reason"})
+HASH_LEN_BY_ALG = {"SHA-256": 64, "SHA-384": 96, "SHA-512": 128}
 CLASSIFIER_TO_SPDX = {
     "License :: OSI Approved :: Apache Software License": "Apache-2.0",
     "License :: OSI Approved :: MIT License": "MIT",
@@ -76,9 +63,12 @@ CLASSIFIER_TO_SPDX = {
 SPDX_LINE_RE = re.compile(r"^\s*(?:#|//|/\*|\*|<!--)?\s*SPDX-License-Identifier:\s*(.+)$")
 SPDX_INLINE_RE = re.compile(r"`SPDX-License-Identifier:\s*([^`]+)`")
 HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
+UUID_URN_RE = re.compile(r"\Aurn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+ISO8601_Z_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 MULTILINE_DLOPEN_RE = re.compile(r"\b(?:dlopen|dlsym|dlmopen|LoadLibrary[AW]?|LoadLibraryEx[AW]?|libloading::Library::new)\s*\(([^;]{0,300})\)", re.DOTALL)
 RUST_LINK_RE = re.compile(r"#\s*\[\s*link\s*\(([^]]{0,300})\)\s*\]", re.DOTALL)
-JS_IMPORT_RE = re.compile(r"""(?:import\s+[\s\S]{0,160}?\s+from\s+|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']""", re.DOTALL)
+JS_IMPORT_RE = re.compile(r"""(?:(?:import|export)\s+[\s\S]{0,160}?\s+from\s+|import\s+|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']""", re.DOTALL)
 
 
 def is_banned_package_name(name: str) -> bool:
@@ -98,20 +88,16 @@ def _read_bytes_nofollow(path: Path, root: Path) -> bytes:
         raise OSError(f"path escapes repository root: {path}")
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
-        with os.fdopen(fd, "rb") as fh:
-            return fh.read()
+        fh = os.fdopen(fd, "rb")
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        os.close(fd)
         raise
+    with fh:
+        return fh.read()
 
 
 def _iter_repo_files(repo_root: Path) -> tuple[list[Path], list[str]]:
-    errors: list[str] = []
-    seen: dict[str, Path] = {}
-    root_res = repo_root.resolve()
+    errors, seen, root_res = [], {}, repo_root.resolve()
     if (repo_root / ".git").exists() and shutil.which("git"):
         proc = subprocess.run(["git", "-C", str(repo_root), "ls-files", "-z"], capture_output=True, check=False)
         if proc.returncode == 0:
@@ -125,8 +111,7 @@ def _iter_repo_files(repo_root: Path) -> tuple[list[Path], list[str]]:
                 elif p.exists() and p.is_file():
                     seen[rel] = p
     for root, dirs, files in os.walk(repo_root, followlinks=False):
-        cur = Path(root)
-        kept: list[str] = []
+        cur, kept = Path(root), []
         for d in sorted(dirs):
             dp = cur / d
             if dp.is_symlink():
@@ -163,7 +148,7 @@ def _clean_spdx(raw: str) -> str:
 
 
 def check_ring1_headers(repo_root: Path, files: Sequence[Path] | None = None) -> list[str]:
-    """Enforce exact full-line Ring 1 'Apache-2.0' SPDX headers and audit docs/plans/schemas."""
+    """Enforce exact Ring 1 'Apache-2.0' SPDX headers on all code, config, docs, and plans."""
     errors: list[str] = []
     if files is None:
         files, sym_errs = _iter_repo_files(repo_root)
@@ -177,21 +162,28 @@ def check_ring1_headers(repo_root: Path, files: Sequence[Path] | None = None) ->
             continue
         suffix = path.suffix.lower()
         sb = _shebang_kind(raw) if not suffix else None
-        if rel.startswith(("docs/", "plans/", "schemas/")):
+        is_doc_md = (rel.startswith(("docs/", "plans/")) and suffix == ".md") or rel in {"README.md", "THIRD_PARTY_NOTICES.md"}
+
+        if is_doc_md or rel.startswith(("docs/", "plans/", "schemas/")):
             try:
-                text = raw.decode("utf-8")
+                lines = raw.decode("utf-8").splitlines()
             except UnicodeDecodeError:
                 continue
-            for lineno, line in enumerate(text.splitlines(), 1):
+            has_doc_spdx = False
+            for idx, line in enumerate(lines):
                 for m in SPDX_INLINE_RE.finditer(line):
                     if m.group(1).strip() != "Apache-2.0":
-                        errors.append(f"[ring1-doc-spdx] {rel}:{lineno}: non-Apache-2.0 SPDX {m.group(1)!r}")
-                st = line.lstrip()
-                if st.startswith(("#", "//", "/*", "<!--", "SPDX-License-Identifier:")):
-                    m2 = SPDX_LINE_RE.search(st)
-                    if m2 and _clean_spdx(m2.group(1)) != "Apache-2.0":
-                        errors.append(f"[ring1-doc-spdx] {rel}:{lineno}: non-Apache-2.0 SPDX header")
+                        errors.append(f"[ring1-doc-spdx] {rel}:{idx + 1}: non-Apache-2.0 SPDX {m.group(1)!r}")
+                if m2 := SPDX_LINE_RE.search(line):
+                    val = _clean_spdx(m2.group(1))
+                    if val != "Apache-2.0":
+                        errors.append(f"[ring1-doc-spdx] {rel}:{idx + 1}: non-Apache-2.0 SPDX header {val!r}")
+                    elif idx < 60:
+                        has_doc_spdx = True
+            if is_doc_md and not has_doc_spdx:
+                errors.append(f"[ring1-doc-spdx] {rel}: missing 'SPDX-License-Identifier: Apache-2.0' header in first 60 lines")
             continue
+
         if suffix not in RING1_SPDX_EXTS and sb is None:
             continue
         try:
@@ -215,8 +207,18 @@ def check_ring1_headers(repo_root: Path, files: Sequence[Path] | None = None) ->
     return errors
 
 
+def _has_ascii_pickle_ops(raw: bytes) -> bool:
+    if not raw or raw[:1] not in b"c(ISVgp]}q":
+        return False
+    try:
+        ops = [op.name for op, _, _ in pickletools.genops(raw[:4096])]
+    except Exception:
+        return False
+    return bool(ops and (DANGEROUS_PICKLE_OPS & set(ops)))
+
+
 def check_banned_artifact_files(repo_root: Path, files: Sequence[Path] | None = None) -> list[str]:
-    """Reject banned extensions, pickle magic bytes, and ZIP/PyTorch archives containing .pkl/.pickle."""
+    """Reject banned extensions, pickle/ASCII-pickle magic, ZIP/PyTorch polyglots, and disguised binaries."""
     errors: list[str] = []
     if files is None:
         files, sym_errs = _iter_repo_files(repo_root)
@@ -226,23 +228,28 @@ def check_banned_artifact_files(repo_root: Path, files: Sequence[Path] | None = 
         if suffix in BANNED_ARTIFACT_EXTENSIONS:
             errors.append(f"[zero-pickle-file] {rel}: banned artifact extension {suffix!r}")
             continue
-        if suffix in RING1_SPDX_EXTS or suffix in {".md", ".json", ".toml", ".txt", ".lock"}:
+        if suffix in PURE_TEXT_EXTS or rel in {"LICENSE", "NOTICE", ".gitignore"}:
             continue
         try:
             raw = _read_bytes_nofollow(path, repo_root)
         except OSError as exc:
             errors.append(f"[zero-pickle-file] {rel}: {exc}")
             continue
-        if any(raw.startswith(m) for m in PICKLE_MAGICS):
-            errors.append(f"[zero-pickle-magic] {rel}: Python pickle magic header detected")
-        elif raw.startswith(b"PK\x03\x04") or zipfile.is_zipfile(io.BytesIO(raw)):
+        if any(raw.startswith(m) for m in BINARY_PICKLE_MAGICS):
+            errors.append(f"[zero-pickle-magic] {rel}: binary Python pickle header detected")
+        elif raw.startswith(b"PK\x03\x04") or b"PK\x05\x06" in raw[max(0, len(raw) - 65_557) :] or zipfile.is_zipfile(io.BytesIO(raw)):
             try:
                 with zipfile.ZipFile(io.BytesIO(raw)) as zf:
                     pkls = [n for n in zf.namelist() if n.lower().endswith((".pkl", ".pickle"))]
-                msg = f"ZIP/PyTorch archive contains pickle member(s): {pkls[:3]}" if pkls else "ZIP archive payload disallowed"
+                msg = f"ZIP/PyTorch archive contains pickle member(s): {pkls[:3]}" if pkls else "ZIP archive/polyglot disallowed"
                 errors.append(f"[zero-pickle-zip] {rel}: {msg}")
             except zipfile.BadZipFile:
-                errors.append(f"[zero-pickle-zip] {rel}: malformed ZIP header disallowed")
+                errors.append(f"[zero-pickle-zip] {rel}: ZIP/EOCD polyglot marker disallowed")
+        elif suffix not in {".json", ".jsonl", ".toml", ".txt"}:
+            if any(raw.startswith(m) for m in DISGUISED_BIN_MAGICS):
+                errors.append(f"[zero-pickle-magic] {rel}: disguised native executable/archive header")
+            elif _has_ascii_pickle_ops(raw):
+                errors.append(f"[zero-pickle-magic] {rel}: ASCII protocol-0/1 pickle payload detected")
     return errors
 
 
@@ -252,6 +259,8 @@ def _call_chain(node: ast.AST) -> str:
     if isinstance(node, ast.Attribute):
         p = _call_chain(node.value)
         return f"{p}.{node.attr}" if p else node.attr
+    if isinstance(node, ast.Call):
+        return _call_chain(node.func)
     return ""
 
 
@@ -266,20 +275,34 @@ def _lit_str(node: ast.AST | None) -> str | None:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
+def _bind_assign(lhs: ast.AST, rhs: ast.AST, aliases: dict[str, set[str]]) -> None:
+    if isinstance(lhs, ast.Name):
+        if chain := _call_chain(rhs):
+            aliases.setdefault(lhs.id, set()).update(_resolve(chain, aliases))
+    elif isinstance(lhs, (ast.Tuple, ast.List)) and isinstance(rhs, (ast.Tuple, ast.List)) and len(lhs.elts) == len(rhs.elts):
+        for l_el, r_el in zip(lhs.elts, rhs.elts):
+            _bind_assign(l_el, r_el, aliases)
+
+
 def scan_python_ast(source: str, filename: str = "<memory>", ban_eval_exec: bool = True) -> list[str]:
-    """Scope-safe AST scanner for pickle/deserializers, dynamic imports, reflection, and FFI."""
+    """Lexical-scope AST scanner for pickle/deserializers, subscript reflection, dynamic imports, and FFI."""
     errors: list[str] = []
     try:
         tree = ast.parse(source, filename=filename)
     except SyntaxError as exc:
         return [f"[zero-pickle-ast] {filename}: syntax error ({exc})"]
 
-    aliases: dict[str, set[str]] = {}
-    for node in ast.walk(tree):
+    def _visit(node: ast.AST, env: dict[str, set[str]]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            child_env = {k: set(v) for k, v in env.items()}
+            for child in ast.iter_child_nodes(node):
+                _visit(child, child_env)
+            return
+
         if isinstance(node, ast.Import):
             for a in node.names:
                 root = a.name.split(".")[0]
-                aliases.setdefault(a.asname or root, set()).add(a.name)
+                env.setdefault(a.asname or root, set()).add(a.name)
                 if root in BANNED_IMPORT_MODS or a.name == "torch.package":
                     errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: banned import {a.name!r}")
         elif isinstance(node, ast.ImportFrom):
@@ -290,88 +313,106 @@ def scan_python_ast(source: str, filename: str = "<memory>", ban_eval_exec: bool
                 if a.name == "*":
                     continue
                 target = f"{mod}.{a.name}" if mod else a.name
-                aliases.setdefault(a.asname or a.name, set()).add(target)
+                env.setdefault(a.asname or a.name, set()).add(target)
                 if (not mod and a.name in BANNED_IMPORT_MODS) or target in BANNED_CALL_TARGETS:
                     errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: banned import {target!r}")
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                _bind_assign(t, node.value, env)
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
+            _bind_assign(node.target, node.value, env)
 
-    for node in ast.walk(tree):
-        lhs_list = node.targets if isinstance(node, ast.Assign) else ([node.target] if isinstance(node, (ast.AnnAssign, ast.NamedExpr)) else [])
-        val = getattr(node, "value", None)
-        if lhs_list and val is not None and (rhs := _call_chain(val)):
-            res = _resolve(rhs, aliases)
-            for lhs in lhs_list:
-                if isinstance(lhs, ast.Name):
-                    aliases.setdefault(lhs.id, set()).update(res)
+        if isinstance(node, ast.Subscript):
+            val_chain = _call_chain(node.value)
+            val_res = _resolve(val_chain, env)
+            is_vars_call = isinstance(node.value, ast.Call) and bool(_resolve(_call_chain(node.value.func), env) & {"vars", "builtins.vars"})
+            vars_arg_res = _resolve(_call_chain(node.value.args[0]), env) if (is_vars_call and node.value.args) else set()
+            is_mod_dict = any(t.endswith(".__dict__") and t.split(".")[0] in SENSITIVE_SUBSCRIPT_MODS for t in val_res)
+            is_sensitive_vars = is_vars_call and any(t.split(".")[0] in SENSITIVE_SUBSCRIPT_MODS for t in vars_arg_res)
+            if is_mod_dict or is_sensitive_vars:
+                key_lit = _lit_str(node.slice)
+                if key_lit is None or key_lit in SENSITIVE_SUBSCRIPT_KEYS:
+                    errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: reflective dict/vars subscript on sensitive module")
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        raw = _call_chain(node.func)
-        res = _resolve(raw, aliases)
-        has_kw = any(kw.arg is None for kw in node.keywords)
-        has_star = any(isinstance(a, ast.Starred) for a in node.args)
+        if isinstance(node, ast.Call):
+            raw = _call_chain(node.func)
+            res = _resolve(raw, env)
+            has_kw = any(kw.arg is None for kw in node.keywords)
+            has_star = any(isinstance(a, ast.Starred) for a in node.args)
 
-        if ban_eval_exec and (res & {"eval", "exec", "builtins.eval", "builtins.exec"}):
-            errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: eval/exec banned in Ring 1 Python")
-        for hit in sorted(res & BANNED_CALL_TARGETS):
-            errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: banned deserializer {hit!r}")
+            if ban_eval_exec and (res & {"eval", "exec", "builtins.eval", "builtins.exec"}):
+                errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: eval/exec banned in Ring 1 Python")
+            for hit in sorted(res & BANNED_CALL_TARGETS):
+                errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: banned deserializer {hit!r}")
 
-        if "yaml.load" in res:
-            lkw = next((kw.value for kw in node.keywords if kw.arg == "Loader"), None)
-            lres = _resolve(_call_chain(lkw), aliases) if lkw is not None else set()
-            if has_kw or not (lres & {"yaml.SafeLoader", "yaml.CSafeLoader"}):
-                errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: yaml.load requires SafeLoader/CSafeLoader without **kwargs")
+            if "yaml.load" in res:
+                lkw = next((kw.value for kw in node.keywords if kw.arg == "Loader"), None)
+                lres = _resolve(_call_chain(lkw), env) if lkw is not None else set()
+                if has_kw or not (lres & {"yaml.SafeLoader", "yaml.CSafeLoader"}):
+                    errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: yaml.load requires SafeLoader/CSafeLoader")
 
-        if res & {"numpy.load", "np.load"}:
-            if has_kw or has_star:
-                errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: numpy.load with *args/**kwargs disallowed")
-            if len(node.args) >= 3 and not (isinstance(node.args[2], ast.Constant) and node.args[2].value is False):
-                errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: numpy.load positional allow_pickle must be False")
+            if res & {"numpy.load", "np.load"}:
+                if has_kw or has_star:
+                    errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: numpy.load with *args/**kwargs disallowed")
+                if len(node.args) >= 3 and not (isinstance(node.args[2], ast.Constant) and node.args[2].value is False):
+                    errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: numpy.load positional allow_pickle must be False")
+                for kw in node.keywords:
+                    if kw.arg == "allow_pickle" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                        errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: numpy.load allow_pickle must be False")
+
+            if any(t == "from_pretrained" or t.endswith(".from_pretrained") for t in res) and has_kw:
+                errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: from_pretrained with **kwargs disallowed")
             for kw in node.keywords:
-                if kw.arg == "allow_pickle" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
-                    errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: numpy.load allow_pickle must be False")
+                if kw.arg == "trust_remote_code" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
+                    errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: trust_remote_code must be False")
 
-        if any(t == "from_pretrained" or t.endswith(".from_pretrained") for t in res) and has_kw:
-            errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: from_pretrained with **kwargs disallowed")
-        for kw in node.keywords:
-            if kw.arg == "trust_remote_code" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False):
-                errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: trust_remote_code must be False")
+            if res & DYNAMIC_IMPORTERS:
+                arg0 = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+                lit = _lit_str(arg0)
+                if lit is None or lit.split(".")[0] in (BANNED_IMPORT_MODS | {"marshal", "joblib", "torch"}):
+                    errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: banned or dynamic import {lit!r}")
 
-        if res & DYNAMIC_IMPORTERS:
-            arg0 = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
-            lit = _lit_str(arg0)
-            if lit is None:
-                errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: dynamic import with non-literal target banned")
-            elif lit.split(".")[0] in (BANNED_IMPORT_MODS | {"marshal", "joblib", "torch"}):
-                errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: dynamic import of banned module {lit!r}")
+            if res & {"getattr", "builtins.getattr", "operator.attrgetter"}:
+                anodes = node.args if "attrgetter" in raw else node.args[1:2]
+                tgt_res = _resolve(_call_chain(node.args[0]), env) if ("attrgetter" not in raw and node.args) else set()
+                safe_json_getattr = tgt_res == {"json"}
+                for anode in anodes:
+                    lit = _lit_str(anode)
+                    if lit is None:
+                        errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: dynamic non-literal attribute reflection banned")
+                    elif lit in BANNED_REFLECT_ATTRS and not safe_json_getattr:
+                        errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: attribute reflection on banned deserializer {lit!r}")
 
-        if res & {"getattr", "builtins.getattr", "operator.attrgetter"}:
-            anodes = node.args if "attrgetter" in raw else node.args[1:2]
-            for anode in anodes:
-                lit = _lit_str(anode)
-                if lit is None:
-                    errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: dynamic non-literal attribute reflection banned")
-                elif lit in BANNED_REFLECT_ATTRS:
-                    errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: attribute reflection on banned deserializer {lit!r}")
+            if (res & FFI_LOADERS) or any(t == "dlopen" or t.endswith(".dlopen") for t in res):
+                tnode = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+                lit = _lit_str(tnode)
+                is_find = "ctypes.util.find_library" in res
+                if has_kw or has_star or lit is None:
+                    errors.append(f"[ring3-dlopen] {filename}:{node.lineno}: dynamic/non-literal FFI library load banned")
+                elif is_banned_native_lib(lit) or (is_find and is_banned_native_lib(f"lib{lit}")):
+                    errors.append(f"[ring3-dlopen] {filename}:{node.lineno}: banned native library {lit!r} in FFI loader")
 
-        if (res & FFI_LOADERS) or any(t.endswith(".dlopen") for t in res):
-            tnode = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
-            lit = _lit_str(tnode)
-            is_find_lib = "ctypes.util.find_library" in res
-            if has_kw or has_star or lit is None:
-                errors.append(f"[ring3-dlopen] {filename}:{node.lineno}: dynamic/non-literal FFI library load banned")
-            elif is_banned_native_lib(lit) or (is_find_lib and is_banned_native_lib(f"lib{lit}")):
-                errors.append(f"[ring3-dlopen] {filename}:{node.lineno}: banned native library {lit!r} in FFI loader")
+        for child in ast.iter_child_nodes(node):
+            _visit(child, env)
+
+    _visit(tree, {})
     return errors
+
+
+def _collapse_native_strings(body: str) -> str:
+    # Collapse C/Win32 adjacent literals (`"lib" "cuda.so.1"`, `L"nvml" L".dll"`) and Rust `concat!("a", "b")`.
+    s = re.sub(r'"\s*(?:L|u8|u|U)?"', "", body)
+    s = re.sub(r'concat!\s*\(([^)]{0,200})\)', lambda m: "".join(re.findall(r'"([^"]*)"', m.group(1))), s)
+    return s.lower()
 
 
 def scan_non_python_source(source: str, filename: str) -> list[str]:
     errors: list[str] = []
     for m in MULTILINE_DLOPEN_RE.finditer(source):
-        body = m.group(1).lower()
+        body = _collapse_native_strings(m.group(1))
         errors.extend(f"[ring3-dlopen] {filename}: banned native library {p!r} in loader call" for p in BANNED_NATIVE_LIBRARY_PREFIXES if p in body)
     for m in RUST_LINK_RE.finditer(source):
-        body = m.group(1).lower()
+        body = _collapse_native_strings(m.group(1))
         errors.extend(f"[ring3-link] {filename}: banned #[link] native library {p!r}" for p in ("cuda", "cudart", "cublas", "cudnn", "nvidia-ml", "mkl", "nccl", "amdhip64") if p in body)
     for m in JS_IMPORT_RE.finditer(source):
         if is_banned_package_name(m.group(1)):
@@ -391,14 +432,17 @@ def check_source_purity(repo_root: Path, files: Sequence[Path]) -> list[str]:
         sb = _shebang_kind(raw) if not suffix else None
         if suffix in PY_SCAN_EXTS or sb == "python":
             try:
-                errors.extend(scan_python_ast(raw.decode("utf-8"), filename=rel, ban_eval_exec=not rel.startswith("tests/")))
-            except UnicodeDecodeError:
-                pass
+                enc, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+                text = raw.decode(enc)
+            except (SyntaxError, LookupError, UnicodeDecodeError) as exc:
+                errors.append(f"[source-decode] {rel}: failed to decode Python source ({exc})")
+                continue
+            errors.extend(scan_python_ast(text, filename=rel, ban_eval_exec=not rel.startswith("tests/")))
         elif suffix in NON_PY_CODE_EXTS:
             try:
                 errors.extend(scan_non_python_source(raw.decode("utf-8"), filename=rel))
-            except UnicodeDecodeError:
-                pass
+            except UnicodeDecodeError as exc:
+                errors.append(f"[source-decode] {rel}: invalid UTF-8 source ({exc})")
         elif suffix in SHELL_EXTS or sb == "shell":
             low = raw.decode("utf-8", errors="ignore").lower()
             errors.extend(f"[ring3-shell] {rel}: banned native library {p!r}" for p in BANNED_NATIVE_LIBRARY_PREFIXES if p in low)
@@ -406,10 +450,8 @@ def check_source_purity(repo_root: Path, files: Sequence[Path]) -> list[str]:
 
 
 def check_runtime_loaded_modules() -> list[str]:
-    errors: list[str] = []
-    seen: set[str] = set()
-    maps_path = Path("/proc/self/maps")
-    if maps_path.exists():
+    errors, seen = [], set()
+    if (maps_path := Path("/proc/self/maps")).exists():
         for line in maps_path.read_text(encoding="utf-8", errors="ignore").splitlines():
             parts = line.split(maxsplit=5)
             if len(parts) == 6 and (m := parts[5].strip()) and not m.startswith("[") and m not in seen:
@@ -425,63 +467,109 @@ def check_runtime_loaded_modules() -> list[str]:
     return errors
 
 
+def _strict_json_loads(text: str) -> Any:
+    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+    return json.loads(text, object_pairs_hook=_no_dups)
+
+
 def load_and_validate_spdx_overrides(repo_root: Path) -> tuple[dict[tuple[str, str, str], dict[str, Any]], list[str]]:
-    errors: list[str] = []
-    by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    errors, by_key = [], {}
     ov_path = repo_root / "ci" / "spdx_overrides.json"
     if not ov_path.exists():
         return by_key, errors
     try:
-        data = json.loads(_read_bytes_nofollow(ov_path, repo_root).decode("utf-8"))
+        data = _strict_json_loads(_read_bytes_nofollow(ov_path, repo_root).decode("utf-8"))
         assert isinstance(data, dict) and isinstance(data.get("overrides"), list)
     except Exception as exc:
         return by_key, [f"[spdx-overrides] invalid ci/spdx_overrides.json: {exc}"]
     for idx, entry in enumerate(data["overrides"]):
-        if not isinstance(entry, dict):
-            errors.append(f"[spdx-overrides] overrides[{idx}] must be an object")
+        if not isinstance(entry, dict) or set(entry.keys()) != OVERRIDE_KEYS:
+            errors.append(f"[spdx-overrides] overrides[{idx}] must have exact keys {sorted(OVERRIDE_KEYS)}")
             continue
-        eco, name, ver, spdx, sha = (str(entry.get(k, "")) for k in ("ecosystem", "name", "version", "spdx", "sha256"))
+        eco, name, ver, spdx, sha, fname, commit = (str(entry[k]) for k in ("ecosystem", "name", "version", "spdx", "sha256", "artifact_filename", "copying_commit"))
         eco = eco.lower()
-        if eco not in {"pypi", "cargo", "npm"} or not name or not ver:
-            errors.append(f"[spdx-overrides] overrides[{idx}]: missing/invalid ecosystem, name, or version")
+        key = (eco, canonicalize_pep503(name), ver)
+        if eco not in {"pypi", "cargo", "npm"} or not name or not ver or not fname:
+            errors.append(f"[spdx-overrides] overrides[{idx}]: invalid ecosystem/name/version/artifact_filename")
         elif is_banned_package_name(name):
             errors.append(f"[spdx-overrides] overrides[{idx}]: cannot override banned package {name!r}")
-        elif not HEX64_RE.match(sha):
-            errors.append(f"[spdx-overrides] overrides[{idx}] ({name}=={ver}): sha256 must be 64 lowercase hex chars")
+        elif not HEX64_RE.match(sha) or not HEX40_RE.match(commit):
+            errors.append(f"[spdx-overrides] overrides[{idx}] ({name}=={ver}): invalid sha256 or copying_commit")
+        elif key in by_key:
+            errors.append(f"[spdx-overrides] overrides[{idx}]: duplicate override key {key}")
         else:
             try:
                 evaluate_spdx(spdx, category="third_party_code")
-                by_key[(eco, canonicalize_pep503(name), ver)] = entry
+                by_key[key] = entry
             except SpdxError as exc:
                 errors.append(f"[spdx-overrides] overrides[{idx}] ({name}=={ver}): {exc}")
     return by_key, errors
 
 
+def _verify_override_archive(ov: dict[str, Any], artifact_dir: Path | None) -> str | None:
+    if artifact_dir is None:
+        return f"[spdx-overrides] {ov['ecosystem']} {ov['name']}=={ov['version']}: --artifact-dir required to verify archive bytes"
+    apath = artifact_dir / str(ov["artifact_filename"])
+    if not apath.is_file() or apath.is_symlink():
+        return f"[spdx-overrides] {ov['name']}=={ov['version']}: artifact archive not found at {apath}"
+    actual = hashlib.sha256(apath.read_bytes()).hexdigest()
+    if actual != ov["sha256"]:
+        return f"[spdx-overrides] {ov['name']}=={ov['version']}: archive sha256 mismatch"
+    return None
+
+
 def _build_verified_component(
     eco: str, name: str, ver: str, purl: str, raw_spdx: str | None,
     actual_hash: dict[str, str] | None, overrides: dict[tuple[str, str, str], dict[str, Any]],
+    artifact_dir: Path | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     ov = overrides.get((eco, canonicalize_pep503(name), ver))
     if ov is not None:
-        if actual_hash is None or actual_hash.get("alg") != "SHA-256" or ov["sha256"] != actual_hash.get("content"):
-            return None, f"[spdx-overrides] {eco} {name}=={ver}: sha256 mismatch"
+        if err := _verify_override_archive(ov, artifact_dir):
+            return None, err
+        if actual_hash and actual_hash.get("alg") == "SHA-256" and actual_hash.get("content") != ov["sha256"]:
+            return None, f"[spdx-overrides] {name}=={ver}: lockfile sha256 disagrees with override archive"
         spdx_expr = str(ov["spdx"])
+        actual_hash = {"alg": "SHA-256", "content": str(ov["sha256"])}
     else:
         spdx_expr = raw_spdx
     if not spdx_expr:
         return None, f"[{eco}-dep] {name}=={ver}: missing SPDX license"
+    if not actual_hash:
+        return None, f"[{eco}-dep] {name}=={ver}: missing cryptographic digest for SBOM"
     try:
         chosen = evaluate_spdx(spdx_expr, category="third_party_code")
     except SpdxError as exc:
         return None, f"[{eco}-dep] {name}=={ver}: {exc}"
-    comp: dict[str, Any] = {
+    return {
         "type": "library", "name": name, "version": ver, "purl": purl,
-        "licenses": [{"expression": spdx_expr}],
+        "licenses": [{"expression": spdx_expr}], "hashes": [actual_hash],
         "properties": [{"name": "ck:ol9:chosen_branch", "value": chosen}],
-    }
-    if actual_hash:
-        comp["hashes"] = [actual_hash]
-    return comp, None
+    }, None
+
+
+def _dist_payload_sha256(dist: importlib_metadata.Distribution) -> str | None:
+    """Hash actual installed file payload bytes (sorted relative paths, excluding RECORD)."""
+    files = list(dist.files or [])
+    if not files:
+        return None
+    h = hashlib.sha256()
+    hashed = 0
+    for f in sorted(files, key=lambda p: p.as_posix()):
+        if f.name == "RECORD":
+            continue
+        loc = Path(str(dist.locate_file(f)))
+        if loc.is_file() and not loc.is_symlink():
+            h.update(f.as_posix().encode("utf-8") + b"\x00")
+            h.update(loc.read_bytes())
+            hashed += 1
+    return h.hexdigest() if hashed else None
 
 
 def _python_dist_spdx(dist: importlib_metadata.Distribution) -> str | None:
@@ -507,27 +595,51 @@ def _req_extras(s: str) -> set[str]:
     return {canonicalize_pep503(x) for x in m.group(1).split(",") if x.strip()} if m else set()
 
 
-def _collect_python_components(repo_root: Path, overrides: dict[tuple[str, str, str], dict[str, Any]], static_only: bool) -> tuple[list[dict[str, Any]], list[str]]:
-    errors, components = [], []
+def _eval_dep_marker(dep: str, extras: set[str]) -> tuple[bool, str, set[str]]:
+    try:
+        from packaging.requirements import Requirement
+        r = Requirement(dep)
+        if r.marker is not None:
+            ok = r.marker.evaluate({"extra": ""}) or any(r.marker.evaluate({"extra": ex}) for ex in extras)
+            return ok, r.name, {canonicalize_pep503(x) for x in r.extras}
+        return True, r.name, {canonicalize_pep503(x) for x in r.extras}
+    except ImportError:
+        extra_eqs = [canonicalize_pep503(e) for e in re.findall(r"""extra\s*==\s*["']([^"']+)["']""", dep)]
+        if extra_eqs and not (set(extra_eqs) & extras) and "extra !=" not in dep:
+            return False, _req_name(dep), _req_extras(dep)
+        return True, _req_name(dep), _req_extras(dep)
+
+
+def _collect_python_components(
+    repo_root: Path, overrides: dict[tuple[str, str, str], dict[str, Any]],
+    static_only: bool, artifact_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[str], list[Path]]:
+    errors, components, ext_bins = [], [], []
     pyproject = repo_root / "pyproject.toml"
     if not pyproject.exists():
-        return components, errors
+        return components, errors, ext_bins
     try:
         data = tomllib.loads(_read_bytes_nofollow(pyproject, repo_root).decode("utf-8"))
     except Exception as exc:
-        return components, [f"[pyproject] parse error: {exc}"]
+        return components, [f"[pyproject] parse error: {exc}"], ext_bins
     project = data.get("project", {})
     lic = project.get("license", {})
-    lic_text = lic.get("text") if isinstance(lic, dict) else str(lic)
-    if lic_text != "Apache-2.0":
-        errors.append(f"[pyproject] project license must be 'Apache-2.0', got {lic_text!r}")
+    if (lic.get("text") if isinstance(lic, dict) else str(lic)) != "Apache-2.0":
+        errors.append("[pyproject] project license must be 'Apache-2.0'")
 
-    reqs = list(project.get("dependencies", []))
-    for grp in (project.get("optional-dependencies") or {}).values():
-        reqs.extend(grp)
-    queue = [(_req_name(r), _req_extras(r)) for r in reqs]
-    visited: dict[str, set[str]] = {}
-    emitted: set[str] = set()
+    queue: list[tuple[str, set[str]]] = []
+    for r in project.get("dependencies", []):
+        ok, dn, dex = _eval_dep_marker(r, set())
+        if ok and dn:
+            queue.append((dn, dex))
+    for grp_name, grp in (project.get("optional-dependencies") or {}).items():
+        gnorm = canonicalize_pep503(grp_name)
+        for r in grp:
+            ok, dn, dex = _eval_dep_marker(r, {gnorm})
+            if ok and dn:
+                queue.append((dn, dex))
+
+    visited, emitted = {}, set()
     while queue:
         pkg_raw, extras = queue.pop(0)
         norm = canonicalize_pep503(pkg_raw)
@@ -546,34 +658,29 @@ def _collect_python_components(repo_root: Path, overrides: dict[tuple[str, str, 
             continue
         if norm not in emitted:
             emitted.add(norm)
-            rec_txt = dist.read_text("RECORD")
-            h = {"alg": "SHA-256", "content": hashlib.sha256(rec_txt.encode("utf-8")).hexdigest()} if rec_txt else None
-            comp, err = _build_verified_component("pypi", dist.metadata["Name"], dist.version, f"pkg:pypi/{norm}@{dist.version}", _python_dist_spdx(dist), h, overrides)
+            p_sha = _dist_payload_sha256(dist)
+            h = {"alg": "SHA-256", "content": p_sha} if p_sha else None
+            comp, err = _build_verified_component("pypi", dist.metadata["Name"], dist.version, f"pkg:pypi/{norm}@{dist.version}", _python_dist_spdx(dist), h, overrides, artifact_dir)
             if err:
                 errors.append(err)
             elif comp:
                 components.append(comp)
+            for df in dist.files or []:
+                if df.suffix.lower() in {".so", ".dylib", ".pyd"}:
+                    loc = Path(str(dist.locate_file(df)))
+                    if loc.is_file() and not loc.is_symlink():
+                        ext_bins.append(loc)
         for dep in dist.requires or []:
-            try:
-                from packaging.requirements import Requirement
-                req_obj = Requirement(dep)
-                if req_obj.marker is not None:
-                    env_matches = req_obj.marker.evaluate({"extra": ""}) or any(
-                        req_obj.marker.evaluate({"extra": ex}) for ex in extras
-                    )
-                    if not env_matches:
-                        continue
-                queue.append((req_obj.name, {canonicalize_pep503(x) for x in req_obj.extras}))
-            except Exception:
-                em = re.search(r"""extra\s*==\s*["']([^"']+)["']""", dep)
-                if em and canonicalize_pep503(em.group(1)) not in extras:
-                    continue
-                if dn := _req_name(dep):
-                    queue.append((dn, _req_extras(dep)))
-    return components, errors
+            ok, dn, dex = _eval_dep_marker(dep, extras)
+            if ok and dn:
+                queue.append((dn, dex))
+    return components, errors, ext_bins
 
 
-def _collect_cargo_components(repo_root: Path, overrides: dict[tuple[str, str, str], dict[str, Any]], static_only: bool) -> tuple[list[dict[str, Any]], list[str]]:
+def _collect_cargo_components(
+    repo_root: Path, overrides: dict[tuple[str, str, str], dict[str, Any]],
+    static_only: bool, artifact_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
     errors, components = [], []
     cargo_toml = repo_root / "Cargo.toml"
     if not cargo_toml.exists():
@@ -603,7 +710,7 @@ def _collect_cargo_components(repo_root: Path, overrides: dict[tuple[str, str, s
         name, ver, lic = pkg["name"], pkg["version"], (pkg.get("license") or "").strip()
         if pkg["id"] in ws:
             if lic != "Apache-2.0":
-                errors.append(f"[cargo-ring1] workspace crate {name} license must be 'Apache-2.0', got {lic!r}")
+                errors.append(f"[cargo-ring1] workspace crate {name} license must be 'Apache-2.0'")
             continue
         if is_banned_package_name(name):
             errors.append(f"[cargo-dep] banned crate: {name}=={ver}")
@@ -611,7 +718,7 @@ def _collect_cargo_components(repo_root: Path, overrides: dict[tuple[str, str, s
         csum = checksums.get((canonicalize_pep503(name), ver))
         h = {"alg": "SHA-256", "content": csum} if csum else None
         norm_lic = re.sub(r"\s*/\s*", " OR ", lic) if lic else None
-        comp, err = _build_verified_component("cargo", name, ver, f"pkg:cargo/{name}@{ver}", norm_lic, h, overrides)
+        comp, err = _build_verified_component("cargo", name, ver, f"pkg:cargo/{name}@{ver}", norm_lic, h, overrides, artifact_dir)
         if err:
             errors.append(err)
         elif comp:
@@ -632,14 +739,16 @@ def _parse_sri(integrity: str) -> dict[str, str] | None:
         return None
 
 
-def check_lockfiles_and_node(repo_root: Path, overrides: dict[tuple[str, str, str], dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], list[str]]:
-    errors, node_components = [], []
-    overrides = overrides or {}
+def check_lockfiles_and_node(
+    repo_root: Path, overrides: dict[tuple[str, str, str], dict[str, Any]] | None = None,
+    artifact_dir: Path | None = None, static_only: bool = False,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    errors, extra_components, overrides = [], [], (overrides or {})
     if (pj := repo_root / "package.json").exists():
         try:
-            data = json.loads(_read_bytes_nofollow(pj, repo_root).decode("utf-8"))
+            data = _strict_json_loads(_read_bytes_nofollow(pj, repo_root).decode("utf-8"))
             if data.get("license") != "Apache-2.0":
-                errors.append(f"[package.json] root license must be 'Apache-2.0', got {data.get('license')!r}")
+                errors.append("[package.json] root license must be 'Apache-2.0'")
             for sec in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
                 for dep in (data.get(sec) or {}):
                     if is_banned_package_name(dep):
@@ -649,29 +758,25 @@ def check_lockfiles_and_node(repo_root: Path, overrides: dict[tuple[str, str, st
 
     if (pl := repo_root / "package-lock.json").exists():
         try:
-            ldata = json.loads(_read_bytes_nofollow(pl, repo_root).decode("utf-8"))
+            ldata = _strict_json_loads(_read_bytes_nofollow(pl, repo_root).decode("utf-8"))
             assert isinstance(ldata, dict) and isinstance(ldata.get("packages"), dict)
             for ppath, entry in ldata["packages"].items():
                 if not ppath or not isinstance(entry, dict):
                     continue
-                name = str(entry.get("name") or ppath.split("node_modules/")[-1])
-                ver = str(entry.get("version") or "")
+                name, ver = str(entry.get("name") or ppath.split("node_modules/")[-1]), str(entry.get("version") or "")
                 if is_banned_package_name(name):
                     errors.append(f"[package-lock.json] banned package {name!r}")
                     continue
                 sri = _parse_sri(str(entry.get("integrity", "")))
-                if not sri:
-                    errors.append(f"[package-lock.json] {name}@{ver}: missing or invalid integrity digest")
-                    continue
-                comp, err = _build_verified_component("npm", name, ver, f"pkg:npm/{name}@{ver}", str(entry.get("license") or "") or None, sri, overrides)
+                comp, err = _build_verified_component("npm", name, ver, f"pkg:npm/{name}@{ver}", str(entry.get("license") or "") or None, sri, overrides, artifact_dir)
                 if err:
                     errors.append(err)
                 elif comp:
-                    node_components.append(comp)
+                    extra_components.append(comp)
         except Exception as exc:
             errors.append(f"[package-lock.json] parse error: {exc}")
 
-    for req_file in sorted(repo_root.glob("requirements*.txt")):
+    for req_file in sorted(list(repo_root.glob("requirements*.txt")) + list((repo_root / "ci").glob("requirements*.lock"))):
         try:
             for ln, line in enumerate(_read_bytes_nofollow(req_file, repo_root).decode("utf-8").splitlines(), 1):
                 st = line.split("#", 1)[0].strip()
@@ -682,9 +787,33 @@ def check_lockfiles_and_node(repo_root: Path, overrides: dict[tuple[str, str, st
 
     if (uv := repo_root / "uv.lock").exists():
         try:
-            for pkg in tomllib.loads(_read_bytes_nofollow(uv, repo_root).decode("utf-8")).get("package", []):
-                if is_banned_package_name(n := str(pkg.get("name", ""))):
-                    errors.append(f"[uv.lock] banned Ring 1/2 package {n!r}")
+            uv_data = tomllib.loads(_read_bytes_nofollow(uv, repo_root).decode("utf-8"))
+            for pkg in uv_data.get("package", []):
+                name, ver = str(pkg.get("name", "")), str(pkg.get("version", ""))
+                if is_banned_package_name(name):
+                    errors.append(f"[uv.lock] banned Ring 1/2 package {name!r}")
+                    continue
+                if isinstance(pkg.get("source"), dict) and "editable" in pkg["source"]:
+                    continue
+                if static_only:
+                    continue
+                raw_lic, h = pkg.get("license"), None
+                for w in pkg.get("wheels", []):
+                    if isinstance(w, dict) and str(w.get("hash", "")).startswith("sha256:"):
+                        h = {"alg": "SHA-256", "content": str(w["hash"]).split(":", 1)[1]}
+                        break
+                if not raw_lic:
+                    try:
+                        d = importlib_metadata.distribution(name)
+                        raw_lic = _python_dist_spdx(d)
+                        h = h or ({"alg": "SHA-256", "content": p} if (p := _dist_payload_sha256(d)) else None)
+                    except importlib_metadata.PackageNotFoundError:
+                        pass
+                comp, err = _build_verified_component("pypi", name, ver, f"pkg:pypi/{canonicalize_pep503(name)}@{ver}", raw_lic, h, overrides, artifact_dir)
+                if err:
+                    errors.append(f"[uv.lock] {err}")
+                elif comp:
+                    extra_components.append(comp)
         except Exception as exc:
             errors.append(f"[uv.lock] parse error: {exc}")
 
@@ -693,20 +822,51 @@ def check_lockfiles_and_node(repo_root: Path, overrides: dict[tuple[str, str, st
             txt = _read_bytes_nofollow(pm, repo_root).decode("utf-8")
             if "lockfileVersion" not in txt:
                 raise ValueError("missing lockfileVersion")
-            for m in re.finditer(r"^\s+['\"]?(@?[A-Za-z0-9_./-]+)@[0-9]", txt, re.MULTILINE):
-                if is_banned_package_name(m.group(1)):
-                    errors.append(f"[pnpm-lock.yaml] banned Ring 1/2 package {m.group(1)!r}")
+            in_pkgs = False
+            cur_pkg: tuple[str, str] | None = None
+            cur_sri: dict[str, str] | None = None
+
+            def _flush_pnpm() -> None:
+                if cur_pkg is None:
+                    return
+                n, v = cur_pkg
+                if is_banned_package_name(n):
+                    errors.append(f"[pnpm-lock.yaml] banned Ring 1/2 package {n!r}")
+                    return
+                if static_only:
+                    return
+                nm_pj = repo_root / "node_modules" / n / "package.json"
+                raw_lic = None
+                if nm_pj.is_file() and not nm_pj.is_symlink():
+                    raw_lic = str(json.loads(nm_pj.read_text(encoding="utf-8")).get("license") or "") or None
+                comp, err = _build_verified_component("npm", n, v, f"pkg:npm/{n}@{v}", raw_lic, cur_sri, overrides, artifact_dir)
+                if err:
+                    errors.append(f"[pnpm-lock.yaml] {err}")
+                elif comp:
+                    extra_components.append(comp)
+
+            for line in txt.splitlines():
+                if re.match(r"^[A-Za-z]", line):
+                    _flush_pnpm()
+                    cur_pkg, cur_sri = None, None
+                    in_pkgs = line.startswith("packages:")
+                elif in_pkgs and (m := re.match(r"^\s{2}['\"]?(@?[A-Za-z0-9_./-]+)@([0-9][^'\":\s]*)['\"]?:", line)):
+                    _flush_pnpm()
+                    cur_pkg, cur_sri = (m.group(1), m.group(2)), None
+                elif in_pkgs and cur_pkg and (im := re.search(r"integrity:\s*['\"]?([a-z0-9]+-[A-Za-z0-9+/=]+)['\"]?", line)):
+                    cur_sri = _parse_sri(im.group(1))
+            _flush_pnpm()
         except Exception as exc:
             errors.append(f"[pnpm-lock.yaml] parse error: {exc}")
-    return node_components, errors
+    return extra_components, errors
 
 
-def _validate_sbom_comp(comp: Any, label: str, cat: LicenseCategory, child_cat: LicenseCategory, errors: list[str], depth: int = 0) -> None:
+def _validate_sbom_comp(comp: Any, label: str, cat: LicenseCategory, child_cat: LicenseCategory, errors: list[str], require_purl_hash: bool, depth: int = 0) -> None:
     if depth > 32 or not isinstance(comp, dict):
-        errors.append(f"[sbom] {label}: invalid component object or nesting depth")
+        errors.append(f"[sbom] {label}: invalid component object or depth")
         return
     if comp.get("type") not in CYCLONEDX_TYPES:
-        errors.append(f"[sbom] {label}: invalid CycloneDX 1.6 component type {comp.get('type')!r}")
+        errors.append(f"[sbom] {label}: invalid CycloneDX 1.6 type {comp.get('type')!r}")
     name, ver = comp.get("name"), comp.get("version")
     if not isinstance(name, str) or not name.strip():
         errors.append(f"[sbom] {label}: missing non-empty 'name'")
@@ -715,6 +875,19 @@ def _validate_sbom_comp(comp: Any, label: str, cat: LicenseCategory, child_cat: 
         errors.append(f"[sbom] {name}: missing non-empty 'version'")
     if is_banned_package_name(name):
         errors.append(f"[sbom] banned package in SBOM: {name}=={ver}")
+    if require_purl_hash:
+        purl = comp.get("purl")
+        if not isinstance(purl, str) or not purl.startswith("pkg:"):
+            errors.append(f"[sbom] {name}=={ver}: missing or invalid 'purl'")
+        hashes = comp.get("hashes")
+        if not isinstance(hashes, list) or not hashes:
+            errors.append(f"[sbom] {name}=={ver}: missing required 'hashes'")
+        else:
+            for h in hashes:
+                alg, content = (h.get("alg"), h.get("content")) if isinstance(h, dict) else (None, None)
+                exp_len = HASH_LEN_BY_ALG.get(str(alg))
+                if not exp_len or not isinstance(content, str) or len(content) != exp_len or not re.match(r"\A[0-9a-f]+\Z", content):
+                    errors.append(f"[sbom] {name}=={ver}: malformed hash entry {h!r}")
     lics = comp.get("licenses")
     if not isinstance(lics, list) or not lics:
         errors.append(f"[sbom] {name}=={ver}: missing 'licenses'")
@@ -732,48 +905,56 @@ def _validate_sbom_comp(comp: Any, label: str, cat: LicenseCategory, child_cat: 
                 evaluate_spdx(expr, category=cat)
             except SpdxError as exc:
                 errors.append(f"[sbom] {name}=={ver}: {exc}")
-    if (nested := comp.get("components")) is not None:
-        if not isinstance(nested, list):
-            errors.append(f"[sbom] {name}: nested 'components' must be an array")
-        else:
-            for idx, ch in enumerate(nested):
-                _validate_sbom_comp(ch, f"{label}.components[{idx}]", child_cat, child_cat, errors, depth + 1)
+    nested = comp.get("components")
+    if nested is not None and not isinstance(nested, list):
+        errors.append(f"[sbom] {name}: nested 'components' must be an array")
+    for idx, ch in enumerate(nested) if isinstance(nested, list) else ():
+        _validate_sbom_comp(ch, f"{label}.components[{idx}]", child_cat, child_cat, errors, True, depth + 1)
 
 
 def validate_cyclonedx_sbom(sbom: dict[str, Any], category: LicenseCategory = "third_party_code", allow_empty_components: bool = False) -> list[str]:
     errors: list[str] = []
     if not isinstance(sbom, dict):
         return ["[sbom] root must be a JSON object"]
-    if sbom.get("bomFormat") != "CycloneDX":
-        errors.append(f"[sbom] bomFormat must be 'CycloneDX', got {sbom.get('bomFormat')!r}")
-    if sbom.get("specVersion") != "1.6":
-        errors.append(f"[sbom] specVersion must be '1.6', got {sbom.get('specVersion')!r}")
+    if sbom.get("bomFormat") != "CycloneDX" or sbom.get("specVersion") != "1.6":
+        errors.append("[sbom] bomFormat must be 'CycloneDX' and specVersion '1.6'")
     if not isinstance(sbom.get("version"), int) or isinstance(sbom.get("version"), bool) or sbom["version"] < 1:
-        errors.append(f"[sbom] 'version' must be integer >= 1, got {sbom.get('version')!r}")
+        errors.append("[sbom] 'version' must be integer >= 1")
+    if not isinstance(sbom.get("serialNumber"), str) or not UUID_URN_RE.match(sbom["serialNumber"]):
+        errors.append("[sbom] 'serialNumber' must match urn:uuid:<uuid>")
     md = sbom.get("metadata")
     if not isinstance(md, dict) or not isinstance(md.get("component"), dict):
         errors.append("[sbom] missing or invalid 'metadata.component'")
     else:
-        _validate_sbom_comp(md["component"], "metadata.component", "first_party", category, errors)
+        if "timestamp" in md and (not isinstance(md["timestamp"], str) or not ISO8601_Z_RE.match(md["timestamp"])):
+            errors.append("[sbom] metadata.timestamp must be ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ)")
+        _validate_sbom_comp(md["component"], "metadata.component", "first_party", category, errors, False)
     comps = sbom.get("components")
     if not isinstance(comps, list):
         return errors + ["[sbom] 'components' must be an array"]
     if not comps and not allow_empty_components:
         errors.append("[sbom] 'components' must not be empty")
     for idx, comp in enumerate(comps):
-        _validate_sbom_comp(comp, f"components[{idx}]", category, category, errors)
+        _validate_sbom_comp(comp, f"components[{idx}]", category, category, errors, True)
     return errors
 
 
 def validate_dataset_record_licenses(licenses: Sequence[str], public_domain_provenance: str | None = None) -> list[str]:
     if not licenses:
         return ["[dataset-spdx] dataset must declare at least one SPDX license"]
-    errors: list[str] = []
+    errors, pd_used = [], False
     for expr in licenses:
         try:
-            evaluate_spdx(expr, category="dataset_and_base_weights", public_domain_provenance=public_domain_provenance)
-        except SpdxError as exc:
-            errors.append(f"[dataset-spdx] {exc}")
+            evaluate_spdx_with_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=None)
+        except SpdxError:
+            try:
+                _, leaves = evaluate_spdx_with_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=public_domain_provenance)
+                if leaves & PUBLIC_DOMAIN_SPDX:
+                    pd_used = True
+            except SpdxError as exc:
+                errors.append(f"[dataset-spdx] {exc}")
+    if public_domain_provenance is not None and not pd_used and not errors:
+        errors.append("[dataset-spdx] public_domain_provenance supplied when no dataset license chose a PD branch")
     return errors
 
 
@@ -793,12 +974,18 @@ def generate_cyclonedx_sbom(components: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _discover_built_binaries(repo_root: Path) -> list[Path]:
     found: list[Path] = []
+    skip_dirs = {"incremental", ".fingerprint", "examples"}
+    skip_exts = {".d", ".rlib", ".rmeta", ".json", ".o", ".a", ".pdb", ".txt", ".py", ".rs", ".toml"}
     for sub in ("target/debug", "target/release", "build", "dist"):
         base = repo_root / sub
         if not base.is_dir():
             continue
-        for p in sorted(base.iterdir()):
-            if p.is_file() and not p.is_symlink() and p.suffix not in {".d", ".rlib", ".rmeta", ".json"}:
+        for root, dirs, files in os.walk(base, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not (Path(root) / d).is_symlink())
+            for fname in sorted(files):
+                p = Path(root) / fname
+                if p.is_symlink() or p.suffix.lower() in skip_exts:
+                    continue
                 try:
                     if is_native_binary_bytes(p.read_bytes()[:4]):
                         found.append(p)
@@ -809,7 +996,8 @@ def _discover_built_binaries(repo_root: Path) -> list[Path]:
 
 def run_purity_gate(
     repo_root: Path, static_only: bool = False, scan_binaries: bool = False,
-    emit_sbom: Path | None = None, check_sbom: Path | None = None, scan_elfs: Sequence[Path] = (),
+    emit_sbom: Path | None = None, check_sbom: Path | None = None,
+    scan_elfs: Sequence[Path] = (), artifact_dir: Path | None = None,
 ) -> tuple[bool, list[str], dict[str, Any]]:
     files, errors = _iter_repo_files(repo_root)
     overrides, ov_errs = load_and_validate_spdx_overrides(repo_root)
@@ -818,24 +1006,37 @@ def run_purity_gate(
     errors.extend(check_banned_artifact_files(repo_root, files))
     errors.extend(check_source_purity(repo_root, files))
     errors.extend(check_runtime_loaded_modules())
-    node_c, lock_errs = check_lockfiles_and_node(repo_root, overrides)
-    py_c, py_errs = _collect_python_components(repo_root, overrides, static_only=static_only)
-    cargo_c, cargo_errs = _collect_cargo_components(repo_root, overrides, static_only=static_only)
+    lock_c, lock_errs = check_lockfiles_and_node(repo_root, overrides, artifact_dir=artifact_dir, static_only=static_only)
+    py_c, py_errs, py_exts = _collect_python_components(repo_root, overrides, static_only=static_only, artifact_dir=artifact_dir)
+    cargo_c, cargo_errs = _collect_cargo_components(repo_root, overrides, static_only=static_only, artifact_dir=artifact_dir)
     errors.extend(lock_errs + py_errs + cargo_errs)
-    sbom = generate_cyclonedx_sbom(py_c + cargo_c + node_c)
+    # Deduplicate components by purl (e.g. pyproject + uv.lock).
+    dedup = {c["purl"]: c for c in (py_c + cargo_c + lock_c)}
+    sbom = generate_cyclonedx_sbom(list(dedup.values()))
     errors.extend(validate_cyclonedx_sbom(sbom, category="third_party_code", allow_empty_components=static_only))
 
-    targets = list(scan_elfs) + (_discover_built_binaries(repo_root) if (scan_binaries and not static_only) else [])
-    for bp in targets:
+    targets = list(scan_elfs) + ((_discover_built_binaries(repo_root) + py_exts) if (scan_binaries and not static_only) else [])
+    for bp in dict.fromkeys(targets):
         errors.extend(scan_binary_artifact(bp))
-    if emit_sbom is not None and not errors:
-        emit_sbom.parent.mkdir(parents=True, exist_ok=True)
-        emit_sbom.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
-    if check_sbom is not None:
+
+    if check_sbom is not None and (emit_sbom is None or check_sbom.resolve() != emit_sbom.resolve()):
         try:
-            errors.extend(validate_cyclonedx_sbom(json.loads(check_sbom.read_text(encoding="utf-8")), category="third_party_code"))
+            errors.extend(validate_cyclonedx_sbom(_strict_json_loads(check_sbom.read_text(encoding="utf-8")), category="third_party_code"))
         except Exception as exc:
             errors.append(f"[sbom] failed to read {check_sbom}: {exc}")
+
+    # Atomic post-validation SBOM emission ONLY when zero errors exist.
+    if emit_sbom is not None and not errors:
+        emit_sbom.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(emit_sbom.parent), prefix=".sbom-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(sbom, indent=2) + "\n")
+            os.replace(tmp_name, emit_sbom)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
     return (not errors), errors, sbom
 
 
@@ -845,6 +1046,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--static-only", action="store_true")
     p.add_argument("--scan-binaries", action="store_true")
     p.add_argument("--scan-elf", "--scan-binary", dest="scan_elf", action="append", default=[])
+    p.add_argument("--artifact-dir", default=None, help="Directory holding downloaded archives for hash-bound overrides")
     p.add_argument("--sbom-out", "--emit-sbom", dest="sbom_out", default=None)
     p.add_argument("--validate-sbom", "--check-sbom", dest="validate_sbom", default=None)
     a = p.parse_args(argv)
@@ -853,6 +1055,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         emit_sbom=Path(a.sbom_out).resolve() if a.sbom_out else None,
         check_sbom=Path(a.validate_sbom).resolve() if a.validate_sbom else None,
         scan_elfs=[Path(x).resolve() for x in a.scan_elf],
+        artifact_dir=Path(a.artifact_dir).resolve() if a.artifact_dir else None,
     )
     if not ok:
         print(f"OL9 PURITY GATE FAILED ({len(errors)} violation(s)):", file=sys.stderr)

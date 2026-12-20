@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # Common Knowledge Phase 0: Experiment Harnesses and Credible-Exit Launch Gate Specification
 
 - **Project:** Common Knowledge (`BitcoinErrorLog/common-knowledge`, `Apache-2.0`; renamed from Mixup per [`OL2`](../decisions.md))

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""OL9 Three-Ring SPDX 2.2 boolean expression parser and evaluator."""
+"""OL9 Three-Ring SPDX 2.2 boolean expression parser and selected-branch evaluator."""
 
 from __future__ import annotations
 
@@ -8,24 +8,14 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ck_core.constants import (
-    ALLOWED_SPDX_WITH_PAIRS,
-    DATASET_AND_BASE_WEIGHTS_SPDX,
-    FIRST_PARTY_SPDX,
-    HARD_DENIED_SPDX_EXACT,
-    HARD_DENIED_SPDX_PREFIXES,
-    PUBLIC_DOMAIN_PROVENANCE,
-    PUBLIC_DOMAIN_SPDX,
-    THIRD_PARTY_CODE_SPDX,
+    ALLOWED_SPDX_WITH_PAIRS, DATASET_AND_BASE_WEIGHTS_SPDX, FIRST_PARTY_SPDX,
+    HARD_DENIED_SPDX_EXACT, HARD_DENIED_SPDX_PREFIXES, PUBLIC_DOMAIN_PROVENANCE,
+    PUBLIC_DOMAIN_SPDX, THIRD_PARTY_CODE_SPDX,
 )
 
-MAX_SPDX_BYTES = 4096
-MAX_SPDX_TOKENS = 256
-MAX_SPDX_DEPTH = 32
-_ASCII_WS = frozenset(" \t\n\r")
-_PEP503_RE = re.compile(r"[-_.]+")
-
+MAX_SPDX_BYTES, MAX_SPDX_TOKENS, MAX_SPDX_DEPTH = 4096, 256, 32
+_ASCII_WS, _PEP503_RE = frozenset(" \t\n\r"), re.compile(r"[-_.]+")
 LicenseCategory = Literal["first_party", "third_party_code", "dataset_and_base_weights"]
-
 _ALLOWLISTS: dict[LicenseCategory, frozenset[str]] = {
     "first_party": frozenset(FIRST_PARTY_SPDX),
     "third_party_code": frozenset(THIRD_PARTY_CODE_SPDX),
@@ -38,7 +28,6 @@ class SpdxError(ValueError):
 
 
 def canonicalize_pep503(name: str) -> str:
-    """Normalize package names per PEP 503 (preserving @scope/ prefix for npm)."""
     s = name.strip().lower()
     if s.startswith("@") and "/" in s:
         scope, pkg = s.split("/", 1)
@@ -70,8 +59,7 @@ _Expr = _Simple | _And | _Or
 def _tokenize(expr: str) -> list[tuple[str, str]]:
     if len(expr.encode("utf-8")) > MAX_SPDX_BYTES:
         raise SpdxError(f"SPDX expression exceeds {MAX_SPDX_BYTES}-byte cap")
-    tokens: list[tuple[str, str]] = []
-    i, n = 0, len(expr)
+    tokens, i, n = [], 0, len(expr)
     while i < n:
         ch = expr[i]
         if ch in _ASCII_WS:
@@ -79,21 +67,17 @@ def _tokenize(expr: str) -> list[tuple[str, str]]:
             continue
         if len(tokens) >= MAX_SPDX_TOKENS:
             raise SpdxError(f"SPDX expression exceeds {MAX_SPDX_TOKENS}-token cap")
-        if ch == "(":
-            tokens.append(("LPAREN", "("))
-            i += 1
-            continue
-        if ch == ")":
-            tokens.append(("RPAREN", ")"))
+        if ch in "()":
+            tokens.append(("LPAREN" if ch == "(" else "RPAREN", ch))
             i += 1
             continue
         start = i
-        while i < n and (expr[i].isascii() and (expr[i].isalnum() or expr[i] in "-.+_")):
+        while i < n and expr[i].isascii() and (expr[i].isalnum() or expr[i] in "-.+_"):
             i += 1
         if i == start:
             raise SpdxError(f"unexpected character {ch!r} in SPDX expression")
-        word = expr[start:i]
-        tokens.append((word, word) if word in {"AND", "OR", "WITH"} else ("IDENT", word))
+        w = expr[start:i]
+        tokens.append((w, w) if w in {"AND", "OR", "WITH"} else ("IDENT", w))
     if not tokens:
         raise SpdxError("empty SPDX expression")
     return tokens
@@ -101,9 +85,7 @@ def _tokenize(expr: str) -> list[tuple[str, str]]:
 
 class _Parser:
     def __init__(self, tokens: list[tuple[str, str]]) -> None:
-        self._tokens = tokens
-        self._pos = 0
-        self._depth = 0
+        self._tokens, self._pos, self._depth = tokens, 0, 0
 
     def _peek(self) -> tuple[str, str] | None:
         return self._tokens[self._pos] if self._pos < len(self._tokens) else None
@@ -138,8 +120,7 @@ class _Parser:
                 raise SpdxError(f"SPDX parenthesis nesting exceeds depth {MAX_SPDX_DEPTH}")
             self._pos += 1
             inner = self._parse_or()
-            closing = self._peek()
-            if closing is None or closing[0] != "RPAREN":
+            if (c := self._peek()) is None or c[0] != "RPAREN":
                 raise SpdxError("unclosed '(' in SPDX expression")
             self._pos += 1
             self._depth -= 1
@@ -149,53 +130,30 @@ class _Parser:
             lic, exc = tok[1], None
             if (nxt := self._peek()) is not None and nxt[0] == "WITH":
                 self._pos += 1
-                exc_tok = self._peek()
-                if exc_tok is None or exc_tok[0] != "IDENT":
+                if (et := self._peek()) is None or et[0] != "IDENT":
                     raise SpdxError("expected SPDX exception identifier after WITH")
                 self._pos += 1
-                exc = exc_tok[1]
+                exc = et[1]
             return _Simple(license_id=lic, exception=exc)
         raise SpdxError(f"expected license identifier or '(', got {tok[1]!r}")
 
 
-def _collect_leaves(node: _Expr, out: list[str]) -> None:
-    if isinstance(node, _Simple):
-        out.append(node.license_id)
-    else:
-        _collect_leaves(node.left, out)
-        _collect_leaves(node.right, out)
-
-
 def is_hard_denied_spdx(license_id: str) -> bool:
-    if license_id.upper() in HARD_DENIED_SPDX_EXACT:
-        return True
-    low = license_id.lower()
-    return any(low.startswith(p.lower()) for p in HARD_DENIED_SPDX_PREFIXES)
+    return license_id.upper() in HARD_DENIED_SPDX_EXACT or any(license_id.lower().startswith(p.lower()) for p in HARD_DENIED_SPDX_PREFIXES)
 
 
-def _eval(node: _Expr, category: LicenseCategory) -> str:
-    allowlist = _ALLOWLISTS[category]
+def _eval_candidates(node: _Expr, category: LicenseCategory) -> list[tuple[str, frozenset[str]]]:
+    allow = _ALLOWLISTS[category]
     if isinstance(node, _Simple):
-        if is_hard_denied_spdx(node.license_id):
-            raise SpdxError(f"SPDX license {node.license_id!r} is explicitly hard-denied under OL9")
-        if node.license_id not in allowlist:
-            raise SpdxError(f"SPDX license {node.license_id!r} is not in OL9 {category} allowlist")
+        if is_hard_denied_spdx(node.license_id) or node.license_id not in allow:
+            return []
         if node.exception is not None:
-            if (node.license_id, node.exception) not in ALLOWED_SPDX_WITH_PAIRS:
-                raise SpdxError(
-                    f"SPDX WITH pair '{node.license_id} WITH {node.exception}' is not permitted under OL9"
-                )
-            return f"{node.license_id} WITH {node.exception}"
-        return node.license_id
+            return [(f"{node.license_id} WITH {node.exception}", frozenset({node.license_id}))] if (node.license_id, node.exception) in ALLOWED_SPDX_WITH_PAIRS else []
+        return [(node.license_id, frozenset({node.license_id}))]
     if isinstance(node, _And):
-        return f"({_eval(node.left, category)} AND {_eval(node.right, category)})"
-    try:
-        return _eval(node.left, category)
-    except SpdxError as lerr:
-        try:
-            return _eval(node.right, category)
-        except SpdxError as rerr:
-            raise SpdxError(f"no disjunct satisfied OL9 {category}: ({lerr}) OR ({rerr})") from rerr
+        lc, rc = _eval_candidates(node.left, category), _eval_candidates(node.right, category)
+        return [(f"({ls} AND {rs})", ll | rl) for ls, ll in lc for rs, rl in rc][:64]
+    return (_eval_candidates(node.left, category) + _eval_candidates(node.right, category))[:64]
 
 
 def validate_public_domain_provenance(code: str) -> str:
@@ -204,40 +162,47 @@ def validate_public_domain_provenance(code: str) -> str:
     return code
 
 
-def evaluate_spdx(
-    expr: str,
-    category: LicenseCategory = "third_party_code",
-    public_domain_provenance: str | None = None,
-) -> str:
-    """Parse and evaluate an SPDX 2.2 expression with OL9 category and public-domain provenance rules."""
+def _provenance_matches(leaves: frozenset[str], category: LicenseCategory, prov: str | None) -> tuple[bool, str]:
+    pd = leaves & PUBLIC_DOMAIN_SPDX
+    if category != "dataset_and_base_weights":
+        return (prov is None, "public_domain_provenance is only valid for dataset_and_base_weights")
+    if not pd:
+        return (prov is None, "public_domain_provenance supplied for non-public-domain chosen branch")
+    if prov is None:
+        return (False, "public_domain_provenance required for chosen CC0-1.0, PDM-1.0, or Unlicense branch")
+    if prov not in PUBLIC_DOMAIN_PROVENANCE:
+        return (False, f"invalid public_domain_provenance {prov!r}")
+    if "CC0-1.0" in pd and prov == "pdm_1_0":
+        return (False, "CC0-1.0 is incompatible with public_domain_provenance 'pdm_1_0'")
+    if "PDM-1.0" in pd and prov == "cc0_dedication":
+        return (False, "PDM-1.0 is incompatible with public_domain_provenance 'cc0_dedication'")
+    return (True, "")
+
+
+def evaluate_spdx_with_leaves(expr: str, category: LicenseCategory = "third_party_code", public_domain_provenance: str | None = None) -> tuple[str, frozenset[str]]:
     if not isinstance(expr, str) or not expr:
         raise SpdxError("SPDX expression must be a non-empty string")
     if category not in _ALLOWLISTS:
         raise SpdxError(f"unknown OL9 license category {category!r}")
-    parsed = _Parser(_tokenize(expr)).parse()
-    leaves: list[str] = []
-    _collect_leaves(parsed, leaves)
-    has_pd_leaf = any(leaf in PUBLIC_DOMAIN_SPDX for leaf in leaves)
-
     if public_domain_provenance is not None:
         if category != "dataset_and_base_weights":
             raise SpdxError("public_domain_provenance is only valid for dataset_and_base_weights")
         validate_public_domain_provenance(public_domain_provenance)
-        if not has_pd_leaf:
-            raise SpdxError(
-                "public_domain_provenance supplied for expression without CC0-1.0, PDM-1.0, or Unlicense"
-            )
-    elif category == "dataset_and_base_weights" and has_pd_leaf:
-        raise SpdxError(
-            "public_domain_provenance is required when expression references CC0-1.0, PDM-1.0, or Unlicense"
-        )
+    cands = _eval_candidates(_Parser(_tokenize(expr)).parse(), category)
+    if not cands:
+        raise SpdxError(f"no branch of {expr!r} satisfied OL9 {category} allowlist")
+    last_reason = "no branch satisfied public_domain_provenance rules"
+    for chosen, leaves in cands:
+        ok, reason = _provenance_matches(leaves, category, public_domain_provenance)
+        if ok:
+            return chosen, leaves
+        last_reason = reason
+    raise SpdxError(last_reason)
 
-    return _eval(parsed, category)
+
+def evaluate_spdx(expr: str, category: LicenseCategory = "third_party_code", public_domain_provenance: str | None = None) -> str:
+    return evaluate_spdx_with_leaves(expr, category=category, public_domain_provenance=public_domain_provenance)[0]
 
 
-def validate_spdx_expression(
-    expr: str,
-    category: LicenseCategory = "third_party_code",
-    public_domain_provenance: str | None = None,
-) -> str:
+def validate_spdx_expression(expr: str, category: LicenseCategory = "third_party_code", public_domain_provenance: str | None = None) -> str:
     return evaluate_spdx(expr, category=category, public_domain_provenance=public_domain_provenance)
