@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1/common-knowledge.metadata-torrent.v1.schema.json",
+  "title": "Common Knowledge MetadataTorrentDescriptor v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "project_slug",
+    "project_uri",
+    "project_dht_topic_hex",
+    "publisher_pubkey",
+    "created_at",
+    "btih_v2",
+    "torrent_name",
+    "piece_length",
+    "https_records_base_urls",
+    "records",
+    "publisher_signature"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "common-knowledge.metadata-torrent.v1"
+    },
+    "project_slug": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/SlugId"
+    },
+    "project_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "project_dht_topic_hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "publisher_pubkey": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+    },
+    "created_at": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "btih_v2": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "torrent_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9._-]+$"
+    },
+    "piece_length": {
+      "const": 16384
+    },
+    "https_records_base_urls": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "$ref": "common-knowledge.common.v1.schema.json#/$defs/HttpsUrl"
+      }
+    },
+    "records": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4096,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "canonical_storage_path",
+          "author_pubkey",
+          "byte_length",
+          "sha256",
+          "blake3",
+          "pieces_root"
+        ],
+        "properties": {
+          "canonical_storage_path": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalStoragePath"
+          },
+          "author_pubkey": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+          },
+          "byte_length": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 524288
+          },
+          "sha256": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+          },
+          "blake3": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+          },
+          "pieces_root": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+          }
+        }
+      }
+    },
+    "publisher_signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alg",
+        "signer",
+        "canonicalization",
+        "sig"
+      ],
+      "properties": {
+        "alg": {
+          "const": "Ed25519"
+        },
+        "signer": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+        },
+        "canonicalization": {
+          "const": "JCS-RFC8785"
+        },
+        "sig": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalEd25519Sig"
+        }
+      }
+    }
+  }
+}

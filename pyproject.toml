@@ -27,6 +27,7 @@ dev = [
 
 [project.scripts]
 ck = "ck_core.cli:main"
+ck-contract-gen = "ck_core.contract_gen:main"
 
 [tool.setuptools.packages.find]
 where = ["python"]

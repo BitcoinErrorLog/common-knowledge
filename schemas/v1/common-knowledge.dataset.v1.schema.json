@@ -1,0 +1,429 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1/common-knowledge.dataset.v1.schema.json",
+  "title": "Common Knowledge DatasetManifest v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "dataset_id",
+    "project_slug",
+    "dataset_urn",
+    "name",
+    "created_at",
+    "author_pubkey",
+    "aggregate_license_spdx",
+    "allow_non_commercial",
+    "tokenizer",
+    "deterministic_order",
+    "total_shards",
+    "total_tokens",
+    "total_bytes",
+    "shards_merkle_blake3",
+    "attribution_notice_file",
+    "shards",
+    "signature"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "common-knowledge.dataset.v1"
+    },
+    "dataset_id": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/HashId"
+    },
+    "project_slug": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/SlugId"
+    },
+    "dataset_urn": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/DatasetUrn"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "created_at": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "author_pubkey": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+    },
+    "aggregate_license_spdx": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/DatasetAndBaseWeightsSpdx"
+    },
+    "allow_non_commercial": {
+      "const": false
+    },
+    "tokenizer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "format",
+        "vocab_size",
+        "license_spdx",
+        "sha256",
+        "blake3",
+        "pieces_root",
+        "byte_length",
+        "locators"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "format": {
+          "const": "json"
+        },
+        "vocab_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "license_spdx": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/DatasetAndBaseWeightsSpdx"
+        },
+        "sha256": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "pieces_root": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "byte_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "locators": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalLocatorSet"
+        }
+      }
+    },
+    "deterministic_order": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "permutation_algorithm",
+        "permutation_seed",
+        "packing_mode",
+        "sequence_length"
+      ],
+      "properties": {
+        "permutation_algorithm": {
+          "type": "string",
+          "enum": [
+            "feistel_blake3_v1",
+            "philox4x32_v1",
+            "sequential"
+          ]
+        },
+        "permutation_seed": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Uint53"
+        },
+        "packing_mode": {
+          "type": "string",
+          "enum": [
+            "concat_eos",
+            "padded",
+            "document_masked"
+          ]
+        },
+        "sequence_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        }
+      }
+    },
+    "total_shards": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000
+    },
+    "total_tokens": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "total_bytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "shards_merkle_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "selection_provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rule_summary",
+        "quarantined_conflict_count",
+        "review_hours",
+        "selection_report_sha256"
+      ],
+      "properties": {
+        "rule_summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "quarantined_conflict_count": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Uint53"
+        },
+        "review_hours": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000
+        },
+        "selection_report_sha256": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        }
+      }
+    },
+    "selection_report_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "relative_path",
+        "format",
+        "byte_length",
+        "sha256",
+        "blake3",
+        "pieces_root",
+        "locators"
+      ],
+      "properties": {
+        "relative_path": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/RelativeSafePath"
+        },
+        "format": {
+          "const": "jsonl"
+        },
+        "byte_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "sha256": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "pieces_root": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "locators": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalLocatorSet"
+        }
+      }
+    },
+    "attribution_notice_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "relative_path",
+        "format",
+        "byte_length",
+        "sha256",
+        "blake3",
+        "pieces_root"
+      ],
+      "properties": {
+        "relative_path": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/RelativeSafePath"
+        },
+        "format": {
+          "const": "jsonl"
+        },
+        "byte_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "sha256": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "pieces_root": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        }
+      }
+    },
+    "shards": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "shard_index",
+          "relative_path",
+          "format",
+          "byte_length",
+          "record_count",
+          "token_count",
+          "sha256",
+          "blake3",
+          "pieces_root",
+          "provenance",
+          "locators"
+        ],
+        "properties": {
+          "shard_index": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000
+          },
+          "relative_path": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/RelativeSafePath"
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "jsonl",
+              "parquet",
+              "tok16"
+            ]
+          },
+          "byte_length": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "record_count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "token_count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "sha256": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+          },
+          "blake3": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+          },
+          "pieces_root": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+          },
+          "provenance": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "source_name",
+              "source_url",
+              "snapshot_identifier",
+              "license_spdx",
+              "affirmative_per_doc_verified",
+              "pii_scrubbed"
+            ],
+            "properties": {
+              "source_name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "source_url": {
+                "$ref": "common-knowledge.common.v1.schema.json#/$defs/HttpsUrl"
+              },
+              "snapshot_identifier": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "license_spdx": {
+                "$ref": "common-knowledge.common.v1.schema.json#/$defs/DatasetAndBaseWeightsSpdx"
+              },
+              "public_domain_provenance": {
+                "$ref": "common-knowledge.common.v1.schema.json#/$defs/PublicDomainProvenance"
+              },
+              "attribution_file_path": {
+                "$ref": "common-knowledge.common.v1.schema.json#/$defs/RelativeSafePath"
+              },
+              "copyright_notice": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "filtering_pipeline_commit": {
+                "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommitSha40"
+              },
+              "affirmative_per_doc_verified": {
+                "const": true
+              },
+              "pii_scrubbed": {
+                "type": "boolean"
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "license_spdx": {
+                      "enum": [
+                        "CC0-1.0",
+                        "PDM-1.0",
+                        "Unlicense"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "license_spdx"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "public_domain_provenance"
+                  ]
+                }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "license_spdx": {
+                      "enum": [
+                        "CC-BY-3.0",
+                        "CC-BY-4.0",
+                        "ODC-By-1.0"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "license_spdx"
+                  ]
+                },
+                "then": {
+                  "required": [
+                    "attribution_file_path",
+                    "copyright_notice"
+                  ]
+                }
+              }
+            ]
+          },
+          "locators": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalLocatorSet"
+          }
+        }
+      }
+    },
+    "ext": {
+      "type": "object"
+    },
+    "signature": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope"
+    }
+  }
+}

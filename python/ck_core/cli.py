@@ -26,6 +26,21 @@ def _cmd_spdx_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_contract_gen(args: argparse.Namespace) -> int:
+    from ck_core.contract_gen import main as cg_main
+
+    forwarded: list[str] = []
+    if args.spec:
+        forwarded.extend(["--spec", args.spec])
+    if args.schemas_dir:
+        forwarded.extend(["--schemas-dir", args.schemas_dir])
+    if args.vectors_dir:
+        forwarded.extend(["--vectors-dir", args.vectors_dir])
+    if args.check:
+        forwarded.append("--check")
+    return int(cg_main(forwarded))
+
+
 def _cmd_purity(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     ci_dir = str(repo_root / "ci")
@@ -64,6 +79,12 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--sbom-out", "--emit-sbom", dest="sbom_out", default=None)
     pp.add_argument("--validate-sbom", "--check-sbom", dest="validate_sbom", default=None)
     pp.set_defaults(func=_cmd_purity)
+    cg = sub.add_parser("contract-gen", help="Emit or verify all 13 canonical Common Knowledge v1 Draft 2020-12 JSON Schemas")
+    cg.add_argument("--spec", default=None)
+    cg.add_argument("--schemas-dir", default=None)
+    cg.add_argument("--vectors-dir", default=None)
+    cg.add_argument("--check", action="store_true")
+    cg.set_defaults(func=_cmd_contract_gen)
     return p
 
 

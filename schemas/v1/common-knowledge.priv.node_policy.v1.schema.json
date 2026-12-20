@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1/common-knowledge.priv.node_policy.v1.schema.json",
+  "title": "Common Knowledge PrivateNodePolicy v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "device_id",
+    "updated_at",
+    "state_seq",
+    "min_mirrors_k_floor",
+    "min_wot_attestations_m_floor",
+    "max_verifier_hops",
+    "exclude_self_attestation",
+    "auto_fork_mode",
+    "auto_fork_quorum_score",
+    "max_upload_kbps",
+    "allow_seeding",
+    "allow_private_ip_mirrors"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "common-knowledge.priv.node_policy.v1"
+    },
+    "device_id": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/DeviceId"
+    },
+    "updated_at": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "state_seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "min_mirrors_k_floor": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32
+    },
+    "min_wot_attestations_m_floor": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32
+    },
+    "max_verifier_hops": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2
+    },
+    "exclude_self_attestation": {
+      "type": "boolean"
+    },
+    "auto_fork_mode": {
+      "type": "string",
+      "enum": [
+        "manual_only",
+        "auto_follow_quorum"
+      ]
+    },
+    "auto_fork_quorum_score": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 100
+    },
+    "max_upload_kbps": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000000
+    },
+    "allow_seeding": {
+      "type": "boolean"
+    },
+    "allow_private_ip_mirrors": {
+      "type": "boolean"
+    },
+    "trusted_seed_pubkeys": {
+      "type": "array",
+      "maxItems": 256,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+      }
+    },
+    "local_excluded_pubkeys": {
+      "type": "array",
+      "maxItems": 1024,
+      "uniqueItems": true,
+      "items": {
+        "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+      }
+    }
+  }
+}

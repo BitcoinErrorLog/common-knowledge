@@ -1,0 +1,585 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1/common-knowledge.contribution.v1.schema.json",
+  "title": "Common Knowledge ContributionRecord v1 (Discriminated Union)",
+  "oneOf": [
+    {
+      "title": "ContributionRecord: gradient_step",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "timestamp_id",
+        "author_pubkey",
+        "project_slug",
+        "project_uri",
+        "experiment_id",
+        "experiment_uri",
+        "created_at",
+        "step_bucket",
+        "target_step",
+        "kind",
+        "license_spdx",
+        "signature",
+        "parent_checkpoint_uri",
+        "parent_checkpoint_blake3",
+        "parent_bundle_merkle_blake3",
+        "base_step",
+        "worker_slot",
+        "inner_steps_completed",
+        "tokens_processed",
+        "local_train_loss",
+        "compression",
+        "artifact",
+        "hardware_attestation"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "common-knowledge.contribution.v1"
+        },
+        "timestamp_id": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/TimestampId"
+        },
+        "author_pubkey": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+        },
+        "project_slug": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/SlugId"
+        },
+        "project_uri": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        "experiment_id": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/TimestampId"
+        },
+        "experiment_uri": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        "created_at": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+        },
+        "step_bucket": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/StepBucket"
+        },
+        "target_step": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999999999999
+        },
+        "license_spdx": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/FirstPartyCodeAndWeightsSpdx"
+        },
+        "ext": {
+          "type": "object"
+        },
+        "signature": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope"
+        },
+        "kind": {
+          "const": "gradient_step"
+        },
+        "parent_checkpoint_uri": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        "parent_checkpoint_blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "parent_bundle_merkle_blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "base_step": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999999999999
+        },
+        "worker_slot": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4095
+        },
+        "inner_steps_completed": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "tokens_processed": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "local_train_loss": {
+          "type": "number",
+          "minimum": 0
+        },
+        "compression": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "scheme"
+          ],
+          "properties": {
+            "scheme": {
+              "type": "string",
+              "enum": [
+                "none",
+                "sparseloco_topk",
+                "ef21_topk",
+                "quant_int8",
+                "quant_fp8"
+              ]
+            },
+            "topk_ratio": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            },
+            "nonzero_elements": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "scheme": {
+                    "enum": [
+                      "sparseloco_topk",
+                      "ef21_topk"
+                    ]
+                  }
+                },
+                "required": [
+                  "scheme"
+                ]
+              },
+              "then": {
+                "required": [
+                  "topk_ratio",
+                  "nonzero_elements"
+                ]
+              }
+            }
+          ]
+        },
+        "artifact": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "relative_path",
+            "format",
+            "byte_length",
+            "sha256",
+            "blake3",
+            "pieces_root",
+            "locators"
+          ],
+          "properties": {
+            "relative_path": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/RelativeSafePath"
+            },
+            "format": {
+              "type": "string",
+              "enum": [
+                "safetensors",
+                "gguf"
+              ]
+            },
+            "byte_length": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "sha256": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+            },
+            "blake3": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+            },
+            "pieces_root": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+            },
+            "locators": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalLocatorSet"
+            }
+          }
+        },
+        "hardware_attestation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "accelerator",
+            "precision",
+            "wall_time_sec"
+          ],
+          "properties": {
+            "accelerator": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "precision": {
+              "type": "string",
+              "enum": [
+                "bf16",
+                "fp16",
+                "fp32",
+                "fp8_e4m3"
+              ]
+            },
+            "wall_time_sec": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "ContributionRecord: eval_result",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "timestamp_id",
+        "author_pubkey",
+        "project_slug",
+        "project_uri",
+        "experiment_id",
+        "experiment_uri",
+        "created_at",
+        "step_bucket",
+        "target_step",
+        "kind",
+        "license_spdx",
+        "signature",
+        "target_uri",
+        "target_record_blake3",
+        "target_bundle_merkle_blake3",
+        "evaluations",
+        "artifact",
+        "hardware_attestation"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "common-knowledge.contribution.v1"
+        },
+        "timestamp_id": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/TimestampId"
+        },
+        "author_pubkey": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+        },
+        "project_slug": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/SlugId"
+        },
+        "project_uri": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        "experiment_id": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/TimestampId"
+        },
+        "experiment_uri": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        "created_at": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+        },
+        "step_bucket": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/StepBucket"
+        },
+        "target_step": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999999999999
+        },
+        "license_spdx": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/FirstPartyCodeAndWeightsSpdx"
+        },
+        "ext": {
+          "type": "object"
+        },
+        "signature": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope"
+        },
+        "kind": {
+          "const": "eval_result"
+        },
+        "target_uri": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        "target_record_blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "target_bundle_merkle_blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "evaluations": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "items": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/EvaluationMetric"
+          }
+        },
+        "artifact": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "relative_path",
+            "format",
+            "byte_length",
+            "sha256",
+            "blake3",
+            "pieces_root",
+            "locators"
+          ],
+          "properties": {
+            "relative_path": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/RelativeSafePath"
+            },
+            "format": {
+              "type": "string",
+              "enum": [
+                "json",
+                "jsonl"
+              ]
+            },
+            "byte_length": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "sha256": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+            },
+            "blake3": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+            },
+            "pieces_root": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+            },
+            "locators": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalLocatorSet"
+            }
+          }
+        },
+        "hardware_attestation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "accelerator",
+            "precision",
+            "wall_time_sec"
+          ],
+          "properties": {
+            "accelerator": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "precision": {
+              "type": "string",
+              "enum": [
+                "bf16",
+                "fp16",
+                "fp32",
+                "q4_0",
+                "q8_0"
+              ]
+            },
+            "wall_time_sec": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "ContributionRecord: mirror_receipt",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "timestamp_id",
+        "author_pubkey",
+        "project_slug",
+        "project_uri",
+        "experiment_id",
+        "experiment_uri",
+        "created_at",
+        "step_bucket",
+        "target_step",
+        "kind",
+        "license_spdx",
+        "signature",
+        "target_uri",
+        "target_record_blake3",
+        "target_bundle_merkle_blake3",
+        "mirror_operator",
+        "served_locators",
+        "total_bytes_hosted",
+        "bep52_challenge_proof"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "common-knowledge.contribution.v1"
+        },
+        "timestamp_id": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/TimestampId"
+        },
+        "author_pubkey": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+        },
+        "project_slug": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/SlugId"
+        },
+        "project_uri": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        "experiment_id": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/TimestampId"
+        },
+        "experiment_uri": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        "created_at": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+        },
+        "step_bucket": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/StepBucket"
+        },
+        "target_step": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999999999999
+        },
+        "license_spdx": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/FirstPartyCodeAndWeightsSpdx"
+        },
+        "ext": {
+          "type": "object"
+        },
+        "signature": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope"
+        },
+        "kind": {
+          "const": "mirror_receipt"
+        },
+        "target_uri": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        "target_record_blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "target_bundle_merkle_blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "mirror_operator": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+        },
+        "served_locators": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalLocatorSet"
+        },
+        "total_bytes_hosted": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "bep52_challenge_proof": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "challenger_pubkey",
+            "challenge_nonce",
+            "target_record_blake3",
+            "endpoint_uri",
+            "issued_at",
+            "expires_at",
+            "challenger_signature",
+            "challenged_file_path",
+            "block_index",
+            "block_byte_length",
+            "block_sha256",
+            "block_blake3",
+            "merkle_audit_path",
+            "verified_at"
+          ],
+          "properties": {
+            "challenger_pubkey": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+            },
+            "challenge_nonce": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+            },
+            "target_record_blake3": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+            },
+            "endpoint_uri": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/HttpsUrl"
+            },
+            "issued_at": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+            },
+            "expires_at": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+            },
+            "challenger_signature": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "alg",
+                "signer",
+                "canonicalization",
+                "sig"
+              ],
+              "properties": {
+                "alg": {
+                  "const": "Ed25519"
+                },
+                "signer": {
+                  "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+                },
+                "canonicalization": {
+                  "const": "JCS-RFC8785"
+                },
+                "sig": {
+                  "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalEd25519Sig"
+                }
+              }
+            },
+            "challenged_file_path": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/RelativeSafePath"
+            },
+            "block_index": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/Uint53"
+            },
+            "block_byte_length": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16384
+            },
+            "block_sha256": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+            },
+            "block_blake3": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+            },
+            "merkle_audit_path": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+              }
+            },
+            "verified_at": {
+              "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

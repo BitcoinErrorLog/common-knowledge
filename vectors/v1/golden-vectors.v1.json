@@ -1,0 +1,2408 @@
+{
+  "schema_version": "common-knowledge.golden-vectors.v1",
+  "test_seeds": {
+    "coordinator": {
+      "seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "pubkey_z32": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+    },
+    "authorized_delegate": {
+      "seed_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "pubkey_z32": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay"
+    },
+    "volunteer_contributor": {
+      "seed_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+      "pubkey_z32": "n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y"
+    },
+    "independent_verifier": {
+      "seed_hex": "4444444444444444444444444444444444444444444444444444444444444444",
+      "pubkey_z32": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry"
+    },
+    "fork_coordinator": {
+      "seed_hex": "5555555555555555555555555555555555555555555555555555555555555555",
+      "pubkey_z32": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby"
+    },
+    "coordinator_paykit_app": {
+      "seed_hex": "6666666666666666666666666666666666666666666666666666666666666666",
+      "pubkey_z32": "g14p1bbtk5fs5uam7cfn11pzksqjedjm3ps57dnuig3or68dw7dy",
+      "pubkey_hex": "34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746",
+      "app_id_z32": "67bga5nc4uyqnhmzopjqwhaiho"
+    },
+    "fork_paykit_app": {
+      "seed_hex": "7777777777777777777777777777777777777777777777777777777777777777",
+      "pubkey_z32": "3bj44dac4k5bumijfuzcj9kswjgsjgqiou881jm6ez87orh5cnuo",
+      "pubkey_hex": "c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a7",
+      "app_id_z32": "j1jhnkfes7ptm7a1q7om57qath"
+    }
+  },
+  "public_records": [
+    {
+      "schema_version": "common-knowledge.project.v1",
+      "project_slug": "olmicro-150m-diloco",
+      "name": "Olmicro 150M DiLoCo Open Run",
+      "description": "100 percent permissive open-source 149,059,584-parameter language model trained with SparseLoCo and self-contained credible-exit checkpoints.",
+      "created_at": 1797768000000000,
+      "updated_at": 1797768000000000,
+      "author_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+      "code_repository": {
+        "url": "https://github.com/BitcoinErrorLog/common-knowledge",
+        "commit_sha": "1f2e3d4c5b6a79808192a3b4c5d6e7f8091a2b3c",
+        "first_party_license_spdx": "Apache-2.0"
+      },
+      "license_policy": {
+        "first_party_code_and_weights_spdx": "Apache-2.0",
+        "third_party_code_spdx": [
+          "Apache-2.0",
+          "MIT",
+          "BSD-2-Clause",
+          "BSD-3-Clause",
+          "ISC",
+          "0BSD",
+          "Zlib",
+          "Unicode-3.0",
+          "BSL-1.0",
+          "PostgreSQL",
+          "PSF-2.0",
+          "curl"
+        ],
+        "dataset_and_base_weights_spdx": [
+          "Apache-2.0",
+          "MIT",
+          "BSD-2-Clause",
+          "BSD-3-Clause",
+          "0BSD",
+          "Unlicense",
+          "CC0-1.0",
+          "PDM-1.0",
+          "CC-BY-3.0",
+          "CC-BY-4.0",
+          "ODC-By-1.0",
+          "CDLA-Permissive-2.0"
+        ],
+        "allow_non_commercial": false,
+        "allow_pickle": false,
+        "ring3_accel_plugin_isolated": true
+      },
+      "credible_exit_defaults": {
+        "checkpoint_cadence_sec": 3600,
+        "max_manifest_staleness_sec": 3600,
+        "grace_window_sec": 1800,
+        "min_independent_mirrors_k": 3,
+        "min_wot_attestations_m": 2,
+        "hardware_parity_profile": "heterogeneous_accel",
+        "max_step1_rel_loss_delta": 0.002,
+        "max_step1_abs_loss_delta": 0.01,
+        "max_20step_mean_rel_loss_delta": 0.005,
+        "max_20step_mean_abs_loss_delta": 0.02,
+        "max_20step_max_rel_loss_delta": 0.01,
+        "max_20step_max_abs_loss_delta": 0.04
+      },
+      "sponsorship": {
+        "paykit_version": "0.2",
+        "payee_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "network_profile": "phase_0_staging",
+        "network_mode": "regtest",
+        "required_app_id": "67bga5nc4uyqnhmzopjqwhaiho",
+        "accepted_endpoint_identifiers": [
+          "btc-regtest-p2tr",
+          "btc-lightning-bolt12",
+          "btc-lightning-bolt11"
+        ],
+        "allowance_policy_hint": {
+          "suggested_period": "weekly",
+          "suggested_per_payment_amount": {
+            "asset": "btc",
+            "value": "0.0005"
+          },
+          "suggested_period_cap_amount": {
+            "asset": "btc",
+            "value": "0.002"
+          },
+          "pause_on_non_healthy": true
+        }
+      },
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+        "payload_blake3": "4fab1c4caafbb1f89fa0516290839fa174016f935fa38b97ea706c2408bd7784",
+        "sig": "LIKri-HXdgY0CWSbaA1BcnLdbufVwVfaxn7OLOgxpMSre1ClEn8IrFw_AdWOVwM-vdIHdNngYWtNaf6ZkfBWAQ"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.dataset.v1",
+      "dataset_id": "B0TPH2V3XMW4TXR3NW030MQHT8",
+      "project_slug": "olmicro-150m-diloco",
+      "dataset_urn": "urn:common-knowledge:dataset:4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/olmicro-150m-diloco/B0TPH2V3XMW4TXR3NW030MQHT8",
+      "name": "common-knowledge-open-corpus-v1",
+      "created_at": 1797768300000000,
+      "author_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+      "aggregate_license_spdx": "ODC-By-1.0",
+      "allow_non_commercial": false,
+      "tokenizer": {
+        "name": "ck-bpe-32k-v1",
+        "format": "json",
+        "vocab_size": 32768,
+        "license_spdx": "Apache-2.0",
+        "sha256": "69a328db73e05ce1d445cf191a8f30817409ac300028303a21e00789d6c86187",
+        "blake3": "b6eee54b7f5f30b201a0c4ad9f84a4fb1439c4e0470de6b121f38406bc1089f8",
+        "pieces_root": "02ad989b636ea24884075fab8199ae3a179c71039f53787027cea0b49f84aa73",
+        "byte_length": 2184960,
+        "locators": [
+          {
+            "scheme": "btih-v2",
+            "infohash_v2": "51fba7c287ba6ac71cf65dedfb8a2a8bb0cc2d205ef6b83ff3b07172e653e727",
+            "torrent_name": "ck-bpe-32k-v1.json",
+            "piece_length": 262144,
+            "is_multi_file": false,
+            "single_file_pieces_root": "02ad989b636ea24884075fab8199ae3a179c71039f53787027cea0b49f84aa73",
+            "magnet_uri": "magnet:?xt=urn:btmh:122051fba7c287ba6ac71cf65dedfb8a2a8bb0cc2d205ef6b83ff3b07172e653e727&dn=ck-bpe-32k-v1.json",
+            "web_seeds": [
+              "https://mirror-a.example.org/ck/tokenizers/ck-bpe-32k-v1.json"
+            ]
+          },
+          {
+            "scheme": "https",
+            "url": "https://mirror-a.example.org/ck/tokenizers/ck-bpe-32k-v1.json",
+            "supports_range": true,
+            "bep19_webseed": true,
+            "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+          }
+        ]
+      },
+      "deterministic_order": {
+        "permutation_algorithm": "feistel_blake3_v1",
+        "permutation_seed": 20261220,
+        "packing_mode": "concat_eos",
+        "sequence_length": 2048
+      },
+      "total_shards": 2,
+      "total_tokens": 52428800,
+      "total_bytes": 186646528,
+      "shards_merkle_blake3": "b75f397454989904ec3c20eefba1bc0aca3c86705ed44d8187d1cdcbae3c7e50",
+      "selection_provenance": {
+        "rule_summary": "Permissive OL9 corpus shards with affirmative per-document provenance; Case C conflicting records quarantined prior to tokenization.",
+        "quarantined_conflict_count": 3,
+        "review_hours": 4.5,
+        "selection_report_sha256": "0b7e40f122b0b83f8bb4095cdaef0f9f388ed7d2cd2b757cc98ffac3e575eccc"
+      },
+      "selection_report_file": {
+        "relative_path": "meta/selection_report.jsonl",
+        "format": "jsonl",
+        "byte_length": 32768,
+        "sha256": "0b7e40f122b0b83f8bb4095cdaef0f9f388ed7d2cd2b757cc98ffac3e575eccc",
+        "blake3": "9d23c1c3caf0eb0fa08064c9e6643209b44fd98cd0734f1a8d3f3fbc08063d81",
+        "pieces_root": "fb11cb857eba3c48184d0ebf984403184be77254bcf1a5489ab47552dd282393",
+        "locators": [
+          {
+            "scheme": "btih-v2",
+            "infohash_v2": "686effb6e3ee95a7a05d1c70ce961d6bf4cb2c8e473df77381a1cea3469b4545",
+            "torrent_name": "ck-open-corpus-v1",
+            "piece_length": 4194304,
+            "is_multi_file": true,
+            "magnet_uri": "magnet:?xt=urn:btmh:1220686effb6e3ee95a7a05d1c70ce961d6bf4cb2c8e473df77381a1cea3469b4545&dn=ck-open-corpus-v1",
+            "web_seeds": [
+              "https://mirror-a.example.org/ck/datasets/"
+            ]
+          },
+          {
+            "scheme": "https",
+            "url": "https://mirror-a.example.org/ck/datasets/ck-open-corpus-v1/meta/selection_report.jsonl",
+            "supports_range": true,
+            "bep19_webseed": true,
+            "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+          }
+        ]
+      },
+      "attribution_notice_file": {
+        "relative_path": "meta/ATTRIBUTIONS.jsonl",
+        "format": "jsonl",
+        "byte_length": 65536,
+        "sha256": "7827410d52f12c3533bba8c86317fbe816ff06ec2f4ffd9b0d3d78341f8ae930",
+        "blake3": "0e9b713210231c063fe16e77597717c897bf75f71039af9908583d92aebc7ea6",
+        "pieces_root": "c756c80f653888496bfa22988f0b82e193a8a59eff1604eca37b37365847d828"
+      },
+      "shards": [
+        {
+          "shard_index": 0,
+          "relative_path": "shards/shard-000000.tok16",
+          "format": "tok16",
+          "byte_length": 52428800,
+          "record_count": 12800,
+          "token_count": 26214400,
+          "sha256": "0c776ee96f2aa28cb00b38ad2c2b48e27e2085e996a89704ab39eca4d8823a49",
+          "blake3": "73f1431c6e22ae1dd7886b9c37c2371cb204179a4e2cf25ff398a6459c469644",
+          "pieces_root": "6e3d55f63cd8eae7a526c51ca608bb8669f7bca3a6d1080fbdfd45276933ea59",
+          "provenance": {
+            "source_name": "us-gov-public-domain-corpus",
+            "source_url": "https://data.example.org/common-pile-v0.1/us-gov-2026-10",
+            "snapshot_identifier": "2026-10-pd-v1",
+            "license_spdx": "PDM-1.0",
+            "public_domain_provenance": "us_gov_work",
+            "filtering_pipeline_commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            "affirmative_per_doc_verified": true,
+            "pii_scrubbed": true
+          },
+          "locators": [
+            {
+              "scheme": "btih-v2",
+              "infohash_v2": "686effb6e3ee95a7a05d1c70ce961d6bf4cb2c8e473df77381a1cea3469b4545",
+              "torrent_name": "ck-open-corpus-v1",
+              "piece_length": 4194304,
+              "is_multi_file": true,
+              "torrent_manifest_uri": "https://mirror-a.example.org/ck/datasets/ck-open-corpus-v1.torrent",
+              "torrent_metainfo_sha256": "ddffb48ad826dae10f5e25c19315d1830e2aa82144c902e7aab9843c5fc17ba4",
+              "magnet_uri": "magnet:?xt=urn:btmh:1220686effb6e3ee95a7a05d1c70ce961d6bf4cb2c8e473df77381a1cea3469b4545&dn=ck-open-corpus-v1",
+              "web_seeds": [
+                "https://mirror-a.example.org/ck/datasets/"
+              ]
+            },
+            {
+              "scheme": "https",
+              "url": "https://mirror-a.example.org/ck/datasets/ck-open-corpus-v1/shards/shard-000000.tok16",
+              "supports_range": true,
+              "bep19_webseed": true,
+              "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+            }
+          ]
+        },
+        {
+          "shard_index": 1,
+          "relative_path": "shards/shard-000001.parquet",
+          "format": "parquet",
+          "byte_length": 134217728,
+          "record_count": 65536,
+          "token_count": 26214400,
+          "sha256": "2317a8b11ca4f7436a8608764c02f2ffd72321dd6227c7c3de8a647dec5b81b1",
+          "blake3": "80e39a67469d7626d95a4685beedc037aa82986e2cb22923bc31d998443484cc",
+          "pieces_root": "6d57e923e6bcbf82cfda761f548e4ea8028f886d57461aef66dcdd6935763e17",
+          "provenance": {
+            "source_name": "common-pile-ccby-subset",
+            "source_url": "https://data.example.org/common-pile-v0.1/ccby-2026-10",
+            "snapshot_identifier": "2026-10-ccby-v1",
+            "license_spdx": "CC-BY-4.0",
+            "attribution_file_path": "meta/ATTRIBUTIONS.jsonl",
+            "copyright_notice": "Per-document CC-BY-4.0 attributions recorded in meta/ATTRIBUTIONS.jsonl",
+            "filtering_pipeline_commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            "affirmative_per_doc_verified": true,
+            "pii_scrubbed": true
+          },
+          "locators": [
+            {
+              "scheme": "btih-v2",
+              "infohash_v2": "686effb6e3ee95a7a05d1c70ce961d6bf4cb2c8e473df77381a1cea3469b4545",
+              "torrent_name": "ck-open-corpus-v1",
+              "piece_length": 4194304,
+              "is_multi_file": true,
+              "torrent_manifest_uri": "https://mirror-a.example.org/ck/datasets/ck-open-corpus-v1.torrent",
+              "torrent_metainfo_sha256": "ddffb48ad826dae10f5e25c19315d1830e2aa82144c902e7aab9843c5fc17ba4",
+              "magnet_uri": "magnet:?xt=urn:btmh:1220686effb6e3ee95a7a05d1c70ce961d6bf4cb2c8e473df77381a1cea3469b4545&dn=ck-open-corpus-v1",
+              "web_seeds": [
+                "https://mirror-a.example.org/ck/datasets/"
+              ]
+            },
+            {
+              "scheme": "https",
+              "url": "https://mirror-a.example.org/ck/datasets/ck-open-corpus-v1/shards/shard-000001.parquet",
+              "supports_range": true,
+              "bep19_webseed": true,
+              "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+            }
+          ]
+        }
+      ],
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/datasets/olmicro-150m-diloco/B0TPH2V3XMW4TXR3NW030MQHT8.json",
+        "payload_blake3": "73bab4a2b96ef62d087dfc97b5426b910d8e1eb5b46872f0cfd425923428b890",
+        "sig": "OsSghb7x98_vQexEmPRQeDn0Mg2p9xHBv2Jh4F4FDovghxMmdhFIJBtszbb01N-edCPLoqc-J58xpFWaT16mAw"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.experiment.v1",
+      "experiment_id": "003663WYSAB00",
+      "project_slug": "olmicro-150m-diloco",
+      "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "project_record_blake3": "d06caa2390ad5781a502f9033a313ffd7cde3752a78e6909c0d8469c2d3bbdd5",
+      "name": "olmicro-150m-sparseloco-h500",
+      "created_at": 1797768600000000,
+      "author_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+      "coordinator_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+      "training_mode": "sparseloco",
+      "model_architecture": {
+        "family": "olmicro-qk-norm",
+        "parameter_count": 149059584,
+        "vocab_size": 32768,
+        "context_length": 2048,
+        "max_position_embeddings": 2048,
+        "dtype": "bf16",
+        "base_model_license_spdx": "Apache-2.0"
+      },
+      "code_pin": {
+        "repository_url": "https://github.com/BitcoinErrorLog/common-knowledge",
+        "commit_sha": "1f2e3d4c5b6a79808192a3b4c5d6e7f8091a2b3c",
+        "first_party_license_spdx": "Apache-2.0",
+        "lockfile_blake3": "ca549709a1a7aec697f295a58a96025d9703554f305a84702d5ce39c2f8be979",
+        "sbom_format": "cyclonedx-1.6-json",
+        "sbom_blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb",
+        "source_bundle_locators": [
+          {
+            "scheme": "btih-v2",
+            "infohash_v2": "9c28980d80239cdf6745ec54256f52334c2021f32efd09d145776e740745d633",
+            "torrent_name": "ck-source-1f2e3d4c",
+            "piece_length": 262144,
+            "is_multi_file": true,
+            "magnet_uri": "magnet:?xt=urn:btmh:12209c28980d80239cdf6745ec54256f52334c2021f32efd09d145776e740745d633&dn=ck-source-1f2e3d4c",
+            "web_seeds": [
+              "https://mirror-a.example.org/ck/source/"
+            ]
+          },
+          {
+            "scheme": "https",
+            "url": "https://mirror-a.example.org/ck/source/ck-source-1f2e3d4c/",
+            "supports_range": true,
+            "bep19_webseed": true,
+            "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+          }
+        ]
+      },
+      "hyperparameters": {
+        "inner_optimizer": "adamw",
+        "inner_steps_h": 500,
+        "outer_optimizer": "nesterov",
+        "outer_lr": 0.7,
+        "outer_momentum": 0.9,
+        "inner_lr": 0.0003,
+        "logical_worker_slots": 4,
+        "global_batch_tokens": 524288,
+        "total_steps": 6000,
+        "compression": {
+          "scheme": "sparseloco_topk",
+          "topk_ratio": 0.03125,
+          "error_feedback": true
+        }
+      },
+      "dataset_manifest_ref": {
+        "manifest_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/datasets/olmicro-150m-diloco/B0TPH2V3XMW4TXR3NW030MQHT8.json",
+        "dataset_urn": "urn:common-knowledge:dataset:4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/olmicro-150m-diloco/B0TPH2V3XMW4TXR3NW030MQHT8",
+        "record_blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+        "sha256": "110f92cc6a43da18ba157ee1e63ea82ffe0a930d85c51cf2a53dde981fa7eb24",
+        "blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+        "byte_length": 7041,
+        "locators": [
+          {
+            "scheme": "btih-v2",
+            "infohash_v2": "17b4272f58313b9fccf9baf703834b9f93b741babde51469378cfb74d13ae8e8",
+            "torrent_name": "B0TPH2V3XMW4TXR3NW030MQHT8.json",
+            "piece_length": 16384,
+            "is_multi_file": false,
+            "single_file_pieces_root": "110f92cc6a43da18ba157ee1e63ea82ffe0a930d85c51cf2a53dde981fa7eb24",
+            "magnet_uri": "magnet:?xt=urn:btmh:122017b4272f58313b9fccf9baf703834b9f93b741babde51469378cfb74d13ae8e8&dn=B0TPH2V3XMW4TXR3NW030MQHT8.json",
+            "web_seeds": [
+              "https://mirror-a.example.org/ck/datasets/B0TPH2V3XMW4TXR3NW030MQHT8.json"
+            ]
+          },
+          {
+            "scheme": "https",
+            "url": "https://mirror-a.example.org/ck/datasets/B0TPH2V3XMW4TXR3NW030MQHT8.json",
+            "supports_range": true,
+            "bep19_webseed": true,
+            "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+          }
+        ]
+      },
+      "credible_exit": {
+        "checkpoint_cadence_sec": 3600,
+        "max_manifest_staleness_sec": 3600,
+        "checkpoint_cadence_steps": 500,
+        "grace_window_sec": 1800,
+        "min_independent_mirrors_k": 3,
+        "min_wot_attestations_m": 2,
+        "hardware_parity_profile": "heterogeneous_accel",
+        "max_step1_rel_loss_delta": 0.002,
+        "max_step1_abs_loss_delta": 0.01,
+        "max_20step_mean_rel_loss_delta": 0.005,
+        "max_20step_mean_abs_loss_delta": 0.02,
+        "max_20step_max_rel_loss_delta": 0.01,
+        "max_20step_max_abs_loss_delta": 0.04,
+        "required_state_roles": [
+          "model_weights",
+          "outer_optimizer_state",
+          "inner_optimizer_state",
+          "error_feedback_residuals",
+          "data_stream_cursor",
+          "rng_state",
+          "source_file",
+          "sbom_cyclonedx",
+          "license_text",
+          "attribution_notice",
+          "records_bundle"
+        ]
+      },
+      "license_spdx": "Apache-2.0",
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+        "payload_blake3": "4d9865ce194c772857f61341543f524eb26f2ab19260857d2d9fac07793c1b3f",
+        "sig": "x4dG_mZ90NOOV5TPSazKDZnDQiHNriMmasKVwTG_4y04ImFsbnK4ucYnwors_Elsl0OhXKcgjk3EgyZXGSxfDg"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.checkpoint.v1",
+      "checkpoint_id": "003663Y2HQE00",
+      "project_slug": "olmicro-150m-diloco",
+      "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "project_record_blake3": "d06caa2390ad5781a502f9033a313ffd7cde3752a78e6909c0d8469c2d3bbdd5",
+      "experiment_id": "003663WYSAB00",
+      "experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+      "experiment_record_blake3": "aee0fc6253f1b557abc745cf11a4d4ccf4216de3d10993208ef148038ee03961",
+      "author_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+      "created_at": 1797769200000000,
+      "checkpoint_seq": 0,
+      "global_step": 0,
+      "step_bucket": "s000000000000",
+      "outer_round": 0,
+      "tokens_consumed": 0,
+      "parent_checkpoint_uri": null,
+      "parent_checkpoint_blake3": null,
+      "parent_bundle_merkle_blake3": null,
+      "included_contributions": [],
+      "license_spdx": "Apache-2.0",
+      "transitive_license_closure": {
+        "first_party_spdx": "Apache-2.0",
+        "third_party_code_spdx_set": [
+          "Apache-2.0",
+          "MIT",
+          "BSD-3-Clause",
+          "BSL-1.0",
+          "PostgreSQL",
+          "PSF-2.0",
+          "curl"
+        ],
+        "dataset_and_base_weights_spdx_set": [
+          "Apache-2.0",
+          "PDM-1.0",
+          "CC-BY-4.0",
+          "ODC-By-1.0"
+        ],
+        "sbom_blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb"
+      },
+      "dataset_manifest_blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+      "code_commit_sha": "1f2e3d4c5b6a79808192a3b4c5d6e7f8091a2b3c",
+      "metrics": {
+        "train_loss": 10.3972,
+        "outer_lr": 0.7,
+        "inner_lr": 0.0003
+      },
+      "data_stream_cursor": {
+        "schema_version": "1.0.0",
+        "dataset_manifest_blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+        "permutation_seed": 20261220,
+        "global_step": 0,
+        "global_tokens_consumed": 0,
+        "global_batch_tokens": 524288,
+        "shard_index": 0,
+        "byte_offset": 0,
+        "worker_slot_cursors": [
+          {
+            "slot_index": 0,
+            "shard_index": 0,
+            "token_offset": 0,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "e9aec6a7662b333c7d2b8c8562576b539698a78028330ae78e230476edac7e23"
+          },
+          {
+            "slot_index": 1,
+            "shard_index": 0,
+            "token_offset": 0,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "2a357923f1936594d53a054e22f20da6603cdd899896971466dcba988bc52d7c"
+          },
+          {
+            "slot_index": 2,
+            "shard_index": 0,
+            "token_offset": 0,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "ab60f39a3a14a34d5ef9db2057645bed0c0cefd608d5f54278c2d5d1ad30a573"
+          },
+          {
+            "slot_index": 3,
+            "shard_index": 0,
+            "token_offset": 0,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "551bfee1e94137f163d8f92c3d654a2cda76e179667b3cb9a4fa8faa8f024d31"
+          }
+        ]
+      },
+      "rng_state_summary": {
+        "format": "json",
+        "file_path": "state/rng-state-4slots.json",
+        "cross_device_deterministic": true,
+        "seed_base": 20261220
+      },
+      "bundle_merkle_blake3": "0e57f02d1cea274df4dde1f7a22fc6d456bf0edb73c5330009356e1dc2ac9697",
+      "bundle_locators": [
+        {
+          "scheme": "btih-v2",
+          "infohash_v2": "74a153a674c8a92b95fe6e5245f5f2eb3f21db2db0ca88502a00fe14fe551c28",
+          "torrent_name": "olmicro-150m-step-000000000000",
+          "piece_length": 16777216,
+          "is_multi_file": true,
+          "torrent_manifest_uri": "https://mirror-a.example.org/ck/checkpoints/olmicro-150m-step-000000000000.torrent",
+          "torrent_metainfo_sha256": "c121569b8cae33fa29adde4c25d2f33550cfd489dd9b7d01f9d03bcc66b9a110",
+          "magnet_uri": "magnet:?xt=urn:btmh:122074a153a674c8a92b95fe6e5245f5f2eb3f21db2db0ca88502a00fe14fe551c28&dn=olmicro-150m-step-000000000000",
+          "web_seeds": [
+            "https://mirror-a.example.org/ck/checkpoints/"
+          ]
+        },
+        {
+          "scheme": "https",
+          "url": "https://mirror-a.example.org/ck/checkpoints/olmicro-150m-step-000000000000/",
+          "supports_range": true,
+          "bep19_webseed": true,
+          "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+        }
+      ],
+      "files": [
+        {
+          "role": "model_weights",
+          "relative_path": "model/weights-00001-of-00001.safetensors",
+          "format": "safetensors",
+          "byte_length": 298119168,
+          "sha256": "887b6f6c7f347bad026b571f6da1c3756a88fde51728a2f867ed27c15a1130a5",
+          "blake3": "44966b3a6e402c02b213573035d7cde850fc5ec85a640be477f8d66a84663608",
+          "pieces_root": "144075f23093556b1c1123577ba6a9da6020822529090c74cc3cb487eaf22ab8",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 200
+        },
+        {
+          "role": "outer_optimizer_state",
+          "relative_path": "optimizer/outer-nesterov.safetensors",
+          "format": "safetensors",
+          "byte_length": 596238336,
+          "sha256": "87ad8c7a77dc13be5e1b2363b0551e801be823f80c97d852d6021910b90e07dd",
+          "blake3": "60c00bf31a5da7628aef1dcb7ad09e55e5c0e6b805587f721bf11d27e8dbef9c",
+          "pieces_root": "250d43ae85a922183edc2c390f450bbaf42c13270b3aa0fb35abb647af6463fe",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 200
+        },
+        {
+          "role": "inner_optimizer_state",
+          "relative_path": "optimizer/inner-adamw-4slots.safetensors",
+          "format": "safetensors",
+          "byte_length": 4769906688,
+          "sha256": "69abd8877224f6736687cfdb60303f12b9deebd16d5b8b4fe090e8681d27f914",
+          "blake3": "376c37871a5547791482ea1316727e64d8e8c237ede0879bf2eb0b7b2e08b114",
+          "pieces_root": "e98ff8a5697f3eaea0888001f055d51ec17801d19f66c2bd122b5a74323b3684",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 800
+        },
+        {
+          "role": "error_feedback_residuals",
+          "relative_path": "optimizer/sparseloco-residuals-4slots.safetensors",
+          "format": "safetensors",
+          "byte_length": 2384461824,
+          "sha256": "eb3e8b5042ac4cdaf4154c64438e6b126c19c43651d259494e99cc444863fb3a",
+          "blake3": "0d00287bb4e8c90fd999788edaa5604587ff1364a18a96c1342870a4b1cf653d",
+          "pieces_root": "9844e248420ac79d711018683c667b8705d9b80e5480aaf5ff42b2d242eea4a3",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 508
+        },
+        {
+          "role": "data_stream_cursor",
+          "relative_path": "state/data-stream-cursor.json",
+          "format": "json",
+          "byte_length": 1024,
+          "sha256": "25a65656924eb9d82c1a3f1da810505ddb3b795e030338aee415bf7d32793d4e",
+          "blake3": "fd424fcd8354abf5c232b532446a57b253301ec7108994ac1ced92d1bfbc8ff7",
+          "pieces_root": "905dbde8bbb004ab7a5b6be81d85c832dd331e69832ebe4f75ad8bdc9206837f",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "rng_state",
+          "relative_path": "state/rng-state-4slots.json",
+          "format": "json",
+          "byte_length": 16384,
+          "sha256": "73c658948aecd5eded6da578b43b157da63691050f691bf715ec643653e903af",
+          "blake3": "0bf9482d6e0163f9372373b3ff11f120e62955f5127af323f7785147d23121bf",
+          "pieces_root": "251638b2162edb1db011874bf6991b1e91171b1a47ff44a70baf4cc40484deae",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "source_file",
+          "relative_path": "src/ck_diloco/trainer.py",
+          "format": "utf8",
+          "byte_length": 24576,
+          "sha256": "d35b58f5c4962c225b32c411dde0e3056b3d8b80a2aae6ca7c10165e193d6afd",
+          "blake3": "bfa3ef072c84ffa012007e37ac1988323e2ecaa8d0514675526f897d63a68dbd",
+          "pieces_root": "643cd14400033666a291bf2f10ae71876c19b71b9e813061dd7ffd7f7c7c2b94",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "sbom_cyclonedx",
+          "relative_path": "meta/sbom.cdx.json",
+          "format": "json",
+          "byte_length": 49152,
+          "sha256": "0e0072b9bf60c8d6c15c9cf099b8394fa2b2a1ae88952013eff2e356823ba8f6",
+          "blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb",
+          "pieces_root": "cd34f1ce5a0258c8b1a8d3de1ae0afd04b49cb880858ac45661df7fb8dea81a4",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "license_text",
+          "relative_path": "meta/LICENSE",
+          "format": "utf8",
+          "byte_length": 11357,
+          "sha256": "a8dac7c0df65bb8fe0f0fe59fa43968afad0dcfd08e52c0af1f2ed234afbe9e7",
+          "blake3": "9b1e5f3e67ec2056812f3769a54fa11127df3e9d2559233379e108b949f4b2c9",
+          "pieces_root": "14fc81d4fa95bf05710ba24a4092154651309299e3b6f8de64583de4621852dc",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "attribution_notice",
+          "relative_path": "meta/NOTICE",
+          "format": "utf8",
+          "byte_length": 4096,
+          "sha256": "31a3a6bdedbec01ad923e69787bd9c331476fe9e7b8b75b5ad8694d67fddc434",
+          "blake3": "b94cf9f71b26769556ab5ab324fc15a46c8024867c2613d3797f1b129238e0cf",
+          "pieces_root": "099e546c5a2f781adcd5a73b6f4dec9e82b52c1f231c5c4e66748a98c98b0d4d",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "records_bundle",
+          "relative_path": "meta/records_bundle.jsonl",
+          "format": "jsonl",
+          "byte_length": 14001,
+          "sha256": "fa6a1b3446a08130fe067fbb7f0e3bd24ddec62db6086d5b8461bf880d156753",
+          "blake3": "08ec840c1d0e79959c369cbba36626a9e4db066b27d47142a6ca1f2bc944fd94",
+          "pieces_root": "fa6a1b3446a08130fe067fbb7f0e3bd24ddec62db6086d5b8461bf880d156753",
+          "license_spdx": "Apache-2.0"
+        }
+      ],
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000000/003663Y2HQE00.json",
+        "payload_blake3": "97cb76aa2f70f17a99207ad7a4036ab469e2a64b2f4c57c7f8fbb53cff1ea81d",
+        "sig": "QV3dh96V8cqN-9O3PcKv8iJk0hVGlE5dbWf528VqxK6ij8HfDk8CcJ3erUayrhotD88Hf6Qz45N6WlovyB5HBQ"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.contribution.v1",
+      "timestamp_id": "0036642HKBT00",
+      "author_pubkey": "n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y",
+      "project_slug": "olmicro-150m-diloco",
+      "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "experiment_id": "003663WYSAB00",
+      "experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+      "created_at": 1797771600000000,
+      "step_bucket": "s000000000500",
+      "target_step": 500,
+      "kind": "gradient_step",
+      "parent_checkpoint_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000000/003663Y2HQE00.json",
+      "parent_checkpoint_blake3": "1f3d2321540985553cf2a624125430264b4abd68f9eafbb93d33e34ae560c8e4",
+      "parent_bundle_merkle_blake3": "0e57f02d1cea274df4dde1f7a22fc6d456bf0edb73c5330009356e1dc2ac9697",
+      "base_step": 0,
+      "worker_slot": 0,
+      "inner_steps_completed": 500,
+      "tokens_processed": 65536000,
+      "local_train_loss": 3.4182,
+      "compression": {
+        "scheme": "sparseloco_topk",
+        "topk_ratio": 0.03125,
+        "nonzero_elements": 4658112
+      },
+      "artifact": {
+        "relative_path": "delta-slot0-step-000000000500.safetensors",
+        "format": "safetensors",
+        "byte_length": 8155136,
+        "sha256": "49e82aae89b280a96b9cc82b614e79cd4f9ee2a108fcf5149c9d2047491eead3",
+        "blake3": "d332d1f922d5f176d9dcd22ce3dc737f1281756d5873694b830e839c5d7f3367",
+        "pieces_root": "5c8334e1b97379c5c1e864d9da342f507fb0e51d670874656f327d8e7615d541",
+        "locators": [
+          {
+            "scheme": "btih-v2",
+            "infohash_v2": "28ac05d931b63cbaad821ac3d3ee963d63062f1cd7421d0df53de8c55cbedd50",
+            "torrent_name": "delta-slot0-step-000000000500.safetensors",
+            "piece_length": 1048576,
+            "is_multi_file": false,
+            "single_file_pieces_root": "5c8334e1b97379c5c1e864d9da342f507fb0e51d670874656f327d8e7615d541",
+            "magnet_uri": "magnet:?xt=urn:btmh:122028ac05d931b63cbaad821ac3d3ee963d63062f1cd7421d0df53de8c55cbedd50&dn=delta-slot0-step-000000000500.safetensors",
+            "web_seeds": [
+              "https://contrib-mirror.example.org/ck/deltas/delta-slot0-step-000000000500.safetensors"
+            ]
+          },
+          {
+            "scheme": "https",
+            "url": "https://contrib-mirror.example.org/ck/deltas/delta-slot0-step-000000000500.safetensors",
+            "supports_range": true,
+            "bep19_webseed": true,
+            "mirror_operator": "n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y"
+          }
+        ]
+      },
+      "hardware_attestation": {
+        "accelerator": "AMD Radeon RX 7900 XTX 24GB",
+        "precision": "bf16",
+        "wall_time_sec": 2841.6
+      },
+      "license_spdx": "Apache-2.0",
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/contributions/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036642HKBT00.json",
+        "payload_blake3": "bf7af17a1fc4618c087e74827c46c8bfa9465065a4f0521193e534c4704708d7",
+        "sig": "VYJ1fZPiRiDNjxRAqvaDar0VNrM4Oksq203rhqhLKIMYY6URodU31046kgC5MHweC8OTDFNEvSSyoNW9PHkbAg"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.checkpoint.v1",
+      "checkpoint_id": "0036643NBRX00",
+      "project_slug": "olmicro-150m-diloco",
+      "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "project_record_blake3": "d06caa2390ad5781a502f9033a313ffd7cde3752a78e6909c0d8469c2d3bbdd5",
+      "experiment_id": "003663WYSAB00",
+      "experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+      "experiment_record_blake3": "aee0fc6253f1b557abc745cf11a4d4ccf4216de3d10993208ef148038ee03961",
+      "author_pubkey": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay",
+      "publisher_delegation": {
+        "schema_version": "common-knowledge.delegation.v1",
+        "delegation_id": "003663X1RP380",
+        "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+        "project_record_blake3": "d06caa2390ad5781a502f9033a313ffd7cde3752a78e6909c0d8469c2d3bbdd5",
+        "experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+        "experiment_record_blake3": "aee0fc6253f1b557abc745cf11a4d4ccf4216de3d10993208ef148038ee03961",
+        "coordinator_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "delegate_pubkey": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay",
+        "allowed_roles": [
+          "checkpoint",
+          "release"
+        ],
+        "not_before": 1797768600000000,
+        "expires_at": 1798373400000000,
+        "coordinator_signature": {
+          "alg": "Ed25519",
+          "signer": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+          "canonicalization": "JCS-RFC8785",
+          "sig": "isluEA9_-z_i8Ax9ifAyIp3x06cCtNFPVBTVZs1off2LPdn_FYsaqwZqHj4ixtVg2c8cnVvaS01wunHDdu2lCg"
+        }
+      },
+      "created_at": 1797772200000000,
+      "checkpoint_seq": 1,
+      "global_step": 500,
+      "step_bucket": "s000000000500",
+      "outer_round": 1,
+      "tokens_consumed": 262144000,
+      "parent_checkpoint_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000000/003663Y2HQE00.json",
+      "parent_checkpoint_blake3": "1f3d2321540985553cf2a624125430264b4abd68f9eafbb93d33e34ae560c8e4",
+      "parent_bundle_merkle_blake3": "0e57f02d1cea274df4dde1f7a22fc6d456bf0edb73c5330009356e1dc2ac9697",
+      "included_contributions": [
+        {
+          "contribution_uri": "pubky://n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y/pub/common-knowledge/v1/contributions/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036642HKBT00.json",
+          "contribution_record_blake3": "f97f314c9b790d17623cb04f2a435046d0c45c9938227f3e4a381c6a559a4e82",
+          "contributor_pubkey": "n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y",
+          "artifact_blake3": "d332d1f922d5f176d9dcd22ce3dc737f1281756d5873694b830e839c5d7f3367"
+        }
+      ],
+      "license_spdx": "Apache-2.0",
+      "transitive_license_closure": {
+        "first_party_spdx": "Apache-2.0",
+        "third_party_code_spdx_set": [
+          "Apache-2.0",
+          "MIT",
+          "BSD-3-Clause",
+          "BSL-1.0",
+          "PostgreSQL",
+          "PSF-2.0",
+          "curl"
+        ],
+        "dataset_and_base_weights_spdx_set": [
+          "Apache-2.0",
+          "PDM-1.0",
+          "CC-BY-4.0",
+          "ODC-By-1.0"
+        ],
+        "sbom_blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb"
+      },
+      "dataset_manifest_blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+      "code_commit_sha": "1f2e3d4c5b6a79808192a3b4c5d6e7f8091a2b3c",
+      "metrics": {
+        "train_loss": 3.4105,
+        "val_loss": 3.4491,
+        "grad_norm": 0.912,
+        "outer_lr": 0.7,
+        "inner_lr": 0.0003
+      },
+      "data_stream_cursor": {
+        "schema_version": "1.0.0",
+        "dataset_manifest_blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+        "permutation_seed": 20261220,
+        "global_step": 500,
+        "global_tokens_consumed": 262144000,
+        "global_batch_tokens": 524288,
+        "shard_index": 1,
+        "byte_offset": 131072000,
+        "parent_round_hash": "0e57f02d1cea274df4dde1f7a22fc6d456bf0edb73c5330009356e1dc2ac9697",
+        "worker_slot_cursors": [
+          {
+            "slot_index": 0,
+            "shard_index": 1,
+            "token_offset": 65536000,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "56cb5e703ec9aaa4964a23cec209aeb47571107ff5f64127b402ae898ab745f0"
+          },
+          {
+            "slot_index": 1,
+            "shard_index": 1,
+            "token_offset": 131072000,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "2401eb2eb852369d7f628e2bd59329b34b1b697cc6d1edcdfefe3c9cdb5f7e5b"
+          },
+          {
+            "slot_index": 2,
+            "shard_index": 1,
+            "token_offset": 196608000,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "98f784794e2d026c4e8a1154249f59c95cb5b16ce144c13fb398667d4bbd8990"
+          },
+          {
+            "slot_index": 3,
+            "shard_index": 1,
+            "token_offset": 262144000,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "9fae4e618f50d50d4c69f0524b47d30bd28bc485401d6202a10ab09825c3dc62"
+          }
+        ]
+      },
+      "rng_state_summary": {
+        "format": "json",
+        "file_path": "state/rng-state-4slots.json",
+        "cross_device_deterministic": true,
+        "seed_base": 20261220
+      },
+      "bundle_merkle_blake3": "3a539743dbf8dcd9c3907f21482f4bb9b847b9fc63fb8393a373acc1d476c5a6",
+      "bundle_locators": [
+        {
+          "scheme": "btih-v2",
+          "infohash_v2": "a60ebe7950e6b58d88070cc07892a219116fc2eb40cd463ef0bc26916d794bbf",
+          "torrent_name": "olmicro-150m-step-000000000500",
+          "piece_length": 16777216,
+          "is_multi_file": true,
+          "torrent_manifest_uri": "https://mirror-a.example.org/ck/checkpoints/olmicro-150m-step-000000000500.torrent",
+          "torrent_metainfo_sha256": "85563233a47ec4073655076ad359d8f83544fdbd6fb1a53f941cabcc1a6275da",
+          "magnet_uri": "magnet:?xt=urn:btmh:1220a60ebe7950e6b58d88070cc07892a219116fc2eb40cd463ef0bc26916d794bbf&dn=olmicro-150m-step-000000000500",
+          "web_seeds": [
+            "https://mirror-a.example.org/ck/checkpoints/",
+            "https://mirror-b.example.net/ck/checkpoints/"
+          ]
+        },
+        {
+          "scheme": "https",
+          "url": "https://mirror-a.example.org/ck/checkpoints/olmicro-150m-step-000000000500/",
+          "supports_range": true,
+          "bep19_webseed": true,
+          "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+        },
+        {
+          "scheme": "https",
+          "url": "https://mirror-b.example.net/ck/checkpoints/olmicro-150m-step-000000000500/",
+          "supports_range": true,
+          "bep19_webseed": true,
+          "mirror_operator": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry"
+        }
+      ],
+      "files": [
+        {
+          "role": "model_weights",
+          "relative_path": "model/weights-00001-of-00001.safetensors",
+          "format": "safetensors",
+          "byte_length": 298119168,
+          "sha256": "2137d50518e663807d10eef71454ffc144072923e04ee73f1c2d451824a0cf57",
+          "blake3": "c7059f97eac469aa2ade4501eb7200b1bde2f1485756424c490b784fed39ed47",
+          "pieces_root": "14a2ae1c462e3f18d15db2feae6d4a26caf3e35c29ff7e5457d8ac895b47de8a",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 200
+        },
+        {
+          "role": "outer_optimizer_state",
+          "relative_path": "optimizer/outer-nesterov.safetensors",
+          "format": "safetensors",
+          "byte_length": 596238336,
+          "sha256": "c70a68d4aa8d8b978559fe2653dd4050b00da68fbe3ea67f1eedb243638eb8e8",
+          "blake3": "09a3cf8c5713331ee270472c1664c3377ec7a01dc90c1947f2defaad63421106",
+          "pieces_root": "6243212133f3463c277eb99dc3622afd993c36a6e6804a45cf74fb4a4684a1db",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 200
+        },
+        {
+          "role": "inner_optimizer_state",
+          "relative_path": "optimizer/inner-adamw-4slots.safetensors",
+          "format": "safetensors",
+          "byte_length": 4769906688,
+          "sha256": "4e3f627db19048c4263297f0db9c0e3147e2631f299c97189f750ef83eefe1a5",
+          "blake3": "878d6abb09b472ddd72cb320d0e5dc6431810c5ba85d160a05b822edbf02bdb1",
+          "pieces_root": "8bae5b6ba9fb3577e1cb7fcc5093b6a622b7922a1d2489885243cc3a11200312",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 800
+        },
+        {
+          "role": "error_feedback_residuals",
+          "relative_path": "optimizer/sparseloco-residuals-4slots.safetensors",
+          "format": "safetensors",
+          "byte_length": 2384461824,
+          "sha256": "577e0ab76b665311b4d018d1d17f94f0a27d695b3bc7e0ddc422e3e1bc7e6e9a",
+          "blake3": "c59c6b42687bd5659d62dd761744ac5b8b6f087f4f5456df23eb36bf2bcf1fea",
+          "pieces_root": "05fe82b7a53263e55ed9331d64f8e69ee9d9da80e74b058bc8899c7d94677a3a",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 508
+        },
+        {
+          "role": "data_stream_cursor",
+          "relative_path": "state/data-stream-cursor.json",
+          "format": "json",
+          "byte_length": 1024,
+          "sha256": "cf3dbcb340c68645b65ea00df98ee9d8d010cca5d2b423ab563977a2ea9a8706",
+          "blake3": "4c3579b082edd7eb4f36bc5de3afc59b3ba874351218e2866afc31053b395a3a",
+          "pieces_root": "a0ba438be2176b96bd48141e2c60e435bdfb02265e82ded6cf73e1d21ab44a84",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "rng_state",
+          "relative_path": "state/rng-state-4slots.json",
+          "format": "json",
+          "byte_length": 16384,
+          "sha256": "f2bf83d0d2c5535266ef478c025a5d55f283c1de88a8b7e60b676ed6d50049dc",
+          "blake3": "bbf61b390b25c0d14194e4e226fdd5486227902ccb6f963a59bc1d72f2398f83",
+          "pieces_root": "e64ef582f032bbfcb1f754eedab7af43faa1abc1bbec982472d2b77e3fcbe6ba",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "source_file",
+          "relative_path": "src/ck_diloco/trainer.py",
+          "format": "utf8",
+          "byte_length": 24576,
+          "sha256": "41e7700af02d766f67c669e75c0ab222b138471994fe90a4d9a95f43924bc40e",
+          "blake3": "a0a28f3210dcba43a41ab7d89ea8cc8a4d3eb9a698ab8d0b482da2141fa75c4b",
+          "pieces_root": "be9b5bcabe0a2faec253d6b8500d887f16bd6ad4cc4f51e3866a35036345dd36",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "sbom_cyclonedx",
+          "relative_path": "meta/sbom.cdx.json",
+          "format": "json",
+          "byte_length": 49152,
+          "sha256": "0e0072b9bf60c8d6c15c9cf099b8394fa2b2a1ae88952013eff2e356823ba8f6",
+          "blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb",
+          "pieces_root": "45d31ede4a224d49a87ab7891914730adbb9ea39c33e775e99c453717072ca5e",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "license_text",
+          "relative_path": "meta/LICENSE",
+          "format": "utf8",
+          "byte_length": 11357,
+          "sha256": "5eadefd01567728bff02022740f36923e7b526c0f13947e96120fbf2317c5460",
+          "blake3": "63ccfa011d5d735eaaa7029090602225ce2b7007f4d673ef3d357dc89a27ad61",
+          "pieces_root": "5e9d3a37ae9653f71e625c5d251037add03a46742b3e4985872b9b5e531577de",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "attribution_notice",
+          "relative_path": "meta/NOTICE",
+          "format": "utf8",
+          "byte_length": 4096,
+          "sha256": "e375306adc594c89de976b02134cc3f4976074a7a2544f83f1ebd3e35b9fdad6",
+          "blake3": "b7942ad178e2776412e2dcb6ec29d4c39de699022a0500e061d8b09e5cb2a4ab",
+          "pieces_root": "37aeaf283795228dc9c8555b210b13bf2450534037fe97390906d4a3f53cd6f0",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "records_bundle",
+          "relative_path": "meta/records_bundle.jsonl",
+          "format": "jsonl",
+          "byte_length": 25130,
+          "sha256": "0e3a833ab8a8731ea4107ec63ee8600682aa31c312d80ac8d974967cbc89a268",
+          "blake3": "4064cd5ed36938ef9e5d373fecffb7dd94e7109279a3508e7766f6669034ecd7",
+          "pieces_root": "d65988a2170732860bb2f06b30212e0db53f3598bdf581733b913193c6a4113a",
+          "license_spdx": "Apache-2.0"
+        }
+      ],
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036643NBRX00.json",
+        "payload_blake3": "588e2b6d1df6ec7c21792f4c9390d97d5dc41300c98f2cb02e364ad81c0e23c8",
+        "sig": "eQNL9tQ736fETc5DwZL013XWsGxaqp3_b-M83EzzzE3ELKRrXryCidvXVL2i0G1bDjDJ6YT9OrZ8xulY8HfuCg"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.contribution.v1",
+      "timestamp_id": "003664477ZEG0",
+      "author_pubkey": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry",
+      "project_slug": "olmicro-150m-diloco",
+      "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "experiment_id": "003663WYSAB00",
+      "experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+      "created_at": 1797772500000000,
+      "step_bucket": "s000000000500",
+      "target_step": 500,
+      "kind": "eval_result",
+      "target_uri": "pubky://wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036643NBRX00.json",
+      "target_record_blake3": "41653705af07e5f1db220fce5d7e7f1ff6e509c7b86cfb15caba32105a92203a",
+      "target_bundle_merkle_blake3": "3a539743dbf8dcd9c3907f21482f4bb9b847b9fc63fb8393a373acc1d476c5a6",
+      "evaluations": [
+        {
+          "benchmark": "heldout-val-ppl",
+          "harness_commit_sha": "9a8b7c6d5e4f3021123456789abcdef012345678",
+          "metric": "perplexity",
+          "score": 31.47,
+          "higher_is_better": false
+        }
+      ],
+      "artifact": {
+        "relative_path": "eval-step-000000000500.json",
+        "format": "json",
+        "byte_length": 12288,
+        "sha256": "5c28c5872f192453e4635b3a1cefb9647772237b97f73e0d74391b7ea0d24297",
+        "blake3": "0691ab23fcfb2b0b907bb8e28f62d98e76f1e0f1d1f60bb615b3502ef4175f5a",
+        "pieces_root": "e0f946fc36c34688b498afd7221b327a9f0993df38bcdd5dffe46d534645a1bb",
+        "locators": [
+          {
+            "scheme": "btih-v2",
+            "infohash_v2": "2b167fb58fcb22d99c1cbda999b79b1183da82f4bef3e2c0827f66a7e268e4f6",
+            "torrent_name": "eval-step-000000000500.json",
+            "piece_length": 16384,
+            "is_multi_file": false,
+            "single_file_pieces_root": "e0f946fc36c34688b498afd7221b327a9f0993df38bcdd5dffe46d534645a1bb",
+            "magnet_uri": "magnet:?xt=urn:btmh:12202b167fb58fcb22d99c1cbda999b79b1183da82f4bef3e2c0827f66a7e268e4f6&dn=eval-step-000000000500.json",
+            "web_seeds": [
+              "https://mirror-b.example.net/ck/evals/eval-step-000000000500.json"
+            ]
+          },
+          {
+            "scheme": "https",
+            "url": "https://mirror-b.example.net/ck/evals/eval-step-000000000500.json",
+            "supports_range": true,
+            "bep19_webseed": true,
+            "mirror_operator": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry"
+          }
+        ]
+      },
+      "hardware_attestation": {
+        "accelerator": "Apple M3 Max 64GB Metal",
+        "precision": "bf16",
+        "wall_time_sec": 412.5
+      },
+      "license_spdx": "Apache-2.0",
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/contributions/olmicro-150m-diloco/003663WYSAB00/s000000000500/003664477ZEG0.json",
+        "payload_blake3": "4fb4c7cbb973fe1ae8fcd8381db7219b0295c3f58f3f8ca21f86970edd3b5e62",
+        "sig": "5AWrKocuRLDUdQhjM-WmPrIfJPyDbNuD1Nu4xN21CIWRl_SX-Ai_4MjfQsJ8USFnExiJY0XTcAfbBHRdNIOHCw"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.contribution.v1",
+      "timestamp_id": "0036644S46000",
+      "author_pubkey": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry",
+      "project_slug": "olmicro-150m-diloco",
+      "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "experiment_id": "003663WYSAB00",
+      "experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+      "created_at": 1797772800000000,
+      "step_bucket": "s000000000500",
+      "target_step": 500,
+      "kind": "mirror_receipt",
+      "target_uri": "pubky://wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036643NBRX00.json",
+      "target_record_blake3": "41653705af07e5f1db220fce5d7e7f1ff6e509c7b86cfb15caba32105a92203a",
+      "target_bundle_merkle_blake3": "3a539743dbf8dcd9c3907f21482f4bb9b847b9fc63fb8393a373acc1d476c5a6",
+      "mirror_operator": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry",
+      "served_locators": [
+        {
+          "scheme": "btih-v2",
+          "infohash_v2": "a60ebe7950e6b58d88070cc07892a219116fc2eb40cd463ef0bc26916d794bbf",
+          "torrent_name": "olmicro-150m-step-000000000500",
+          "piece_length": 16777216,
+          "is_multi_file": true,
+          "magnet_uri": "magnet:?xt=urn:btmh:1220a60ebe7950e6b58d88070cc07892a219116fc2eb40cd463ef0bc26916d794bbf&dn=olmicro-150m-step-000000000500",
+          "web_seeds": [
+            "https://mirror-b.example.net/ck/checkpoints/"
+          ]
+        },
+        {
+          "scheme": "https",
+          "url": "https://mirror-b.example.net/ck/checkpoints/olmicro-150m-step-000000000500/",
+          "supports_range": true,
+          "bep19_webseed": true,
+          "mirror_operator": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry"
+        }
+      ],
+      "total_bytes_hosted": 8048857735,
+      "bep52_challenge_proof": {
+        "challenger_pubkey": "n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y",
+        "challenge_nonce": "5d14fcd835731ad6e84aaae99d38982fb14a243a02c1b8ed79bd8eda3234344b",
+        "target_record_blake3": "41653705af07e5f1db220fce5d7e7f1ff6e509c7b86cfb15caba32105a92203a",
+        "endpoint_uri": "https://mirror-b.example.net/ck/checkpoints/olmicro-150m-step-000000000500/",
+        "issued_at": 1797772700000000,
+        "expires_at": 1797774500000000,
+        "challenger_signature": {
+          "alg": "Ed25519",
+          "signer": "n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y",
+          "canonicalization": "JCS-RFC8785",
+          "sig": "RGsPnTz9-CzeyqM1J8iZ0gyKZ5ixaP5l53HWJJhcrXgRRvCFbzugWRvCyYYtbZBkHzR4n-6kKhS46Tz12V15AQ"
+        },
+        "challenged_file_path": "model/weights-00001-of-00001.safetensors",
+        "block_index": 42,
+        "block_byte_length": 16384,
+        "block_sha256": "2c3b5b24d9551c1c720f4d0395f692920da87b0674ccd78b9dc97446d0a59235",
+        "block_blake3": "f4a36d8813a359d053c1980ab0ec717122cd73e75592b047588370c9943cf756",
+        "merkle_audit_path": [
+          "c2924561eeb82da007fd23f7260cd2ba1e86c215831d5d42ca2e5eac3e172bae",
+          "94a582231ffbb2926251133d48e6c542bba7f75f6be36a6124216b110d010d60"
+        ],
+        "verified_at": 1797772800000000
+      },
+      "license_spdx": "Apache-2.0",
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/contributions/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036644S46000.json",
+        "payload_blake3": "3e4b3997d27cd671c615526c7ada41c73d6d12c01c90198f8231e13755f3a544",
+        "sig": "12JAlRQty-05fKMTbYGyZPjoR5-hzzexK04SpzT_TQHk-jO1ofuoOUMHUQCRe769uCAngVwQA-MwOapDBohTCQ"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.attestation.v1",
+      "timestamp_id": "0036645WWK300",
+      "day_bucket": "d20261220",
+      "author_pubkey": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry",
+      "created_at": 1797773400000000,
+      "project_slug": "olmicro-150m-diloco",
+      "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "target_uri": "pubky://wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036643NBRX00.json",
+      "target_record_blake3": "41653705af07e5f1db220fce5d7e7f1ff6e509c7b86cfb15caba32105a92203a",
+      "target_bundle_merkle_blake3": "3a539743dbf8dcd9c3907f21482f4bb9b847b9fc63fb8393a373acc1d476c5a6",
+      "verdict": "pass",
+      "failure_reasons": [],
+      "checks": {
+        "publisher_authorized": true,
+        "spdx_transitive_clean": true,
+        "sbom_verified": true,
+        "zero_pickle_verified": true,
+        "bundle_hashes_verified": true,
+        "state_roles_complete": true,
+        "locators_verified": [
+          {
+            "scheme": "btih-v2",
+            "reachable": true,
+            "observed_peer_count": 7,
+            "bytes_verified": 8048857735
+          },
+          {
+            "scheme": "https",
+            "reachable": true,
+            "observed_mirror_count": 2,
+            "bytes_verified": 8048857735
+          }
+        ],
+        "continuation_test": {
+          "executed": true,
+          "test_profile": "launch_gate",
+          "hardware_parity_profile": "heterogeneous_accel",
+          "resumed_steps": 20,
+          "reported_loss": 3.4105,
+          "reproduced_loss": 3.4108,
+          "step1_rel_loss_delta": 8.79636e-05,
+          "step1_abs_loss_delta": 0.0003,
+          "mean_rel_loss_delta": 0.000123,
+          "mean_abs_loss_delta": 0.00042,
+          "max_rel_loss_delta": 0.000267,
+          "max_abs_loss_delta": 0.00091,
+          "passed": true,
+          "hardware_profile": "AMD MI300X ROCm 6.3"
+        }
+      },
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/attestations/olmicro-150m-diloco/d20261220/0036645WWK300.json",
+        "payload_blake3": "27247ea7f303d7c1c8866019451444f125b02de9926cd34768edc86288265af6",
+        "sig": "SbOQuohSUAbbqyTG7NiA09GlONtqQKvsU16UZpe-PB7fdgkl3iiolNNQhgpS-R91TK4lV8ej2AmYRVlNaehOBQ"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.release.v1",
+      "release_id": "v0-1-0-olmicro-150m",
+      "semver": "0.1.0+build.1",
+      "project_slug": "olmicro-150m-diloco",
+      "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "project_record_blake3": "d06caa2390ad5781a502f9033a313ffd7cde3752a78e6909c0d8469c2d3bbdd5",
+      "experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+      "experiment_record_blake3": "aee0fc6253f1b557abc745cf11a4d4ccf4216de3d10993208ef148038ee03961",
+      "source_checkpoint_uri": "pubky://wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036643NBRX00.json",
+      "source_checkpoint_blake3": "41653705af07e5f1db220fce5d7e7f1ff6e509c7b86cfb15caba32105a92203a",
+      "source_bundle_merkle_blake3": "3a539743dbf8dcd9c3907f21482f4bb9b847b9fc63fb8393a373acc1d476c5a6",
+      "dataset_manifest_blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+      "author_pubkey": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay",
+      "publisher_delegation": {
+        "schema_version": "common-knowledge.delegation.v1",
+        "delegation_id": "003663X1RP380",
+        "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+        "project_record_blake3": "d06caa2390ad5781a502f9033a313ffd7cde3752a78e6909c0d8469c2d3bbdd5",
+        "experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+        "experiment_record_blake3": "aee0fc6253f1b557abc745cf11a4d4ccf4216de3d10993208ef148038ee03961",
+        "coordinator_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "delegate_pubkey": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay",
+        "allowed_roles": [
+          "checkpoint",
+          "release"
+        ],
+        "not_before": 1797768600000000,
+        "expires_at": 1798373400000000,
+        "coordinator_signature": {
+          "alg": "Ed25519",
+          "signer": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+          "canonicalization": "JCS-RFC8785",
+          "sig": "isluEA9_-z_i8Ax9ifAyIp3x06cCtNFPVBTVZs1off2LPdn_FYsaqwZqHj4ixtVg2c8cnVvaS01wunHDdu2lCg"
+        }
+      },
+      "created_at": 1797775200000000,
+      "release_kind": "base_model",
+      "license_spdx": "Apache-2.0",
+      "code_commit_sha": "1f2e3d4c5b6a79808192a3b4c5d6e7f8091a2b3c",
+      "sbom_blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb",
+      "supporting_attestations": [
+        {
+          "attestation_uri": "pubky://47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry/pub/common-knowledge/v1/attestations/olmicro-150m-diloco/d20261220/0036645WWK300.json",
+          "attestation_record_blake3": "ea735339c864bbe0a85c24000943ed2c940cc83638450fb63bb94ee47c25f27a",
+          "verifier_pubkey": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry"
+        }
+      ],
+      "evaluations": [
+        {
+          "benchmark": "hellaswag-10shot",
+          "harness_commit_sha": "9a8b7c6d5e4f3021123456789abcdef012345678",
+          "metric": "acc_norm",
+          "score": 0.412,
+          "higher_is_better": true
+        }
+      ],
+      "bundle_merkle_blake3": "8115c59a281f19e8259912fb7c261908fd516a242a4a39266e764c3d1ab5e575",
+      "bundle_locators": [
+        {
+          "scheme": "btih-v2",
+          "infohash_v2": "bc3bda681ef8c4f6b06696495f55f1a2c30545e0eb833b50b74f4bdeb7b309c7",
+          "torrent_name": "olmicro-150m-v0.1.0",
+          "piece_length": 16777216,
+          "is_multi_file": true,
+          "torrent_manifest_uri": "https://mirror-a.example.org/ck/releases/olmicro-150m-v0.1.0.torrent",
+          "torrent_metainfo_sha256": "e1f32b761b543a6eaeda90d87befdd9d173b0eae4ee54d56810f2f33a19392b5",
+          "magnet_uri": "magnet:?xt=urn:btmh:1220bc3bda681ef8c4f6b06696495f55f1a2c30545e0eb833b50b74f4bdeb7b309c7&dn=olmicro-150m-v0.1.0",
+          "web_seeds": [
+            "https://mirror-a.example.org/ck/releases/",
+            "https://mirror-b.example.net/ck/releases/"
+          ]
+        },
+        {
+          "scheme": "https",
+          "url": "https://mirror-a.example.org/ck/releases/olmicro-150m-v0.1.0/",
+          "supports_range": true,
+          "bep19_webseed": true,
+          "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+        }
+      ],
+      "artifacts": [
+        {
+          "role": "model_weights",
+          "relative_path": "model/olmicro-150m-bf16.safetensors",
+          "format": "safetensors",
+          "byte_length": 298119168,
+          "sha256": "9d1d64bd9b1a0460cda94b79dba6f6573ed90f381e07532003e29d33453b5244",
+          "blake3": "b58566468aad949764841e199622dd36baf9eb5f11d58c0addd78c8705c01ec0",
+          "pieces_root": "25aebd00801889d3417680a44f8b6b9b27dafb2f321db546850c856da2e78ab2",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "quantized_weights",
+          "relative_path": "gguf/olmicro-150m-q8_0.gguf",
+          "format": "gguf",
+          "byte_length": 158400512,
+          "sha256": "461da142a5cc429f6c322b2f4af6517fb579429f86b26739d223fc97bf273928",
+          "blake3": "3bc1fc0144c2af9ce5847191529545d722dd61db9cb40d5f119fa93e74f52f86",
+          "pieces_root": "171aa2578af8f371e70e4598407134e4c596ffa838fde0fec4d3c6fabea0190f",
+          "license_spdx": "Apache-2.0",
+          "quantization": "Q8_0"
+        },
+        {
+          "role": "sbom_cyclonedx",
+          "relative_path": "meta/sbom.cdx.json",
+          "format": "json",
+          "byte_length": 49152,
+          "sha256": "0e0072b9bf60c8d6c15c9cf099b8394fa2b2a1ae88952013eff2e356823ba8f6",
+          "blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb",
+          "pieces_root": "03f0f3ecf47faa0f4c5efa5c29419072b2a7605010d8a1b4556ef75e4723e8d0",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "license_text",
+          "relative_path": "meta/LICENSE",
+          "format": "utf8",
+          "byte_length": 11357,
+          "sha256": "3fcc465737dd50dc1707554e1894a2f9b40abc3ad5bab5aa54cee280d8c30b60",
+          "blake3": "7f2dba909dd15b3eb8908d2205f6781e8a97b99ec3ac051264de52049b6cf77f",
+          "pieces_root": "88f6366efa8eeab7a6ebf22a96764b674230ac6de4301a115b3fba77ae2e95d3",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "attribution_notice",
+          "relative_path": "meta/ATTRIBUTIONS.jsonl",
+          "format": "jsonl",
+          "byte_length": 65536,
+          "sha256": "833aa57d161b46987c2828e8fd91e1f320034ee65e0093b9f468537294f5683c",
+          "blake3": "9b47a93a79c6988736fff46235e23bebf7738cf4ecf710ba7e71d42c3ed28e18",
+          "pieces_root": "85e0927155928b97960485979140f6929a961e2e2604ca46e8ca2f0a7de0efd4",
+          "license_spdx": "Apache-2.0"
+        }
+      ],
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/releases/olmicro-150m-diloco/v0-1-0-olmicro-150m.json",
+        "payload_blake3": "8cba4eec0f5b53f16a2bb27098c22099415c9bcddd1fe14f3c67f0ad865d6b75",
+        "sig": "hZfT8YJzvRfNLeL8HCTDrRr38M1INl8EXIn764OJ660gIEzPz8wlnlZNy7zkvxAP5n8cPIhEs-_yDloyATjVCA"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.release.v1",
+      "release_id": "v0-1-0-pubky-docs-bundle",
+      "semver": "0.1.0",
+      "project_slug": "olmicro-150m-diloco",
+      "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "project_record_blake3": "d06caa2390ad5781a502f9033a313ffd7cde3752a78e6909c0d8469c2d3bbdd5",
+      "experiment_uri": null,
+      "experiment_record_blake3": null,
+      "source_checkpoint_uri": null,
+      "source_checkpoint_blake3": null,
+      "source_bundle_merkle_blake3": null,
+      "dataset_manifest_blake3": null,
+      "author_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+      "created_at": 1797775500000000,
+      "release_kind": "documentation_bundle",
+      "license_spdx": "Apache-2.0",
+      "code_commit_sha": "1f2e3d4c5b6a79808192a3b4c5d6e7f8091a2b3c",
+      "sbom_blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb",
+      "supporting_attestations": [],
+      "evaluations": [
+        {
+          "benchmark": "exp2-pubky-200-paired",
+          "harness_commit_sha": "9a8b7c6d5e4f3021123456789abcdef012345678",
+          "metric": "pass_at_1",
+          "score": 0.745,
+          "higher_is_better": true
+        }
+      ],
+      "bundle_merkle_blake3": "fdb44335501c274e0f42c5eb75ab07b937a6df8844398e00489bd8625023bd64",
+      "bundle_locators": [
+        {
+          "scheme": "btih-v2",
+          "infohash_v2": "e2eb845f5cee195dbf81b1eed956d1c0fcd6556423acbd655c71e27b3b37535a",
+          "torrent_name": "pubky-docs-bundle-v0.1.0",
+          "piece_length": 262144,
+          "is_multi_file": true,
+          "magnet_uri": "magnet:?xt=urn:btmh:1220e2eb845f5cee195dbf81b1eed956d1c0fcd6556423acbd655c71e27b3b37535a&dn=pubky-docs-bundle-v0.1.0",
+          "web_seeds": [
+            "https://mirror-a.example.org/ck/releases/"
+          ]
+        },
+        {
+          "scheme": "https",
+          "url": "https://mirror-a.example.org/ck/releases/pubky-docs-bundle-v0.1.0/",
+          "supports_range": true,
+          "bep19_webseed": true,
+          "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+        }
+      ],
+      "artifacts": [
+        {
+          "role": "documentation_bundle",
+          "relative_path": "docs/pubky-corpus.jsonl",
+          "format": "jsonl",
+          "byte_length": 2097152,
+          "sha256": "5b692d6bef36a234075321c4d8650a239f441cda621474769c938ff3a0e8eb8e",
+          "blake3": "4334d7d1f21860e313d0a366b70d2b181059522f7b38ab1159fb666efc285549",
+          "pieces_root": "fec9e80dcdbd429a9365635353516064ee4098d8521759e7cf92c4a87b99f34a",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "retrieval_index",
+          "relative_path": "retrieval/bm25-index.json",
+          "format": "json",
+          "byte_length": 1048576,
+          "sha256": "64507d8f0deefda43e77301502c210cd99fbd33cc156609b33d68b218635c6f9",
+          "blake3": "7bea22e8f62edf09d093c045477c7682f2d93064df9edd3c18c8d12fc44cd415",
+          "pieces_root": "695c480391ee1191e81d5eab0a27d4e01622dfdb0e34d44700dcbae6741c45f1",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "eval_bundle",
+          "relative_path": "eval/exp2-paired-ledger.json",
+          "format": "json",
+          "byte_length": 131072,
+          "sha256": "1153faabe577c191aff927b6b8d0e4046dfeabd32e5cbea39acabe829cac1b99",
+          "blake3": "e7b2aab11a26f33f1b34a7325cbe49950c20a8086adb2b0063b63e15eff84793",
+          "pieces_root": "f9ced591537262369669b16571f4b8191a738441ac1a7d021bbbce839f1eed4b",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "sbom_cyclonedx",
+          "relative_path": "meta/sbom.cdx.json",
+          "format": "json",
+          "byte_length": 49152,
+          "sha256": "0e0072b9bf60c8d6c15c9cf099b8394fa2b2a1ae88952013eff2e356823ba8f6",
+          "blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb",
+          "pieces_root": "cbc8e5f21dfe93c7f860ce9f93cc35df4371e224a62a8f28f023cf146ab92f9c",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "license_text",
+          "relative_path": "meta/LICENSE",
+          "format": "utf8",
+          "byte_length": 11357,
+          "sha256": "7fee032bbc7df38683938ae817550242a43b725900c7c6bc1a2e2e0f853cdb7a",
+          "blake3": "0c69be455594817342e7aac6c2ef5704ec287553784c17dec1f3ce89d9ea1625",
+          "pieces_root": "b3858f4382c4bae4afd0023f767d2ffc50c739c20234bf62ecd3ebff10665d61",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "attribution_notice",
+          "relative_path": "meta/NOTICE",
+          "format": "utf8",
+          "byte_length": 4096,
+          "sha256": "5cef16ce8aa701c6371f7dabdd95d1fd9a537318bcc5f1f42be202fd21645653",
+          "blake3": "a539554e651928a116403c332abd2a7ba68fadff7a7815a72ee934fcc1edea39",
+          "pieces_root": "c69abd5a99503c399051df4632402a6b0e8da82e7d56d1bf7def9c93da047646",
+          "license_spdx": "Apache-2.0"
+        }
+      ],
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/releases/olmicro-150m-diloco/v0-1-0-pubky-docs-bundle.json",
+        "payload_blake3": "fe0abd3f0ecd5a4785a676fe01327115c2861461e53a93856ba501cc8ace78c1",
+        "sig": "FDZuR6aC9OF_ytmtoi0ZtQaLKY7X546z_TZge1O3PlQTDk8FnQlLy4viqwDmHObqbqVSzXiwpWmUwmk8pGTAAA"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.release.v1",
+      "release_id": "v0-1-0-olmicro-150m-q4-0",
+      "semver": "0.1.0+q4.0",
+      "project_slug": "olmicro-150m-diloco",
+      "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "project_record_blake3": "d06caa2390ad5781a502f9033a313ffd7cde3752a78e6909c0d8469c2d3bbdd5",
+      "experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+      "experiment_record_blake3": "aee0fc6253f1b557abc745cf11a4d4ccf4216de3d10993208ef148038ee03961",
+      "source_checkpoint_uri": "pubky://wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036643NBRX00.json",
+      "source_checkpoint_blake3": "41653705af07e5f1db220fce5d7e7f1ff6e509c7b86cfb15caba32105a92203a",
+      "source_bundle_merkle_blake3": "3a539743dbf8dcd9c3907f21482f4bb9b847b9fc63fb8393a373acc1d476c5a6",
+      "dataset_manifest_blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+      "parent_release_uri": "pubky://wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay/pub/common-knowledge/v1/releases/olmicro-150m-diloco/v0-1-0-olmicro-150m.json",
+      "parent_release_blake3": "e46f07800fe2bcc6e51fb91bd160c6f02f1ab8aa7d3977edc42e88e2cdfa118a",
+      "parent_artifact_sha256": "9d1d64bd9b1a0460cda94b79dba6f6573ed90f381e07532003e29d33453b5244",
+      "author_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+      "created_at": 1797775800000000,
+      "release_kind": "quantized_gguf",
+      "license_spdx": "Apache-2.0",
+      "code_commit_sha": "1f2e3d4c5b6a79808192a3b4c5d6e7f8091a2b3c",
+      "sbom_blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb",
+      "supporting_attestations": [
+        {
+          "attestation_uri": "pubky://47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry/pub/common-knowledge/v1/attestations/olmicro-150m-diloco/d20261220/0036645WWK300.json",
+          "attestation_record_blake3": "ea735339c864bbe0a85c24000943ed2c940cc83638450fb63bb94ee47c25f27a",
+          "verifier_pubkey": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry"
+        }
+      ],
+      "evaluations": [
+        {
+          "benchmark": "hellaswag-10shot",
+          "harness_commit_sha": "9a8b7c6d5e4f3021123456789abcdef012345678",
+          "metric": "acc_norm",
+          "score": 0.409,
+          "higher_is_better": true
+        }
+      ],
+      "bundle_merkle_blake3": "a8d3a882d7f1ccd1975c48e266c937128c7a75bbb15a9b3bd35ba04711d9dbcf",
+      "bundle_locators": [
+        {
+          "scheme": "btih-v2",
+          "infohash_v2": "f229ef06d65958d68104cdb97e8ab978a3e5b9ac2906f5bb55da9566856d18eb",
+          "torrent_name": "olmicro-150m-v0.1.0-q4_0",
+          "piece_length": 4194304,
+          "is_multi_file": true,
+          "magnet_uri": "magnet:?xt=urn:btmh:1220f229ef06d65958d68104cdb97e8ab978a3e5b9ac2906f5bb55da9566856d18eb&dn=olmicro-150m-v0.1.0-q4_0",
+          "web_seeds": [
+            "https://mirror-a.example.org/ck/releases/"
+          ]
+        },
+        {
+          "scheme": "https",
+          "url": "https://mirror-a.example.org/ck/releases/olmicro-150m-v0.1.0-q4_0/",
+          "supports_range": true,
+          "bep19_webseed": true,
+          "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+        }
+      ],
+      "artifacts": [
+        {
+          "role": "quantized_weights",
+          "relative_path": "gguf/olmicro-150m-q4_0.gguf",
+          "format": "gguf",
+          "byte_length": 88604672,
+          "sha256": "488eaa862408e7d4aa30ff62de454528256156627deefb0f06d5ae06bce4acb8",
+          "blake3": "16e119105ad9abafc32fab045f4f5b8b7b24f13f6d14d72acd6628bb1500f3ff",
+          "pieces_root": "8bcceaaf4281e134bcb1891d72df4c73b1ff8675dc1baf054d55ce4302810900",
+          "license_spdx": "Apache-2.0",
+          "quantization": "Q4_0"
+        },
+        {
+          "role": "sbom_cyclonedx",
+          "relative_path": "meta/sbom.cdx.json",
+          "format": "json",
+          "byte_length": 49152,
+          "sha256": "0e0072b9bf60c8d6c15c9cf099b8394fa2b2a1ae88952013eff2e356823ba8f6",
+          "blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb",
+          "pieces_root": "480a37b786df3b4b9caa491f9421b8f24231649f931c5e2edc245ddea6892917",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "license_text",
+          "relative_path": "meta/LICENSE",
+          "format": "utf8",
+          "byte_length": 11357,
+          "sha256": "a6d6160c69c4892cf8c0b36b542ed84eb6d8f17be18623db266ce9f988b4fc8e",
+          "blake3": "b5e2bec2e33482afd352185abfa580fe9602f3e21d3a4ebd2f5808accfefbf41",
+          "pieces_root": "40bc5f19523c2d119f61d3b1e943607e5362c4b483a1a5d83be0280d6c6aa6bf",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "attribution_notice",
+          "relative_path": "meta/NOTICE",
+          "format": "utf8",
+          "byte_length": 4096,
+          "sha256": "88c4a06b46496fbccf89b3852771de4f6220dd193f0a092dc8173aabb401154d",
+          "blake3": "6960547b98c21591917b380e78c4859d47c76a09da6c37cccb2aa598e5601060",
+          "pieces_root": "2d9c7b9868c104ad8fe4419beacfbb5fd76ad1b70b39974a2db521b59c0535dd",
+          "license_spdx": "Apache-2.0"
+        }
+      ],
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/releases/olmicro-150m-diloco/v0-1-0-olmicro-150m-q4-0.json",
+        "payload_blake3": "c36b5e45d09a23342dad0ea6e7647e4348b18078bea1ea644826a52e2b1af90b",
+        "sig": "3SqDhOzT3hclfjDWQKkK6NKoI-M9oDrE9JyWWA7sNxr23klZne1ru7YBtRmldi4esOiqzl9itgfRNDAh__HWAw"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.project.v1",
+      "project_slug": "olmicro-150m-community-fork",
+      "name": "Olmicro 150M Community Fork",
+      "description": "Independent credible-exit continuation forked from step 500 of olmicro-150m-diloco under 100 percent permissive open licenses.",
+      "created_at": 1797778500000000,
+      "updated_at": 1797778500000000,
+      "author_pubkey": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
+      "code_repository": {
+        "url": "https://github.com/BitcoinErrorLog/common-knowledge",
+        "commit_sha": "1f2e3d4c5b6a79808192a3b4c5d6e7f8091a2b3c",
+        "first_party_license_spdx": "Apache-2.0"
+      },
+      "license_policy": {
+        "first_party_code_and_weights_spdx": "Apache-2.0",
+        "third_party_code_spdx": [
+          "Apache-2.0",
+          "MIT",
+          "BSD-2-Clause",
+          "BSD-3-Clause",
+          "ISC",
+          "0BSD",
+          "Zlib",
+          "Unicode-3.0",
+          "BSL-1.0",
+          "PostgreSQL",
+          "PSF-2.0",
+          "curl"
+        ],
+        "dataset_and_base_weights_spdx": [
+          "Apache-2.0",
+          "MIT",
+          "BSD-2-Clause",
+          "BSD-3-Clause",
+          "0BSD",
+          "Unlicense",
+          "CC0-1.0",
+          "PDM-1.0",
+          "CC-BY-3.0",
+          "CC-BY-4.0",
+          "ODC-By-1.0",
+          "CDLA-Permissive-2.0"
+        ],
+        "allow_non_commercial": false,
+        "allow_pickle": false,
+        "ring3_accel_plugin_isolated": true
+      },
+      "credible_exit_defaults": {
+        "checkpoint_cadence_sec": 3600,
+        "max_manifest_staleness_sec": 3600,
+        "grace_window_sec": 1800,
+        "min_independent_mirrors_k": 3,
+        "min_wot_attestations_m": 2,
+        "hardware_parity_profile": "heterogeneous_accel",
+        "max_step1_rel_loss_delta": 0.002,
+        "max_step1_abs_loss_delta": 0.01,
+        "max_20step_mean_rel_loss_delta": 0.005,
+        "max_20step_mean_abs_loss_delta": 0.02,
+        "max_20step_max_rel_loss_delta": 0.01,
+        "max_20step_max_abs_loss_delta": 0.04
+      },
+      "sponsorship": {
+        "paykit_version": "0.2",
+        "payee_pubkey": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
+        "network_profile": "phase_0_staging",
+        "network_mode": "regtest",
+        "required_app_id": "j1jhnkfes7ptm7a1q7om57qath",
+        "accepted_endpoint_identifiers": [
+          "btc-regtest-p2tr",
+          "btc-lightning-bolt12"
+        ],
+        "allowance_policy_hint": {
+          "suggested_period": "weekly",
+          "suggested_per_payment_amount": {
+            "asset": "btc",
+            "value": "0.00025"
+          },
+          "suggested_period_cap_amount": {
+            "asset": "btc",
+            "value": "0.001"
+          },
+          "pause_on_non_healthy": true
+        }
+      },
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/projects/olmicro-150m-community-fork.json",
+        "payload_blake3": "c142024825e844ab5eb6d49180e37ca096ccb5d13f4492fa1294ed9f322311fb",
+        "sig": "IN0I2b5ksEaAhhM7_Nsx2p7PVnAQNjS2wmpHmFVzr--6JXlI2VJMghxb1YdOrpaUNKc1tQUEYx7YRTG3D35WDQ"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.experiment.v1",
+      "experiment_id": "003664FJTSX00",
+      "project_slug": "olmicro-150m-community-fork",
+      "project_uri": "pubky://a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby/pub/common-knowledge/v1/projects/olmicro-150m-community-fork.json",
+      "project_record_blake3": "676a5d45d67c4262130d5d4a279c85c897b51771f2215bf24a9904217acef223",
+      "name": "olmicro-150m-community-fork-cont",
+      "created_at": 1797778600000000,
+      "author_pubkey": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
+      "coordinator_pubkey": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
+      "training_mode": "sparseloco",
+      "model_architecture": {
+        "family": "olmicro-qk-norm",
+        "parameter_count": 149059584,
+        "vocab_size": 32768,
+        "context_length": 2048,
+        "max_position_embeddings": 2048,
+        "dtype": "bf16",
+        "base_model_license_spdx": "Apache-2.0"
+      },
+      "code_pin": {
+        "repository_url": "https://github.com/BitcoinErrorLog/common-knowledge",
+        "commit_sha": "1f2e3d4c5b6a79808192a3b4c5d6e7f8091a2b3c",
+        "first_party_license_spdx": "Apache-2.0",
+        "lockfile_blake3": "ca549709a1a7aec697f295a58a96025d9703554f305a84702d5ce39c2f8be979",
+        "sbom_format": "cyclonedx-1.6-json",
+        "sbom_blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb",
+        "source_bundle_locators": [
+          {
+            "scheme": "btih-v2",
+            "infohash_v2": "9c28980d80239cdf6745ec54256f52334c2021f32efd09d145776e740745d633",
+            "torrent_name": "ck-source-1f2e3d4c",
+            "piece_length": 262144,
+            "is_multi_file": true,
+            "magnet_uri": "magnet:?xt=urn:btmh:12209c28980d80239cdf6745ec54256f52334c2021f32efd09d145776e740745d633&dn=ck-source-1f2e3d4c",
+            "web_seeds": [
+              "https://mirror-a.example.org/ck/source/"
+            ]
+          },
+          {
+            "scheme": "https",
+            "url": "https://mirror-a.example.org/ck/source/ck-source-1f2e3d4c/",
+            "supports_range": true,
+            "bep19_webseed": true,
+            "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+          }
+        ]
+      },
+      "hyperparameters": {
+        "inner_optimizer": "adamw",
+        "inner_steps_h": 500,
+        "outer_optimizer": "nesterov",
+        "outer_lr": 0.7,
+        "outer_momentum": 0.9,
+        "inner_lr": 0.0003,
+        "logical_worker_slots": 4,
+        "global_batch_tokens": 524288,
+        "total_steps": 6000,
+        "compression": {
+          "scheme": "sparseloco_topk",
+          "topk_ratio": 0.03125,
+          "error_feedback": true
+        }
+      },
+      "dataset_manifest_ref": {
+        "manifest_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/datasets/olmicro-150m-diloco/B0TPH2V3XMW4TXR3NW030MQHT8.json",
+        "dataset_urn": "urn:common-knowledge:dataset:4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/olmicro-150m-diloco/B0TPH2V3XMW4TXR3NW030MQHT8",
+        "record_blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+        "sha256": "110f92cc6a43da18ba157ee1e63ea82ffe0a930d85c51cf2a53dde981fa7eb24",
+        "blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+        "byte_length": 7041,
+        "locators": [
+          {
+            "scheme": "btih-v2",
+            "infohash_v2": "17b4272f58313b9fccf9baf703834b9f93b741babde51469378cfb74d13ae8e8",
+            "torrent_name": "B0TPH2V3XMW4TXR3NW030MQHT8.json",
+            "piece_length": 16384,
+            "is_multi_file": false,
+            "single_file_pieces_root": "110f92cc6a43da18ba157ee1e63ea82ffe0a930d85c51cf2a53dde981fa7eb24",
+            "magnet_uri": "magnet:?xt=urn:btmh:122017b4272f58313b9fccf9baf703834b9f93b741babde51469378cfb74d13ae8e8&dn=B0TPH2V3XMW4TXR3NW030MQHT8.json",
+            "web_seeds": [
+              "https://mirror-a.example.org/ck/datasets/B0TPH2V3XMW4TXR3NW030MQHT8.json"
+            ]
+          },
+          {
+            "scheme": "https",
+            "url": "https://mirror-a.example.org/ck/datasets/B0TPH2V3XMW4TXR3NW030MQHT8.json",
+            "supports_range": true,
+            "bep19_webseed": true,
+            "mirror_operator": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"
+          }
+        ]
+      },
+      "credible_exit": {
+        "checkpoint_cadence_sec": 3600,
+        "max_manifest_staleness_sec": 3600,
+        "checkpoint_cadence_steps": 500,
+        "grace_window_sec": 1800,
+        "min_independent_mirrors_k": 3,
+        "min_wot_attestations_m": 2,
+        "hardware_parity_profile": "heterogeneous_accel",
+        "max_step1_rel_loss_delta": 0.002,
+        "max_step1_abs_loss_delta": 0.01,
+        "max_20step_mean_rel_loss_delta": 0.005,
+        "max_20step_mean_abs_loss_delta": 0.02,
+        "max_20step_max_rel_loss_delta": 0.01,
+        "max_20step_max_abs_loss_delta": 0.04,
+        "required_state_roles": [
+          "model_weights",
+          "outer_optimizer_state",
+          "inner_optimizer_state",
+          "error_feedback_residuals",
+          "data_stream_cursor",
+          "rng_state",
+          "source_file",
+          "sbom_cyclonedx",
+          "license_text",
+          "attribution_notice",
+          "records_bundle"
+        ]
+      },
+      "license_spdx": "Apache-2.0",
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/experiments/olmicro-150m-community-fork/003664FJTSX00.json",
+        "payload_blake3": "198cb0d1e44f0ed5bcacdd1ac0bf0b0d015c4085227de980b4eea6e47d9ac86e",
+        "sig": "91LpcVMBPEx5O8AOwYgmxEWnmYgj0M9Dv6vGDocjZmKWTQ-u4vSAmqVnD6sBQUuwAz7K7EpxW99D2ynSz0qXBw"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.checkpoint.v1",
+      "checkpoint_id": "003664FRSHDG0",
+      "project_slug": "olmicro-150m-community-fork",
+      "project_uri": "pubky://a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby/pub/common-knowledge/v1/projects/olmicro-150m-community-fork.json",
+      "project_record_blake3": "676a5d45d67c4262130d5d4a279c85c897b51771f2215bf24a9904217acef223",
+      "experiment_id": "003664FJTSX00",
+      "experiment_uri": "pubky://a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby/pub/common-knowledge/v1/experiments/olmicro-150m-community-fork/003664FJTSX00.json",
+      "experiment_record_blake3": "8ba35571dfe78e1acda2f7a17627a1d1a8d25ce0db215a889a23479c1f3bf068",
+      "author_pubkey": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
+      "created_at": 1797778700000000,
+      "checkpoint_seq": 1,
+      "global_step": 500,
+      "step_bucket": "s000000000500",
+      "outer_round": 1,
+      "tokens_consumed": 262144000,
+      "parent_checkpoint_uri": "pubky://wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036643NBRX00.json",
+      "parent_checkpoint_blake3": "41653705af07e5f1db220fce5d7e7f1ff6e509c7b86cfb15caba32105a92203a",
+      "parent_bundle_merkle_blake3": "3a539743dbf8dcd9c3907f21482f4bb9b847b9fc63fb8393a373acc1d476c5a6",
+      "included_contributions": [],
+      "license_spdx": "Apache-2.0",
+      "transitive_license_closure": {
+        "first_party_spdx": "Apache-2.0",
+        "third_party_code_spdx_set": [
+          "Apache-2.0",
+          "MIT",
+          "BSD-3-Clause",
+          "BSL-1.0",
+          "PostgreSQL",
+          "PSF-2.0",
+          "curl"
+        ],
+        "dataset_and_base_weights_spdx_set": [
+          "Apache-2.0",
+          "PDM-1.0",
+          "CC-BY-4.0",
+          "ODC-By-1.0"
+        ],
+        "sbom_blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb"
+      },
+      "dataset_manifest_blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+      "code_commit_sha": "1f2e3d4c5b6a79808192a3b4c5d6e7f8091a2b3c",
+      "metrics": {
+        "train_loss": 3.4105,
+        "val_loss": 3.4491,
+        "grad_norm": 0.912,
+        "outer_lr": 0.7,
+        "inner_lr": 0.0003
+      },
+      "data_stream_cursor": {
+        "schema_version": "1.0.0",
+        "dataset_manifest_blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+        "permutation_seed": 20261220,
+        "global_step": 500,
+        "global_tokens_consumed": 262144000,
+        "global_batch_tokens": 524288,
+        "shard_index": 1,
+        "byte_offset": 131072000,
+        "parent_round_hash": "0e57f02d1cea274df4dde1f7a22fc6d456bf0edb73c5330009356e1dc2ac9697",
+        "worker_slot_cursors": [
+          {
+            "slot_index": 0,
+            "shard_index": 1,
+            "token_offset": 65536000,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "56cb5e703ec9aaa4964a23cec209aeb47571107ff5f64127b402ae898ab745f0"
+          },
+          {
+            "slot_index": 1,
+            "shard_index": 1,
+            "token_offset": 131072000,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "2401eb2eb852369d7f628e2bd59329b34b1b697cc6d1edcdfefe3c9cdb5f7e5b"
+          },
+          {
+            "slot_index": 2,
+            "shard_index": 1,
+            "token_offset": 196608000,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "98f784794e2d026c4e8a1154249f59c95cb5b16ce144c13fb398667d4bbd8990"
+          },
+          {
+            "slot_index": 3,
+            "shard_index": 1,
+            "token_offset": 262144000,
+            "microbatches_assigned": 16,
+            "rng_state_blake3": "9fae4e618f50d50d4c69f0524b47d30bd28bc485401d6202a10ab09825c3dc62"
+          }
+        ]
+      },
+      "rng_state_summary": {
+        "format": "json",
+        "file_path": "state/rng-state-4slots.json",
+        "cross_device_deterministic": true,
+        "seed_base": 20261220
+      },
+      "bundle_merkle_blake3": "d15779a63f97e692284668d62357adb5a5d793864da67c5820f5c57f5ab6502f",
+      "bundle_locators": [
+        {
+          "scheme": "btih-v2",
+          "infohash_v2": "613e04cad961ad1702dfae15ced80e7608eda9ec7cf4b6ff9c933afa675ddffb",
+          "torrent_name": "olmicro-150m-fork-step-000000000500",
+          "piece_length": 16777216,
+          "is_multi_file": true,
+          "magnet_uri": "magnet:?xt=urn:btmh:1220613e04cad961ad1702dfae15ced80e7608eda9ec7cf4b6ff9c933afa675ddffb&dn=olmicro-150m-fork-step-000000000500",
+          "web_seeds": [
+            "https://community-mirror.example.net/ck/checkpoints/"
+          ]
+        },
+        {
+          "scheme": "https",
+          "url": "https://community-mirror.example.net/ck/checkpoints/olmicro-150m-fork-step-000000000500/",
+          "supports_range": true,
+          "bep19_webseed": true,
+          "mirror_operator": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby"
+        }
+      ],
+      "files": [
+        {
+          "role": "model_weights",
+          "relative_path": "model/weights-00001-of-00001.safetensors",
+          "format": "safetensors",
+          "byte_length": 298119168,
+          "sha256": "b9ad5ac6071d5ac3d2db794d6b11f0d876b9d20d06217bdaa6674b19072dac1e",
+          "blake3": "76d54025b7043c48e429a5cb73efe030ce44ca4a67e338bcba9b010d2809561a",
+          "pieces_root": "89cdfe729c03911b149bc7b17ac4add80914f6331c26cb707b8fed1c3931ce29",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 200
+        },
+        {
+          "role": "outer_optimizer_state",
+          "relative_path": "optimizer/outer-nesterov.safetensors",
+          "format": "safetensors",
+          "byte_length": 596238336,
+          "sha256": "d50f4c4890b0ba03e2667ac802e6c29ce9ae8e5049eaf59ded6e8fd5752be11f",
+          "blake3": "f97c3199e4a89e0d86353cc5aa0c760b807e425d393ca563850aa580e79771e1",
+          "pieces_root": "400efe188f589cc5f50ff166c9f096cb34da3743a4fd3768450e3217cdb4e7df",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 200
+        },
+        {
+          "role": "inner_optimizer_state",
+          "relative_path": "optimizer/inner-adamw-4slots.safetensors",
+          "format": "safetensors",
+          "byte_length": 4769906688,
+          "sha256": "8701a0c54d565f29c087d7d01c193fc2f12c6f8c78f70f22231a27110df37117",
+          "blake3": "9eb889048ab6ebfdc8e633aa3294b6f5ce5455443b4af14035628b721905d4bf",
+          "pieces_root": "77b94eaebf34f0f0eca68c0c2cfc59885c88064ae2091845eb29c62a5e9946f3",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 800
+        },
+        {
+          "role": "error_feedback_residuals",
+          "relative_path": "optimizer/sparseloco-residuals-4slots.safetensors",
+          "format": "safetensors",
+          "byte_length": 2384461824,
+          "sha256": "c5a35deee8f8efb43afca82ba220424e90cedb7f3571dc437d63727a2356db8b",
+          "blake3": "620cf5829b8a5b56323fbb504047b09294fc7abbdc88ac307cfa53141ab14e79",
+          "pieces_root": "1e86536d4075a30b7287ac67b488367410e556a16fa446d2f83f161feac1d509",
+          "license_spdx": "Apache-2.0",
+          "tensor_count": 508
+        },
+        {
+          "role": "data_stream_cursor",
+          "relative_path": "state/data-stream-cursor.json",
+          "format": "json",
+          "byte_length": 1024,
+          "sha256": "d8d99bc3b33d25b3869d790c30fdebd0eae80e5c41d08249cdc9394e4d9d0d2c",
+          "blake3": "98ac7293b3f6d25814d5f8eee2daf926777d0d7e06987ea95307dc212b336868",
+          "pieces_root": "3f84d289e107da69afc5372632e77877e2dbb7b7fd7b45d66914e77c193a7c8a",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "rng_state",
+          "relative_path": "state/rng-state-4slots.json",
+          "format": "json",
+          "byte_length": 16384,
+          "sha256": "f7559eaa7a503b83dc9020a1fa0898774e55bab54e14373495c33782cd999989",
+          "blake3": "2b40efc6447d497cf072c71e6adfdc10dbac4e76904281505bdb827dc0508860",
+          "pieces_root": "e046d3a36cf9710dc5f47a1cd5f22a4a47c07688bd1d8539a241c3f387d5f456",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "source_file",
+          "relative_path": "src/ck_diloco/trainer.py",
+          "format": "utf8",
+          "byte_length": 24576,
+          "sha256": "19eae2c10ab8d740a4707138353cda4dbfdfa205633c99fb866e765a50331355",
+          "blake3": "3e95c9932939fa6cc041a8f0b114382e70b4ab8e5356282e002768fdcb48bf89",
+          "pieces_root": "0d17c32e6219b1de87fb364e68abb348ce5df74dde74ba475b157b06840550a2",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "sbom_cyclonedx",
+          "relative_path": "meta/sbom.cdx.json",
+          "format": "json",
+          "byte_length": 49152,
+          "sha256": "0e0072b9bf60c8d6c15c9cf099b8394fa2b2a1ae88952013eff2e356823ba8f6",
+          "blake3": "801cf567000798d6e6bb9619961fbb6bda399e1b55c45debf46ae6f274349dcb",
+          "pieces_root": "1189db5b459352f9151dc3ac130c761f3ae57b8ffa6033bc96208174d71d80cf",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "license_text",
+          "relative_path": "meta/LICENSE",
+          "format": "utf8",
+          "byte_length": 11357,
+          "sha256": "04bbf707e193228c80a08b50089699c88361d1378e84814afc130dd936a539e1",
+          "blake3": "accbf00327e9e88aa4da8ffdef6d62061cf5195f58eb2bfe12be7b1300745ff6",
+          "pieces_root": "470c1978a74ef83135cc8b0422f7c047edb77b2d5bb6575e720d38450633a370",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "attribution_notice",
+          "relative_path": "meta/NOTICE",
+          "format": "utf8",
+          "byte_length": 4096,
+          "sha256": "098d946efe8b727c34d009ad31da5c4c8e083df77ea6d5582f4c6540b5274418",
+          "blake3": "9138e544b0c795aaf8deae6bcebbf348788bc31cfe9b396e31dd711ea9fb39b9",
+          "pieces_root": "3a016844f4bd8d506e064cfa783254ca093a9c564e1923bcfe237f76f0835800",
+          "license_spdx": "Apache-2.0"
+        },
+        {
+          "role": "records_bundle",
+          "relative_path": "meta/records_bundle.jsonl",
+          "format": "jsonl",
+          "byte_length": 31415,
+          "sha256": "3468d46a9242867594140dfbe4468e056fed0b2de5a500cd8da8018da4c9ca00",
+          "blake3": "9dcd2227741788450f32ab8686bba2ce650ea2506bdff56ad65ad380eeed0189",
+          "pieces_root": "228f78f42c31692f712c5ad19b662f6357b8093075132babd1ac522b3d521356",
+          "license_spdx": "Apache-2.0"
+        }
+      ],
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/checkpoints/olmicro-150m-community-fork/003664FJTSX00/s000000000500/003664FRSHDG0.json",
+        "payload_blake3": "c17f08a75d13ededc7ee7a8fa6d5e6efbfbe019102b484e22c327dd730acce39",
+        "sig": "bXqbzXbN7rCpeRQ-seECyl9SjC1ACzhzDcS3X5Cl0AKIPflTiB2qjDDGwlpYc9oa17mL_M05RtGTE1U_n9beAA"
+      }
+    },
+    {
+      "schema_version": "common-knowledge.fork.v1",
+      "timestamp_id": "003664FYR8Y00",
+      "created_at": 1797778800000000,
+      "author_pubkey": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
+      "parent_project_slug": "olmicro-150m-diloco",
+      "parent_project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "parent_project_blake3": "d06caa2390ad5781a502f9033a313ffd7cde3752a78e6909c0d8469c2d3bbdd5",
+      "parent_experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+      "parent_experiment_blake3": "aee0fc6253f1b557abc745cf11a4d4ccf4216de3d10993208ef148038ee03961",
+      "parent_checkpoint_uri": "pubky://wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036643NBRX00.json",
+      "parent_checkpoint_blake3": "41653705af07e5f1db220fce5d7e7f1ff6e509c7b86cfb15caba32105a92203a",
+      "parent_bundle_merkle_blake3": "3a539743dbf8dcd9c3907f21482f4bb9b847b9fc63fb8393a373acc1d476c5a6",
+      "parent_global_step": 500,
+      "fork_lineage": [],
+      "new_project_uri": "pubky://a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby/pub/common-knowledge/v1/projects/olmicro-150m-community-fork.json",
+      "new_project_blake3": "676a5d45d67c4262130d5d4a279c85c897b51771f2215bf24a9904217acef223",
+      "new_experiment_uri": "pubky://a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby/pub/common-knowledge/v1/experiments/olmicro-150m-community-fork/003664FJTSX00.json",
+      "new_experiment_blake3": "8ba35571dfe78e1acda2f7a17627a1d1a8d25ce0db215a889a23479c1f3bf068",
+      "new_checkpoint_uri": "pubky://a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby/pub/common-knowledge/v1/checkpoints/olmicro-150m-community-fork/003664FJTSX00/s000000000500/003664FRSHDG0.json",
+      "new_checkpoint_blake3": "5b7724b35e2d2e16714df1eb64f26755d134f927e3030fb351a91ee1b03cf89d",
+      "reason_code": "infrastructure_outage",
+      "rationale": "Parent homeserver became unreachable past cadence plus grace window after step 500. Resumed independently from verified step 500 bundle on community BitTorrent v2 seeders and HTTPS mirrors.",
+      "inherited_checkpoint_locators": [
+        {
+          "scheme": "btih-v2",
+          "infohash_v2": "a60ebe7950e6b58d88070cc07892a219116fc2eb40cd463ef0bc26916d794bbf",
+          "torrent_name": "olmicro-150m-step-000000000500",
+          "piece_length": 16777216,
+          "is_multi_file": true,
+          "magnet_uri": "magnet:?xt=urn:btmh:1220a60ebe7950e6b58d88070cc07892a219116fc2eb40cd463ef0bc26916d794bbf&dn=olmicro-150m-step-000000000500",
+          "web_seeds": [
+            "https://community-mirror.example.net/ck/checkpoints/"
+          ]
+        },
+        {
+          "scheme": "https",
+          "url": "https://community-mirror.example.net/ck/checkpoints/olmicro-150m-step-000000000500/",
+          "supports_range": true,
+          "bep19_webseed": true,
+          "mirror_operator": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby"
+        }
+      ],
+      "license_spdx": "Apache-2.0",
+      "sponsorship": {
+        "paykit_version": "0.2",
+        "payee_pubkey": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
+        "network_profile": "phase_0_staging",
+        "network_mode": "regtest",
+        "required_app_id": "j1jhnkfes7ptm7a1q7om57qath",
+        "accepted_endpoint_identifiers": [
+          "btc-regtest-p2tr",
+          "btc-lightning-bolt12"
+        ],
+        "allowance_policy_hint": {
+          "suggested_period": "weekly",
+          "suggested_per_payment_amount": {
+            "asset": "btc",
+            "value": "0.00025"
+          },
+          "suggested_period_cap_amount": {
+            "asset": "btc",
+            "value": "0.001"
+          },
+          "pause_on_non_healthy": true
+        }
+      },
+      "signature": {
+        "alg": "Ed25519",
+        "signer": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby",
+        "canonicalization": "JCS-RFC8785",
+        "canonical_storage_path": "/pub/common-knowledge/v1/forks/olmicro-150m-diloco/003664FYR8Y00.json",
+        "payload_blake3": "524b1c17adba4128c71ed41d57b04ab26bc5817a10a8a19bc9645b2fa786c7cf",
+        "sig": "Bs4MgLgfAq9eXiCAGBGSaOvSn10SiUVeT0rBFFWuFLqRBAUJU9XlxbGto7_xPkiX_qez1tzgPQb0N4zJaGByAQ"
+      }
+    }
+  ],
+  "metadata_torrent_descriptor": {
+    "schema_version": "common-knowledge.metadata-torrent.v1",
+    "project_slug": "olmicro-150m-diloco",
+    "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+    "project_dht_topic_hex": "0e432aa65e38435708d5cf3b4a122a2e75e8580c",
+    "publisher_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+    "created_at": 1797779000000000,
+    "btih_v2": "722abd62354de1f3bc45a113af2d1a6d933969d2f8bfda5717d519e2fd16f1c8",
+    "torrent_name": "ck-meta-olmicro-150m-diloco",
+    "piece_length": 16384,
+    "https_records_base_urls": [
+      "https://mirror-a.example.org/ck/records/",
+      "https://mirror-b.example.net/ck/records/"
+    ],
+    "records": [
+      {
+        "canonical_storage_path": "/pub/common-knowledge/v1/attestations/olmicro-150m-diloco/d20261220/0036645WWK300.json",
+        "author_pubkey": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry",
+        "byte_length": 2005,
+        "sha256": "2e99b1827751354f2cf6aaaaa6eaa30e4b6b4043d1e57f5bdf949a33758e1c99",
+        "blake3": "ea735339c864bbe0a85c24000943ed2c940cc83638450fb63bb94ee47c25f27a",
+        "pieces_root": "2e99b1827751354f2cf6aaaaa6eaa30e4b6b4043d1e57f5bdf949a33758e1c99"
+      },
+      {
+        "canonical_storage_path": "/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000000/003663Y2HQE00.json",
+        "author_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "byte_length": 8205,
+        "sha256": "6270b1d03aa1b463e42c3c1a640ba127a761080d92f240457ec31a2d4679c061",
+        "blake3": "1f3d2321540985553cf2a624125430264b4abd68f9eafbb93d33e34ae560c8e4",
+        "pieces_root": "6270b1d03aa1b463e42c3c1a640ba127a761080d92f240457ec31a2d4679c061"
+      },
+      {
+        "canonical_storage_path": "/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036643NBRX00.json",
+        "author_pubkey": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay",
+        "byte_length": 10448,
+        "sha256": "8670915650e5591536b259cb0c2b39a05e53d4514d12b1fa15741074ffb87118",
+        "blake3": "41653705af07e5f1db220fce5d7e7f1ff6e509c7b86cfb15caba32105a92203a",
+        "pieces_root": "8670915650e5591536b259cb0c2b39a05e53d4514d12b1fa15741074ffb87118"
+      },
+      {
+        "canonical_storage_path": "/pub/common-knowledge/v1/datasets/olmicro-150m-diloco/B0TPH2V3XMW4TXR3NW030MQHT8.json",
+        "author_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "byte_length": 7041,
+        "sha256": "110f92cc6a43da18ba157ee1e63ea82ffe0a930d85c51cf2a53dde981fa7eb24",
+        "blake3": "7a4f1152dff2f557b9cc8509c56aa1ecf7d237ef27a35ada8783448795dd3427",
+        "pieces_root": "110f92cc6a43da18ba157ee1e63ea82ffe0a930d85c51cf2a53dde981fa7eb24"
+      },
+      {
+        "canonical_storage_path": "/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+        "author_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "byte_length": 4534,
+        "sha256": "5c5250a4a1af6d8e096b03df96e7195a5082ed2f05b65eba85ef9aa2a894905b",
+        "blake3": "aee0fc6253f1b557abc745cf11a4d4ccf4216de3d10993208ef148038ee03961",
+        "pieces_root": "5c5250a4a1af6d8e096b03df96e7195a5082ed2f05b65eba85ef9aa2a894905b"
+      },
+      {
+        "canonical_storage_path": "/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+        "author_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+        "byte_length": 2423,
+        "sha256": "b2005e9c64d7d15ba4cf829a87f79466f322c2769627d59262c6e2922badf0a9",
+        "blake3": "d06caa2390ad5781a502f9033a313ffd7cde3752a78e6909c0d8469c2d3bbdd5",
+        "pieces_root": "b2005e9c64d7d15ba4cf829a87f79466f322c2769627d59262c6e2922badf0a9"
+      },
+      {
+        "canonical_storage_path": "/pub/common-knowledge/v1/releases/olmicro-150m-diloco/v0-1-0-olmicro-150m.json",
+        "author_pubkey": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay",
+        "byte_length": 6203,
+        "sha256": "4eb457dcb74dd64008eba69a2087def1ba86ccaf947f24955fd87e8c97d4b448",
+        "blake3": "e46f07800fe2bcc6e51fb91bd160c6f02f1ab8aa7d3977edc42e88e2cdfa118a",
+        "pieces_root": "4eb457dcb74dd64008eba69a2087def1ba86ccaf947f24955fd87e8c97d4b448"
+      }
+    ],
+    "publisher_signature": {
+      "alg": "Ed25519",
+      "signer": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+      "canonicalization": "JCS-RFC8785",
+      "sig": "HIqhjB5S7QxRPumv4LsHiV6FiC5jfaG6lje7N3FsnPvYHRe-vfcJjYBS-WFFDq_cUzEfZOrCpQDxBg0_qU9-Aw"
+    }
+  },
+  "private_records": [
+    {
+      "schema_version": "common-knowledge.priv.node_policy.v1",
+      "device_id": "a1b2c3d4e5f60718",
+      "updated_at": 1797768000000000,
+      "state_seq": 1,
+      "min_mirrors_k_floor": 3,
+      "min_wot_attestations_m_floor": 2,
+      "max_verifier_hops": 2,
+      "exclude_self_attestation": true,
+      "auto_fork_mode": "manual_only",
+      "auto_fork_quorum_score": 4,
+      "max_upload_kbps": 20000,
+      "allow_seeding": false,
+      "allow_private_ip_mirrors": false,
+      "trusted_seed_pubkeys": [
+        "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry"
+      ],
+      "local_excluded_pubkeys": []
+    },
+    {
+      "schema_version": "common-knowledge.priv.sponsor_allowances.v1",
+      "device_id": "a1b2c3d4e5f60718",
+      "updated_at": 1797768000000000,
+      "state_seq": 1,
+      "allowances": [
+        {
+          "allowance_id": "550e8400-e29b-41d4-a716-446655440000",
+          "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+          "experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+          "bound_payee_pubkey": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o",
+          "bound_network_mode": "regtest",
+          "bound_asset": "btc",
+          "max_per_payment_sats": 50000,
+          "max_total_sats_per_period": 200000,
+          "max_executions_per_period": 4,
+          "period": "weekly",
+          "lifetime_sats_cap": 1000000,
+          "allowance_expires_at": 1800360000000000,
+          "pause_on_non_healthy": true,
+          "allowance_end_after_pause_sec": 86400
+        }
+      ]
+    },
+    {
+      "schema_version": "common-knowledge.priv.fsm_state.v1",
+      "device_id": "a1b2c3d4e5f60718",
+      "project_slug": "olmicro-150m-diloco",
+      "project_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/projects/olmicro-150m-diloco.json",
+      "experiment_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/experiments/olmicro-150m-diloco/003663WYSAB00.json",
+      "state_seq": 2,
+      "prev_state_blake3": "67272f37a307dcebcc22e75d0f493dfbc11f2f445bbebb65ea9423c9b564d8e6",
+      "updated_at": 1797773400000000,
+      "fsm_state": "HEALTHY",
+      "hard_violation_locked": false,
+      "hard_violation_evidence_blake3": null,
+      "local_connectivity": "ONLINE",
+      "local_checkpoint_seq": 1,
+      "local_step": 500,
+      "last_verified_checkpoint_uri": "pubky://wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/s000000000500/0036643NBRX00.json",
+      "last_verified_checkpoint_blake3": "41653705af07e5f1db220fce5d7e7f1ff6e509c7b86cfb15caba32105a92203a",
+      "last_verified_bundle_merkle_blake3": "3a539743dbf8dcd9c3907f21482f4bb9b847b9fc63fb8393a373acc1d476c5a6",
+      "warning_deadline_unix_ms": null,
+      "pause_started_unix_ms": null,
+      "allowance_end_deadline_unix_ms": null,
+      "healthy_since_unix_ms": 1797773400000,
+      "fork_target_uri": null,
+      "nonce_write_counter": 2
+    }
+  ],
+  "bep52_vectors": [
+    {
+      "file_size_bytes": 0,
+      "fill_byte_hex": null,
+      "piece_length": 262144,
+      "pieces_root": null,
+      "piece_layers_count": 0,
+      "piece_layers": [],
+      "has_piece_layers": false
+    },
+    {
+      "file_size_bytes": 1,
+      "fill_byte_hex": "43",
+      "piece_length": 262144,
+      "pieces_root": "6b23c0d5f35d1b11f9b683f0b0a617355deb11277d91ae091d399c655b87940d",
+      "piece_layers_count": 0,
+      "piece_layers": [],
+      "has_piece_layers": false
+    },
+    {
+      "file_size_bytes": 16384,
+      "fill_byte_hex": "43",
+      "piece_length": 262144,
+      "pieces_root": "b42f02fe1b690a8fa6e266af59e212456f1085c09902ccee29572bf938ff3464",
+      "piece_layers_count": 0,
+      "piece_layers": [],
+      "has_piece_layers": false
+    },
+    {
+      "file_size_bytes": 16385,
+      "fill_byte_hex": "43",
+      "piece_length": 262144,
+      "pieces_root": "8b7759a4d4c047ffd5ef64667b81316bd3607512af0bcce86c5e87ff83aa0ac5",
+      "piece_layers_count": 0,
+      "piece_layers": [],
+      "has_piece_layers": false
+    },
+    {
+      "file_size_bytes": 262144,
+      "fill_byte_hex": "43",
+      "piece_length": 262144,
+      "pieces_root": "0e206164c9248165818df42277dec4abedd5abf46d935cefd6a69b9c0c77a894",
+      "piece_layers_count": 0,
+      "piece_layers": [],
+      "has_piece_layers": false
+    },
+    {
+      "file_size_bytes": 262145,
+      "fill_byte_hex": "43",
+      "piece_length": 262144,
+      "pieces_root": "4158282504775660393c9ec1e41c99d1cc97fdfb8940d4d1c013dbd4a868f17b",
+      "piece_layers_count": 2,
+      "piece_layers": [
+        "0e206164c9248165818df42277dec4abedd5abf46d935cefd6a69b9c0c77a894",
+        "91c9552edcf9ddb1aa66a6e54cf856a8dd5eca23279d18c52f85677d87dbe5ff"
+      ],
+      "has_piece_layers": true
+    },
+    {
+      "file_size_bytes": 524289,
+      "fill_byte_hex": "43",
+      "piece_length": 262144,
+      "pieces_root": "466d1fcda47f6f16c9fb40de42fdcb9e78239ee7cb08a4e674e929f240f13aed",
+      "piece_layers_count": 3,
+      "piece_layers": [
+        "0e206164c9248165818df42277dec4abedd5abf46d935cefd6a69b9c0c77a894",
+        "0e206164c9248165818df42277dec4abedd5abf46d935cefd6a69b9c0c77a894",
+        "91c9552edcf9ddb1aa66a6e54cf856a8dd5eca23279d18c52f85677d87dbe5ff"
+      ],
+      "has_piece_layers": true
+    }
+  ],
+  "adversarial_vectors": {
+    "non_bmp_utf16_jcs": {
+      "input_keys_utf8_order": [
+        "\\uE000",
+        "\\U00010000"
+      ],
+      "expected_rfc8785_jcs_hex": "7b22f0908080223a226e6f6e5f626d705f737572726f67617465222c22ee8080223a22626d705f707269766174655f757365227d",
+      "expected_blake3": "a0ca941664da211c032cd4465eadded44c3d216f00c60e93f740a472abe4e2e4",
+      "rule": "RFC 8785 sorts object keys by UTF-16 code units, so U+10000 (0xD800 0xDC00) precedes U+E000 (0xE000)."
+    },
+    "duplicate_json_key_rejection": {
+      "raw_json": "{\"a\":1,\"a\":2}",
+      "expected_result": "REJECT_DUPLICATE_KEY"
+    },
+    "non_canonical_base64url_pad_bits": {
+      "valid_sig": "LIKri-HXdgY0CWSbaA1BcnLdbufVwVfaxn7OLOgxpMSre1ClEn8IrFw_AdWOVwM-vdIHdNngYWtNaf6ZkfBWAQ",
+      "mutated_non_canonical_sig": "LIKri-HXdgY0CWSbaA1BcnLdbufVwVfaxn7OLOgxpMSre1ClEn8IrFw_AdWOVwM-vdIHdNngYWtNaf6ZkfBWAR",
+      "expected_result": "REJECT_NON_CANONICAL_BASE64URL"
+    },
+    "small_order_ed25519_identity_point": {
+      "pubkey_hex": "0100000000000000000000000000000000000000000000000000000000000000",
+      "pubkey_z32": "yryyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "expected_result": "REJECT_VERIFY_STRICT_RFC8032"
+    }
+  }
+}
