@@ -3,116 +3,39 @@
 
 from __future__ import annotations
 
-import datetime as dt
-import hashlib
-import re
-import unicodedata
+import datetime as dt, hashlib, re, unicodedata
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 import blake3
 
-from ck_core.constants import (
-    BANNED_ARTIFACT_EXTENSIONS,
-    MAX_STORAGE_PATH_BYTES,
-    MAX_URI_CODEPOINTS,
-    PUB_NAMESPACE,
-)
+from ck_core.constants import BANNED_ARTIFACT_EXTENSIONS, MAX_STORAGE_PATH_BYTES, MAX_URI_CODEPOINTS, PUB_NAMESPACE
 
+_S = r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?"
+_T = r"[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]"
+_H = r"[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]"
 PUBKY_ID_RE = re.compile(r"\A[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]\Z")
-TIMESTAMP_ID_RE = re.compile(r"\A[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]\Z")
-HASH_ID_RE = re.compile(r"\A[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]\Z")
-SLUG_ID_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\Z")
+TIMESTAMP_ID_RE = re.compile(rf"\A{_T}\Z")
+HASH_ID_RE = re.compile(rf"\A{_H}\Z")
+SLUG_ID_RE = re.compile(rf"\A{_S}\Z")
 STEP_BUCKET_RE = re.compile(r"\As[0-9]{12}\Z")
 DAY_BUCKET_RE = re.compile(r"\Ad[0-9]{8}\Z")
 
-WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
-
-# Exact 25 Unicode White_Space=Yes code points (pubky-social-specs FROZEN_WHITESPACE).
-FROZEN_WHITESPACE: frozenset[int] = frozenset(
-    {
-        0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x0020, 0x0085, 0x00A0,
-        0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006,
-        0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F,
-        0x3000,
-    }
-)
-
+WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))})
+FROZEN_WHITESPACE: frozenset[int] = frozenset({
+    0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x0020, 0x0085, 0x00A0, 0x1680,
+    0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008,
+    0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+})
 PATH_TEMPLATES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "common-knowledge.project.v1",
-        re.compile(r"\A/pub/common-knowledge/v1/projects/(?P<project_slug>[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)\.json\Z"),
-    ),
-    (
-        "common-knowledge.experiment.v1",
-        re.compile(
-            r"\A/pub/common-knowledge/v1/experiments/"
-            r"(?P<project_slug>[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)/"
-            r"(?P<experiment_id>[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\.json\Z"
-        ),
-    ),
-    (
-        "common-knowledge.dataset.v1",
-        re.compile(
-            r"\A/pub/common-knowledge/v1/datasets/"
-            r"(?P<project_slug>[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)/"
-            r"(?P<dataset_id>[0-9A-HJKMNP-TV-Z]{25}[048CGMRW])\.json\Z"
-        ),
-    ),
-    (
-        "common-knowledge.checkpoint.v1",
-        re.compile(
-            r"\A/pub/common-knowledge/v1/checkpoints/"
-            r"(?P<project_slug>[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)/"
-            r"(?P<experiment_id>[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])/"
-            r"(?P<step_bucket>s[0-9]{12})/"
-            r"(?P<checkpoint_id>[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\.json\Z"
-        ),
-    ),
-    (
-        "common-knowledge.contribution.v1",
-        re.compile(
-            r"\A/pub/common-knowledge/v1/contributions/"
-            r"(?P<project_slug>[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)/"
-            r"(?P<experiment_id>[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])/"
-            r"(?P<step_bucket>s[0-9]{12})/"
-            r"(?P<timestamp_id>[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\.json\Z"
-        ),
-    ),
-    (
-        "common-knowledge.attestation.v1",
-        re.compile(
-            r"\A/pub/common-knowledge/v1/attestations/"
-            r"(?P<project_slug>[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)/"
-            r"(?P<day_bucket>d[0-9]{8})/"
-            r"(?P<timestamp_id>[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\.json\Z"
-        ),
-    ),
-    (
-        "common-knowledge.release.v1",
-        re.compile(
-            r"\A/pub/common-knowledge/v1/releases/"
-            r"(?P<project_slug>[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)/"
-            r"(?P<release_id>[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)\.json\Z"
-        ),
-    ),
-    (
-        "common-knowledge.fork.v1",
-        re.compile(
-            r"\A/pub/common-knowledge/v1/forks/"
-            r"(?P<parent_project_slug>[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)/"
-            r"(?P<timestamp_id>[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\.json\Z"
-        ),
-    ),
+    ("common-knowledge.project.v1", re.compile(rf"\A/pub/common-knowledge/v1/projects/(?P<project_slug>{_S})\.json\Z")),
+    ("common-knowledge.experiment.v1", re.compile(rf"\A/pub/common-knowledge/v1/experiments/(?P<project_slug>{_S})/(?P<experiment_id>{_T})\.json\Z")),
+    ("common-knowledge.dataset.v1", re.compile(rf"\A/pub/common-knowledge/v1/datasets/(?P<project_slug>{_S})/(?P<dataset_id>{_H})\.json\Z")),
+    ("common-knowledge.checkpoint.v1", re.compile(rf"\A/pub/common-knowledge/v1/checkpoints/(?P<project_slug>{_S})/(?P<experiment_id>{_T})/(?P<step_bucket>s[0-9]{{12}})/(?P<checkpoint_id>{_T})\.json\Z")),
+    ("common-knowledge.contribution.v1", re.compile(rf"\A/pub/common-knowledge/v1/contributions/(?P<project_slug>{_S})/(?P<experiment_id>{_T})/(?P<step_bucket>s[0-9]{{12}})/(?P<timestamp_id>{_T})\.json\Z")),
+    ("common-knowledge.attestation.v1", re.compile(rf"\A/pub/common-knowledge/v1/attestations/(?P<project_slug>{_S})/(?P<day_bucket>d[0-9]{{8}})/(?P<timestamp_id>{_T})\.json\Z")),
+    ("common-knowledge.release.v1", re.compile(rf"\A/pub/common-knowledge/v1/releases/(?P<project_slug>{_S})/(?P<release_id>{_S})\.json\Z")),
+    ("common-knowledge.fork.v1", re.compile(rf"\A/pub/common-knowledge/v1/forks/(?P<parent_project_slug>{_S})/(?P<timestamp_id>{_T})\.json\Z")),
 )
 
 CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -161,62 +84,35 @@ def _check_path_ceiling(path: str) -> str:
 
 
 def build_project_path(project_slug: str) -> str:
-    slug = _require_match(SLUG_ID_RE, project_slug, "project_slug")
-    return _check_path_ceiling(f"{PUB_NAMESPACE}projects/{slug}.json")
+    return _check_path_ceiling(f"{PUB_NAMESPACE}projects/{_require_match(SLUG_ID_RE, project_slug, 'project_slug')}.json")
 
 
 def build_experiment_path(project_slug: str, experiment_id: str) -> str:
-    slug = _require_match(SLUG_ID_RE, project_slug, "project_slug")
-    eid = _require_match(TIMESTAMP_ID_RE, experiment_id, "experiment_id")
-    return _check_path_ceiling(f"{PUB_NAMESPACE}experiments/{slug}/{eid}.json")
+    return _check_path_ceiling(f"{PUB_NAMESPACE}experiments/{_require_match(SLUG_ID_RE, project_slug, 'project_slug')}/{_require_match(TIMESTAMP_ID_RE, experiment_id, 'experiment_id')}.json")
 
 
 def build_dataset_path(project_slug: str, dataset_id: str) -> str:
-    slug = _require_match(SLUG_ID_RE, project_slug, "project_slug")
-    did = _require_match(HASH_ID_RE, dataset_id, "dataset_id")
-    return _check_path_ceiling(f"{PUB_NAMESPACE}datasets/{slug}/{did}.json")
+    return _check_path_ceiling(f"{PUB_NAMESPACE}datasets/{_require_match(SLUG_ID_RE, project_slug, 'project_slug')}/{_require_match(HASH_ID_RE, dataset_id, 'dataset_id')}.json")
 
 
-def build_checkpoint_path(
-    project_slug: str, experiment_id: str, global_step: int, checkpoint_id: str
-) -> str:
-    slug = _require_match(SLUG_ID_RE, project_slug, "project_slug")
-    eid = _require_match(TIMESTAMP_ID_RE, experiment_id, "experiment_id")
-    cid = _require_match(TIMESTAMP_ID_RE, checkpoint_id, "checkpoint_id")
-    return _check_path_ceiling(
-        f"{PUB_NAMESPACE}checkpoints/{slug}/{eid}/{step_bucket(global_step)}/{cid}.json"
-    )
+def build_checkpoint_path(project_slug: str, experiment_id: str, global_step: int, checkpoint_id: str) -> str:
+    return _check_path_ceiling(f"{PUB_NAMESPACE}checkpoints/{_require_match(SLUG_ID_RE, project_slug, 'project_slug')}/{_require_match(TIMESTAMP_ID_RE, experiment_id, 'experiment_id')}/{step_bucket(global_step)}/{_require_match(TIMESTAMP_ID_RE, checkpoint_id, 'checkpoint_id')}.json")
 
 
-def build_contribution_path(
-    project_slug: str, experiment_id: str, target_step: int, timestamp_id: str
-) -> str:
-    slug = _require_match(SLUG_ID_RE, project_slug, "project_slug")
-    eid = _require_match(TIMESTAMP_ID_RE, experiment_id, "experiment_id")
-    tid = _require_match(TIMESTAMP_ID_RE, timestamp_id, "timestamp_id")
-    return _check_path_ceiling(
-        f"{PUB_NAMESPACE}contributions/{slug}/{eid}/{step_bucket(target_step)}/{tid}.json"
-    )
+def build_contribution_path(project_slug: str, experiment_id: str, target_step: int, timestamp_id: str) -> str:
+    return _check_path_ceiling(f"{PUB_NAMESPACE}contributions/{_require_match(SLUG_ID_RE, project_slug, 'project_slug')}/{_require_match(TIMESTAMP_ID_RE, experiment_id, 'experiment_id')}/{step_bucket(target_step)}/{_require_match(TIMESTAMP_ID_RE, timestamp_id, 'timestamp_id')}.json")
 
 
 def build_attestation_path(project_slug: str, created_at_micros: int, timestamp_id: str) -> str:
-    slug = _require_match(SLUG_ID_RE, project_slug, "project_slug")
-    tid = _require_match(TIMESTAMP_ID_RE, timestamp_id, "timestamp_id")
-    return _check_path_ceiling(
-        f"{PUB_NAMESPACE}attestations/{slug}/{day_bucket(created_at_micros)}/{tid}.json"
-    )
+    return _check_path_ceiling(f"{PUB_NAMESPACE}attestations/{_require_match(SLUG_ID_RE, project_slug, 'project_slug')}/{day_bucket(created_at_micros)}/{_require_match(TIMESTAMP_ID_RE, timestamp_id, 'timestamp_id')}.json")
 
 
 def build_release_path(project_slug: str, release_id: str) -> str:
-    slug = _require_match(SLUG_ID_RE, project_slug, "project_slug")
-    rid = _require_match(SLUG_ID_RE, release_id, "release_id")
-    return _check_path_ceiling(f"{PUB_NAMESPACE}releases/{slug}/{rid}.json")
+    return _check_path_ceiling(f"{PUB_NAMESPACE}releases/{_require_match(SLUG_ID_RE, project_slug, 'project_slug')}/{_require_match(SLUG_ID_RE, release_id, 'release_id')}.json")
 
 
 def build_fork_path(parent_project_slug: str, timestamp_id: str) -> str:
-    slug = _require_match(SLUG_ID_RE, parent_project_slug, "parent_project_slug")
-    tid = _require_match(TIMESTAMP_ID_RE, timestamp_id, "timestamp_id")
-    return _check_path_ceiling(f"{PUB_NAMESPACE}forks/{slug}/{tid}.json")
+    return _check_path_ceiling(f"{PUB_NAMESPACE}forks/{_require_match(SLUG_ID_RE, parent_project_slug, 'parent_project_slug')}/{_require_match(TIMESTAMP_ID_RE, timestamp_id, 'timestamp_id')}.json")
 
 
 def build_common_knowledge_uri(owner_pubkey: str, storage_path: str) -> str:
@@ -355,9 +251,9 @@ def compute_dataset_id(
     """Compute canonical 26-char HashId dataset_id per common-knowledge-v1.md Sec 2.1."""
     pk = _require_match(PUBKY_ID_RE, author_pubkey, "author_pubkey")
     slug = _require_match(SLUG_ID_RE, project_slug, "project_slug")
+    if not isinstance(shards_merkle_blake3_hex, str) or not re.fullmatch(r"[0-9a-f]{64}", shards_merkle_blake3_hex):
+        raise PathContractError("shards_merkle_blake3 must be 64 lowercase hex characters")
     raw_merkle = bytes.fromhex(shards_merkle_blake3_hex)
-    if len(raw_merkle) != 32:
-        raise PathContractError("shards_merkle_blake3 must be 32 bytes hex")
     preimage = (
         b"common-knowledge-dataset-id-v1\x00"
         + pk.encode("utf-8")

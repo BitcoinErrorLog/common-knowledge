@@ -203,11 +203,15 @@ def _serialize_jcs(value: Any, parts: list[str]) -> None:
         parts.append("]")
     elif isinstance(value, dict):
         parts.append("{")
-        # RFC 8785 Section 3.2.3: sort property names by UTF-16 code units.
-        items = sorted(value.items(), key=lambda kv: kv[0].encode("utf-16-be"))
-        for idx, (k, v) in enumerate(items):
+        for k in value:
             if not isinstance(k, str):
                 raise JsonContractError(f"JSON object key must be str, got {type(k).__name__}")
+        # RFC 8785 Section 3.2.3: sort property names by UTF-16 code units.
+        try:
+            items = sorted(value.items(), key=lambda kv: kv[0].encode("utf-16-be"))
+        except UnicodeEncodeError as exc:
+            raise JsonContractError(f"invalid Unicode key in RFC 8785 JCS: {exc}") from exc
+        for idx, (k, v) in enumerate(items):
             if idx:
                 parts.append(",")
             parts.append(_escape_jcs_string(k))
@@ -221,5 +225,8 @@ def _serialize_jcs(value: Any, parts: list[str]) -> None:
 def canonicalize_jcs(value: Any) -> bytes:
     """Serialize any JSON-compatible Python value to UTF-8 RFC 8785 JCS bytes."""
     parts: list[str] = []
-    _serialize_jcs(value, parts)
-    return "".join(parts).encode("utf-8", errors="strict")
+    try:
+        _serialize_jcs(value, parts)
+        return "".join(parts).encode("utf-8", errors="strict")
+    except (UnicodeEncodeError, RecursionError) as exc:
+        raise JsonContractError(f"RFC 8785 JCS serialization failed: {exc}") from exc

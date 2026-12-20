@@ -112,23 +112,66 @@ def test_gguf_v3_file_type_compatibility_and_alignment_cases() -> None:
             validate_gguf_bytes(bad, require_v3=True)
     assert validate_gguf_bytes(_gguf(kvs, tensors, payload, version=2), require_v3=False)["version"] == 2
 
+    # C2: Role-aware GGUF validation (all-Q6_K under MOSTLY_Q2_K rejected, Q6_K on attn_q rejected, realistic MOSTLY_Q4_K_M passes).
+    kvs_q2k = [("general.architecture", 8, _gguf_str("qwen3")), ("general.file_type", 4, struct.pack("<I", 10))]
+    kvs_q4km = [("general.architecture", 8, _gguf_str("qwen3")), ("general.file_type", 4, struct.pack("<I", 15))]
+    p224 = b"\x00" * 224  # 210B Q6_K padded to 224 (32B aligned)
+    p96 = b"\x00" * 96    # 84B Q2_K padded to 96
+    p160 = b"\x00" * 160  # 144B Q4_K padded to 160
+    with pytest.raises(ArtifactValidationError):
+        validate_gguf_bytes(_gguf(kvs_q2k, [("output.weight", [256, 1], 14, 0), ("token_embd.weight", [256, 1], 14, 224)], p224 + b"\x00" * 210))
+    with pytest.raises(ArtifactValidationError):
+        validate_gguf_bytes(_gguf(kvs_q2k, [("blk.0.ffn_up.weight", [256, 1], 10, 0), ("blk.0.ffn_gate.weight", [256, 1], 10, 96), ("blk.0.attn_q.weight", [256, 1], 14, 192)], p96 + p96 + b"\x00" * 210))
+    mixed_ok = _gguf(
+        kvs_q4km,
+        [("blk.0.attn_q.weight", [256, 1], 12, 0), ("blk.0.attn_k.weight", [256, 1], 12, 160), ("output.weight", [256, 1], 14, 320), ("output_norm.weight", [2], 0, 544)],
+        p160 + p160 + p224 + struct.pack("<ff", 1.0, 2.0),
+    )
+    assert validate_gguf_bytes(mixed_ok)["tensor_count"] == 4
+
 
 def test_tok16_valid_and_magic_polyglot_rejection() -> None:
+    # C3: Valid .tok16 starting with tokens 0x2e62 ('b.'), 0x2e52 ('R.'), 0x2e6f ('o.'), 0x2e93 ('\x93.') MUST PASS!
     good = struct.pack("<4H", 0, 42, 1024, 31999)
     assert validate_tok16_bytes(good, vocab_size=32000, expected_token_count=4)["max_token_id"] == 31999
-    # P1 #4: ZIP & pickle magic must fail even when byte length is even and tokens < vocab_size.
-    for bad in (b"", b"\x01\x00\x02", struct.pack("<H", 32000), b"PK\x03\x04", b"\x80\x04\x95\x00"):
+    for benign_tok in (0x2E62, 0x2E52, 0x2E6F, 0x2E93):
+        assert validate_tok16_bytes(struct.pack("<H", benign_tok), vocab_size=32000)["max_token_id"] == benign_tok
+    for bad in (
+        b"", b"\x01\x00\x02", struct.pack("<H", 32000), b"PK\x03\x04", b"\x80\x04\x95\x00",
+        b"cbuiltins\neval\n(S'1+1'\ntR.", b"i__main__\nEvil\n.",
+    ):
         with pytest.raises(ArtifactValidationError):
-            validate_tok16_bytes(bad, vocab_size=65536 if bad[:2] in (b"PK", b"\x80\x04") else 32000)
+            validate_tok16_bytes(bad, vocab_size=65536 if len(bad) >= 4 else 32000)
 
 
-def test_unpacked_source_tree_symlinks_hardlinks_dotfiles_and_caps(tmp_path: Path) -> None:
+def test_unpacked_source_tree_symlinks_hardlinks_dotfiles_and_caps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tree = tmp_path / "src_tree"
     (tree / "pkg").mkdir(parents=True)
     f = tree / "pkg" / "train.py"
     f.write_text("# SPDX-License-Identifier: Apache-2.0\nprint('ok')\n", encoding="utf-8")
     f.chmod(0o644)
     assert validate_unpacked_source_tree(tree, allow_executables=False) == ["pkg/train.py"]
+
+    # C4: Simulated TOCTOU parent-directory swap to outside symlink right before os.open MUST raise ArtifactValidationError!
+    ext_dir = tmp_path / "ext_dir"
+    ext_dir.mkdir()
+    (ext_dir / "train.py").write_text("SECRET_OUTSIDE\n", encoding="utf-8")
+    real_open = os.open
+    swapped = {"done": False}
+
+    def _racing_open(path: Any, flags: int, *a: Any, **kw: Any) -> int:
+        if path == "pkg" and not swapped["done"]:
+            swapped["done"] = True
+            os.rename(tree / "pkg", tmp_path / "pkg_bak")
+            (tree / "pkg").symlink_to(ext_dir)
+        return real_open(path, flags, *a, **kw)
+
+    monkeypatch.setattr(os, "open", _racing_open)
+    with pytest.raises(ArtifactValidationError):
+        validate_unpacked_source_tree(tree)
+    monkeypatch.setattr(os, "open", real_open)
+    (tree / "pkg").unlink()
+    os.rename(tmp_path / "pkg_bak", tree / "pkg")
 
     # P1 #6: Symlinked root_dir rejected before resolve(); hardlinked file (st_nlink > 1) rejected; byte cap enforced.
     sym_root = tmp_path / "sym_root"

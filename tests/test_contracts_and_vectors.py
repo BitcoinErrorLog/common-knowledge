@@ -170,7 +170,13 @@ def test_all_16_public_sigs_2_delegations_1_mtd_1_mirror_and_49_pins(golden_bund
             exp = by_uri[rec["experiment_uri"]] if rec.get("experiment_uri") else None
             parent = by_uri[rec["parent_checkpoint_uri"]] if rec.get("parent_checkpoint_uri") else None
             is_fork_anchor = parent is not None and parent["project_uri"] != rec["project_uri"]
-            verify_publisher_authorization(rec, proj, exp, parent_checkpoint=parent, allow_cross_project_fork_anchor=is_fork_anchor)
+            p_proj = by_uri[parent["project_uri"]] if is_fork_anchor else None
+            p_exp = by_uri[parent["experiment_uri"]] if is_fork_anchor else None
+            p_rel = by_uri[rec["parent_release_uri"]] if rec.get("parent_release_uri") else None
+            verify_publisher_authorization(
+                rec, proj, exp, parent_checkpoint=parent, allow_cross_project_fork_anchor=is_fork_anchor,
+                parent_project=p_proj, parent_experiment=p_exp, parent_release=p_rel,
+            )
             if rec.get("publisher_delegation") is not None:
                 delegation_count += 1
     assert delegation_count == 2
@@ -282,7 +288,85 @@ def test_bep52_adversarial_buckets_and_p1_auth_context_regressions(golden_bundle
         verify_publisher_authorization(step500, project, experiment, parent_checkpoint=None)
     with pytest.raises(CryptoContractError):
         verify_publisher_authorization(fork_ckpt, fork_proj, fork_exp, parent_checkpoint=step500, allow_cross_project_fork_anchor=False)
-    verify_publisher_authorization(fork_ckpt, fork_proj, fork_exp, parent_checkpoint=step500, allow_cross_project_fork_anchor=True)
+    with pytest.raises(CryptoContractError):
+        verify_publisher_authorization(fork_ckpt, fork_proj, fork_exp, parent_checkpoint=step500, allow_cross_project_fork_anchor=True)
+    verify_publisher_authorization(
+        fork_ckpt, fork_proj, fork_exp, parent_checkpoint=step500, allow_cross_project_fork_anchor=True,
+        parent_project=project, parent_experiment=experiment,
+    )
+
+    # C1: Direct trained release by project.author_pubkey (distinct from experiment.coordinator_pubkey) MUST PASS!
+    vol_seed = golden_bundle["test_seeds"]["volunteer_contributor"]["seed_hex"]
+    vol_pk = golden_bundle["test_seeds"]["volunteer_contributor"]["pubkey_z32"]
+    exp_alt = copy.deepcopy(experiment)
+    exp_alt["coordinator_pubkey"] = vol_pk
+    exp_alt = _resign_public_record(exp_alt, coord_seed)
+    exp_alt_uri = f"pubky://{exp_alt['author_pubkey']}{exp_alt['signature']['canonical_storage_path']}"
+    exp_alt_b3 = record_canonical_blake3(exp_alt)
+    direct_rel = copy.deepcopy(release_base)
+    direct_rel.pop("publisher_delegation", None)
+    direct_rel.update({"experiment_uri": exp_alt_uri, "experiment_record_blake3": exp_alt_b3})
+    direct_rel = _resign_public_record(direct_rel, coord_seed)
+    verify_publisher_authorization(direct_rel, project, exp_alt)
+
+    # C1: Unauthorized self-signed parent (same-chain & cross-project), null parent_bundle_merkle_blake3, string seq, unhashable roles, parent_release check.
+    rogue_parent = copy.deepcopy(genesis)
+    rogue_parent.pop("publisher_delegation", None)
+    rogue_parent = _resign_public_record(rogue_parent, vol_seed)
+    rogue_uri = f"pubky://{rogue_parent['author_pubkey']}{rogue_parent['signature']['canonical_storage_path']}"
+    rogue_b3 = record_canonical_blake3(rogue_parent)
+    child_of_rogue = copy.deepcopy(step500)
+    child_of_rogue.pop("publisher_delegation", None)
+    child_of_rogue.update({"parent_checkpoint_uri": rogue_uri, "parent_checkpoint_blake3": rogue_b3})
+    child_of_rogue = _resign_public_record(child_of_rogue, coord_seed)
+    with pytest.raises(CryptoContractError):
+        verify_publisher_authorization(child_of_rogue, project, experiment, parent_checkpoint=rogue_parent)
+    fork_of_rogue = copy.deepcopy(fork_ckpt)
+    fork_of_rogue.update({"parent_checkpoint_uri": rogue_uri, "parent_checkpoint_blake3": rogue_b3})
+    fork_of_rogue = _resign_public_record(fork_of_rogue, golden_bundle["test_seeds"]["fork_coordinator"]["seed_hex"])
+    with pytest.raises(CryptoContractError):
+        verify_publisher_authorization(
+            fork_of_rogue, fork_proj, fork_exp, parent_checkpoint=rogue_parent, allow_cross_project_fork_anchor=True,
+            parent_project=project, parent_experiment=experiment,
+        )
+    null_merkle = copy.deepcopy(step500)
+    null_merkle.pop("publisher_delegation", None)
+    null_merkle["parent_bundle_merkle_blake3"] = None
+    null_merkle = _resign_public_record(null_merkle, coord_seed)
+    with pytest.raises(CryptoContractError):
+        verify_publisher_authorization(null_merkle, project, experiment, parent_checkpoint=genesis)
+    str_parent = copy.deepcopy(genesis)
+    str_parent["checkpoint_seq"] = "0"
+    str_parent = _resign_public_record(str_parent, coord_seed)
+    child_str = copy.deepcopy(step500)
+    child_str.pop("publisher_delegation", None)
+    child_str["parent_checkpoint_blake3"] = record_canonical_blake3(str_parent)
+    child_str = _resign_public_record(child_str, coord_seed)
+    with pytest.raises(CryptoContractError):
+        verify_publisher_authorization(child_str, project, experiment, parent_checkpoint=str_parent)
+    bad_roles = copy.deepcopy(step500["publisher_delegation"])
+    bad_roles["allowed_roles"] = [[]]
+    with pytest.raises(CryptoContractError):
+        verify_publisher_delegation(bad_roles, experiment["coordinator_pubkey"], step500, "checkpoint")
+    rel_quant = recs[11]
+    bad_q = copy.deepcopy(rel_quant)
+    bad_q["parent_artifact_sha256"] = "0" * 64
+    bad_q = _resign_public_record(bad_q, coord_seed)
+    with pytest.raises(CryptoContractError):
+        verify_publisher_authorization(bad_q, project, experiment, parent_release=release_base)
+
+    # C5: JCS exception containment (non-string key, surrogate key, deep nesting) + strict lowercase hex in compute_dataset_id.
+    deep: list[Any] = []
+    cur = deep
+    for _ in range(1500):
+        nxt: list[Any] = []
+        cur.append(nxt)
+        cur = nxt
+    for bad_jcs in ({1: "x"}, {"\ud800": 1}, deep):
+        with pytest.raises(JsonContractError):
+            canonicalize_jcs(bad_jcs)
+    with pytest.raises(PathContractError):
+        compute_dataset_id(project["author_pubkey"], "demo", "A" * 64)
 
     # Monotonicity violation: re-signed step500 with checkpoint_seq=2 over parent seq=0 fails.
     bad_seq = copy.deepcopy(step500)

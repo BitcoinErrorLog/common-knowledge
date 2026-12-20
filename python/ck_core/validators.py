@@ -3,11 +3,7 @@
 
 from __future__ import annotations
 
-import json
-import math
-import os
-import stat
-import struct
+import io, json, math, os, pickletools, re, stat, struct
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -16,35 +12,19 @@ from ck_core.jcs import JsonContractError, loads_strict_ijson
 from ck_core.paths import PathContractError, check_bundle_path_collisions, validate_relative_path
 from ck_core.spdx import SpdxError, validate_spdx_expression
 
-MAX_SOURCE_FILE_BYTES = 1_048_576
-MAX_SOURCE_TREE_BYTES = 16_777_216
-MAX_SOURCE_TREE_FILES = 4_096
-MAX_GGUF_METADATA_BYTES = 67_108_864
-MAX_TENSOR_NUMEL = 1 << 62
+MAX_SOURCE_FILE_BYTES, MAX_SOURCE_TREE_BYTES, MAX_SOURCE_TREE_FILES = 1_048_576, 16_777_216, 4_096
+MAX_GGUF_METADATA_BYTES, MAX_TENSOR_NUMEL = 67_108_864, 1 << 62
 
 BANNED_MAGIC_PREFIXES: tuple[tuple[bytes, str], ...] = (
-    (b"PK\x03\x04", "ZIP archive"),
-    (b"PK\x05\x06", "ZIP empty archive"),
-    (b"PK\x07\x08", "ZIP spanned archive"),
-    (b"\x80\x02", "Python pickle protocol 2"),
-    (b"\x80\x03", "Python pickle protocol 3"),
-    (b"\x80\x04", "Python pickle protocol 4"),
-    (b"\x80\x05", "Python pickle protocol 5"),
-    (b"(dp0", "Python pickle protocol 0"),
-    (b"ccopy_reg", "Python pickle global import"),
-    (b"cposix", "Python pickle posix import"),
-    (b"cos\n", "Python pickle os import"),
-    (b"cnt\n", "Python pickle nt import"),
-    (b"\x7fELF", "ELF executable"),
-    (b"\xfe\xed\xfa\xce", "Mach-O 32-bit binary"),
-    (b"\xce\xfa\xed\xfe", "Mach-O 32-bit LE binary"),
-    (b"\xfe\xed\xfa\xcf", "Mach-O 64-bit binary"),
-    (b"\xcf\xfa\xed\xfe", "Mach-O 64-bit LE binary"),
-    (b"\xca\xfe\xba\xbe", "Mach-O fat binary"),
-    (b"MZ", "PE/MZ executable"),
-    (b"\x00asm", "WebAssembly binary"),
-    (b"\x1f\x8b", "GZIP archive"),
-    (b"\x28\xb5\x2f\xfd", "ZSTD archive"),
+    (b"PK\x03\x04", "ZIP archive"), (b"PK\x05\x06", "ZIP empty archive"), (b"PK\x07\x08", "ZIP spanned archive"),
+    (b"\x80\x02", "Python pickle protocol 2"), (b"\x80\x03", "Python pickle protocol 3"),
+    (b"\x80\x04", "Python pickle protocol 4"), (b"\x80\x05", "Python pickle protocol 5"),
+    (b"(dp0", "Python pickle protocol 0"), (b"ccopy_reg", "Python pickle global import"),
+    (b"cposix", "Python pickle posix import"), (b"cos\n", "Python pickle os import"), (b"cnt\n", "Python pickle nt import"),
+    (b"\x7fELF", "ELF executable"), (b"\xfe\xed\xfa\xce", "Mach-O 32-bit binary"), (b"\xce\xfa\xed\xfe", "Mach-O 32-bit LE binary"),
+    (b"\xfe\xed\xfa\xcf", "Mach-O 64-bit binary"), (b"\xcf\xfa\xed\xfe", "Mach-O 64-bit LE binary"),
+    (b"\xca\xfe\xba\xbe", "Mach-O fat binary"), (b"MZ", "PE/MZ executable"), (b"\x00asm", "WebAssembly binary"),
+    (b"\x1f\x8b", "GZIP archive"), (b"\x28\xb5\x2f\xfd", "ZSTD archive"),
 )
 
 SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
@@ -85,13 +65,51 @@ GGUF_FILE_TYPE_ALLOWED_TENSORS: dict[int, frozenset[int]] = {
     36: frozenset({0, 1, 30, 34}),              # MOSTLY_TQ1_0
     37: frozenset({0, 1, 30, 35}),              # MOSTLY_TQ2_0
 }
+GGUF_FILE_TYPE_PRIMARY_GGML: dict[int, int] = {
+    0: 0, 1: 1, 2: 2, 3: 3, 7: 8, 8: 6, 9: 7, 10: 10, 11: 11, 12: 11,
+    13: 11, 14: 12, 15: 12, 16: 13, 17: 13, 18: 14, 32: 30, 36: 34, 37: 35,
+}
+_GGUF_UNQUANT_TYPES: frozenset[int] = frozenset({0, 1, 30})
+_GGUF_MIXED_K_FILE_TYPES: frozenset[int] = frozenset(range(10, 18))
+_GGUF_UTILITY_PATS: tuple[str, ...] = ("norm", ".bias", "rope_freqs", "ffn_gate_inp", "pos_embd", "scale")
+_GGUF_FALLBACK_ROLES: frozenset[str] = frozenset(
+    {"token_embd", "output", "attn_v", "attn_output", "ffn_down", "ffn_down_exps", "ssm_out"}
+)
 PURE_TRAINING_GGML_TYPES: frozenset[int] = frozenset({0, 1, 2, 8, 30, 34, 35})
 
 GGUF_SCALAR_SIZES: dict[int, int] = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_PICKLE_IDENT_PAIR_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_.]* [A-Za-z_][A-Za-z0-9_.]*\Z")
+_PICKLE_STR_PUSH_OPS: frozenset[str] = frozenset(
+    {"STRING", "BINSTRING", "SHORT_BINSTRING", "UNICODE", "BINUNICODE", "SHORT_BINUNICODE", "BINUNICODE8"}
+)
 
 
 class ArtifactValidationError(ValueError):
     """Raised when a binary artifact or unpacked source tree fails structural validation."""
+
+
+def _is_executable_ascii_pickle(data: bytes) -> bool:
+    """Zero-false-positive non-executing detector for protocol-0/1 executable pickle streams."""
+    if not data:
+        return False
+    str_pushes, has_exec_global, saw_stop = 0, False, False
+    try:
+        for idx, (op, arg, _) in enumerate(pickletools.genops(io.BytesIO(data[:65_536]))):
+            if idx >= 512:
+                return False
+            name = op.name
+            if name in _PICKLE_STR_PUSH_OPS:
+                str_pushes += 1
+            elif name in {"GLOBAL", "INST"} and isinstance(arg, str) and _PICKLE_IDENT_PAIR_RE.match(arg):
+                has_exec_global = True
+            elif name == "STACK_GLOBAL" and str_pushes >= 2:
+                has_exec_global = True
+            elif name == "STOP":
+                saw_stop = True
+                break
+    except Exception:
+        return False
+    return saw_stop and has_exec_global
 
 
 def reject_banned_magic_and_polyglots(data: bytes) -> None:
@@ -99,6 +117,8 @@ def reject_banned_magic_and_polyglots(data: bytes) -> None:
     for magic, label in BANNED_MAGIC_PREFIXES:
         if data.startswith(magic):
             raise ArtifactValidationError(f"rejected banned magic header ({label})")
+    if _is_executable_ascii_pickle(data):
+        raise ArtifactValidationError("rejected executable protocol-0/1 Python pickle stream")
     if len(data) >= 262 and data[257:262] == b"ustar":
         raise ArtifactValidationError("rejected TAR archive (ustar signature at offset 257)")
     if b"PK\x05\x06" in data[max(0, len(data) - 65_557) :]:
@@ -349,6 +369,10 @@ def validate_gguf_bytes(
 
     seen_tensors: set[str] = set()
     tensor_descs: list[tuple[int, int, str, str]] = []
+    primary_ggml = GGUF_FILE_TYPE_PRIMARY_GGML[file_type]
+    is_mixed_k = file_type in _GGUF_MIXED_K_FILE_TYPES
+    weight_2d_total = 0
+    weight_2d_primary = 0
     for _ in range(tensor_count):
         name = reader.string()
         if name in seen_tensors:
@@ -374,6 +398,23 @@ def validate_gguf_bytes(
         if pure_training_profile and ggml_type not in PURE_TRAINING_GGML_TYPES:
             raise ArtifactValidationError(f"GGUF tensor {name!r} ggml_type={ggml_type} disallowed in pure-training profile")
 
+        low_name = name.lower()
+        segs = low_name.split(".")
+        is_util = n_dims == 1 or any(p in low_name for p in _GGUF_UTILITY_PATS)
+        if not is_util:
+            weight_2d_total += 1
+            if ggml_type == primary_ggml:
+                weight_2d_primary += 1
+            elif is_mixed_k:
+                if not any(s in _GGUF_FALLBACK_ROLES for s in segs):
+                    raise ArtifactValidationError(
+                        f"GGUF fallback ggml_type={ggml_type} disallowed on core weight {name!r} under file_type={file_type}"
+                    )
+            elif not (not pure_training_profile and ggml_type in _GGUF_UNQUANT_TYPES and any(s in {"token_embd", "output"} for s in segs)):
+                raise ArtifactValidationError(
+                    f"GGUF pure profile file_type={file_type} requires primary ggml_type={primary_ggml} on weight {name!r}"
+                )
+
         offset = reader.u64()
         if offset % alignment != 0:
             raise ArtifactValidationError(f"GGUF tensor {name!r} offset {offset} not aligned to {alignment}")
@@ -385,6 +426,11 @@ def validate_gguf_bytes(
             n_rows *= d
         n_bytes = (dims[0] // blk_elems) * blk_bytes * n_rows
         tensor_descs.append((offset, offset + n_bytes, tname, name))
+
+    if is_mixed_k and weight_2d_total > 0 and weight_2d_primary * 2 < weight_2d_total:
+        raise ArtifactValidationError(
+            f"GGUF file_type={file_type} requires >=50% primary ggml_type={primary_ggml} on 2D weights ({weight_2d_primary}/{weight_2d_total})"
+        )
 
     data_start = ((reader.pos + alignment - 1) // alignment) * alignment
     if data_start > len(data) or any(b != 0 for b in data[reader.pos : data_start]):
@@ -461,22 +507,31 @@ def validate_archive_entry_paths(
     return sorted(rel_paths)
 
 
-def _read_regular_nofollow_fd(path: Path, allow_executables: bool, max_bytes: int) -> bytes:
+def _read_regular_nofollow_fd(
+    name: str,
+    dir_fd: int,
+    expected_id: tuple[int, int],
+    label: str,
+    allow_executables: bool,
+    max_bytes: int,
+) -> bytes:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(name, flags, dir_fd=dir_fd)
     except OSError as exc:
-        raise ArtifactValidationError(f"refused to open {path}: {exc}") from exc
+        raise ArtifactValidationError(f"refused to open {label}: {exc}") from exc
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
-            raise ArtifactValidationError(f"non-regular file (FIFO/device/socket/dir) rejected: {path}")
+            raise ArtifactValidationError(f"non-regular file (FIFO/device/socket/dir) rejected: {label}")
+        if (fst.st_dev, fst.st_ino) != expected_id:
+            raise ArtifactValidationError(f"TOCTOU inode mismatch opening {label}")
         if fst.st_nlink > 1:
-            raise ArtifactValidationError(f"hardlinked file (st_nlink={fst.st_nlink}) rejected: {path}")
+            raise ArtifactValidationError(f"hardlinked file (st_nlink={fst.st_nlink}) rejected: {label}")
         if not allow_executables and (fst.st_mode & 0o111) != 0:
-            raise ArtifactValidationError(f"executable file disallowed: {path}")
+            raise ArtifactValidationError(f"executable file disallowed: {label}")
         if fst.st_size > max_bytes:
-            raise ArtifactValidationError(f"file exceeds {max_bytes}-byte per-file cap: {path}")
+            raise ArtifactValidationError(f"file exceeds {max_bytes}-byte per-file cap: {label}")
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -485,9 +540,11 @@ def _read_regular_nofollow_fd(path: Path, allow_executables: bool, max_bytes: in
                 break
             total += len(chunk)
             if total > max_bytes:
-                raise ArtifactValidationError(f"file exceeded {max_bytes}-byte cap during read: {path}")
+                raise ArtifactValidationError(f"file exceeded {max_bytes}-byte cap during read: {label}")
             chunks.append(chunk)
         return b"".join(chunks)
+    except OSError as exc:
+        raise ArtifactValidationError(f"I/O failure reading {label}: {exc}") from exc
     finally:
         os.close(fd)
 
@@ -499,7 +556,8 @@ def validate_unpacked_source_tree(
     max_total_bytes: int = MAX_SOURCE_TREE_BYTES,
     max_files: int = MAX_SOURCE_TREE_FILES,
 ) -> list[str]:
-    """TOCTOU-safe, symlink/hardlink-rejecting, byte-capped validator for unpacked UTF-8 source trees."""
+    """dir_fd-anchored TOCTOU-free, symlink/hardlink-rejecting, byte-capped UTF-8 source-tree validator."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         root_st = os.lstat(root_dir)
     except OSError as exc:
@@ -508,53 +566,84 @@ def validate_unpacked_source_tree(
         raise ArtifactValidationError(f"symlinked root directory rejected: {root_dir}")
     if not stat.S_ISDIR(root_st.st_mode):
         raise ArtifactValidationError(f"unpacked source root is not a directory: {root_dir}")
+    try:
+        root_fd = os.open(root_dir, dir_flags)
+    except OSError as exc:
+        raise ArtifactValidationError(f"failed to open source root {root_dir}: {exc}") from exc
 
+    stack: list[tuple[int, str]] = [(root_fd, "")]
     collected: list[str] = []
     total_bytes = 0
-    for cur_root, dirnames, filenames in os.walk(root_dir, followlinks=False):
-        cur_path = Path(cur_root)
-        for dname in sorted(dirnames):
-            dpath = cur_path / dname
-            dst = os.lstat(dpath)
-            if stat.S_ISLNK(dst.st_mode):
-                raise ArtifactValidationError(f"symlink directory rejected: {dpath.relative_to(root_dir)}")
-            if not stat.S_ISDIR(dst.st_mode):
-                raise ArtifactValidationError(f"non-directory entry rejected: {dpath.relative_to(root_dir)}")
-
-        for fname in sorted(filenames):
-            fpath = cur_path / fname
-            rel = fpath.relative_to(root_dir).as_posix()
-            st = os.lstat(fpath)
-            if stat.S_ISLNK(st.st_mode):
-                raise ArtifactValidationError(f"symlink file rejected: {rel}")
-            if stat.S_ISFIFO(st.st_mode) or stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode) or stat.S_ISSOCK(st.st_mode):
-                raise ArtifactValidationError(f"FIFO/device/socket rejected: {rel}")
-            if not stat.S_ISREG(st.st_mode):
-                raise ArtifactValidationError(f"non-regular file rejected: {rel}")
-            if st.st_nlink > 1:
-                raise ArtifactValidationError(f"hardlinked file rejected: {rel}")
-
+    try:
+        rfst = os.fstat(root_fd)
+        if not stat.S_ISDIR(rfst.st_mode) or (rfst.st_dev, rfst.st_ino) != (root_st.st_dev, root_st.st_ino):
+            raise ArtifactValidationError(f"TOCTOU root directory mismatch: {root_dir}")
+        while stack:
+            cur_fd, rel_prefix = stack.pop()
+            subdirs: list[tuple[int, str]] = []
             try:
-                validate_relative_path(rel, safe_only=True)
-            except PathContractError as exc:
-                raise ArtifactValidationError(str(exc)) from exc
-            if fpath.suffix.lower() in BANNED_ARTIFACT_EXTENSIONS:
-                raise ArtifactValidationError(f"banned extension in unpacked source tree: {rel}")
-
-            if len(collected) >= max_files:
-                raise ArtifactValidationError(f"unpacked source tree exceeds {max_files}-file cap")
-            raw = _read_regular_nofollow_fd(fpath, allow_executables=allow_executables, max_bytes=max_file_bytes)
-            total_bytes += len(raw)
-            if total_bytes > max_total_bytes:
-                raise ArtifactValidationError(f"unpacked source tree exceeds {max_total_bytes}-byte cap")
-            reject_banned_magic_and_polyglots(raw)
-            if b"\x00" in raw:
-                raise ArtifactValidationError(f"NUL byte rejected in unpacked UTF-8 source file: {rel}")
-            try:
-                raw.decode("utf-8", errors="strict")
-            except UnicodeDecodeError as exc:
-                raise ArtifactValidationError(f"invalid UTF-8 in unpacked source file {rel}: {exc}") from exc
-            collected.append(rel)
+                names = sorted(os.listdir(cur_fd))
+                for name in names:
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    st = os.lstat(name, dir_fd=cur_fd)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise ArtifactValidationError(f"symlink rejected: {rel}")
+                    if stat.S_ISDIR(st.st_mode):
+                        sub_fd = os.open(name, dir_flags, dir_fd=cur_fd)
+                        try:
+                            sub_st = os.fstat(sub_fd)
+                            if not stat.S_ISDIR(sub_st.st_mode) or (sub_st.st_dev, sub_st.st_ino) != (st.st_dev, st.st_ino):
+                                raise ArtifactValidationError(f"TOCTOU directory swap rejected: {rel}")
+                        except Exception:
+                            os.close(sub_fd)
+                            raise
+                        subdirs.append((sub_fd, rel))
+                        continue
+                    if stat.S_ISFIFO(st.st_mode) or stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode) or stat.S_ISSOCK(st.st_mode):
+                        raise ArtifactValidationError(f"FIFO/device/socket rejected: {rel}")
+                    if not stat.S_ISREG(st.st_mode):
+                        raise ArtifactValidationError(f"non-regular file rejected: {rel}")
+                    if st.st_nlink > 1:
+                        raise ArtifactValidationError(f"hardlinked file rejected: {rel}")
+                    try:
+                        validate_relative_path(rel, safe_only=True)
+                    except PathContractError as exc:
+                        raise ArtifactValidationError(str(exc)) from exc
+                    if Path(name).suffix.lower() in BANNED_ARTIFACT_EXTENSIONS:
+                        raise ArtifactValidationError(f"banned extension in unpacked source tree: {rel}")
+                    if len(collected) >= max_files:
+                        raise ArtifactValidationError(f"unpacked source tree exceeds {max_files}-file cap")
+                    raw = _read_regular_nofollow_fd(
+                        name, cur_fd, (st.st_dev, st.st_ino), rel,
+                        allow_executables=allow_executables, max_bytes=max_file_bytes,
+                    )
+                    total_bytes += len(raw)
+                    if total_bytes > max_total_bytes:
+                        raise ArtifactValidationError(f"unpacked source tree exceeds {max_total_bytes}-byte cap")
+                    reject_banned_magic_and_polyglots(raw)
+                    if b"\x00" in raw:
+                        raise ArtifactValidationError(f"NUL byte rejected in unpacked UTF-8 source file: {rel}")
+                    try:
+                        raw.decode("utf-8", errors="strict")
+                    except UnicodeDecodeError as exc:
+                        raise ArtifactValidationError(f"invalid UTF-8 in unpacked source file {rel}: {exc}") from exc
+                    collected.append(rel)
+                stack.extend(reversed(subdirs))
+            except OSError as exc:
+                for sfd, _ in subdirs:
+                    os.close(sfd)
+                raise ArtifactValidationError(f"filesystem error traversing source tree: {exc}") from exc
+            except Exception:
+                for sfd, _ in subdirs:
+                    os.close(sfd)
+                raise
+            finally:
+                os.close(cur_fd)
+    except OSError as exc:
+        raise ArtifactValidationError(f"filesystem error validating source tree: {exc}") from exc
+    finally:
+        for fd, _ in stack:
+            os.close(fd)
 
     try:
         check_bundle_path_collisions(collected, safe_only=True)

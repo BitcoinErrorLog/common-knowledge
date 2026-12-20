@@ -4,13 +4,7 @@
 
 from __future__ import annotations
 
-import argparse
-import copy
-import json
-import re
-import shutil
-import subprocess
-import sys
+import argparse, copy, json, re, shutil, subprocess, sys
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -19,68 +13,34 @@ from jsonschema.validators import extend as extend_validator
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
-from ck_core.constants import (
-    DATASET_AND_BASE_WEIGHTS_SPDX,
-    FIRST_PARTY_SPDX,
-    PUBLIC_DOMAIN_PROVENANCE,
-    THIRD_PARTY_CODE_SPDX,
-)
+from ck_core.constants import DATASET_AND_BASE_WEIGHTS_SPDX, FIRST_PARTY_SPDX, PUBLIC_DOMAIN_PROVENANCE, THIRD_PARTY_CODE_SPDX
 from ck_core.jcs import loads_strict_ijson
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_SPEC_REL = Path("docs/spec/common-knowledge-v1.md")
-DEFAULT_SCHEMAS_REL = Path("schemas/v1")
-DEFAULT_VECTORS_REL = Path("vectors/v1")
+DEFAULT_SPEC_REL, DEFAULT_SCHEMAS_REL, DEFAULT_VECTORS_REL = Path("docs/spec/common-knowledge-v1.md"), Path("schemas/v1"), Path("vectors/v1")
 
 EXPECTED_SCHEMA_FILENAMES: tuple[str, ...] = (
-    "common-knowledge.common.v1.schema.json",
-    "common-knowledge.project.v1.schema.json",
-    "common-knowledge.experiment.v1.schema.json",
-    "common-knowledge.dataset.v1.schema.json",
-    "common-knowledge.checkpoint.v1.schema.json",
-    "common-knowledge.contribution.v1.schema.json",
-    "common-knowledge.attestation.v1.schema.json",
-    "common-knowledge.release.v1.schema.json",
-    "common-knowledge.fork.v1.schema.json",
-    "common-knowledge.metadata-torrent.v1.schema.json",
-    "common-knowledge.priv.node_policy.v1.schema.json",
-    "common-knowledge.priv.sponsor_allowances.v1.schema.json",
+    "common-knowledge.common.v1.schema.json", "common-knowledge.project.v1.schema.json",
+    "common-knowledge.experiment.v1.schema.json", "common-knowledge.dataset.v1.schema.json",
+    "common-knowledge.checkpoint.v1.schema.json", "common-knowledge.contribution.v1.schema.json",
+    "common-knowledge.attestation.v1.schema.json", "common-knowledge.release.v1.schema.json",
+    "common-knowledge.fork.v1.schema.json", "common-knowledge.metadata-torrent.v1.schema.json",
+    "common-knowledge.priv.node_policy.v1.schema.json", "common-knowledge.priv.sponsor_allowances.v1.schema.json",
     "common-knowledge.priv.fsm_state.v1.schema.json",
 )
-
-# Deterministic defense-in-depth length bounds on fixed-width $defs (patterns remain pure ECMA-262).
 FIXED_WIDTH_BOUNDS: dict[str, tuple[int, int]] = {
-    "PubkyId": (52, 52),
-    "TimestampId": (13, 13),
-    "HashId": (26, 26),
-    "SlugId": (1, 64),
-    "StepBucket": (13, 13),
-    "DayBucket": (9, 9),
-    "DeviceId": (16, 64),
-    "Hex64": (64, 64),
-    "CommitSha40": (40, 40),
-    "CanonicalEd25519Sig": (86, 86),
-    "PaykitAppId": (26, 26),
+    "PubkyId": (52, 52), "TimestampId": (13, 13), "HashId": (26, 26), "SlugId": (1, 64),
+    "StepBucket": (13, 13), "DayBucket": (9, 9), "DeviceId": (16, 64), "Hex64": (64, 64),
+    "CommitSha40": (40, 40), "CanonicalEd25519Sig": (86, 86), "PaykitAppId": (26, 26),
 }
-
 TEST_SEEDS: dict[str, dict[str, str]] = {
     "coordinator": {"seed_hex": "11" * 32, "pubkey_z32": "4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o"},
     "authorized_delegate": {"seed_hex": "22" * 32, "pubkey_z32": "wnpkm7d4c7caym93kzhpamjkn11hu8jdz4m9o3y1x9huopniwuay"},
     "volunteer_contributor": {"seed_hex": "33" * 32, "pubkey_z32": "n9fzu63meroxfcxccz1budmqbn3e7yj97cy6jjyyoqpamacyod8y"},
     "independent_verifier": {"seed_hex": "44" * 32, "pubkey_z32": "47cz1q7hnqtedgwnxt5k5pz5in1ji5oyx7r9fwr3fsc5ojppftry"},
     "fork_coordinator": {"seed_hex": "55" * 32, "pubkey_z32": "a4bncp684ceqai5nxxoyze134jjzj84ki71rehgx9x1uwpxzgjby"},
-    "coordinator_paykit_app": {
-        "seed_hex": "66" * 32,
-        "pubkey_z32": "g14p1bbtk5fs5uam7cfn11pzksqjedjm3ps57dnuig3or68dw7dy",
-        "pubkey_hex": "34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746",
-        "app_id_z32": "67bga5nc4uyqnhmzopjqwhaiho",
-    },
-    "fork_paykit_app": {
-        "seed_hex": "77" * 32,
-        "pubkey_z32": "3bj44dac4k5bumijfuzcj9kswjgsjgqiou881jm6ez87orh5cnuo",
-        "pubkey_hex": "c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a7",
-        "app_id_z32": "j1jhnkfes7ptm7a1q7om57qath",
-    },
+    "coordinator_paykit_app": {"seed_hex": "66" * 32, "pubkey_z32": "g14p1bbtk5fs5uam7cfn11pzksqjedjm3ps57dnuig3or68dw7dy", "pubkey_hex": "34b4d9043156cb6dcf0beb0a2949b7559c940d2bcb6dbe8c53a9b30278e3a746", "app_id_z32": "67bga5nc4uyqnhmzopjqwhaiho"},
+    "fork_paykit_app": {"seed_hex": "77" * 32, "pubkey_z32": "3bj44dac4k5bumijfuzcj9kswjgsjgqiou881jm6ez87orh5cnuo", "pubkey_hex": "c853ad0f0cd2b619aea92ceec4fd56a24d6499d584ce79257e45cfd8139b60a7", "app_id_z32": "j1jhnkfes7ptm7a1q7om57qath"},
 }
 
 
