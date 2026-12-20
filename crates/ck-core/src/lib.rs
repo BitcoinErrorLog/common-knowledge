@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Common Knowledge v1 Ring 1 core protocol constants and OL9 SPDX policy engine.
+//! Common Knowledge v1 Ring 1 core protocol constants, OL9 SPDX policy, RFC 8785 JCS,
+//! strict RFC 8032 Ed25519 verification, canonical paths, and zero-pickle validators.
 
+pub mod crypto;
+pub mod jcs;
+pub mod paths;
 pub mod spdx;
+pub mod validators;
 
 /// Pubky public namespace root for all 8 canonical `common-knowledge.*.v1` records.
 pub const PUB_NAMESPACE: &str = "/pub/common-knowledge/v1/";
