@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ck-p2p"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.83"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Clean-room BEP 52 BitTorrent v2 metainfo, pre-network MetadataTorrentDescriptor verification, hardened BEP 19 HTTPS Range mirrors, and opt-in seeding"
+
+[dependencies]
+base64 = "=0.22.1"
+blake3 = "=1.5.5"
+ck-core = { path = "../ck-core" }
+ck-dht = { path = "../ck-dht" }
+getrandom = "=0.2.17"
+hex = "=0.4.3"
+serde = { version = "=1.0.215", features = ["derive"] }
+serde_json = "=1.0.133"
+sha2 = "=0.10.8"
+unicode-normalization = "=0.1.25"
+
+[dev-dependencies]
+ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["std"] }

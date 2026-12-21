@@ -91,8 +91,10 @@ All Rust dependencies resolved in `Cargo.lock` are audited automatically by `ci/
 - **`spki` `0.7.3`** (`Apache-2.0 OR MIT`; https://github.com/RustCrypto/formats/tree/master/spki): Copyright (c) RustCrypto Developers
 - **`subtle` `2.6.1`** (`BSD-3-Clause`; https://github.com/dalek-cryptography/subtle): Copyright (c) Isis Lovecruft, Henry de Valence
 - **`syn` `2.0.119`** (`MIT OR Apache-2.0`; https://github.com/dtolnay/syn): Copyright (c) David Tolnay
+- **`tinyvec` `1.13.3`** (`Zlib OR Apache-2.0 OR MIT`; https://github.com/Lokathor/tinyvec): Copyright (c) Lokathor
 - **`typenum` `1.20.1`** (`MIT OR Apache-2.0`; https://github.com/paholg/typenum): Copyright (c) typenum contributors
 - **`unicode-ident` `1.0.27`** (`(MIT OR Apache-2.0) AND Unicode-3.0`; https://github.com/dtolnay/unicode-ident): Copyright (c) David Tolnay
+- **`unicode-normalization` `0.1.25`** (`MIT OR Apache-2.0`; https://github.com/unicode-rs/unicode-normalization): Copyright (c) kwantam, Manish Goregaokar
 - **`version_check` `0.9.5`** (`MIT OR Apache-2.0`; https://github.com/SergioBenitez/version_check): Copyright (c) Sergio Benitez
 - **`wasi` `0.11.1+wasi-snapshot-preview1`** (`Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`; https://github.com/bytecodealliance/wasi): Copyright (c) The Cranelift Project Developers
 - **`zeroize` `1.8.1`** (`Apache-2.0 OR MIT`; https://github.com/RustCrypto/utils/tree/master/zeroize): Copyright (c) The RustCrypto Project Developers

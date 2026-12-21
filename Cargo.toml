@@ -5,6 +5,7 @@ resolver = "2"
 members = [
     "crates/ck-core",
     "crates/ck-dht",
+    "crates/ck-p2p",
 ]
 default-members = ["crates/ck-core"]
 

@@ -1,27 +1,58 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Minimal Ring 1 Rust CLI for OL9 SPDX expression validation (`ck-core spdx-check`).
+//! Ring 1 Rust CLI entrypoint for `ck-core` (`spdx-check`, `p2p`, `seed`).
+
+#![forbid(unsafe_code)]
 
 use std::env;
-use std::process::ExitCode;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
 
 use ck_core::spdx::{evaluate_spdx, LicenseCategory};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
-        println!("Usage: ck-core spdx-check <EXPRESSION> [--category <first_party|third_party_code|dataset_and_base_weights>] [--provenance <CODE>]");
+    if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h") {
+        println!("Usage: ck-core <spdx-check|p2p|seed> [ARGS...]");
         return ExitCode::SUCCESS;
     }
-    if args[0] != "spdx-check" || args.len() < 2 {
+    match args[0].as_str() {
+        "spdx-check" => run_spdx_check(&args[1..]),
+        "p2p" | "seed" => dispatch_sibling_binary("ck-p2p", &args),
+        other => {
+            eprintln!("ERROR: unrecognized subcommand '{other}'");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn dispatch_sibling_binary(bin: &str, args: &[String]) -> ExitCode {
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let name = format!("{bin}{ext}");
+    let exe = env::current_exe().ok();
+    let p = exe.and_then(|x| x.parent().map(|d| d.join(&name)));
+    let cand = p
+        .filter(|x| x.is_file())
+        .unwrap_or_else(|| PathBuf::from(&name));
+    match Command::new(&cand).args(args).status() {
+        Ok(st) => ExitCode::from(u8::try_from(st.code().unwrap_or(1)).unwrap_or(1)),
+        Err(err) => {
+            eprintln!("ERROR: failed to execute '{}' ({err})", cand.display());
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_spdx_check(args: &[String]) -> ExitCode {
+    if args.is_empty() {
         eprintln!("ERROR: expected 'spdx-check <EXPRESSION>'");
         return ExitCode::from(2);
     }
 
-    let expr = &args[1];
+    let expr = &args[0];
     let mut category_name = "third_party_code";
     let mut provenance: Option<&str> = None;
-    let mut i = 2;
+    let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--category" if i + 1 < args.len() => {
