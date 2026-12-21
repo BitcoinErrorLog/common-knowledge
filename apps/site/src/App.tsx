@@ -21,18 +21,18 @@ export function App() {
           <div className="container hero-grid">
             <div>
               <div className="kicker">
-                <span>Synonym Independent Intelligence</span>
+                <span>Free Knowledge</span>
                 <span aria-hidden="true">|</span>
-                <span>Pubky Native</span>
+                <span>Distributed Open-Source AI</span>
               </div>
 
               <h1 id="hero-heading" className="hero-title">
-                Independent Intelligence,{" "}
-                <span className="hero-title-accent">Verifiable on Pubky</span>
+                Free Knowledge Through{" "}
+                <span className="hero-title-accent">Distributed Open-Source AI</span>
               </h1>
 
               <p className="hero-thesis">
-                Open models, open datasets, and peer-to-peer AI artifacts that belong to everyone and survive any single operator disappearing. Signed by their authors on open Pubky homeservers, distributed over BitTorrent v2 and HTTPS mirrors, and served privately on hardware you own.
+                An open, unstoppable intelligence commons where open-source AI enthusiasts, researchers, compute contributors, dataset curators, and freedom advocates collaboratively train, merge, benchmark, verify, fork, and locally run Apache-2.0 models without gatekeepers, closed frontier monopolies, rent-seeking tokens, or platform lock-in.
               </p>
 
               <div className="hero-ctas">
@@ -56,15 +56,15 @@ export function App() {
               <div className="hero-proof-strip" aria-label="Core guarantees">
                 <div className="proof-metric">
                   <span className="proof-value">100% Apache-2.0</span>
-                  <span className="proof-label">Ring 1 core and weights</span>
+                  <span className="proof-label">Open code, datasets, and weights</span>
                 </div>
                 <div className="proof-metric">
-                  <span className="proof-value">BitTorrent v2 + HTTPS</span>
-                  <span className="proof-label">Mainline DHT peer swarms</span>
+                  <span className="proof-value">Collaborative Work</span>
+                  <span className="proof-label">Train, merge, verify, and fork</span>
                 </div>
                 <div className="proof-metric">
-                  <span className="proof-value">Zero Cloud Lock-In</span>
-                  <span className="proof-label">Offline loopback serving</span>
+                  <span className="proof-value">Zero Gatekeepers</span>
+                  <span className="proof-label">Zero tokens, zero cloud lock-in</span>
                 </div>
               </div>
             </div>
@@ -78,12 +78,12 @@ export function App() {
         <section id="pillars" className="section" aria-labelledby="pillars-heading">
           <div className="container">
             <div className="section-header">
-              <p className="section-eyebrow">Four Product Pillars</p>
+              <p className="section-eyebrow">The Open-AI Commons</p>
               <h2 id="pillars-heading" className="section-title">
-                Verifiable from dataset curation to offline inference
+                Freeing knowledge through collaborative distributed work
               </h2>
               <p className="section-subtitle">
-                Common Knowledge decouples identity and provenance, collaborative compute, and bulk artifact delivery so every model remains auditable, resumable, and yours to run.
+                Humanity&apos;s shared intelligence belongs in an open commons, not behind proprietary APIs or token tolls. Common Knowledge turns every stage of model creation into verifiable, forkable public work.
               </p>
             </div>
 
@@ -119,7 +119,7 @@ export function App() {
                 <span>Common Knowledge</span>
               </a>
               <p className="footer-tagline">
-                Synonym&apos;s Independent Intelligence product. Open models, open datasets, and verifiable peer-to-peer AI built to outlast any single operator.
+                An open-source AI commons under Apache-2.0. Freeing knowledge through distributed training, collaborative evaluation, peer-to-peer distribution, and local execution.
               </p>
             </div>
 
@@ -128,13 +128,16 @@ export function App() {
                 Quickstart
               </a>
               <a href="#pillars" className="footer-link">
-                Architecture
+                Why Open AI
+              </a>
+              <a href="#architecture" className="footer-link">
+                How It Works
               </a>
               <a href="#credible-exit" className="footer-link">
                 Credible Exit
               </a>
               <a href="#open-source" className="footer-link">
-                Open Source
+                Apache-2.0
               </a>
               <a
                 href={GITHUB_REPO_URL}

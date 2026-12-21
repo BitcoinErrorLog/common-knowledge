@@ -3,16 +3,16 @@ import { useState, type KeyboardEvent } from "react";
 import { ARCHITECTURE_NODES, type ArchitectureNode } from "../data/siteContent";
 
 const EDGES: [ArchitectureNode["id"], ArchitectureNode["id"]][] = [
-  ["homeservers", "dht"],
-  ["homeservers", "gpus"],
-  ["dht", "swarm"],
-  ["gpus", "swarm"],
+  ["datasets", "training"],
+  ["datasets", "evals"],
+  ["training", "swarm"],
+  ["evals", "swarm"],
   ["swarm", "local"],
-  ["homeservers", "local"],
+  ["evals", "local"],
 ];
 
 export function HeroArchitecture() {
-  const [selectedId, setSelectedId] = useState<ArchitectureNode["id"]>("homeservers");
+  const [selectedId, setSelectedId] = useState<ArchitectureNode["id"]>("datasets");
 
   const nodeMap = new Map(ARCHITECTURE_NODES.map((node) => [node.id, node]));
   const activeNode = nodeMap.get(selectedId) ?? ARCHITECTURE_NODES[0];
@@ -25,10 +25,10 @@ export function HeroArchitecture() {
   }
 
   return (
-    <div className="arch-card" aria-label="Common Knowledge three-network architecture diagram">
+    <div className="arch-card" aria-label="Common Knowledge collaborative open-source AI network diagram">
       <div className="arch-card-header">
-        <span className="arch-card-title">THREE INDEPENDENT NETWORKS</span>
-        <span>Select any node to inspect</span>
+        <span className="arch-card-title">COLLABORATIVE OPEN-AI NETWORK</span>
+        <span>Select any stage to inspect</span>
       </div>
 
       <div className="arch-svg-wrap">
@@ -37,7 +37,7 @@ export function HeroArchitecture() {
           viewBox="0 0 520 364"
           role="group"
           data-testid="hero-arch-svg"
-          aria-label="Interactive diagram connecting Pubky Homeservers, Mainline DHT, Consumer GPUs, BitTorrent v2 Swarm, and Local ck serve"
+          aria-label="Interactive diagram connecting Open Datasets, Distributed GPUs, Merging and Evals, BitTorrent v2 Swarm, and Local Execution"
         >
           <defs>
             <pattern id="ck-grid" width="24" height="24" patternUnits="userSpaceOnUse">
@@ -56,9 +56,7 @@ export function HeroArchitecture() {
             {EDGES.map(([fromId, toId]) => {
               const from = nodeMap.get(fromId);
               const to = nodeMap.get(toId);
-              if (!from || !to) {
-                return null;
-              }
+              if (!from || !to) return null;
               const isActive = fromId === selectedId || toId === selectedId;
               return (
                 <g key={`${fromId}-${toId}`}>
@@ -151,7 +149,7 @@ export function HeroArchitecture() {
       <div className="arch-caption" aria-live="polite">
         <div className="arch-caption-meta">
           <span className="arch-caption-name">{activeNode.label}</span>
-          <span className="arch-caption-tag">{activeNode.network}</span>
+          <span className="arch-caption-tag">{activeNode.stage}</span>
         </div>
         <p className="arch-caption-text">{activeNode.summary}</p>
       </div>
