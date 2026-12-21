@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1/common-knowledge.priv.sponsor_allowances.v1.schema.json",
+  "title": "Common Knowledge PrivateSponsorAllowances v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "device_id",
+    "updated_at",
+    "state_seq",
+    "allowances"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "common-knowledge.priv.sponsor_allowances.v1"
+    },
+    "device_id": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/DeviceId"
+    },
+    "updated_at": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "state_seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "allowances": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "allowance_id",
+          "project_uri",
+          "experiment_uri",
+          "bound_payee_pubkey",
+          "bound_network_mode",
+          "bound_asset",
+          "max_per_payment_sats",
+          "max_total_sats_per_period",
+          "max_executions_per_period",
+          "period",
+          "lifetime_sats_cap",
+          "allowance_expires_at",
+          "pause_on_non_healthy",
+          "allowance_end_after_pause_sec"
+        ],
+        "properties": {
+          "allowance_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "project_uri": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+          },
+          "experiment_uri": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+          },
+          "bound_payee_pubkey": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+          },
+          "bound_network_mode": {
+            "type": "string",
+            "enum": [
+              "regtest",
+              "signet",
+              "testnet",
+              "mainnet"
+            ]
+          },
+          "bound_asset": {
+            "const": "btc"
+          },
+          "max_per_payment_sats": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "max_total_sats_per_period": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "max_executions_per_period": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "period": {
+            "type": "string",
+            "enum": [
+              "daily",
+              "weekly",
+              "monthly"
+            ]
+          },
+          "lifetime_sats_cap": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "allowance_expires_at": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+          },
+          "pause_on_non_healthy": {
+            "const": true
+          },
+          "allowance_end_after_pause_sec": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 2592000
+          }
+        }
+      }
+    }
+  }
+}

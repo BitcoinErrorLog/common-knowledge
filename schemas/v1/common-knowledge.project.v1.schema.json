@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1/common-knowledge.project.v1.schema.json",
+  "title": "Common Knowledge ProjectRecord v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "project_slug",
+    "name",
+    "description",
+    "created_at",
+    "updated_at",
+    "author_pubkey",
+    "code_repository",
+    "license_policy",
+    "credible_exit_defaults",
+    "signature"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "common-knowledge.project.v1"
+    },
+    "project_slug": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/SlugId"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "created_at": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "updated_at": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "author_pubkey": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+    },
+    "code_repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "commit_sha",
+        "first_party_license_spdx"
+      ],
+      "properties": {
+        "url": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/HttpsUrl"
+        },
+        "commit_sha": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommitSha40"
+        },
+        "first_party_license_spdx": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/FirstPartyCodeAndWeightsSpdx"
+        }
+      }
+    },
+    "license_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "first_party_code_and_weights_spdx",
+        "third_party_code_spdx",
+        "dataset_and_base_weights_spdx",
+        "allow_non_commercial",
+        "allow_pickle",
+        "ring3_accel_plugin_isolated"
+      ],
+      "properties": {
+        "first_party_code_and_weights_spdx": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/FirstPartyCodeAndWeightsSpdx"
+        },
+        "third_party_code_spdx": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/ThirdPartyCodeSpdx"
+          }
+        },
+        "dataset_and_base_weights_spdx": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/DatasetAndBaseWeightsSpdx"
+          }
+        },
+        "allow_non_commercial": {
+          "const": false
+        },
+        "allow_pickle": {
+          "const": false
+        },
+        "ring3_accel_plugin_isolated": {
+          "const": true
+        }
+      }
+    },
+    "credible_exit_defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "checkpoint_cadence_sec",
+        "max_manifest_staleness_sec",
+        "grace_window_sec",
+        "min_independent_mirrors_k",
+        "min_wot_attestations_m",
+        "hardware_parity_profile",
+        "max_step1_rel_loss_delta",
+        "max_step1_abs_loss_delta",
+        "max_20step_mean_rel_loss_delta",
+        "max_20step_mean_abs_loss_delta",
+        "max_20step_max_rel_loss_delta",
+        "max_20step_max_abs_loss_delta"
+      ],
+      "properties": {
+        "checkpoint_cadence_sec": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 604800
+        },
+        "max_manifest_staleness_sec": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 604800
+        },
+        "grace_window_sec": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400
+        },
+        "min_independent_mirrors_k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "min_wot_attestations_m": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "hardware_parity_profile": {
+          "type": "string",
+          "enum": [
+            "same_arch_deterministic",
+            "heterogeneous_accel"
+          ]
+        },
+        "max_step1_rel_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.002
+        },
+        "max_step1_abs_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.01
+        },
+        "max_20step_mean_rel_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.005
+        },
+        "max_20step_mean_abs_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.02
+        },
+        "max_20step_max_rel_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.01
+        },
+        "max_20step_max_abs_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.04
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "hardware_parity_profile": {
+                "const": "same_arch_deterministic"
+              }
+            },
+            "required": [
+              "hardware_parity_profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "max_step1_rel_loss_delta": {
+                "maximum": 1e-05
+              },
+              "max_step1_abs_loss_delta": {
+                "maximum": 5e-05
+              },
+              "max_20step_mean_rel_loss_delta": {
+                "maximum": 0.0001
+              },
+              "max_20step_mean_abs_loss_delta": {
+                "maximum": 0.0005
+              },
+              "max_20step_max_rel_loss_delta": {
+                "maximum": 0.0005
+              },
+              "max_20step_max_abs_loss_delta": {
+                "maximum": 0.002
+              }
+            }
+          }
+        }
+      ]
+    },
+    "sponsorship": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/PaykitSponsorshipConfig"
+    },
+    "parent_fork_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "parent_fork_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "ext": {
+      "type": "object"
+    },
+    "signature": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope"
+    }
+  }
+}

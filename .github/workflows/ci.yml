@@ -54,6 +54,8 @@ jobs:
         run: pytest -v
       - name: Verify exported Phase 0 specs
         run: python3 scripts/export_specs.py --check-repo
+      - name: Verify 13 canonical JSON Schemas and golden vectors parity
+        run: ck-contract-gen --check
       - name: Run full OL9 purity gate, binary scan, and deterministic CycloneDX 1.6 SBOM
         run: |
           python3 ci/check_purity.py --repo-root . --scan-binaries --sbom-out sbom.cdx.json

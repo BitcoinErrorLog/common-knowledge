@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1/common-knowledge.fork.v1.schema.json",
+  "title": "Common Knowledge ForkRecord v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "timestamp_id",
+    "created_at",
+    "author_pubkey",
+    "parent_project_slug",
+    "parent_project_uri",
+    "parent_project_blake3",
+    "parent_experiment_uri",
+    "parent_experiment_blake3",
+    "parent_checkpoint_uri",
+    "parent_checkpoint_blake3",
+    "parent_bundle_merkle_blake3",
+    "parent_global_step",
+    "fork_lineage",
+    "new_project_uri",
+    "new_project_blake3",
+    "new_experiment_uri",
+    "new_experiment_blake3",
+    "new_checkpoint_uri",
+    "new_checkpoint_blake3",
+    "reason_code",
+    "rationale",
+    "inherited_checkpoint_locators",
+    "license_spdx",
+    "signature"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "common-knowledge.fork.v1"
+    },
+    "timestamp_id": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/TimestampId"
+    },
+    "created_at": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "author_pubkey": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+    },
+    "parent_project_slug": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/SlugId"
+    },
+    "parent_project_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "parent_project_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "parent_experiment_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "parent_experiment_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "parent_checkpoint_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "parent_checkpoint_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "parent_bundle_merkle_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "parent_global_step": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 999999999999
+    },
+    "fork_lineage": {
+      "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "fork_uri",
+          "fork_record_blake3"
+        ],
+        "properties": {
+          "fork_uri": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+          },
+          "fork_record_blake3": {
+            "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+          }
+        }
+      }
+    },
+    "new_project_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "new_project_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "new_experiment_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "new_experiment_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "new_checkpoint_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "new_checkpoint_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "reason_code": {
+      "type": "string",
+      "enum": [
+        "coordinator_stalled",
+        "license_violation",
+        "pickle_violation",
+        "equivocation",
+        "governance_disagreement",
+        "hyperparameter_branch",
+        "infrastructure_outage",
+        "credible_exit_drill"
+      ]
+    },
+    "rationale": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048
+    },
+    "inherited_checkpoint_locators": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalLocatorSet"
+    },
+    "license_spdx": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/FirstPartyCodeAndWeightsSpdx"
+    },
+    "sponsorship": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/PaykitSponsorshipConfig"
+    },
+    "ext": {
+      "type": "object"
+    },
+    "signature": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope"
+    }
+  }
+}

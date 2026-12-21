@@ -1,0 +1,540 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1/common-knowledge.experiment.v1.schema.json",
+  "title": "Common Knowledge ExperimentRecord v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "experiment_id",
+    "project_slug",
+    "project_uri",
+    "project_record_blake3",
+    "name",
+    "created_at",
+    "author_pubkey",
+    "coordinator_pubkey",
+    "training_mode",
+    "model_architecture",
+    "code_pin",
+    "hyperparameters",
+    "dataset_manifest_ref",
+    "credible_exit",
+    "license_spdx",
+    "signature"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "common-knowledge.experiment.v1"
+    },
+    "experiment_id": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/TimestampId"
+    },
+    "project_slug": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/SlugId"
+    },
+    "project_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "project_record_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "created_at": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "author_pubkey": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+    },
+    "coordinator_pubkey": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+    },
+    "training_mode": {
+      "type": "string",
+      "enum": [
+        "diloco",
+        "streaming_diloco",
+        "sparseloco",
+        "lora_sft",
+        "lora_rl",
+        "pretrain_single_node",
+        "eval_only"
+      ]
+    },
+    "model_architecture": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "family",
+        "parameter_count",
+        "vocab_size",
+        "context_length",
+        "dtype",
+        "base_model_license_spdx"
+      ],
+      "properties": {
+        "family": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "parameter_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "vocab_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "context_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "max_position_embeddings": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000000
+        },
+        "dtype": {
+          "type": "string",
+          "enum": [
+            "bf16",
+            "fp16",
+            "fp32",
+            "fp8_e4m3"
+          ]
+        },
+        "base_model_uri": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        "base_model_blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "base_model_license_spdx": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/DatasetAndBaseWeightsSpdx"
+        }
+      }
+    },
+    "code_pin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repository_url",
+        "commit_sha",
+        "first_party_license_spdx",
+        "lockfile_blake3",
+        "sbom_format",
+        "sbom_blake3",
+        "source_bundle_locators"
+      ],
+      "properties": {
+        "repository_url": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/HttpsUrl"
+        },
+        "commit_sha": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommitSha40"
+        },
+        "first_party_license_spdx": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/FirstPartyCodeAndWeightsSpdx"
+        },
+        "lockfile_blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "sbom_format": {
+          "const": "cyclonedx-1.6-json"
+        },
+        "sbom_blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "container_digest_sha256": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "source_bundle_locators": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalLocatorSet"
+        }
+      }
+    },
+    "hyperparameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "inner_optimizer",
+        "inner_steps_h",
+        "outer_optimizer",
+        "outer_lr",
+        "outer_momentum",
+        "inner_lr",
+        "logical_worker_slots",
+        "global_batch_tokens",
+        "total_steps",
+        "compression"
+      ],
+      "properties": {
+        "inner_optimizer": {
+          "type": "string",
+          "enum": [
+            "adamw",
+            "sgd",
+            "muon"
+          ]
+        },
+        "inner_steps_h": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "outer_optimizer": {
+          "type": "string",
+          "enum": [
+            "nesterov",
+            "sgd",
+            "none"
+          ]
+        },
+        "outer_lr": {
+          "type": "number",
+          "minimum": 0
+        },
+        "outer_momentum": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "inner_lr": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "logical_worker_slots": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "global_batch_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "total_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "compression": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "scheme",
+            "error_feedback"
+          ],
+          "properties": {
+            "scheme": {
+              "type": "string",
+              "enum": [
+                "none",
+                "sparseloco_topk",
+                "ef21_topk",
+                "quant_int8",
+                "quant_fp8"
+              ]
+            },
+            "topk_ratio": {
+              "type": "number",
+              "exclusiveMinimum": 0,
+              "maximum": 1
+            },
+            "error_feedback": {
+              "type": "boolean"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "scheme": {
+                    "enum": [
+                      "sparseloco_topk",
+                      "ef21_topk"
+                    ]
+                  }
+                },
+                "required": [
+                  "scheme"
+                ]
+              },
+              "then": {
+                "required": [
+                  "topk_ratio"
+                ]
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "scheme": {
+                    "const": "none"
+                  }
+                },
+                "required": [
+                  "scheme"
+                ]
+              },
+              "then": {
+                "properties": {
+                  "error_feedback": {
+                    "const": false
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "dataset_manifest_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "manifest_uri",
+        "dataset_urn",
+        "record_blake3",
+        "sha256",
+        "blake3",
+        "byte_length",
+        "locators"
+      ],
+      "properties": {
+        "manifest_uri": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        "dataset_urn": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/DatasetUrn"
+        },
+        "record_blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "sha256": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "byte_length": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "locators": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CanonicalLocatorSet"
+        }
+      }
+    },
+    "genesis_checkpoint_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "genesis_checkpoint_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "credible_exit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "checkpoint_cadence_sec",
+        "max_manifest_staleness_sec",
+        "checkpoint_cadence_steps",
+        "grace_window_sec",
+        "min_independent_mirrors_k",
+        "min_wot_attestations_m",
+        "required_state_roles",
+        "hardware_parity_profile",
+        "max_step1_rel_loss_delta",
+        "max_step1_abs_loss_delta",
+        "max_20step_mean_rel_loss_delta",
+        "max_20step_mean_abs_loss_delta",
+        "max_20step_max_rel_loss_delta",
+        "max_20step_max_abs_loss_delta"
+      ],
+      "properties": {
+        "checkpoint_cadence_sec": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 604800
+        },
+        "max_manifest_staleness_sec": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 604800
+        },
+        "checkpoint_cadence_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "grace_window_sec": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400
+        },
+        "min_independent_mirrors_k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "min_wot_attestations_m": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "hardware_parity_profile": {
+          "type": "string",
+          "enum": [
+            "same_arch_deterministic",
+            "heterogeneous_accel"
+          ]
+        },
+        "max_step1_rel_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.002
+        },
+        "max_step1_abs_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.01
+        },
+        "max_20step_mean_rel_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.005
+        },
+        "max_20step_mean_abs_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.02
+        },
+        "max_20step_max_rel_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.01
+        },
+        "max_20step_max_abs_loss_delta": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 0.04
+        },
+        "required_state_roles": {
+          "type": "array",
+          "minItems": 7,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "model_weights",
+              "outer_optimizer_state",
+              "inner_optimizer_state",
+              "error_feedback_residuals",
+              "data_stream_cursor",
+              "rng_state",
+              "lora_adapter",
+              "source_file",
+              "sbom_cyclonedx",
+              "license_text",
+              "attribution_notice",
+              "records_bundle",
+              "retrieval_index",
+              "selection_report"
+            ]
+          },
+          "allOf": [
+            {
+              "contains": {
+                "const": "data_stream_cursor"
+              }
+            },
+            {
+              "contains": {
+                "const": "rng_state"
+              }
+            },
+            {
+              "contains": {
+                "const": "source_file"
+              }
+            },
+            {
+              "contains": {
+                "const": "sbom_cyclonedx"
+              }
+            },
+            {
+              "contains": {
+                "const": "license_text"
+              }
+            },
+            {
+              "contains": {
+                "const": "attribution_notice"
+              }
+            },
+            {
+              "contains": {
+                "const": "records_bundle"
+              }
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "hardware_parity_profile": {
+                "const": "same_arch_deterministic"
+              }
+            },
+            "required": [
+              "hardware_parity_profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "max_step1_rel_loss_delta": {
+                "maximum": 1e-05
+              },
+              "max_step1_abs_loss_delta": {
+                "maximum": 5e-05
+              },
+              "max_20step_mean_rel_loss_delta": {
+                "maximum": 0.0001
+              },
+              "max_20step_mean_abs_loss_delta": {
+                "maximum": 0.0005
+              },
+              "max_20step_max_rel_loss_delta": {
+                "maximum": 0.0005
+              },
+              "max_20step_max_abs_loss_delta": {
+                "maximum": 0.002
+              }
+            }
+          }
+        }
+      ]
+    },
+    "license_spdx": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/FirstPartyCodeAndWeightsSpdx"
+    },
+    "ext": {
+      "type": "object"
+    },
+    "signature": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope"
+    }
+  }
+}

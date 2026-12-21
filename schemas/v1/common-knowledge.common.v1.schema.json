@@ -1,0 +1,849 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1/common-knowledge.common.v1.schema.json",
+  "title": "Common Knowledge v1 Shared Definitions (common-knowledge.common.v1)",
+  "$defs": {
+    "PubkyId": {
+      "type": "string",
+      "pattern": "^[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]$",
+      "minLength": 52,
+      "maxLength": 52
+    },
+    "TimestampId": {
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]$",
+      "minLength": 13,
+      "maxLength": 13
+    },
+    "HashId": {
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]$",
+      "minLength": 26,
+      "maxLength": 26
+    },
+    "SlugId": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "StepBucket": {
+      "type": "string",
+      "pattern": "^s[0-9]{12}$",
+      "minLength": 13,
+      "maxLength": 13
+    },
+    "DayBucket": {
+      "type": "string",
+      "pattern": "^d[0-9]{8}$",
+      "minLength": 9,
+      "maxLength": 9
+    },
+    "DeviceId": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{16,64}$",
+      "minLength": 16,
+      "maxLength": 64
+    },
+    "Uint53": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "Hex64": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "CommitSha40": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "minLength": 40,
+      "maxLength": 40
+    },
+    "UnixMicros": {
+      "type": "integer",
+      "minimum": 1727740800000000,
+      "maximum": 9007199254740991
+    },
+    "SemVer2": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$"
+    },
+    "CanonicalStoragePath": {
+      "type": "string",
+      "maxLength": 964,
+      "pattern": "^/pub/common-knowledge/v1/(?:projects/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|experiments/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|datasets/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]|checkpoints/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|contributions/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|attestations/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/d[0-9]{8}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|releases/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|forks/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\\.json$"
+    },
+    "CommonKnowledgeUri": {
+      "type": "string",
+      "maxLength": 1024,
+      "pattern": "^pubky://[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]/pub/common-knowledge/v1/(?:projects/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|experiments/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|datasets/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]|checkpoints/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|contributions/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|attestations/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/d[0-9]{8}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|releases/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|forks/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\\.json$"
+    },
+    "DatasetUrn": {
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^urn:common-knowledge:dataset:[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]$"
+    },
+    "RelativePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!(?:.*/)?\\.{1,2}(?:/|$))[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$"
+    },
+    "RelativeSafePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!(?:.*/)?\\.{1,2}(?:/|$))(?!.*\\.(?:[pP][kK][lL]|[pP][iI][cC][kK][lL][eE]|[pP][tT]|[pP][tT][hH]|[cC][kK][pP][tT]|[bB][iI][nN]|[tT][aA][rR]|[gG][zZ]|[bB][zZ]2|[xX][zZ]|[zZ][sS][tT]|[zZ][iI][pP]|[wW][hH][lL]|[jJ][oO][bB][lL][iI][bB]|[dD][iI][lL][lL]|[cC][lL][oO][uU][dD][pP][iI][cC][kK][lL][eE]|[nN][pP][zZ]|[sS][oO]|[dD][lL][lL]|[dD][yY][lL][iI][bB]|[eE][xX][eE])$)[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$"
+    },
+    "HttpsUrl": {
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^https://[A-Za-z0-9.-]+(?::[1-9][0-9]{0,4})?(?:/[^\\s#@]*)?$"
+    },
+    "FirstPartyCodeAndWeightsSpdx": {
+      "type": "string",
+      "enum": [
+        "Apache-2.0"
+      ]
+    },
+    "ThirdPartyCodeSpdx": {
+      "type": "string",
+      "enum": [
+        "Apache-2.0",
+        "MIT",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "0BSD",
+        "Zlib",
+        "Unicode-3.0",
+        "BSL-1.0",
+        "PostgreSQL",
+        "PSF-2.0",
+        "curl"
+      ]
+    },
+    "DatasetAndBaseWeightsSpdx": {
+      "type": "string",
+      "enum": [
+        "Apache-2.0",
+        "MIT",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "0BSD",
+        "Unlicense",
+        "CC0-1.0",
+        "PDM-1.0",
+        "CC-BY-3.0",
+        "CC-BY-4.0",
+        "ODC-By-1.0",
+        "CDLA-Permissive-2.0"
+      ]
+    },
+    "PublicDomainProvenance": {
+      "type": "string",
+      "enum": [
+        "us_gov_work",
+        "copyright_expired",
+        "cc0_dedication",
+        "pdm_1_0"
+      ]
+    },
+    "CanonicalEd25519Sig": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{85}[AEIMQUYcgkosw048]$",
+      "minLength": 86,
+      "maxLength": 86
+    },
+    "SignatureEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alg",
+        "signer",
+        "canonicalization",
+        "canonical_storage_path",
+        "payload_blake3",
+        "sig"
+      ],
+      "properties": {
+        "alg": {
+          "const": "Ed25519"
+        },
+        "signer": {
+          "$ref": "#/$defs/PubkyId"
+        },
+        "canonicalization": {
+          "const": "JCS-RFC8785"
+        },
+        "canonical_storage_path": {
+          "$ref": "#/$defs/CanonicalStoragePath"
+        },
+        "payload_blake3": {
+          "$ref": "#/$defs/Hex64"
+        },
+        "sig": {
+          "$ref": "#/$defs/CanonicalEd25519Sig"
+        }
+      }
+    },
+    "DataStreamCursor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "dataset_manifest_blake3",
+        "permutation_seed",
+        "global_step",
+        "global_tokens_consumed",
+        "global_batch_tokens",
+        "shard_index",
+        "byte_offset"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "1.0.0"
+        },
+        "dataset_manifest_blake3": {
+          "$ref": "#/$defs/Hex64"
+        },
+        "permutation_seed": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "global_step": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "global_tokens_consumed": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "global_batch_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "shard_index": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "byte_offset": {
+          "$ref": "#/$defs/Uint53"
+        },
+        "parent_round_hash": {
+          "$ref": "#/$defs/Hex64"
+        },
+        "worker_slot_cursors": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4096,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "slot_index",
+              "shard_index",
+              "token_offset",
+              "microbatches_assigned",
+              "rng_state_blake3"
+            ],
+            "properties": {
+              "slot_index": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4095
+              },
+              "shard_index": {
+                "$ref": "#/$defs/Uint53"
+              },
+              "token_offset": {
+                "$ref": "#/$defs/Uint53"
+              },
+              "microbatches_assigned": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "rng_state_blake3": {
+                "$ref": "#/$defs/Hex64"
+              }
+            }
+          }
+        }
+      }
+    },
+    "BtihV2Locator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scheme",
+        "infohash_v2",
+        "torrent_name",
+        "piece_length",
+        "is_multi_file"
+      ],
+      "properties": {
+        "scheme": {
+          "const": "btih-v2"
+        },
+        "infohash_v2": {
+          "$ref": "#/$defs/Hex64"
+        },
+        "torrent_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9._-]+$"
+        },
+        "piece_length": {
+          "type": "integer",
+          "enum": [
+            16384,
+            32768,
+            65536,
+            131072,
+            262144,
+            524288,
+            1048576,
+            2097152,
+            4194304,
+            8388608,
+            16777216,
+            33554432,
+            67108864
+          ]
+        },
+        "is_multi_file": {
+          "type": "boolean"
+        },
+        "single_file_pieces_root": {
+          "$ref": "#/$defs/Hex64"
+        },
+        "torrent_manifest_uri": {
+          "$ref": "#/$defs/HttpsUrl"
+        },
+        "torrent_metainfo_sha256": {
+          "$ref": "#/$defs/Hex64"
+        },
+        "magnet_uri": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^magnet:\\?xt=urn:btmh:1220[0-9a-f]{64}(?:&[^\\s]*)?$"
+        },
+        "trackers": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "string",
+            "pattern": "^(?:https|udp)://[A-Za-z0-9.-]+(?::[1-9][0-9]{0,4})?(?:/[^\\s]*)?$",
+            "maxLength": 512
+          }
+        },
+        "web_seeds": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/HttpsUrl"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "is_multi_file": {
+                "const": true
+              }
+            },
+            "required": [
+              "is_multi_file"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "single_file_pieces_root"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "is_multi_file": {
+                "const": false
+              }
+            },
+            "required": [
+              "is_multi_file"
+            ]
+          },
+          "then": {
+            "required": [
+              "single_file_pieces_root"
+            ]
+          }
+        }
+      ]
+    },
+    "HttpsLocator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scheme",
+        "url",
+        "supports_range",
+        "bep19_webseed"
+      ],
+      "properties": {
+        "scheme": {
+          "const": "https"
+        },
+        "url": {
+          "$ref": "#/$defs/HttpsUrl"
+        },
+        "supports_range": {
+          "type": "boolean"
+        },
+        "bep19_webseed": {
+          "type": "boolean"
+        },
+        "mirror_operator": {
+          "$ref": "#/$defs/PubkyId"
+        }
+      }
+    },
+    "ExtensionLocator": {
+      "type": "object",
+      "required": [
+        "scheme"
+      ],
+      "properties": {
+        "scheme": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,31}$",
+          "not": {
+            "enum": [
+              "btih-v2",
+              "https",
+              "http",
+              "file",
+              "data",
+              "ftp"
+            ]
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "CanonicalLocatorSet": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 32,
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/BtihV2Locator"
+          },
+          {
+            "$ref": "#/$defs/HttpsLocator"
+          },
+          {
+            "$ref": "#/$defs/ExtensionLocator"
+          }
+        ]
+      },
+      "allOf": [
+        {
+          "contains": {
+            "type": "object",
+            "required": [
+              "scheme"
+            ],
+            "properties": {
+              "scheme": {
+                "const": "btih-v2"
+              }
+            }
+          }
+        },
+        {
+          "contains": {
+            "type": "object",
+            "required": [
+              "scheme"
+            ],
+            "properties": {
+              "scheme": {
+                "const": "https"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PaykitAppId": {
+      "type": "string",
+      "pattern": "^[ybndrfg8ejkmcpqxot1uwisza345h769]{25}[acehorwy]$",
+      "minLength": 26,
+      "maxLength": 26
+    },
+    "PaykitEndpointIdentifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9._-]+$",
+      "not": {
+        "enum": [
+          ".",
+          "..",
+          "private"
+        ]
+      }
+    },
+    "PaykitTableV1EndpointIdentifier": {
+      "type": "string",
+      "enum": [
+        "btc-lightning-bolt11",
+        "btc-lightning-bolt12",
+        "btc-lightning-lnurl",
+        "btc-bitcoin-p2tr",
+        "btc-bitcoin-p2wpkh",
+        "btc-bitcoin-p2sh",
+        "btc-bitcoin-p2pkh",
+        "btc-testnet-p2tr",
+        "btc-testnet-p2wpkh",
+        "btc-testnet-p2sh",
+        "btc-testnet-p2pkh",
+        "btc-signet-p2tr",
+        "btc-signet-p2wpkh",
+        "btc-signet-p2sh",
+        "btc-signet-p2pkh",
+        "btc-regtest-p2tr",
+        "btc-regtest-p2wpkh",
+        "btc-regtest-p2sh",
+        "btc-regtest-p2pkh"
+      ]
+    },
+    "PaykitDecimal": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(?:[0-9]+(?:\\.[0-9]{0,18})?|\\.[0-9]{1,18})$"
+    },
+    "PaykitAmount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "asset",
+        "value"
+      ],
+      "properties": {
+        "asset": {
+          "type": "string",
+          "pattern": "^[a-z0-9]{2,16}$"
+        },
+        "value": {
+          "$ref": "#/$defs/PaykitDecimal"
+        }
+      }
+    },
+    "PaykitSponsorshipConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "paykit_version",
+        "payee_pubkey",
+        "network_profile",
+        "network_mode",
+        "accepted_endpoint_identifiers"
+      ],
+      "properties": {
+        "paykit_version": {
+          "const": "0.2"
+        },
+        "payee_pubkey": {
+          "$ref": "#/$defs/PubkyId"
+        },
+        "network_profile": {
+          "type": "string",
+          "enum": [
+            "phase_0_staging",
+            "post_track_c_production"
+          ]
+        },
+        "network_mode": {
+          "type": "string",
+          "enum": [
+            "regtest",
+            "signet",
+            "testnet",
+            "mainnet"
+          ]
+        },
+        "required_app_id": {
+          "$ref": "#/$defs/PaykitAppId"
+        },
+        "accepted_endpoint_identifiers": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 19,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/PaykitTableV1EndpointIdentifier"
+          }
+        },
+        "experimental_paykit_features": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "public_endpoints": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/PaykitEndpointIdentifier"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          }
+        },
+        "allowance_policy_hint": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "suggested_period",
+            "suggested_per_payment_amount",
+            "suggested_period_cap_amount",
+            "pause_on_non_healthy"
+          ],
+          "properties": {
+            "suggested_period": {
+              "type": "string",
+              "enum": [
+                "daily",
+                "weekly",
+                "monthly"
+              ]
+            },
+            "suggested_per_payment_amount": {
+              "$ref": "#/$defs/PaykitAmount"
+            },
+            "suggested_period_cap_amount": {
+              "$ref": "#/$defs/PaykitAmount"
+            },
+            "pause_on_non_healthy": {
+              "const": true
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "network_profile": {
+                "const": "phase_0_staging"
+              }
+            },
+            "required": [
+              "network_profile"
+            ]
+          },
+          "then": {
+            "properties": {
+              "network_mode": {
+                "enum": [
+                  "regtest",
+                  "signet"
+                ]
+              },
+              "accepted_endpoint_identifiers": {
+                "items": {
+                  "enum": [
+                    "btc-lightning-bolt11",
+                    "btc-lightning-bolt12",
+                    "btc-lightning-lnurl",
+                    "btc-signet-p2tr",
+                    "btc-signet-p2wpkh",
+                    "btc-signet-p2sh",
+                    "btc-signet-p2pkh",
+                    "btc-regtest-p2tr",
+                    "btc-regtest-p2wpkh",
+                    "btc-regtest-p2sh",
+                    "btc-regtest-p2pkh"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PublisherDelegation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "delegation_id",
+        "project_uri",
+        "project_record_blake3",
+        "experiment_uri",
+        "experiment_record_blake3",
+        "coordinator_pubkey",
+        "delegate_pubkey",
+        "allowed_roles",
+        "not_before",
+        "expires_at",
+        "coordinator_signature"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "common-knowledge.delegation.v1"
+        },
+        "delegation_id": {
+          "$ref": "#/$defs/TimestampId"
+        },
+        "project_uri": {
+          "$ref": "#/$defs/CommonKnowledgeUri"
+        },
+        "project_record_blake3": {
+          "$ref": "#/$defs/Hex64"
+        },
+        "experiment_uri": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/CommonKnowledgeUri"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "experiment_record_blake3": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Hex64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "coordinator_pubkey": {
+          "$ref": "#/$defs/PubkyId"
+        },
+        "delegate_pubkey": {
+          "$ref": "#/$defs/PubkyId"
+        },
+        "allowed_roles": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "checkpoint",
+              "release"
+            ]
+          }
+        },
+        "not_before": {
+          "$ref": "#/$defs/UnixMicros"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/UnixMicros"
+        },
+        "coordinator_signature": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "alg",
+            "signer",
+            "canonicalization",
+            "sig"
+          ],
+          "properties": {
+            "alg": {
+              "const": "Ed25519"
+            },
+            "signer": {
+              "$ref": "#/$defs/PubkyId"
+            },
+            "canonicalization": {
+              "const": "JCS-RFC8785"
+            },
+            "sig": {
+              "$ref": "#/$defs/CanonicalEd25519Sig"
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "allowed_roles": {
+                "contains": {
+                  "const": "checkpoint"
+                }
+              }
+            },
+            "required": [
+              "allowed_roles"
+            ]
+          },
+          "then": {
+            "properties": {
+              "experiment_uri": {
+                "$ref": "#/$defs/CommonKnowledgeUri"
+              },
+              "experiment_record_blake3": {
+                "$ref": "#/$defs/Hex64"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "EvaluationMetric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "benchmark",
+        "harness_commit_sha",
+        "metric",
+        "score",
+        "higher_is_better"
+      ],
+      "properties": {
+        "benchmark": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "harness_commit_sha": {
+          "$ref": "#/$defs/CommitSha40"
+        },
+        "metric": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "score": {
+          "type": "number"
+        },
+        "higher_is_better": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

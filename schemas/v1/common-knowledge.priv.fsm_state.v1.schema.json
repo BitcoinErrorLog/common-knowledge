@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1/common-knowledge.priv.fsm_state.v1.schema.json",
+  "title": "Common Knowledge PrivateFsmState v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "device_id",
+    "project_slug",
+    "project_uri",
+    "experiment_uri",
+    "state_seq",
+    "prev_state_blake3",
+    "updated_at",
+    "fsm_state",
+    "hard_violation_locked",
+    "local_connectivity",
+    "local_checkpoint_seq",
+    "local_step",
+    "last_verified_checkpoint_uri",
+    "last_verified_checkpoint_blake3",
+    "last_verified_bundle_merkle_blake3",
+    "warning_deadline_unix_ms",
+    "pause_started_unix_ms",
+    "allowance_end_deadline_unix_ms",
+    "healthy_since_unix_ms",
+    "nonce_write_counter"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "common-knowledge.priv.fsm_state.v1"
+    },
+    "device_id": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/DeviceId"
+    },
+    "project_slug": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/SlugId"
+    },
+    "project_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "experiment_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "state_seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "prev_state_blake3": {
+      "oneOf": [
+        {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "updated_at": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "fsm_state": {
+      "type": "string",
+      "enum": [
+        "HEALTHY",
+        "WARNING",
+        "PAUSED",
+        "FORKED"
+      ]
+    },
+    "hard_violation_locked": {
+      "type": "boolean"
+    },
+    "hard_violation_evidence_blake3": {
+      "oneOf": [
+        {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "local_connectivity": {
+      "type": "string",
+      "enum": [
+        "ONLINE",
+        "OFFLINE"
+      ]
+    },
+    "local_checkpoint_seq": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Uint53"
+    },
+    "local_step": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 999999999999
+    },
+    "last_verified_checkpoint_uri": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+    },
+    "last_verified_checkpoint_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "last_verified_bundle_merkle_blake3": {
+      "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+    },
+    "warning_deadline_unix_ms": {
+      "oneOf": [
+        {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Uint53"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "pause_started_unix_ms": {
+      "oneOf": [
+        {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Uint53"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "allowance_end_deadline_unix_ms": {
+      "oneOf": [
+        {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Uint53"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "healthy_since_unix_ms": {
+      "oneOf": [
+        {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Uint53"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "fork_target_uri": {
+      "oneOf": [
+        {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "nonce_write_counter": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    }
+  }
+}
