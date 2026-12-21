@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CLI subcommand registration for ck_runtime (`ck fit`, `ck lora`, `ck merge`)."""
+"""CLI subcommand registration for ck_runtime (`fit`, `lora`, `merge`, `scrub`, `serve`, `bm25`)."""
 
 from __future__ import annotations
 
@@ -7,13 +7,18 @@ import argparse, json, shlex, sys
 from pathlib import Path
 from typing import Any
 
+from ck_core.jcs import loads_strict_ijson
 from ck_core.validators import ArtifactValidationError
+from ck_runtime.bm25 import DEFAULT_B, DEFAULT_K1, build_bm25_index_from_jsonl, load_bm25_index, query_bm25_index
 from ck_runtime.fit import DEFAULT_MAX_GGUF_HEADER_MIB, VALID_MODES, evaluate_fit
 from ck_runtime.lora import (
     LoraGateError, LoraTrainingError, export_gguf_to_safetensors, export_lora_to_gguf,
     load_boundary_checkpoint, plan_lora_training, run_lora_resume, run_lora_training,
 )
 from ck_runtime.merge import EnergyFloorError, MIN_ENERGY_FLOOR, MergeConfigError, merge_adapters, parse_min_energy
+from ck_runtime.scrub import ScrubContainmentError, scrub_path
+from ck_runtime.serve import DEFAULT_HOST, DEFAULT_PORT, ServeSecurityError, build_serve_plan, launch_serve
+from ck_runtime.tensor_io import read_regular_nofollow
 
 
 def _argparse_min_energy(raw: str) -> float:
@@ -76,6 +81,67 @@ def _cmd_merge(a: argparse.Namespace) -> int:
     print(json.dumps(r, indent=2, sort_keys=True)); return 0
 
 
+def _cmd_scrub(a: argparse.Namespace) -> int:
+    if a.target_opt is not None or a.private_answers or a.private_prompts or a.root_dir is not None or a.include_redacted_text or a.no_require_spdx:
+        from ck_eval.cli import _cmd_scrub_target
+        a.target = a.target_opt or a.target
+        if not a.target:
+            print("REJECTED: missing target path", file=sys.stderr); return 2
+        a.root_dir = a.root_dir or "."
+        return int(_cmd_scrub_target(a))
+    if not a.target:
+        print("REJECTED: missing target path", file=sys.stderr); return 2
+    try:
+        prov = None
+        if a.provenance_json:
+            prov = loads_strict_ijson(read_regular_nofollow(Path(a.provenance_json), check_hardlink=True))
+            if not isinstance(prov, dict):
+                raise ValueError("--provenance-json must contain a JSON object")
+        rep = scrub_path(Path(a.target), preview=(a.preview or not a.apply), apply_rewrites=a.apply, license_category=a.license_category, provenance=prov)
+    except (ScrubContainmentError, ArtifactValidationError, ValueError, OSError) as exc:
+        print(f"REJECTED: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(rep, indent=2, sort_keys=True))
+    return int(rep["exit_code"])
+
+
+def _cmd_serve(a: argparse.Namespace) -> int:
+    try:
+        plan = build_serve_plan(model_path=Path(a.model), host=a.host, port=a.port, ctx_size=a.ctx, slots=a.slots, flash_attn=a.flash_attn, reasoning=a.reasoning, reasoning_format=a.reasoning_format, reasoning_budget=a.reasoning_budget, lora_paths=[Path(x) for x in a.lora], lora_scaled=a.lora_scaled, ck_home=Path(a.ck_home) if a.ck_home else None, llama_server_bin=a.llama_server_bin, write_opencode_config=Path(a.write_opencode_config) if a.write_opencode_config else None, validate_artifacts=not a.skip_artifact_validation)
+    except (ServeSecurityError, ArtifactValidationError, ValueError) as exc:
+        print(f"REJECTED: {exc}", file=sys.stderr)
+        return 2
+    if a.dry_run:
+        print(json.dumps({k: v for k, v in plan.items() if not k.startswith("_")}, indent=2, sort_keys=True))
+        return 0
+    try:
+        return launch_serve(plan)
+    except (ServeSecurityError, FileNotFoundError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2 if isinstance(exc, ServeSecurityError) else 127
+
+
+def _cmd_bm25_index(a: argparse.Namespace) -> int:
+    try:
+        idx = build_bm25_index_from_jsonl(Path(a.input), Path(a.out), k1=a.k1, b=a.b)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({"schema": idx["schema"], "doc_count": idx["doc_count"], "avgdl": idx["avgdl"], "index_blake3": idx["index_blake3"], "out": str(a.out)}, indent=2, sort_keys=True))
+    return 0
+
+
+def _cmd_bm25_query(a: argparse.Namespace) -> int:
+    try:
+        idx = load_bm25_index(Path(a.index))
+        hits = query_bm25_index(idx, a.query, top_k=a.top_k, max_tokens=a.max_tokens)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({"query": a.query, "index_blake3": idx["index_blake3"], "hits": hits}, indent=2, sort_keys=True))
+    return 0
+
+
 def _add_args(p: argparse.ArgumentParser, specs: tuple[tuple[Any, ...], ...]) -> None:
     for flags, kw in specs:
         p.add_argument(*(flags if isinstance(flags, tuple) else (flags,)), **kw)
@@ -98,3 +164,28 @@ def register_subparsers(sub: Any) -> None:
     mp = sub.add_parser("merge", help="Streaming single-threaded CPU f64 full-delta B@A TIES-DARE + SVD merger")
     _add_args(mp, (("--adapters", {"required": True}), ("--out", {"required": True}), ("--weights", {"default": None}), ("--method", {"choices": ("linear", "ties", "dare_ties"), "default": "dare_ties"}), ("--out-rank", {"type": int, "default": None}), ("--density", {"type": float, "default": 0.5}), ("--drop-rate", {"type": float, "default": 0.1}), ("--lambda", {"dest": "merge_lambda", "type": float, "default": 1.0}), ("--seed-hex", {"default": "0" * 64}), ("--min-energy", {"type": _argparse_min_energy, "default": MIN_ENERGY_FLOOR}), ("--svd-mode", {"choices": ("auto", "exact", "lapack", "hmt"), "default": "auto"}), ("--output-kind", {"choices": ("adapter", "merged-model"), "default": "adapter"}), ("--base-gguf", {"default": None}), ("--base-safetensors", {"default": None}), ("--allow-dequant-merge", {"action": "store_true"})))
     mp.set_defaults(func=_cmd_merge)
+
+    sp = sub.add_parser("scrub", help="Four-view adversarial secret, PII, Unicode 16.0.0, OL9 SPDX, and SCRUB-08 scrubber")
+    _add_args(sp, (("target", {"nargs": "?", "default": None}), ("--target", {"dest": "target_opt", "default": None}), ("--preview", {"action": "store_true"}), ("--apply", {"action": "store_true"}), ("--license-category", {"choices": ("third_party_code", "dataset_and_base_weights"), "default": None}), ("--provenance-json", {"default": None}), ("--private-answers", {"default": None}), ("--private-prompts", {"default": None}), ("--root-dir", {"default": None}), ("--include-redacted-text", {"action": "store_true"}), ("--no-require-spdx", {"action": "store_true"})))
+    sp.set_defaults(func=_cmd_scrub)
+
+    svp = sub.add_parser("serve", help="Strict loopback-only offline llama-server runner and OpenCode local config generator")
+    _add_args(svp, (
+        ("--model", {"required": True}), ("--host", {"default": DEFAULT_HOST}), ("--port", {"type": int, "default": DEFAULT_PORT}),
+        ("--ctx", {"dest": "ctx", "type": int, "default": 4096}), ("--slots", {"type": int, "default": 1}),
+        ("--flash-attn", {"choices": ("on", "off"), "default": "on"}), ("--reasoning", {"choices": ("off", "auto", "on"), "default": "off"}),
+        ("--reasoning-format", {"default": "deepseek"}), ("--reasoning-budget", {"type": int, "default": None}),
+        ("--lora", {"action": "append", "default": []}), ("--lora-scaled", {"action": "append", "default": []}),
+        ("--ck-home", {"default": None}), ("--llama-server-bin", {"default": "llama-server"}),
+        ("--write-opencode-config", {"default": None}), ("--dry-run", {"action": "store_true"}),
+        ("--skip-artifact-validation", {"action": "store_true"}),
+    ))
+    svp.set_defaults(func=_cmd_serve)
+
+    bsub = sub.add_parser("bm25", help="Deterministic offline BM25 documentation retrieval CLI (k1=1.5, b=0.75)").add_subparsers(dest="bm25_command", required=True)
+    bi = bsub.add_parser("index", help="Build a deterministic BM25 JSON index from a JSONL corpus")
+    _add_args(bi, (("--input", {"required": True}), ("--out", {"required": True}), ("--k1", {"type": float, "default": DEFAULT_K1}), ("--b", {"type": float, "default": DEFAULT_B})))
+    bi.set_defaults(func=_cmd_bm25_index)
+    bq = bsub.add_parser("query", help="Query a verified BM25 index with deterministic tie-breaking")
+    _add_args(bq, (("--index", {"required": True}), ("--query", {"required": True}), ("--top-k", {"type": int, "default": 5}), ("--max-tokens", {"type": int, "default": None})))
+    bq.set_defaults(func=_cmd_bm25_query)
