@@ -1,0 +1,12 @@
+Common Knowledge
+Copyright 2026 Common Knowledge Contributors (BitcoinErrorLog/common-knowledge)
+
+This product includes software developed for Common Knowledge
+(https://github.com/BitcoinErrorLog/common-knowledge), licensed under
+the Apache License, Version 2.0 (SPDX-License-Identifier: Apache-2.0).
+
+All first-party source code, JSON Schemas, specifications, CLIs (`ck`),
+and Common Knowledge trained weights and adapters are released under
+Apache-2.0 (Ring 1). Consumed permissive third-party dependencies (Ring 2)
+are documented in THIRD_PARTY_NOTICES.md and audited via CycloneDX 1.6
+SBOMs enforced by ci/check_purity.py.

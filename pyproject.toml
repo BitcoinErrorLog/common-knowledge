@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "common-knowledge"
+version = "0.1.0"
+description = "Common Knowledge: 100% permissive open-source protocol and CLI (ck) for Independent Intelligence on Pubky and BitTorrent v2"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Common Knowledge Contributors" },
+]
+urls = { Homepage = "https://github.com/BitcoinErrorLog/common-knowledge", Repository = "https://github.com/BitcoinErrorLog/common-knowledge" }
+dependencies = [
+    "blake3>=1.0.0",
+    "jsonschema>=4.23.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+ck = "ck_core.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["ck_core*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["python", "."]

@@ -1,0 +1,23 @@
+{
+  "name": "common-knowledge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Common Knowledge monorepo workspace (packages/* planned for Wave 1B-1E; apps/site planned for Wave 1F per OL15)",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BitcoinErrorLog/common-knowledge.git"
+  },
+  "homepage": "https://github.com/BitcoinErrorLog/common-knowledge",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/site"
+  ],
+  "scripts": {
+    "check:purity": "python3 ci/check_purity.py",
+    "check:specs": "python3 scripts/export_specs.py --check-repo"
+  }
+}
