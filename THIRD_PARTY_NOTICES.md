@@ -84,6 +84,7 @@ All Rust dependencies resolved in `Cargo.lock` are audited automatically by `ci/
 - **`serde` `1.0.215`** (`MIT OR Apache-2.0`; https://github.com/serde-rs/serde): Copyright (c) Erick Tryzelaar, David Tolnay
 - **`serde_derive` `1.0.215`** (`MIT OR Apache-2.0`; https://github.com/serde-rs/serde): Copyright (c) Erick Tryzelaar, David Tolnay
 - **`serde_json` `1.0.133`** (`MIT OR Apache-2.0`; https://github.com/serde-rs/json): Copyright (c) Erick Tryzelaar, David Tolnay
+- **`sha1` `0.10.7`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/hashes): Copyright (c) RustCrypto Developers
 - **`sha2` `0.10.8`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/hashes): Copyright (c) RustCrypto Developers
 - **`shlex` `2.0.1`** (`MIT OR Apache-2.0`; https://github.com/comex/rust-shlex): Copyright (c) comex, Fenhl
 - **`signature` `2.2.0`** (`Apache-2.0 OR MIT`; https://github.com/RustCrypto/traits/tree/master/signature): Copyright (c) RustCrypto Developers

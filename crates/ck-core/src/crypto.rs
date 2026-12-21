@@ -214,12 +214,29 @@ fn record_uri(record: &JsonValue) -> Result<String, CryptoError> {
     ))
 }
 
+const RECORD_SIG_KEYS: &[&str] = &[
+    "alg",
+    "signer",
+    "canonicalization",
+    "canonical_storage_path",
+    "payload_blake3",
+    "sig",
+];
+
 pub fn verify_public_record_signature(
     rec: &JsonValue,
     fetched_uri: Option<&str>,
     now: Option<u64>,
 ) -> Result<String, CryptoError> {
     let sig = req_val(rec, "signature")?;
+    let sig_entries = sig
+        .as_object()
+        .ok_or_else(|| cerr("signature must be object"))?;
+    let sig_closed = sig_entries.len() == RECORD_SIG_KEYS.len()
+        && RECORD_SIG_KEYS
+            .iter()
+            .all(|k| sig_entries.iter().any(|(ek, _)| ek == k));
+    ensure(sig_closed, "signature failed closed-world 6-key check")?;
     let meta =
         req_str(sig, "alg")? == "Ed25519" && req_str(sig, "canonicalization")? == "JCS-RFC8785";
     ensure(meta, "bad sig alg/jcs")?;

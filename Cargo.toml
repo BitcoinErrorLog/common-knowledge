@@ -4,7 +4,9 @@
 resolver = "2"
 members = [
     "crates/ck-core",
+    "crates/ck-dht",
 ]
+default-members = ["crates/ck-core"]
 
 [workspace.package]
 version = "0.1.0"

@@ -23,6 +23,7 @@ _DELEGATION_KEYS = frozenset({
     "delegate_pubkey", "allowed_roles", "not_before", "expires_at", "coordinator_signature",
 })
 _COMPACT_SIG_KEYS = frozenset({"alg", "signer", "canonicalization", "sig"})
+_RECORD_SIG_KEYS = frozenset({"alg", "signer", "canonicalization", "canonical_storage_path", "payload_blake3", "sig"})
 
 _P = (1 << 255) - 19
 _L = (1 << 252) + 27742317777372353535851937790883648493
@@ -228,8 +229,8 @@ def verify_public_record_signature(
 ) -> str:
     """Verify embedded RFC 8785 JCS + strict RFC 8032 Ed25519 signature, timestamps, and path/URI bindings."""
     sig = record.get("signature")
-    if not isinstance(sig, Mapping):
-        raise CryptoContractError("missing signature object")
+    if not isinstance(sig, Mapping) or set(sig.keys()) != _RECORD_SIG_KEYS:
+        raise CryptoContractError("signature must be an object with exact 6 canonical keys")
     if sig.get("alg") != "Ed25519" or sig.get("canonicalization") != "JCS-RFC8785":
         raise CryptoContractError("unsupported signature alg or canonicalization")
 

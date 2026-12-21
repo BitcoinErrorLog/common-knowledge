@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ck-dht"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.83"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Sole Mainline DHT owner bridging BEP 5 peer discovery (btih_v2[0..20]) and BEP 44 PKARR signed DNS packets"
+
+[dependencies]
+blake3 = "=1.5.5"
+ck-core = { path = "../ck-core" }
+ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["std"] }
+getrandom = "=0.2.17"
+hex = "=0.4.3"
+serde = { version = "=1.0.215", features = ["derive"] }
+sha1 = "=0.10.7"
+sha2 = "=0.10.8"
