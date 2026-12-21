@@ -31,7 +31,10 @@ ck-contract-gen = "ck_core.contract_gen:main"
 
 [tool.setuptools.packages.find]
 where = ["python"]
-include = ["ck_core*"]
+include = ["ck_*"]
+
+[tool.setuptools.data-files]
+"share/common-knowledge/schemas/v1" = ["schemas/v1/*.schema.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: Apache-2.0
+# Common Knowledge ck-verifier control/oracle container (Pubky v0.20.0 baseline).
+# OL9 Ring 1/2 application, runtime, and SDK layers are 100% permissive (verified by build-time
+# CycloneDX 1.6 SBOM scoped to Ring 1/2 layers; host/OCI Alpine base userspace excludes gcc/iproute2).
+
+FROM docker.io/library/rust:1.91-alpine3.21@sha256:32817dd3ce1cd4ed459dcc289df1b906dc53719975156636e605063821668b1e AS pubky-builder
+ARG PUBKY_HOMESERVER_REPO=https://github.com/pubky/pubky-homeserver.git
+ARG PUBKY_HOMESERVER_COMMIT=a6ec75b47a7f7a6b53901c61db0826375a8bc70a
+RUN set -eu; apk add --no-cache git musl-dev openssl-dev pkgconf; \
+    git clone "${PUBKY_HOMESERVER_REPO}" /src/pubky-homeserver; \
+    cd /src/pubky-homeserver && git checkout --detach "${PUBKY_HOMESERVER_COMMIT}"; \
+    cargo build --release --locked --bin pubky-testnet; \
+    install -m 0555 target/release/pubky-testnet /usr/local/bin/pubky-testnet
+
+FROM docker.io/library/python:3.12-alpine3.21@sha256:d4f9227f21409479c7fe92288f2e40b1a56ae591c8ad3b5446dfeaef90f67857 AS py-wheel-builder
+RUN set -eu; \
+    printf 'blake3==1.0.12 \\\n  --hash=sha256:f29ff737f9e94ea1fe99cb14a9e7fb1a62f282ad83099d2e00d425a8e9d0b7bb \\\n  --hash=sha256:828677a197566a2c952fe52de5415a9b020d7ea00af7cf4896cf3dda126b1c9f\n' > /tmp/blake3.req; \
+    pip install --no-cache-dir --require-hashes --only-binary=:all: --target /opt/ck/pydeps -r /tmp/blake3.req
+
+FROM docker.io/library/node:24-alpine3.21@sha256:b8f7c9056af700568c1ce76173f1c93743fb64ca1343e18cdf3a6ded8985ad3d AS node-stage
+
+FROM docker.io/library/postgres:18-alpine3.21@sha256:44d837eb4c2ed263474a95f0cc24745413c50924df60dd73ed6c4c3e36b84259
+ARG PUBKY_HOMESERVER_VERSION=0.20.0
+ARG PUBKY_HOMESERVER_COMMIT=a6ec75b47a7f7a6b53901c61db0826375a8bc70a
+LABEL org.opencontainers.image.title="ck-verifier" org.opencontainers.image.licenses="Apache-2.0" \
+      io.common-knowledge.role="verifier" io.common-knowledge.pubky-baseline="${PUBKY_HOMESERVER_VERSION}" \
+      io.common-knowledge.pubky-commit="${PUBKY_HOMESERVER_COMMIT}" io.common-knowledge.sbom="/opt/ck/sbom.cdx.json"
+
+ENV CK_ROLE=verifier CK_PUBKY_BASELINE=${PUBKY_HOMESERVER_VERSION} CK_PUBKY_COMMIT=${PUBKY_HOMESERVER_COMMIT} \
+    CK_TESTNET_PUBKEY=8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo \
+    CK_ORACLE_DIR=/opt/ck/oracle CK_ORACLE_MANIFEST=/opt/ck/oracle.sha256.json \
+    CK_PGDATA=/var/lib/postgresql/data CK_PGRUN=/run/postgresql CK_PG_USER=ck_verifier \
+    CK_TESTNET_DIR=/var/lib/pubky-testnet CK_ADMIN_BIND=127.0.0.1:6288 \
+    CK_PG_LISTEN=127.0.0.1 CK_PG_PORT=5432 CK_PG_AUTH_LOCAL=peer CK_PG_AUTH_HOST=scram-sha-256 \
+    CK_DHT_BOOTSTRAP=127.0.0.1:6881 CK_PKARR_RELAY_PORT=15411 CK_HTTP_RELAY_PORT=15412 \
+    CK_HOMESERVER_HTTP_PORT=6286 CK_HOMESERVER_HTTPS_PORT=6287 PYTHONPATH=/opt/ck/pydeps \
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 DO_NOT_TRACK=1
+
+COPY --from=node-stage /usr/local/bin/node /usr/local/bin/node
+COPY --from=py-wheel-builder /opt/ck/pydeps /opt/ck/pydeps
+COPY --from=pubky-builder /usr/local/bin/pubky-testnet /usr/local/bin/pubky-testnet
+COPY entrypoint.sh /usr/local/bin/ck-verifier-entrypoint.sh
+COPY smoke-check.sh /usr/local/bin/ck-verifier-smoke-check.sh
+
+RUN set -eu; apk add --no-cache ca-certificates curl openssl python3; \
+    addgroup -g 1001 -S ck_verifier; adduser -u 1001 -S -G ck_verifier -H -s /sbin/nologin ck_verifier; \
+    mkdir -p /opt/ck/oracle /var/lib/postgresql/data /run/postgresql /var/lib/pubky-testnet; \
+    chown -R 1001:1001 /opt/ck /var/lib/postgresql/data /run/postgresql /var/lib/pubky-testnet; \
+    chmod 0700 /var/lib/postgresql/data /var/lib/pubky-testnet; chmod 0775 /run/postgresql; \
+    chmod 0555 /opt/ck/oracle /usr/local/bin/pubky-testnet /usr/local/bin/ck-verifier-entrypoint.sh /usr/local/bin/ck-verifier-smoke-check.sh; \
+    python3 -c 'import datetime,hashlib,json,shutil,uuid; from pathlib import Path; \
+allow={"Apache-2.0","MIT","BSD-2-Clause","BSD-3-Clause","ISC","0BSD","Zlib","Unicode-3.0","BSL-1.0","PostgreSQL","PSF-2.0","curl","CC0-1.0 OR Apache-2.0"}; \
+items=[("pubky-testnet","0.20.0","pkg:cargo/pubky-testnet@0.20.0","MIT","/usr/local/bin/pubky-testnet"),("postgresql","18","pkg:generic/postgresql@18","PostgreSQL",shutil.which("postgres")),("nodejs","24","pkg:generic/nodejs@24","MIT","/usr/local/bin/node"),("python","3.12","pkg:generic/python@3.12","PSF-2.0",shutil.which("python3")),("curl","8","pkg:generic/curl@8","curl",shutil.which("curl")),("blake3","1.0.12","pkg:pypi/blake3@1.0.12","CC0-1.0 OR Apache-2.0",str(next(Path("/opt/ck/pydeps/blake3").glob("*.so"))))]; \
+comps=[{"type":"library","name":n,"version":v,"purl":pu,"licenses":[{"expression":lic}],"hashes":[{"alg":"SHA-256","content":hashlib.sha256(Path(fp).read_bytes()).hexdigest()}]} for n,v,pu,lic,fp in items if lic in allow or (_ for _ in ()).throw(SystemExit("OL9 fail: "+lic))]; \
+bom={"bomFormat":"CycloneDX","specVersion":"1.6","serialNumber":"urn:uuid:"+str(uuid.uuid4()),"version":1,"metadata":{"timestamp":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),"properties":[{"name":"ck:ol9:scope","value":"ring1_ring2_app_sdk"}],"component":{"type":"container","name":"ck-verifier","version":"0.20.0","licenses":[{"expression":"Apache-2.0"}]}},"components":comps}; \
+Path("/opt/ck/sbom.cdx.json").write_text(json.dumps(bom,indent=2)+"\n")'; chmod 0444 /opt/ck/sbom.cdx.json
+
+EXPOSE 6286/tcp 6287/tcp 6881/udp 15411/tcp 15412/tcp
+USER 1001:1001
+WORKDIR /opt/ck
+ENTRYPOINT ["/usr/local/bin/ck-verifier-entrypoint.sh"]

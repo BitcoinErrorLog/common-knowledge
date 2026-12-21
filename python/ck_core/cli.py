@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import sys
 from pathlib import Path
@@ -85,6 +86,21 @@ def build_parser() -> argparse.ArgumentParser:
     cg.add_argument("--vectors-dir", default=None)
     cg.add_argument("--check", action="store_true")
     cg.set_defaults(func=_cmd_contract_gen)
+    try:
+        importlib.import_module("ck_runtime.cli").register_subparsers(sub)
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"ck_runtime", "ck_runtime.cli"}:
+            raise
+    try:
+        importlib.import_module("ck_diloco.cli").register_subparsers(sub)
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"ck_diloco", "ck_diloco.cli"}:
+            raise
+    try:
+        importlib.import_module("ck_eval.cli").register_subparsers(sub)
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"ck_eval", "ck_eval.cli"}:
+            raise
     return p
 
 
