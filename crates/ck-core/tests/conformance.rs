@@ -584,4 +584,12 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
         assert!(vs(&tree, false).is_err());
     }
     let _ = fs::remove_dir_all(&tmp);
+
+    // P1-IDX-3 class-wide regression: extra injected keys inside `signature` must fail closed.
+    let gv = golden();
+    let proj = &ga(&gv, "public_records")[0];
+    let mut sig_entries = proj.get("signature").unwrap().as_object().unwrap().to_vec();
+    sig_entries.push(("extra".into(), JsonValue::Uint(1)));
+    let malleable = wf(proj, "signature", JsonValue::Object(sig_entries));
+    assert!(verify_public_record_signature(&malleable, None, None).is_err());
 }

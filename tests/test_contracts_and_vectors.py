@@ -224,6 +224,12 @@ def test_bep52_adversarial_buckets_and_p1_auth_context_regressions(golden_bundle
     with pytest.raises(CryptoContractError):
         ed25519_verify_strict(ed25519_pubkey_from_seed(seed), bytes(malleable), b"m")
 
+    # Closed-world 6-key SignatureEnvelope regression (extra injected key rejected fail-closed)
+    proj = copy.deepcopy(golden_bundle["public_records"][0])
+    proj["signature"]["evil_extra"] = "malleate"
+    with pytest.raises(CryptoContractError, match="exact 6 canonical keys"):
+        verify_public_record_signature(proj)
+
     # Buckets & canonical path builders
     assert (step_bucket(0), step_bucket(1_249), step_bucket(999_999_999_999)) == ("s000000000000", "s000000001000", "s999999999500")
     assert day_bucket(1_797_773_400_000_000) == "d20261220"
