@@ -16,7 +16,8 @@
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
     "typecheck": "tsc --noEmit",
     "check:spdx": "node scripts/check-spdx.mjs --self-test",
-    "test": "playwright test"
+    "test": "playwright test",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "react": "^19.2.0",

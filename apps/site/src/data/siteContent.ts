@@ -81,7 +81,7 @@ export const CLI_COMMANDS: CliCommandSpec[] = [
     id: "merge",
     label: "ck merge",
     title: "Combine community adapters deterministically on CPU",
-    command: "ck merge --adapters skills-a.safetensors,skills-b.safetensors --method dare_ties --min-energy 0.95",
+    command: "ck merge --adapters skills-a.safetensors,skills-b.safetensors --method dare_ties --output-kind adapter --min-energy 0.95",
     summary: "Computes reproducible full-delta adapter merges on CPU so independent contributors reproduce identical merged weights across architectures with strict energy retention.",
     highlights: ["Bit-reproducible CPU merge math across machines", "Strict minimum retained energy guardrail", "Emits a complete merge provenance manifest"],
     outputLines: [
@@ -97,7 +97,7 @@ export const CLI_COMMANDS: CliCommandSpec[] = [
     label: "ck serve",
     title: "Serve open models privately on local loopback",
     command: "ck serve --model qwen3-4b-q4_0.gguf --lora pubky-merged.gguf --ctx 8192",
-    summary: "Launches an offline OpenAI-compatible local server bound strictly to your machine, paired with a pinned chat template and bundled offline documentation search.",
+    summary: "Launches an offline local /v1/chat/completions HTTP server bound strictly to your machine, paired with a pinned chat template and bundled offline documentation search.",
     highlights: ["Private loopback serving with zero outbound calls", "Pinned verified chat template protection", "Bundled offline documentation retrieval included"],
     outputLines: [
       { text: "Loading Qwen3 4B Q4_0 and verified LoRA adapter locally...", tone: "muted" },

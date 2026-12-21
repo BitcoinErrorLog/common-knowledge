@@ -3,11 +3,11 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { CLI_COMMANDS, type CliCommandSpec } from "../data/siteContent";
 import { CheckIcon, CopyIcon } from "./Icons";
 
-async function copyText(text: string): Promise<void> {
+async function copyText(text: string): Promise<boolean> {
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text);
-      return;
+      return true;
     } catch {
       // Fall back to DOM selection copy when clipboard API permission is unavailable.
     }
@@ -20,10 +20,11 @@ async function copyText(text: string): Promise<void> {
     helper.style.opacity = "0";
     document.body.appendChild(helper);
     helper.select();
-    document.execCommand("copy");
+    const ok = document.execCommand("copy");
     document.body.removeChild(helper);
+    return ok;
   } catch {
-    // Copy confirmation still updates UI cleanly in sandboxed environments.
+    return false;
   }
 }
 
@@ -61,7 +62,8 @@ export function CliStudio() {
   }
 
   async function handleCopy() {
-    await copyText(activeSpec.command);
+    const ok = await copyText(activeSpec.command);
+    if (!ok) return;
     setCopied(true);
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => { setCopied(false); timerRef.current = null; }, 2200);
@@ -92,7 +94,7 @@ export function CliStudio() {
                   role="tab"
                   id={`cli-tab-${item.id}`}
                   aria-selected={selected}
-                  aria-controls={`cli-panel-${item.id}`}
+                  aria-controls={selected ? `cli-panel-${item.id}` : undefined}
                   tabIndex={selected ? 0 : -1}
                   className="cli-tab"
                   onClick={() => selectTab(item.id)}

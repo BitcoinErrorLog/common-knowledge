@@ -13,6 +13,9 @@ const ALLOWLIST = new Set([
 ]);
 const FIRST_PARTY_EXT = new Set([".ts", ".tsx", ".mjs", ".js", ".css", ".html"]);
 const SKIP_DIRS = new Set(["node_modules", "dist", "test-results", "playwright-report"]);
+const NON_REG_RE = /(?:\bfile:|\blink:|\bgit\+|\bgithub:|https?:\/\/|\.tgz\b|\btarball\s*:|\bdirectory\s*:|\bcommit\s*:)/i;
+const PKG_LINE_RE = /^\s{2}(?![\s#])(.+?):\s*(?:\{\}\s*)?$/;
+const REG_KEY_RE = /^\/?(@?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)[@/]([0-9][A-Za-z0-9.+_-]*)(?:\(.*\))?$/;
 
 function tokenizeSpdx(expr) {
   const tokens = [];
@@ -41,8 +44,7 @@ function isSpdxExpressionAllowed(rawExpr) {
   if (!tokens.length) return { allowed: false, reason: "empty SPDX expression" };
 
   let i = 0;
-  // Require every operand in compound OR/AND expressions to belong to the OL9 allowlist
-  // (forbids un-elected copyleft/MPL branches such as GPL-3.0-only OR MIT).
+  // Require every operand in compound OR/AND expressions to belong to the OL9 allowlist.
   const parseOr = () => {
     let val = parseAnd();
     while (tokens[i] === "OR") { i += 1; const rhs = parseAnd(); val = val && rhs; }
@@ -93,18 +95,9 @@ function readLicenseField(pkg) {
   return "";
 }
 
-function auditInstalledPackages() {
-  const roots = [
-    path.join(REPO_ROOT, "node_modules", ".pnpm"),
-    path.join(REPO_ROOT, "node_modules"),
-    path.join(SITE_ROOT, "node_modules"),
-  ].filter((d) => fs.existsSync(d));
-
-  if (!roots.length) return { checked: 0, failures: ["Missing node_modules (run pnpm install first)"] };
-
+function collectInstalledPackages() {
+  const installed = new Map();
   const failures = [];
-  const seen = new Set();
-
   const scanNodeModules = (nmDir) => {
     for (const entry of fs.readdirSync(nmDir, { withFileTypes: true })) {
       if (entry.name.startsWith(".")) continue;
@@ -115,9 +108,10 @@ function auditInstalledPackages() {
       if (fs.existsSync(pkgFile) && !fs.lstatSync(pkgFile).isSymbolicLink()) {
         const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
         const key = `${pkg.name ?? entry.name}@${pkg.version ?? "unknown"}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          const verdict = isSpdxExpressionAllowed(readLicenseField(pkg));
+        if (!installed.has(key)) {
+          const lic = readLicenseField(pkg);
+          installed.set(key, lic);
+          const verdict = isSpdxExpressionAllowed(lic);
           if (!verdict.allowed) failures.push(`installed:${key}: ${verdict.reason}`);
         }
       }
@@ -137,7 +131,74 @@ function auditInstalledPackages() {
   for (const dir of [path.join(REPO_ROOT, "node_modules"), path.join(SITE_ROOT, "node_modules")]) {
     if (fs.existsSync(dir)) scanNodeModules(dir);
   }
-  return { checked: seen.size, failures };
+  if (!installed.size) failures.push("Missing node_modules (run pnpm install first)");
+  return { installed, failures };
+}
+
+function auditLockfile(installed) {
+  const lockPath = path.join(REPO_ROOT, "pnpm-lock.yaml");
+  const crossPath = path.join(SITE_ROOT, "cross-os-optional-spdx.json");
+  if (!fs.existsSync(lockPath)) return { checked: 0, failures: ["Missing root pnpm-lock.yaml"] };
+  if (!fs.existsSync(crossPath)) return { checked: 0, failures: ["Missing apps/site/cross-os-optional-spdx.json"] };
+
+  const crossMap = JSON.parse(fs.readFileSync(crossPath, "utf8")).packages ?? {};
+  const lines = fs.readFileSync(lockPath, "utf8").split("\n");
+  const failures = [];
+  const pkgs = new Map();
+  let section = "";
+  let curKey = null;
+
+  lines.forEach((line, idx) => {
+    const ln = idx + 1;
+    if (/^[A-Za-z]/.test(line)) {
+      curKey = null;
+      section = line.startsWith("packages:") ? "packages" : line.startsWith("importers:") ? "importers" : line.startsWith("snapshots:") ? "snapshots" : "";
+    } else if (section === "importers") {
+      if (NON_REG_RE.test(line)) failures.push(`pnpm-lock.yaml:${ln}: non-registry source disallowed`);
+    } else if (section === "packages") {
+      const mAny = PKG_LINE_RE.exec(line);
+      if (mAny) {
+        const rawKey = mAny[1].trim().replace(/^['"]|['"]$/g, "");
+        if (NON_REG_RE.test(rawKey)) {
+          failures.push(`pnpm-lock.yaml:${ln}: non-registry package key "${rawKey}"`);
+          curKey = null;
+        } else {
+          const mReg = REG_KEY_RE.exec(rawKey);
+          if (!mReg) {
+            failures.push(`pnpm-lock.yaml:${ln}: malformed or non-registry key "${rawKey}"`);
+            curKey = null;
+          } else {
+            curKey = `${mReg[1]}@${mReg[2]}`;
+            pkgs.set(curKey, { integrity: "" });
+          }
+        }
+      } else if (curKey) {
+        if (NON_REG_RE.test(line)) failures.push(`pnpm-lock.yaml:${ln}: non-registry resolution for ${curKey}`);
+        const im = /integrity:\s*['"]?(sha(?:256|512)-[A-Za-z0-9+/=]+)['"]?/.exec(line);
+        if (im) pkgs.get(curKey).integrity = im[1];
+      }
+    }
+  });
+
+  for (const [key, meta] of pkgs.entries()) {
+    if (!meta.integrity) {
+      failures.push(`pnpm-lock.yaml:${key}: missing sha256/sha512 resolution.integrity`);
+      continue;
+    }
+    if (installed.has(key)) continue;
+    const cov = crossMap[key];
+    if (!cov) {
+      failures.push(`pnpm-lock.yaml:${key}: uninstalled package missing from apps/site/cross-os-optional-spdx.json`);
+      continue;
+    }
+    if (cov.integrity !== meta.integrity) {
+      failures.push(`pnpm-lock.yaml:${key}: integrity mismatch against cross-os-optional-spdx.json`);
+      continue;
+    }
+    const verdict = isSpdxExpressionAllowed(cov.spdx);
+    if (!verdict.allowed) failures.push(`cross-os-optional-spdx.json:${key}: ${verdict.reason}`);
+  }
+  return { checked: pkgs.size, failures };
 }
 
 function auditFirstParty() {
@@ -145,12 +206,10 @@ function auditFirstParty() {
   let checked = 0;
   const pkg = JSON.parse(fs.readFileSync(path.join(SITE_ROOT, "package.json"), "utf8"));
   if (pkg.license !== "Apache-2.0") failures.push('apps/site/package.json must declare "license": "Apache-2.0"');
-
   const licPath = path.join(SITE_ROOT, "LICENSE");
   if (!fs.existsSync(licPath) || !fs.readFileSync(licPath, "utf8").includes("Apache License")) {
     failures.push("apps/site/LICENSE must contain Apache-2.0 text");
   }
-
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (SKIP_DIRS.has(entry.name) || entry.name.startsWith(".")) continue;
@@ -186,16 +245,20 @@ function runSelfTest() {
   for (const expr of rejected) {
     if (isSpdxExpressionAllowed(expr).allowed) throw new Error(`Expected reject for "${expr}"`);
   }
-  console.log(`OL9 SPDX Self-Test PASSED: verified ${allowed.length} allowed and ${rejected.length} rejected expressions.`);
+  for (const bad of ["file:../evil", "link:../evil", "git+https://x/y.git", "github:a/b", "https://x/y.tgz"]) {
+    if (!NON_REG_RE.test(bad)) throw new Error(`Expected non-registry guard to reject "${bad}"`);
+  }
+  console.log(`OL9 SPDX Self-Test PASSED: verified ${allowed.length} allowed, ${rejected.length} rejected, and 5 non-registry rejections.`);
 }
 
 if (process.argv.includes("--self-test")) runSelfTest();
 
 const fp = auditFirstParty();
-const installed = auditInstalledPackages();
-const violations = [...fp.failures, ...installed.failures];
+const { installed, failures: instFails } = collectInstalledPackages();
+const lf = auditLockfile(installed);
+const violations = [...fp.failures, ...instFails, ...lf.failures];
 
-console.log(`OL9 SPDX Gate: checked ${fp.checked} first-party files and ${installed.checked} installed npm packages.`);
+console.log(`OL9 SPDX Gate: checked ${fp.checked} first-party files, ${lf.checked} lockfile entries, and ${installed.size} installed npm packages.`);
 if (violations.length) {
   console.error(`OL9 SPDX Gate FAILED (${violations.length} violations):`);
   for (const v of violations) console.error(`  - ${v}`);

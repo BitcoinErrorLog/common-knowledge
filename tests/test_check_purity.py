@@ -218,11 +218,17 @@ def test_a3_a4_a5_a6_headers_lockfiles_overrides_and_strict_sbom(tmp_path: Path)
 
 
 def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path) -> None:
-    sri = "sha256-" + base64.b64encode(bytes.fromhex("11" * 32)).decode("ascii")
-    # Valid scoped package in .pnpm virtual store + peer-suffixed entry + cross-OS optional entry.
+    sri = "sha512-" + base64.b64encode(bytes.fromhex("11" * 64)).decode("ascii")
+    bad_sri = "sha512-" + base64.b64encode(bytes.fromhex("22" * 64)).decode("ascii")
+    # Valid scoped package in .pnpm virtual store + peer-suffixed entry + cross-OS optional entry covered by manifest.
     p1 = tmp_path / "node_modules" / ".pnpm" / "@scope+demo@1.2.3_react@19.0.0" / "node_modules" / "@scope" / "demo"
     p1.mkdir(parents=True)
     (p1 / "package.json").write_text(json.dumps({"name": "@scope/demo", "version": "1.2.3", "license": "MIT"}))
+    (tmp_path / "apps" / "site").mkdir(parents=True)
+    manifest_file = tmp_path / "apps" / "site" / "cross-os-optional-spdx.json"
+    manifest_file.write_text(json.dumps({"packages": {
+        "@scope/only-aix@1.0.0": {"spdx": "MIT", "integrity": sri, "family": "scope (https://example.org/scope)"},
+    }}))
     (tmp_path / "pnpm-lock.yaml").write_text(
         "# SPDX-License-Identifier: Apache-2.0\n"
         "lockfileVersion: '9.0'\n"
@@ -235,14 +241,40 @@ def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path)
         encoding="utf-8",
     )
     comps, errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
-    assert errs == [] and len(comps) == 1
-    assert comps[0]["purl"] == "pkg:npm/%40scope/demo@1.2.3"
+    assert errs == [] and len(comps) == 2
+    assert sorted(c["purl"] for c in comps) == ["pkg:npm/%40scope/demo@1.2.3", "pkg:npm/%40scope/only-aix@1.0.0"]
     assert validate_cyclonedx_sbom(generate_cyclonedx_sbom(comps)) == []
 
-    # Fail closed on missing non-optional package, copyleft scoped package, and banned cross-OS optional package.
+    # Fail closed when cross-OS optional package lacks manifest coverage, integrity, matching integrity, or Ring 2 SPDX.
+    manifest_file.write_text(json.dumps({"packages": {
+        "@scope/bad-hash@1.0.0": {"spdx": "MIT", "integrity": bad_sri, "family": "scope"},
+        "@scope/gpl-aix@1.0.0": {"spdx": "GPL-3.0-only", "integrity": sri, "family": "scope"},
+    }}))
+    (tmp_path / "pnpm-lock.yaml").write_text(
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        "lockfileVersion: '9.0'\n"
+        "packages:\n"
+        f"  '@scope/uncovered@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
+        "  '@scope/no-sri@1.0.0':\n    os: [aix]\n"
+        f"  '@scope/bad-hash@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
+        f"  '@scope/gpl-aix@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
+        "snapshots:\n"
+        "  '@scope/uncovered@1.0.0':\n    optional: true\n"
+        "  '@scope/no-sri@1.0.0':\n    optional: true\n"
+        "  '@scope/bad-hash@1.0.0':\n    optional: true\n"
+        "  '@scope/gpl-aix@1.0.0':\n    optional: true\n",
+        encoding="utf-8",
+    )
+    _, opt_fail = check_lockfiles_and_node(tmp_path, {}, static_only=False)
+    otxt = "\n".join(opt_fail)
+    assert "@scope/uncovered@1.0.0" in otxt and "@scope/no-sri@1.0.0" in otxt
+    assert "@scope/bad-hash@1.0.0" in otxt and "@scope/gpl-aix@1.0.0" in otxt
+
+    # Fail closed on non-registry file:/git+/tarball entries, missing non-optional pkg, copyleft pkg, and banned optional pkg.
     p2 = tmp_path / "node_modules" / ".pnpm" / "@evil+gpl@0.1.0" / "node_modules" / "@evil" / "gpl"
     p2.mkdir(parents=True)
     (p2 / "package.json").write_text(json.dumps({"name": "@evil/gpl", "version": "0.1.0", "license": "GPL-3.0-only"}))
+    manifest_file.write_text(json.dumps({"packages": {}}))
     (tmp_path / "pnpm-lock.yaml").write_text(
         "# SPDX-License-Identifier: Apache-2.0\n"
         "lockfileVersion: '9.0'\n"
@@ -250,6 +282,9 @@ def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path)
         f"  '@evil/gpl@0.1.0':\n    resolution: {{integrity: {sri}}}\n"
         f"  'missing-req@2.0.0':\n    resolution: {{integrity: {sri}}}\n"
         f"  'nvidia-cublas-cu12@12.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
+        "  'local-pkg@file:../local':\n    resolution: {directory: ../local}\n"
+        "  'git-pkg@git+https://example.org/repo.git':\n    resolution: {commit: deadbeef}\n"
+        "  'tgz-pkg@https://example.org/a.tgz':\n    resolution: {tarball: https://example.org/a.tgz}\n"
         "snapshots:\n"
         "  'nvidia-cublas-cu12@12.0.0':\n    optional: true\n",
         encoding="utf-8",
@@ -257,6 +292,7 @@ def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path)
     _, fail_errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
     ftxt = "\n".join(fail_errs)
     assert "@evil/gpl==0.1.0" in ftxt and "missing-req==2.0.0" in ftxt and "nvidia-cublas-cu12" in ftxt
+    assert "file:../local" in ftxt and "git+https://example.org/repo.git" in ftxt and "a.tgz" in ftxt
 
 
 def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:

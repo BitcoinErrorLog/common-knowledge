@@ -123,12 +123,113 @@ All Rust dependencies resolved in `Cargo.lock` are audited automatically by `ci/
 | `typescript` | `5.9.3` | `Apache-2.0` | `Apache-2.0` | https://github.com/microsoft/TypeScript | TypeScript is a language for application scale JavaScript development |
 | `undici-types` | `8.9.0` | `MIT` | `MIT` | https://github.com/nodejs/undici | A stand-alone types package for Undici |
 | `vite` | `6.4.6` | `MIT` | `MIT` | https://github.com/vitejs/vite | Native-ESM powered web dev build tool |
+| `@esbuild/aix-ppc64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/android-arm` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/android-arm64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/android-x64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/darwin-arm64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/darwin-x64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/freebsd-arm64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/freebsd-x64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/linux-arm` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/linux-arm64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/linux-ia32` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/linux-loong64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/linux-mips64el` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/linux-ppc64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/linux-riscv64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/linux-s390x` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/netbsd-arm64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/netbsd-x64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/openbsd-arm64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/openbsd-x64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/openharmony-arm64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/sunos-x64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/win32-arm64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/win32-ia32` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@esbuild/win32-x64` | `0.25.12` | `MIT` | `MIT` | https://github.com/evanw/esbuild | Cross-OS optional binary (esbuild) |
+| `@rollup/rollup-android-arm-eabi` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-android-arm64` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-android-x64` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-darwin-arm64` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-darwin-x64` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-freebsd-arm64` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-freebsd-x64` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-arm-gnueabihf` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-arm-musleabihf` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-arm64-gnu` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-arm64-musl` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-loong64-gnu` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-loong64-musl` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-ppc64-gnu` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-ppc64-musl` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-riscv64-gnu` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-riscv64-musl` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-s390x-gnu` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-linux-x64-musl` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-openbsd-x64` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-openharmony-arm64` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-win32-arm64-msvc` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-win32-ia32-msvc` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-win32-x64-gnu` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `@rollup/rollup-win32-x64-msvc` | `4.71.1` | `MIT` | `MIT` | https://github.com/rollup/rollup | Cross-OS optional binary (rollup) |
+| `fsevents` | `2.3.3` | `MIT` | `MIT` | https://github.com/fsevents/fsevents | Cross-OS optional binary (fsevents) |
 
 #### Node / TypeScript Attribution & Copyright Notices
 
+- **`@esbuild/aix-ppc64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/android-arm` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/android-arm64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/android-x64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/darwin-arm64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/darwin-x64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/freebsd-arm64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/freebsd-x64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/linux-arm` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/linux-arm64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/linux-ia32` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/linux-loong64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/linux-mips64el` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/linux-ppc64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/linux-riscv64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/linux-s390x` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
 - **`@esbuild/linux-x64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) @esbuild/linux-x64 contributors
-- **`@playwright/test` `1.66.1`** (`Apache-2.0`; https://github.com/microsoft/playwright): copyright notice that is included in or attached to the work; copyright license to reproduce, prepare Derivative Works of,
+- **`@esbuild/netbsd-arm64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/netbsd-x64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/openbsd-arm64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/openbsd-x64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/openharmony-arm64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/sunos-x64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/win32-arm64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/win32-ia32` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@esbuild/win32-x64` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) esbuild contributors (cross-OS optional native binary)
+- **`@playwright/test` `1.66.1`** (`Apache-2.0`; https://github.com/microsoft/playwright): copyright notice that is included in or attached to the work; copyright license to reproduce, prepare Derivative Works of
+- **`@rollup/rollup-android-arm-eabi` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-android-arm64` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-android-x64` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-darwin-arm64` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-darwin-x64` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-freebsd-arm64` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-freebsd-x64` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-linux-arm-gnueabihf` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-linux-arm-musleabihf` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-linux-arm64-gnu` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-linux-arm64-musl` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-linux-loong64-gnu` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-linux-loong64-musl` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-linux-ppc64-gnu` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-linux-ppc64-musl` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-linux-riscv64-gnu` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-linux-riscv64-musl` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-linux-s390x-gnu` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
 - **`@rollup/rollup-linux-x64-gnu` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) 2017 [these people](https://github.com/rollup/rollup/graphs/contributors)
+- **`@rollup/rollup-linux-x64-musl` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-openbsd-x64` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-openharmony-arm64` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-win32-arm64-msvc` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-win32-ia32-msvc` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-win32-x64-gnu` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
+- **`@rollup/rollup-win32-x64-msvc` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) rollup contributors (cross-OS optional native binary)
 - **`@types/estree` `1.0.11`** (`MIT`; https://github.com/DefinitelyTyped/DefinitelyTyped): Copyright (c) Microsoft Corporation.
 - **`@types/node` `26.6.12`** (`MIT`; https://github.com/DefinitelyTyped/DefinitelyTyped): Copyright (c) Microsoft Corporation.
 - **`@types/react` `19.3.4`** (`MIT`; https://github.com/DefinitelyTyped/DefinitelyTyped): Copyright (c) Microsoft Corporation.
@@ -136,12 +237,13 @@ All Rust dependencies resolved in `Cargo.lock` are audited automatically by `ci/
 - **`csstype` `3.2.4`** (`MIT`; https://github.com/frenic/csstype): Copyright (c) 2017-2018 Fredrik Nicol
 - **`esbuild` `0.25.12`** (`MIT`; https://github.com/evanw/esbuild): Copyright (c) 2020 Evan Wallace
 - **`fdir` `6.5.0`** (`MIT`; https://github.com/thecodrr/fdir): Copyright 2023 Abdullah Atta
-- **`nanoid` `3.3.20`** (`MIT`; https://www.npmjs.com/package/nanoid): Copyright 2017 Andrey Sitnik <andrey@sitnik.ru>; COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+- **`fsevents` `2.3.3`** (`MIT`; https://github.com/fsevents/fsevents): Copyright (c) fsevents contributors (cross-OS optional native binary)
+- **`nanoid` `3.3.20`** (`MIT`; https://www.npmjs.com/package/nanoid): Copyright 2017 Andrey Sitnik; COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 - **`picocolors` `1.1.1`** (`ISC`; https://www.npmjs.com/package/picocolors): Copyright (c) 2021-2024 Oleksii Raspopov, Kostiantyn Denysov, Anton Verinov; copyright notice and this permission notice appear in all copies.
 - **`picomatch` `4.0.7`** (`MIT`; https://github.com/micromatch/picomatch): Copyright (c) 2017-present, Jon Schlinkert.
-- **`playwright` `1.66.1`** (`Apache-2.0`; https://github.com/microsoft/playwright): copyright notice that is included in or attached to the work; copyright license to reproduce, prepare Derivative Works of,
-- **`playwright-core` `1.66.1`** (`Apache-2.0`; https://github.com/microsoft/playwright): copyright notice that is included in or attached to the work; copyright license to reproduce, prepare Derivative Works of,
-- **`postcss` `8.5.35`** (`MIT`; https://postcss.org/): Copyright 2013 Andrey Sitnik <andrey@sitnik.es>; COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+- **`playwright` `1.66.1`** (`Apache-2.0`; https://github.com/microsoft/playwright): copyright notice that is included in or attached to the work; copyright license to reproduce, prepare Derivative Works of
+- **`playwright-core` `1.66.1`** (`Apache-2.0`; https://github.com/microsoft/playwright): copyright notice that is included in or attached to the work; copyright license to reproduce, prepare Derivative Works of
+- **`postcss` `8.5.35`** (`MIT`; https://postcss.org/): Copyright 2013 Andrey Sitnik; COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 - **`react` `19.3.1`** (`MIT`; https://github.com/react/react): Copyright (c) Meta Platforms, Inc. and affiliates.
 - **`react-dom` `19.3.1`** (`MIT`; https://github.com/react/react): Copyright (c) Meta Platforms, Inc. and affiliates.
 - **`rollup` `4.71.1`** (`MIT`; https://github.com/rollup/rollup): Copyright (c) 2017 [these people](https://github.com/rollup/rollup/graphs/contributors)
@@ -151,8 +253,6 @@ All Rust dependencies resolved in `Cargo.lock` are audited automatically by `ci/
 - **`typescript` `5.9.3`** (`Apache-2.0`; https://github.com/microsoft/TypeScript): Copyright (c) Microsoft Corp.
 - **`undici-types` `8.9.0`** (`MIT`; https://github.com/nodejs/undici): Copyright (c) Matteo Collina and Undici contributors
 - **`vite` `6.4.6`** (`MIT`; https://github.com/vitejs/vite): Copyright (c) 2019-present, VoidZero Inc. and Vite contributors
-
-Cross-platform optional native binaries referenced in `pnpm-lock.yaml` (`@esbuild/*`, `@rollup/rollup-*`, `fsevents`) share their parent packages' `MIT` license and are audited for banned package names on every host.
 
 ### Canonical License Texts
 

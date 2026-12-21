@@ -802,6 +802,39 @@ def _find_pnpm_pkg_json(repo_root: Path, name: str, version: str) -> Path | None
     return None
 
 
+_NON_REG_PNPM_RE = re.compile(r"(?:\bfile:|\blink:|\bgit\+|\bgithub:|https?://|\.tgz\b|\btarball\s*:|\bdirectory\s*:|\bcommit\s*:)", re.IGNORECASE)
+_CROSS_OS_ENTRY_KEYS = frozenset({"spdx", "integrity", "family"})
+
+
+def _load_cross_os_optional_spdx(repo_root: Path) -> tuple[dict[str, dict[str, str]], list[str]]:
+    errors: list[str] = []
+    entries: dict[str, dict[str, str]] = {}
+    mpath = repo_root / "apps" / "site" / "cross-os-optional-spdx.json"
+    if not mpath.exists():
+        return entries, errors
+    try:
+        data = _strict_json_loads(_read_bytes_nofollow(mpath, repo_root).decode("utf-8"))
+        assert isinstance(data, dict) and isinstance(data.get("packages"), dict)
+    except Exception as exc:
+        return entries, [f"[cross-os-spdx] invalid apps/site/cross-os-optional-spdx.json: {exc}"]
+    for key, val in data["packages"].items():
+        if not isinstance(key, str) or "@" not in key or not isinstance(val, dict) or set(val.keys()) != _CROSS_OS_ENTRY_KEYS:
+            errors.append(f"[cross-os-spdx] malformed entry {key!r}")
+            continue
+        spdx, integ, fam = str(val["spdx"]), str(val["integrity"]), str(val["family"])
+        sri = _parse_sri(integ)
+        if not sri or sri["alg"] not in {"SHA-256", "SHA-512"} or not fam.strip():
+            errors.append(f"[cross-os-spdx] {key}: invalid integrity or family")
+            continue
+        try:
+            evaluate_spdx(spdx, category="third_party_code")
+        except SpdxError as exc:
+            errors.append(f"[cross-os-spdx] {key}: {exc}")
+            continue
+        entries[key] = {"spdx": spdx, "integrity": integ, "family": fam}
+    return entries, errors
+
+
 def _parse_yaml_list_field(line: str, field: str) -> list[str] | None:
     m = re.match(rf"^\s+{field}:\s*\[([^\]]*)\]", line)
     if not m:
@@ -894,22 +927,46 @@ def check_lockfiles_and_node(
             txt = _read_bytes_nofollow(pm, repo_root).decode("utf-8")
             if "lockfileVersion" not in txt:
                 raise ValueError("missing lockfileVersion")
-            pkg_re = re.compile(r"^\s{2}['\"]?/?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)[@/]([0-9][^'\":\s(]*)")
+            cross_os_map, cross_os_errs = _load_cross_os_optional_spdx(repo_root)
+            errors.extend(cross_os_errs)
+            pkg_line_re = re.compile(r"^\s{2}(?![\s#])(.+?):\s*(?:\{\}\s*)?$")
+            reg_key_re = re.compile(r"^/?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)[@/]([0-9][A-Za-z0-9.+_-]*)(?:\(.*\))?$")
             section = ""
             pnpm_pkgs: dict[tuple[str, str], dict[str, Any]] = {}
             optional_snaps: set[tuple[str, str]] = set()
             cur_pkg: tuple[str, str] | None = None
 
-            for line in txt.splitlines():
+            for lineno, line in enumerate(txt.splitlines(), 1):
                 if re.match(r"^[A-Za-z]", line):
                     cur_pkg = None
-                    section = "packages" if line.startswith("packages:") else ("snapshots" if line.startswith("snapshots:") else "")
+                    if line.startswith("packages:"):
+                        section = "packages"
+                    elif line.startswith("snapshots:"):
+                        section = "snapshots"
+                    elif line.startswith("importers:"):
+                        section = "importers"
+                    else:
+                        section = ""
+                elif section == "importers":
+                    if _NON_REG_PNPM_RE.search(line):
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry package source disallowed in importers: {line.strip()!r}")
                 elif section == "packages":
-                    if m := pkg_re.match(line):
-                        cur_pkg = (m.group(1).lstrip("/"), m.group(2))
-                        pnpm_pkgs.setdefault(cur_pkg, {"sri": None, "os": [], "cpu": [], "libc": [], "optional": False})
+                    if m_any := pkg_line_re.match(line):
+                        raw_key = m_any.group(1).strip().strip("'\"")
+                        if _NON_REG_PNPM_RE.search(raw_key):
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry package key disallowed: {raw_key!r}")
+                            cur_pkg = None
+                        elif m_reg := reg_key_re.match(raw_key):
+                            cur_pkg = (m_reg.group(1), m_reg.group(2))
+                            pnpm_pkgs.setdefault(cur_pkg, {"sri": None, "raw_integrity": "", "os": [], "cpu": [], "libc": [], "optional": False})
+                        else:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] malformed or non-registry package key: {raw_key!r}")
+                            cur_pkg = None
                     elif cur_pkg:
+                        if _NON_REG_PNPM_RE.search(line):
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry resolution disallowed for {cur_pkg[0]}@{cur_pkg[1]}: {line.strip()!r}")
                         if im := re.search(r"integrity:\s*['\"]?([a-z0-9]+-[A-Za-z0-9+/=]+)['\"]?", line):
+                            pnpm_pkgs[cur_pkg]["raw_integrity"] = im.group(1)
                             pnpm_pkgs[cur_pkg]["sri"] = _parse_sri(im.group(1))
                         elif (vals := _parse_yaml_list_field(line, "os")) is not None:
                             pnpm_pkgs[cur_pkg]["os"] = vals
@@ -919,9 +976,18 @@ def check_lockfiles_and_node(
                             pnpm_pkgs[cur_pkg]["libc"] = vals
                         elif re.match(r"^\s+optional:\s*true\b", line):
                             pnpm_pkgs[cur_pkg]["optional"] = True
+                    elif _NON_REG_PNPM_RE.search(line):
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry resolution disallowed: {line.strip()!r}")
                 elif section == "snapshots":
-                    if m := pkg_re.match(line):
-                        cur_pkg = (m.group(1).lstrip("/"), m.group(2))
+                    if m_any := pkg_line_re.match(line):
+                        raw_key = m_any.group(1).strip().strip("'\"")
+                        if _NON_REG_PNPM_RE.search(raw_key):
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry snapshot key disallowed: {raw_key!r}")
+                            cur_pkg = None
+                        elif m_reg := reg_key_re.match(raw_key):
+                            cur_pkg = (m_reg.group(1), m_reg.group(2))
+                        else:
+                            cur_pkg = None
                     elif cur_pkg and re.match(r"^\s+optional:\s*true\b", line):
                         optional_snaps.add(cur_pkg)
 
@@ -929,18 +995,30 @@ def check_lockfiles_and_node(
                 if is_banned_package_name(n):
                     errors.append(f"[pnpm-lock.yaml] banned Ring 1/2 package {n!r}")
                     continue
+                sri = meta["sri"]
+                if not sri or sri.get("alg") not in {"SHA-256", "SHA-512"}:
+                    errors.append(f"[pnpm-lock.yaml] {n}@{v}: missing or weak resolution.integrity (SHA-256/SHA-512 required)")
+                    continue
                 if static_only:
                     continue
                 nm_pj = _find_pnpm_pkg_json(repo_root, n, v)
                 is_opt = bool(meta["optional"]) or (n, v) in optional_snaps
-                if nm_pj is None and is_opt and _pnpm_platform_mismatch(meta["os"], meta["cpu"], meta["libc"]):
-                    continue
                 raw_lic = None
                 if nm_pj is not None:
                     nm_d = json.loads(nm_pj.read_text(encoding="utf-8"))
                     if canonicalize_pep503(str(nm_d.get("name") or "")) == canonicalize_pep503(n) and str(nm_d.get("version") or "") == v:
                         raw_lic = str(nm_d.get("license") or "") or None
-                comp, err = _build_verified_component("npm", n, v, _npm_purl(n, v), raw_lic, meta["sri"], overrides, artifact_dir)
+                elif is_opt and _pnpm_platform_mismatch(meta["os"], meta["cpu"], meta["libc"]):
+                    manifest_key = f"{n}@{v}"
+                    cov = cross_os_map.get(manifest_key)
+                    if cov is None:
+                        errors.append(f"[pnpm-lock.yaml] {manifest_key}: uninstalled cross-OS optional package missing from apps/site/cross-os-optional-spdx.json")
+                        continue
+                    if cov["integrity"] != meta["raw_integrity"]:
+                        errors.append(f"[pnpm-lock.yaml] {manifest_key}: cross-OS optional integrity mismatch against apps/site/cross-os-optional-spdx.json")
+                        continue
+                    raw_lic = cov["spdx"]
+                comp, err = _build_verified_component("npm", n, v, _npm_purl(n, v), raw_lic, sri, overrides, artifact_dir)
                 if err:
                     errors.append(f"[pnpm-lock.yaml] {err}")
                 elif comp:

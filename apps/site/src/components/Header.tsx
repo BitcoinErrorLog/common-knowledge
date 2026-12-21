@@ -64,7 +64,7 @@ export function Header() {
             className="mobile-menu-btn"
             aria-label={menuOpen ? "Close navigation menu" : "Open navigation menu"}
             aria-expanded={menuOpen}
-            aria-controls="mobile-nav-drawer"
+            aria-controls={menuOpen ? "mobile-nav-drawer" : undefined}
             onClick={() => setMenuOpen((prev) => !prev)}
           >
             <MenuIcon open={menuOpen} />
