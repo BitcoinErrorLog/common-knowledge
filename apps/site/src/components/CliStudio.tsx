@@ -73,12 +73,12 @@ export function CliStudio() {
     <section id="quickstart" className="section" aria-labelledby="quickstart-heading">
       <div className="container">
         <div className="section-header">
-          <p className="section-eyebrow">Interactive Developer Quickstart</p>
+          <p className="section-eyebrow">Collaborative Developer Quickstart</p>
           <h2 id="quickstart-heading" className="section-title">
-            One unified <span className="hero-title-accent">ck</span> CLI from hardware check to local serving
+            One open <span className="hero-title-accent">ck</span> CLI to train, merge, verify, and serve locally
           </h2>
           <p className="section-subtitle">
-            Inspect hardware fit, fetch verified peer-to-peer weights, fine-tune adapters, merge community work deterministically, and serve offline on your own machine.
+            Check hardware fit, pull peer-to-peer weights over BitTorrent v2 and HTTPS, train LoRA adapters on everyday GPUs, merge community work deterministically, and run models offline on hardware you own.
           </p>
         </div>
 

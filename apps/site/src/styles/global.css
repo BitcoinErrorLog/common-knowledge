@@ -122,7 +122,12 @@ button { font: inherit; color: inherit; }
 .pillar-desc { margin: 0; font-size: 0.95rem; color: var(--ink-secondary); }
 .pillar-detail { margin: auto 0 0; padding-top: 0.85rem; border-top: 1px solid var(--border-subtle); font-size: 0.85rem; color: var(--ink-muted); }
 
-/* Credible Exit Explorer */
+/* Credible Exit Explorer & Open Substrate */
+.substrate-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; margin-bottom: clamp(2.8rem, 5vw, 4rem); }
+.substrate-card { padding: 1.15rem 1.25rem; border-radius: var(--radius-md); border: 1px solid var(--border-subtle); background: var(--bg-surface); display: flex; flex-direction: column; gap: 0.55rem; }
+.substrate-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.45rem; }
+.substrate-layer { font-size: 0.92rem; font-weight: 660; color: var(--ink-primary); }
+.credible-exit-block { padding-top: clamp(2.4rem, 4.5vw, 3.4rem); border-top: 1px solid var(--border-subtle); scroll-margin-top: 76px; }
 .exit-controls-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1.4rem; }
 .mode-toggle-group { display: inline-flex; flex-wrap: wrap; gap: 0.35rem; padding: 0.32rem; border-radius: 12px; border: 1px solid var(--border-strong); background: var(--bg-surface); }
 .mode-toggle-btn { padding: 0.56rem 1rem; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--ink-secondary); font-size: 0.88rem; font-weight: 600; cursor: pointer; transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast); }
@@ -168,12 +173,13 @@ button { font: inherit; color: inherit; }
 /* Responsive */
 @media (max-width: 980px) {
   .hero-grid, .cli-panel-grid, .exit-layout, .rings-layout { grid-template-columns: 1fr; }
+  .substrate-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .terminal-pane { border-right: none; border-bottom: 1px solid var(--border-subtle); }
 }
 @media (max-width: 760px) {
   .desktop-nav, .ecosystem-badge { display: none; }
   .mobile-menu-btn { display: inline-flex; }
-  .pillars-grid, .hero-proof-strip { grid-template-columns: 1fr; }
+  .pillars-grid, .hero-proof-strip, .substrate-grid { grid-template-columns: 1fr; }
   .hero-proof-strip { gap: 0.7rem; }
   .hero-ctas .btn, .mode-toggle-group { width: 100%; }
   .mode-toggle-btn { flex: 1 1 100%; text-align: center; }

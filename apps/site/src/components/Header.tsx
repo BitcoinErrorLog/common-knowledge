@@ -5,9 +5,9 @@ import { BrandMark, GitHubIcon, MenuIcon } from "./Icons";
 
 const NAV_ITEMS = [
   { href: "#quickstart", label: "Quickstart" },
-  { href: "#pillars", label: "Architecture" },
-  { href: "#credible-exit", label: "Credible Exit" },
-  { href: "#open-source", label: "Open Source" },
+  { href: "#pillars", label: "Why Open AI" },
+  { href: "#architecture", label: "How It Works" },
+  { href: "#open-source", label: "Apache-2.0" },
 ];
 
 export function Header() {
@@ -36,7 +36,7 @@ export function Header() {
           </a>
           <span className="ecosystem-badge">
             <span className="ecosystem-dot" aria-hidden="true" />
-            Synonym / Pubky
+            Open-Source AI Commons
           </span>
         </div>
 
