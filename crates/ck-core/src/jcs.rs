@@ -23,10 +23,9 @@ pub enum JsonValue {
 
 impl JsonValue {
     pub fn as_object(&self) -> Option<&[(String, JsonValue)]> {
-        if let Self::Object(e) = self {
-            Some(e)
-        } else {
-            None
+        match self {
+            Self::Object(e) => Some(e),
+            _ => None,
         }
     }
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
@@ -36,10 +35,9 @@ impl JsonValue {
             .map(|(_, v)| v)
     }
     pub fn as_str(&self) -> Option<&str> {
-        if let Self::String(s) = self {
-            Some(s)
-        } else {
-            None
+        match self {
+            Self::String(s) => Some(s),
+            _ => None,
         }
     }
     pub fn as_u64(&self) -> Option<u64> {
@@ -50,10 +48,9 @@ impl JsonValue {
         }
     }
     pub fn as_array(&self) -> Option<&[JsonValue]> {
-        if let Self::Array(a) = self {
-            Some(a)
-        } else {
-            None
+        match self {
+            Self::Array(a) => Some(a),
+            _ => None,
         }
     }
     pub fn without_key(&self, removed: &str) -> Option<JsonValue> {

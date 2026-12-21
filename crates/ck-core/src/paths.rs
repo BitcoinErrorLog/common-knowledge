@@ -93,9 +93,7 @@ fn vpath(p: String) -> Result<String, PathError> {
 }
 
 pub fn step_bucket(step: u64) -> Result<String, PathError> {
-    if step > 999_999_999_999 {
-        return Err(perr("step out of 12-digit range"));
-    }
+    ensure_p(step <= 999_999_999_999, "step out of 12-digit range")?;
     Ok(format!("s{:012}", (step / 500) * 500))
 }
 
@@ -122,22 +120,18 @@ pub fn build_dataset_path(s: &str, d: &str) -> Result<String, PathError> {
     vpath(format!("{PUB_NAMESPACE}datasets/{s}/{d}.json"))
 }
 pub fn build_checkpoint_path(s: &str, e: &str, step: u64, c: &str) -> Result<String, PathError> {
-    vpath(format!(
-        "{PUB_NAMESPACE}checkpoints/{s}/{e}/{}/{c}.json",
-        step_bucket(step)?
-    ))
+    let sb = step_bucket(step)?;
+    vpath(format!("{PUB_NAMESPACE}checkpoints/{s}/{e}/{sb}/{c}.json"))
 }
 pub fn build_contribution_path(s: &str, e: &str, step: u64, t: &str) -> Result<String, PathError> {
+    let sb = step_bucket(step)?;
     vpath(format!(
-        "{PUB_NAMESPACE}contributions/{s}/{e}/{}/{t}.json",
-        step_bucket(step)?
+        "{PUB_NAMESPACE}contributions/{s}/{e}/{sb}/{t}.json"
     ))
 }
 pub fn build_attestation_path(s: &str, us: u64, t: &str) -> Result<String, PathError> {
-    vpath(format!(
-        "{PUB_NAMESPACE}attestations/{s}/{}/{t}.json",
-        day_bucket(us)
-    ))
+    let db = day_bucket(us);
+    vpath(format!("{PUB_NAMESPACE}attestations/{s}/{db}/{t}.json"))
 }
 pub fn build_release_path(s: &str, r: &str) -> Result<String, PathError> {
     vpath(format!("{PUB_NAMESPACE}releases/{s}/{r}.json"))
@@ -146,14 +140,13 @@ pub fn build_fork_path(ps: &str, t: &str) -> Result<String, PathError> {
     vpath(format!("{PUB_NAMESPACE}forks/{ps}/{t}.json"))
 }
 pub fn build_common_knowledge_uri(owner: &str, path: &str) -> Result<String, PathError> {
-    if !is_valid_pubky_id(owner) {
-        return Err(perr("invalid owner_pubkey"));
-    }
+    ensure_p(is_valid_pubky_id(owner), "invalid owner_pubkey")?;
     parse_canonical_storage_path(path)?;
     let uri = format!("pubky://{owner}{path}");
-    if uri.chars().count() > MAX_URI_CODEPOINTS {
-        return Err(perr("URI exceeds 1,024 code points"));
-    }
+    ensure_p(
+        uri.chars().count() <= MAX_URI_CODEPOINTS,
+        "URI > 1,024 chars",
+    )?;
     Ok(uri)
 }
 
@@ -343,10 +336,8 @@ pub fn compute_dataset_id(
 }
 
 pub fn compute_dataset_urn(author: &str, slug: &str, did: &str) -> Result<String, PathError> {
-    ensure_p(
-        is_valid_pubky_id(author) && is_valid_slug_id(slug) && is_valid_hash_id(did),
-        "invalid dataset URN",
-    )?;
+    let ok = is_valid_pubky_id(author) && is_valid_slug_id(slug) && is_valid_hash_id(did);
+    ensure_p(ok, "invalid dataset URN")?;
     Ok(format!(
         "urn:common-knowledge:dataset:{author}/{slug}/{did}"
     ))
@@ -356,16 +347,14 @@ fn sha256_merkle_root(leaves: &[[u8; 32]], pad: [u8; 32]) -> [u8; 32] {
     let mut layer = leaves.to_vec();
     layer.resize(leaves.len().next_power_of_two(), pad);
     while layer.len() > 1 {
-        layer = layer
-            .chunks_exact(2)
-            .map(|p| {
-                Sha256::new()
-                    .chain_update(p[0])
-                    .chain_update(p[1])
-                    .finalize()
-                    .into()
-            })
-            .collect();
+        let h2 = |p: &[[u8; 32]]| {
+            Sha256::new()
+                .chain_update(p[0])
+                .chain_update(p[1])
+                .finalize()
+                .into()
+        };
+        layer = layer.chunks_exact(2).map(h2).collect();
     }
     layer[0]
 }
@@ -375,9 +364,10 @@ pub fn compute_bep52_merkle(
     pl: usize,
 ) -> Result<(Option<String>, Vec<String>), PathError> {
     const BLK: usize = 16_384;
-    if !(BLK..=67_108_864).contains(&pl) || !pl.is_power_of_two() {
-        return Err(perr("invalid BEP 52 piece_length"));
-    }
+    ensure_p(
+        (BLK..=67_108_864).contains(&pl) && pl.is_power_of_two(),
+        "bad piece_length",
+    )?;
     if data.is_empty() {
         return Ok((None, Vec::new()));
     }
@@ -387,22 +377,16 @@ pub fn compute_bep52_merkle(
     let (z32, bpp) = ([0u8; 32], pl / BLK);
     let blocks: Vec<[u8; 32]> = data.chunks(BLK).map(|c| Sha256::digest(c).into()).collect();
     if data.len() <= pl {
-        return Ok((
-            Some(hex::encode(sha256_merkle_root(&blocks, z32))),
-            Vec::new(),
-        ));
+        let r = hex::encode(sha256_merkle_root(&blocks, z32));
+        return Ok((Some(r), Vec::new()));
     }
-    let pieces: Vec<[u8; 32]> = blocks
-        .chunks(bpp)
-        .map(|ch| {
-            let mut p = ch.to_vec();
-            p.resize(bpp, z32);
-            sha256_merkle_root(&p, z32)
-        })
-        .collect();
+    let pad_root = |ch: &[[u8; 32]]| {
+        let mut p = ch.to_vec();
+        p.resize(bpp, z32);
+        sha256_merkle_root(&p, z32)
+    };
+    let pieces: Vec<[u8; 32]> = blocks.chunks(bpp).map(pad_root).collect();
     let zpiece = sha256_merkle_root(&vec![z32; bpp], z32);
-    Ok((
-        Some(hex::encode(sha256_merkle_root(&pieces, zpiece))),
-        pieces.iter().map(hex::encode).collect(),
-    ))
+    let root = hex::encode(sha256_merkle_root(&pieces, zpiece));
+    Ok((Some(root), pieces.iter().map(hex::encode).collect()))
 }

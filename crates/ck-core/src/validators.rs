@@ -58,10 +58,10 @@ fn read_nl<'a>(s: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     let rel = s[*pos..].iter().position(|&b| b == b'\n')?;
     let line = &s[*pos..*pos + rel];
     *pos += rel + 1;
-    Some(line.strip_suffix(b"\r").unwrap_or(line))
+    Some(line)
 }
 
-fn skip_n(s: &[u8], pos: &mut usize, n: usize) -> bool {
+fn sn(s: &[u8], pos: &mut usize, n: usize) -> bool {
     let Some(end) = pos.checked_add(n).filter(|&e| e <= s.len()) else {
         return false;
     };
@@ -69,47 +69,57 @@ fn skip_n(s: &[u8], pos: &mut usize, n: usize) -> bool {
     true
 }
 
-fn skip_lp(s: &[u8], pos: &mut usize, w: usize) -> bool {
-    let n = match w {
-        1 => s.get(*pos).map(|&b| usize::from(b)),
-        _ => s
-            .get(*pos..*pos + 4)
-            .and_then(|b| usize::try_from(u32::from_le_bytes(b.try_into().unwrap())).ok()),
+fn slp(s: &[u8], pos: &mut usize, w: usize, signed: bool) -> bool {
+    let n = match (w, s.get(*pos..*pos + w)) {
+        (1, Some(b)) => Some(usize::from(b[0])),
+        (4, Some(b)) if signed => usize::try_from(i32::from_le_bytes(b.try_into().unwrap())).ok(),
+        (4, Some(b)) => usize::try_from(u32::from_le_bytes(b.try_into().unwrap())).ok(),
+        (8, Some(b)) => usize::try_from(u64::from_le_bytes(b.try_into().unwrap())).ok(),
+        _ => None,
     };
     n.and_then(|v| v.checked_add(w))
-        .is_some_and(|t| skip_n(s, pos, t))
+        .is_some_and(|t| sn(s, pos, t))
 }
 
 fn is_executable_ascii_pickle(data: &[u8]) -> bool {
+    const ZERO_ARG: &[u8] =
+        b"()012NQR]abdelostu}\x81\x85\x86\x87\x88\x89\x8f\x90\x91\x92\x94\x97\x98";
     let s = &data[..data.len().min(65_536)];
-    let (mut pos, mut ops, mut str_pushes, mut has_exec) = (0usize, 0usize, 0usize, false);
-    while pos < s.len() && ops < 512 {
+    let (mut pos, mut ops, mut sp, mut ex) = (0usize, 0usize, 0usize, false);
+    while pos < s.len() {
         ops += 1;
+        if ops > 512 {
+            return true;
+        }
         let op = s[pos];
         pos += 1;
         match op {
-            b'.' => return has_exec,
+            b'.' => return ex,
             b'c' | b'i' => {
                 let (Some(m), Some(n)) = (read_nl(s, &mut pos), read_nl(s, &mut pos)) else {
                     return false;
                 };
-                has_exec |= is_pickle_ident(m) && is_pickle_ident(n);
+                ex |= is_pickle_ident(m) && is_pickle_ident(n);
             }
-            0x93 => has_exec |= str_pushes >= 2,
-            b'S' | b'V' if read_nl(s, &mut pos).is_some() => str_pushes += 1,
-            b'U' | 0x8C if skip_lp(s, &mut pos, 1) => str_pushes += 1,
-            b'T' | b'X' if skip_lp(s, &mut pos, 4) => str_pushes += 1,
-            b'(' | b't' | b'R' | b'o' | b'b' | b')' | b']' | b'}' | b'a' | b'e' | b's' | b'u'
-            | b'd' | b'l' | b'0' | b'1' | b'2' | b'N' | 0x81 | 0x85 | 0x86 | 0x87 | 0x88 | 0x89
-            | 0x92 | 0x94 => {}
-            b'I' | b'F' | b'L' | b'g' | b'p' if read_nl(s, &mut pos).is_some() => {}
-            b'K' | b'h' | b'q' | 0x80 if skip_n(s, &mut pos, 1) => {}
-            b'M' if skip_n(s, &mut pos, 2) => {}
-            b'J' | b'j' | b'r' if skip_n(s, &mut pos, 4) => {}
+            0x93 => ex |= sp >= 2,
+            0x82..=0x84 if sn(s, &mut pos, 1 << (op - 0x82)) => ex = true,
+            b'S' | b'V' if read_nl(s, &mut pos).is_some() => sp += 1,
+            b'U' | 0x8C if slp(s, &mut pos, 1, false) => sp += 1,
+            b'T' | b'X' if slp(s, &mut pos, 4, op == b'T') => sp += 1,
+            0x8D if slp(s, &mut pos, 8, false) => sp += 1,
+            b'C' | 0x8A if slp(s, &mut pos, 1, false) => {}
+            b'B' | 0x8B if slp(s, &mut pos, 4, op == 0x8B) => {}
+            0x8E | 0x96 if slp(s, &mut pos, 8, false) => {}
+            _ if ZERO_ARG.contains(&op) => {}
+            _ if b"ILFgpP".contains(&op) && read_nl(s, &mut pos).is_some() => {}
+            _ if b"Khq\x80".contains(&op) && sn(s, &mut pos, 1) => {}
+            b'M' if sn(s, &mut pos, 2) => {}
+            _ if b"Jjr".contains(&op) && sn(s, &mut pos, 4) => {}
+            b'G' | 0x95 if sn(s, &mut pos, 8) => {}
             _ => return false,
         }
     }
-    false
+    data.len() > 65_536
 }
 
 pub fn reject_banned_magic_and_polyglots(data: &[u8]) -> Result<(), ValidationError> {
@@ -159,6 +169,7 @@ fn st_dtype_bytes(dtype: &str) -> Option<usize> {
 }
 
 fn check_finite(dtype: &str, b: &[u8]) -> Result<(), ValidationError> {
+    let f2 = |c: &[u8]| u16::from_le_bytes([c[0], c[1]]);
     let bad = match dtype {
         "F32" => b
             .chunks_exact(4)
@@ -166,12 +177,8 @@ fn check_finite(dtype: &str, b: &[u8]) -> Result<(), ValidationError> {
         "F64" => b
             .chunks_exact(8)
             .any(|c| !f64::from_le_bytes(c.try_into().unwrap()).is_finite()),
-        "F16" => b
-            .chunks_exact(2)
-            .any(|c| (u16::from_le_bytes(c.try_into().unwrap()) & 0x7C00) == 0x7C00),
-        "BF16" => b
-            .chunks_exact(2)
-            .any(|c| (u16::from_le_bytes(c.try_into().unwrap()) & 0x7F80) == 0x7F80),
+        "F16" => b.chunks_exact(2).any(|c| (f2(c) & 0x7C00) == 0x7C00),
+        "BF16" => b.chunks_exact(2).any(|c| (f2(c) & 0x7F80) == 0x7F80),
         "F8_E5M2" => b.iter().any(|&x| (x & 0x7C) == 0x7C),
         "F8_E4M3" => b.iter().any(|&x| (x & 0x7F) == 0x7F),
         _ => false,
@@ -295,16 +302,24 @@ fn gguf_file_type_profile(ft: u64) -> Option<(u32, &'static [u32])> {
     }
 }
 
-fn is_gguf_utility(low: &str, nd: u32) -> bool {
-    const P: &[&str] = &[
-        "norm",
+fn is_gguf_utility(low: &str, nd: u32, gt: u32) -> bool {
+    const S: &[&str] = &[
+        ".norm.weight",
+        "_norm.weight",
+        "output_norm.weight",
         ".bias",
-        "rope_freqs",
-        "ffn_gate_inp",
-        "pos_embd",
-        "scale",
+        "rope_freqs.weight",
+        "ffn_gate_inp.weight",
+        "pos_embd.weight",
     ];
-    nd == 1 || P.iter().any(|p| low.contains(p))
+    let hit = |s: &&str| {
+        if s.starts_with(['.', '_']) {
+            low.ends_with(*s)
+        } else {
+            low == *s || low.ends_with(&format!(".{s}"))
+        }
+    };
+    matches!(gt, 0 | 1 | 30) && (nd == 1 || S.iter().any(hit))
 }
 
 fn is_gguf_fallback_role(low: &str) -> bool {
@@ -470,27 +485,27 @@ pub fn validate_gguf_bytes(
             allowed.contains(&gt) && (!pure_train || matches!(gt, 0 | 1 | 2 | 8 | 30 | 34 | 35));
         ensure(compat, "GGUF ggml_type incompatible with general.file_type")?;
         let low = t_key.to_ascii_lowercase();
-        if !is_gguf_utility(&low, nd) {
+        if !is_gguf_utility(&low, nd, gt) {
             w2d_total += 1;
             if gt == primary {
                 w2d_primary += 1;
             } else if is_mixed_k {
                 ensure(
                     is_gguf_fallback_role(&low),
-                    "GGUF fallback quant disallowed on core weight",
+                    "GGUF fallback quant on core weight",
                 )?;
             } else {
                 let eo = low.split('.').any(|s| matches!(s, "token_embd" | "output"));
                 ensure(
                     !pure_train && matches!(gt, 0 | 1 | 30) && eo,
-                    "GGUF pure profile requires primary",
+                    "GGUF pure needs primary",
                 )?;
             }
         }
         let off = to_usize(r.u64()?, "tensor offset")?;
         ensure(
             off % align == 0 && dims[0] % blk_e == 0,
-            "GGUF alignment or block error",
+            "GGUF align/block error",
         )?;
         let mut rows = 1u128;
         for &d in &dims[1..] {
@@ -512,9 +527,14 @@ pub fn validate_gguf_bytes(
     if is_mixed_k && w2d_total > 0 {
         ensure(
             w2d_primary.saturating_mul(2) >= w2d_total,
-            "GGUF mixed K-quant <50% primary 2D weights",
+            "GGUF mixed <50% primary",
         )?;
     }
+    let needs_primary = w2d_total > 0 || (t_cnt > 0 && !matches!(primary, 0 | 1 | 30));
+    ensure(
+        !needs_primary || w2d_primary > 0,
+        "GGUF needs >=1 primary core weight",
+    )?;
     let dstart = some_or(r.pos.div_ceil(align).checked_mul(align), "dstart overflow")?;
     ensure(
         dstart <= data.len() && data[r.pos..dstart].iter().all(|&b| b == 0),
