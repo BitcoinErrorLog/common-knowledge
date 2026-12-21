@@ -802,7 +802,10 @@ def _find_pnpm_pkg_json(repo_root: Path, name: str, version: str) -> Path | None
     return None
 
 
-_NON_REG_PNPM_RE = re.compile(r"(?:\bfile:|\blink:|\bgit\+|\bgithub:|https?://|\.tgz\b|\btarball\s*:|\bdirectory\s*:|\bcommit\s*:)", re.IGNORECASE)
+_NON_REG_PNPM_RE = re.compile(
+    r"(?:\bfile:|\blink:|\bworkspace:|\bportal:|\bpatch:|\bgit\+|\bgit:|\bgithub:|\bgitlab:|\bbitbucket:|\bhttps?:|\.(?:tgz|tar\.gz|tar)\b|\btarball\s*:|\bdirectory\s*:|\bcommit\s*:)",
+    re.IGNORECASE,
+)
 _CROSS_OS_ENTRY_KEYS = frozenset({"spdx", "integrity", "family"})
 
 
@@ -987,9 +990,13 @@ def check_lockfiles_and_node(
                         elif m_reg := reg_key_re.match(raw_key):
                             cur_pkg = (m_reg.group(1), m_reg.group(2))
                         else:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] malformed or non-registry snapshot key: {raw_key!r}")
                             cur_pkg = None
-                    elif cur_pkg and re.match(r"^\s+optional:\s*true\b", line):
-                        optional_snaps.add(cur_pkg)
+                    else:
+                        if _NON_REG_PNPM_RE.search(line):
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry specifier disallowed in snapshots: {line.strip()!r}")
+                        if cur_pkg and re.match(r"^\s+optional:\s*true\b", line):
+                            optional_snaps.add(cur_pkg)
 
             for (n, v), meta in pnpm_pkgs.items():
                 if is_banned_package_name(n):

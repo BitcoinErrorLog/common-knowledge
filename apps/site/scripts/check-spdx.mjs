@@ -3,8 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SITE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const REPO_ROOT = path.resolve(SITE_ROOT, "..", "..");
+const DEFAULT_SITE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SITE_ROOT = process.env.CK_SPDX_SITE_ROOT ? path.resolve(process.env.CK_SPDX_SITE_ROOT) : DEFAULT_SITE_ROOT;
+const REPO_ROOT = process.env.CK_SPDX_REPO_ROOT ? path.resolve(process.env.CK_SPDX_REPO_ROOT) : path.resolve(DEFAULT_SITE_ROOT, "..", "..");
 
 // Strict OL9 third_party_code_spdx 12-item allowlist.
 const ALLOWLIST = new Set([
@@ -13,7 +14,7 @@ const ALLOWLIST = new Set([
 ]);
 const FIRST_PARTY_EXT = new Set([".ts", ".tsx", ".mjs", ".js", ".css", ".html"]);
 const SKIP_DIRS = new Set(["node_modules", "dist", "test-results", "playwright-report"]);
-const NON_REG_RE = /(?:\bfile:|\blink:|\bgit\+|\bgithub:|https?:\/\/|\.tgz\b|\btarball\s*:|\bdirectory\s*:|\bcommit\s*:)/i;
+const NON_REG_RE = /(?:\bfile:|\blink:|\bworkspace:|\bportal:|\bpatch:|\bgit\+|\bgit:|\bgithub:|\bgitlab:|\bbitbucket:|\bhttps?:|\.(?:tgz|tar\.gz|tar)\b|\btarball\s*:|\bdirectory\s*:|\bcommit\s*:)/i;
 const PKG_LINE_RE = /^\s{2}(?![\s#])(.+?):\s*(?:\{\}\s*)?$/;
 const REG_KEY_RE = /^\/?(@?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?)[@/]([0-9][A-Za-z0-9.+_-]*)(?:\(.*\))?$/;
 
@@ -176,6 +177,20 @@ function auditLockfile(installed) {
         if (NON_REG_RE.test(line)) failures.push(`pnpm-lock.yaml:${ln}: non-registry resolution for ${curKey}`);
         const im = /integrity:\s*['"]?(sha(?:256|512)-[A-Za-z0-9+/=]+)['"]?/.exec(line);
         if (im) pkgs.get(curKey).integrity = im[1];
+      } else if (NON_REG_RE.test(line)) {
+        failures.push(`pnpm-lock.yaml:${ln}: non-registry resolution disallowed`);
+      }
+    } else if (section === "snapshots") {
+      const mAny = PKG_LINE_RE.exec(line);
+      if (mAny) {
+        const rawKey = mAny[1].trim().replace(/^['"]|['"]$/g, "");
+        if (NON_REG_RE.test(rawKey)) {
+          failures.push(`pnpm-lock.yaml:${ln}: non-registry snapshot key "${rawKey}"`);
+        } else if (!REG_KEY_RE.test(rawKey)) {
+          failures.push(`pnpm-lock.yaml:${ln}: malformed or non-registry snapshot key "${rawKey}"`);
+        }
+      } else if (NON_REG_RE.test(line)) {
+        failures.push(`pnpm-lock.yaml:${ln}: non-registry specifier disallowed in snapshots`);
       }
     }
   });
@@ -245,10 +260,15 @@ function runSelfTest() {
   for (const expr of rejected) {
     if (isSpdxExpressionAllowed(expr).allowed) throw new Error(`Expected reject for "${expr}"`);
   }
-  for (const bad of ["file:../evil", "link:../evil", "git+https://x/y.git", "github:a/b", "https://x/y.tgz"]) {
+  const badSpecs = [
+    "file:../evil", "link:../evil", "workspace:*", "portal:../p", "patch:pkg@1.0.0",
+    "git+https://x/y.git", "git://x/y.git", "github:a/b", "gitlab:a/b", "bitbucket:a/b",
+    "http://x/y", "https://x/y.tgz", "foo.tgz", "foo.tar.gz", "foo.tar",
+  ];
+  for (const bad of badSpecs) {
     if (!NON_REG_RE.test(bad)) throw new Error(`Expected non-registry guard to reject "${bad}"`);
   }
-  console.log(`OL9 SPDX Self-Test PASSED: verified ${allowed.length} allowed, ${rejected.length} rejected, and 5 non-registry rejections.`);
+  console.log(`OL9 SPDX Self-Test PASSED: verified ${allowed.length} allowed, ${rejected.length} rejected, and ${badSpecs.length} non-registry rejections.`);
 }
 
 if (process.argv.includes("--self-test")) runSelfTest();

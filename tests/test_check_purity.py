@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import base64, hashlib, json, re, shutil, struct, subprocess, zipfile
+import base64, hashlib, json, os, re, shutil, struct, subprocess, zipfile
 from pathlib import Path
 
 import pytest
@@ -293,6 +293,50 @@ def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path)
     ftxt = "\n".join(fail_errs)
     assert "@evil/gpl==0.1.0" in ftxt and "missing-req==2.0.0" in ftxt and "nvidia-cublas-cu12" in ftxt
     assert "file:../local" in ftxt and "git+https://example.org/repo.git" in ftxt and "a.tgz" in ftxt
+
+    # Fail closed on forbidden non-registry specifiers nested inside snapshots dependency bodies (both Python and Node checkers).
+    snap_cases = [
+        "file:../evil", "link:../evil", "workspace:*", "portal:../evil", "patch:pkg@1.0.0",
+        "git+https://evil.example/repo.git", "git://evil.example/repo.git", "github:evil/repo",
+        "gitlab:evil/repo", "bitbucket:evil/repo", "http://evil.example/pkg",
+        "https://evil.example/pkg.tgz", "foo.tgz", "foo.tar.gz", "foo.tar",
+    ]
+    site_dir = tmp_path / "apps" / "site"
+    (site_dir / "package.json").write_text(json.dumps({"name": "@common-knowledge/site", "license": "Apache-2.0"}))
+    (site_dir / "LICENSE").write_text("Apache License Version 2.0\n")
+    (site_dir / "cross-os-optional-spdx.json").write_text(json.dumps({"packages": {}}))
+    for spec in snap_cases:
+        (tmp_path / "pnpm-lock.yaml").write_text(
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "lockfileVersion: '9.0'\n"
+            "packages:\n"
+            f"  '@scope/demo@1.2.3':\n    resolution: {{integrity: {sri}}}\n"
+            "snapshots:\n"
+            "  '@scope/demo@1.2.3(react@19.0.0)':\n"
+            "    dependencies:\n"
+            f"      evil-dep: {spec}\n",
+            encoding="utf-8",
+        )
+        _, py_errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
+        assert any("snapshots" in e and spec in e for e in py_errs), f"Python check_purity missed snapshots body specifier {spec!r}: {py_errs}"
+    # Verify Node apps/site/scripts/check-spdx.mjs also rejects injected snapshots dependency bodies fail-closed.
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    node_env = {**os.environ, "CK_SPDX_REPO_ROOT": str(tmp_path), "CK_SPDX_SITE_ROOT": str(site_dir)}
+    for spec in ("file:../evil", "link:../evil", "git+https://evil.example/repo.git", "https://evil.example/pkg.tgz", "foo.tgz"):
+        (tmp_path / "pnpm-lock.yaml").write_text(
+            "# SPDX-License-Identifier: Apache-2.0\n"
+            "lockfileVersion: '9.0'\n"
+            "packages:\n"
+            f"  '@scope/demo@1.2.3':\n    resolution: {{integrity: {sri}}}\n"
+            "snapshots:\n"
+            "  '@scope/demo@1.2.3(react@19.0.0)':\n"
+            "    dependencies:\n"
+            f"      evil-dep: {spec}\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run([node_bin, str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=node_env, capture_output=True, text=True, check=False)
+        assert proc.returncode != 0 and "snapshots" in proc.stderr, f"Node check-spdx.mjs missed snapshots body specifier {spec!r}: rc={proc.returncode} stderr={proc.stderr}"
 
 
 def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:
