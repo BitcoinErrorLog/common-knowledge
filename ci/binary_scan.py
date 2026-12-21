@@ -3,8 +3,7 @@
 
 from __future__ import annotations
 
-import re
-import struct
+import re, struct
 from pathlib import Path
 
 from ck_core.constants import BANNED_NATIVE_LIBRARY_PREFIXES
@@ -12,8 +11,7 @@ from ck_core.constants import BANNED_NATIVE_LIBRARY_PREFIXES
 _LC_DYLIB_CMDS = frozenset({0x0000000C, 0x80000018, 0x8000001F})
 _FAT_MAGICS = frozenset({0xCAFEBABE, 0xBEBAFECA, 0xCAFEBABF, 0xBFBAFECA})
 _THIN_MAGICS = {0xFEEDFACE: (">", False), 0xCEFAEDFE: ("<", False), 0xFEEDFACF: (">", True), 0xCFFAEDFE: ("<", True)}
-_ASCII_STR_RE = re.compile(rb"[\x20-\x7e]{5,}")
-_UTF16LE_STR_RE = re.compile(rb"(?:[\x20-\x7e]\x00){5,}")
+_ASCII_STR_RE, _UTF16LE_STR_RE = re.compile(rb"[\x20-\x7e]{5,}"), re.compile(rb"(?:[\x20-\x7e]\x00){5,}")
 _LIB_SUBSTR_RE = re.compile(r"[A-Za-z0-9_./\\-]+\.(?:so(?:\.[0-9]+)*|dll|dylib)", re.I)
 
 
@@ -35,14 +33,10 @@ def parse_elf_dependencies(raw: bytes) -> tuple[list[str], bool]:
     if len(raw) < 52 or not raw.startswith(b"\x7fELF") or raw[4] not in (1, 2) or raw[5] not in (1, 2):
         raise ValueError("truncated or corrupt ELF header")
     is64, end = raw[4] == 2, ("<" if raw[5] == 1 else ">")
-    if is64:
-        if len(raw) < 64:
-            raise ValueError("truncated 64-bit ELF header")
-        e_shoff = struct.unpack_from(f"{end}Q", raw, 40)[0]
-        e_shentsize, e_shnum = struct.unpack_from(f"{end}HH", raw, 58)
-    else:
-        e_shoff = struct.unpack_from(f"{end}I", raw, 32)[0]
-        e_shentsize, e_shnum = struct.unpack_from(f"{end}HH", raw, 46)
+    if is64 and len(raw) < 64:
+        raise ValueError("truncated 64-bit ELF header")
+    e_shoff = struct.unpack_from(f"{end}{'Q' if is64 else 'I'}", raw, 40 if is64 else 32)[0]
+    e_shentsize, e_shnum = struct.unpack_from(f"{end}HH", raw, 58 if is64 else 46)
 
     sections: list[tuple[int, int, int, int, int]] = []
     for idx in range(e_shnum):
@@ -50,14 +44,12 @@ def parse_elf_dependencies(raw: bytes) -> tuple[list[str], bool]:
         if off + e_shentsize > len(raw):
             raise ValueError("truncated ELF section header table")
         if is64 and e_shentsize >= 64:
-            sh_type = struct.unpack_from(f"{end}I", raw, off + 4)[0]
+            sh_type, sh_link = struct.unpack_from(f"{end}I", raw, off + 4)[0], struct.unpack_from(f"{end}I", raw, off + 40)[0]
             sh_off, sh_sz = struct.unpack_from(f"{end}QQ", raw, off + 24)
-            sh_link = struct.unpack_from(f"{end}I", raw, off + 40)[0]
             sh_ent = struct.unpack_from(f"{end}Q", raw, off + 56)[0]
         elif not is64 and e_shentsize >= 40:
-            sh_type = struct.unpack_from(f"{end}I", raw, off + 4)[0]
+            sh_type, sh_ent = struct.unpack_from(f"{end}I", raw, off + 4)[0], struct.unpack_from(f"{end}I", raw, off + 36)[0]
             sh_off, sh_sz, sh_link = struct.unpack_from(f"{end}III", raw, off + 16)
-            sh_ent = struct.unpack_from(f"{end}I", raw, off + 36)[0]
         else:
             break
         sections.append((sh_type, sh_off, sh_sz, sh_link, sh_ent))
@@ -196,16 +188,10 @@ def scan_binary_artifact(path: Path) -> list[str]:
         return [f"[binary-corrupt] {path}: {exc}"]
 
     errors = [f"[{kind}-dep] {path}: banned linked native library {lib!r}" for lib in deps if is_banned_native_lib(lib)]
-    strings = [m.group(0).decode("ascii") for m in _ASCII_STR_RE.finditer(raw)]
-    strings.extend(m.group(0).decode("utf-16-le") for m in _UTF16LE_STR_RE.finditer(raw))
-    if not has_dlopen:
-        has_dlopen = any(s in {"dlopen", "dlsym", "dlmopen", "LoadLibraryA", "LoadLibraryW", "LoadLibraryExW"} for s in strings)
+    strings = [m.group(0).decode("ascii") for m in _ASCII_STR_RE.finditer(raw)] + [m.group(0).decode("utf-16-le") for m in _UTF16LE_STR_RE.finditer(raw)]
+    has_dlopen = has_dlopen or any(s in {"dlopen", "dlsym", "dlmopen", "LoadLibraryA", "LoadLibraryW", "LoadLibraryExW"} for s in strings)
     dep_set = set(deps)
-    bad_strs: set[str] = set()
-    for s in strings:
-        for cand in _LIB_SUBSTR_RE.findall(s):
-            if cand not in dep_set and is_banned_native_lib(cand):
-                bad_strs.add(cand)
+    bad_strs = {c for s in strings for c in _LIB_SUBSTR_RE.findall(s) if c not in dep_set and is_banned_native_lib(c)}
     note = "with dynamic loader symbol" if has_dlopen else "in binary strings"
     errors.extend(f"[{kind}-dlopen] {path}: banned native library reference {b!r} ({note})" for b in sorted(bad_strs))
     return errors

@@ -3,18 +3,18 @@
 # Common Knowledge: Decisions Register
 
 - **Project:** Common Knowledge (Synonym's Independent Intelligence pillar, formerly seeded as Pubky Open Lab and briefly Mixup)
-- **Last updated:** Dec 20, 2026, 1:57 PM ET (18:57 UTC)
+- **Last updated:** Dec 21, 2026, 2:53 AM ET (07:53 UTC)
 - **Rule:** Maintainer-managed decisions register; answered items live at the bottom with date and disposition.
 
 ## Open Summary
 
-No blocking decisions are currently open.
+None currently open.
 
 ---
 
 ## Open Decisions
 
-None right now.
+None currently open.
 
 ---
 
@@ -86,3 +86,7 @@ None right now.
 ### OL15: Promotional product website in the Phase 0 plan
 - **Answered:** Dec 20, 2026 (Decision locked)
 - **Disposition:** Add Wave 1F (`apps/site/`) to [`plans/common-knowledge-phase-0.plan.md`](../plans/common-knowledge-phase-0.plan.md) to build and ship a polished, modern Ring 1 `Apache-2.0` promotional product website for **Common Knowledge** inside `BitcoinErrorLog/common-knowledge` using strictly [`OL9`](decisions.md) Ring 2 permissive dependencies, zero proprietary fonts/analytics/trackers/CDNs, zero raw cryptographic or capability jargon dumps on primary consumer screens, and zero self-inserted prototype or pre-production disclaimer callouts. Showcase the Independent Intelligence thesis, verifiable Pubky provenance, BitTorrent v2 + HTTPS artifact distribution, interactive `ck` quickstart, three-ring open-source pledge, and Credible-Exit guarantee, gated by `ci/check_purity.py` + CycloneDX SBOM checks and real Chromium Playwright desktop and mobile visual/interaction proofs.
+
+### OL16: Wave 1A stack (PR #1, PR #3, PR #5) Round 3 review gate disposition
+- **Answered:** Dec 21, 2026 (Decision locked)
+- **Disposition:** Approved recommended default. Land one compact, revert-tested commit per pull request closing the bounded Round 3 `P1` hardenings across [PR #1](https://github.com/BitcoinErrorLog/mixup/pull/1) (7 `ci/check_purity.py` edge cases covering markerless protocol-0/ASCII `INST` pickles, `.get()`/`.pop()`/`.setdefault()` on `__dict__`/`vars()`, minified or block-commented JS imports, optional-dependency extra propagation, pnpm v6 key normalization plus installed-vs-locked version checks, full purl and calendar-valid CycloneDX timestamps, and separate installed-payload vs wheel SHA-256 override checks), [PR #3](https://github.com/BitcoinErrorLog/mixup/pull/3) (restricting `validate_gguf_bytes` utility/1D exemptions strictly to unquantized `F32`/`F16`/`BF16` tensors on canonical role suffixes while requiring at least one primary-type core 2D tensor, failing closed in `_is_executable_ascii_pickle` when a syntactically valid pickle stream hits the 512-op or 64 KiB budget plus `EXT1`/`EXT2`/`EXT4`, and requiring verified publisher/delegation authorization on `ReleaseRecord` `parent_release` lineage), and [PR #5](https://github.com/BitcoinErrorLog/mixup/pull/5) (completing the Rust `is_executable_ascii_pickle` opcode argument table for `BINFLOAT`, `PERSID`, `BINPERSID`, `FRAME`, `BINUNICODE8`, `LONG1`/`LONG4`, `EXT1`/`EXT2`/`EXT4`, and fail-closed valid-stream budget plus mirroring the [PR #3](https://github.com/BitcoinErrorLog/mixup/pull/3) GGUF and `parent_release` updates in `crates/ck-core/`). Keep every PR `<= 2,500` non-empty code LOC and `4/4` GitHub Actions CI green, merge the Wave 1A stack onto `main` on that pinned delta without running a 4th audit round, rebase [PR #2](https://github.com/BitcoinErrorLog/mixup/pull/2), and fan out Waves 1B through 1E in parallel.

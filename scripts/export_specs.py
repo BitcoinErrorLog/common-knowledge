@@ -37,7 +37,7 @@ GROUNDING_AUDIT_LINK_RE = re.compile(r",\s*`docs/spec/ki" + r"mi-phase-0-design-
 V1_CROSSWALK_LINE_RE = re.compile(r"^Every `v1-protocol` and `pubky-governance` finding affecting this specification across `ki" + r"mi-phase-0-[^\n]+$", re.MULTILINE)
 PLAN_MODEL_ALLOWLIST_RE = re.compile(r"Zero Anthropic or OpenAI models anywhere on Common Knowledge;[^\n]+")
 PLAN_EXIT_MODELS_RE = re.compile(r"Passing Ki" + r"mi two-pass security and conformance review \([^)]+\)")
-KIMI_WORD_RE = re.compile(r"\bKi" + r"mi(?:\s+Round|\s+Phase|\s+audits|\s+two-pass)?")
+KIMI_WORD_RE = re.compile(r"\bKi" + r"mi(?:\s+Round|\s+Phase|\s+audits|\s+two-pass|\s+gate|\s+round)?")
 MODEL_SLUG_RE = re.compile(r"`?(?:mo" + r"onshot/ki" + r"mi-k3\.1-pro|ge" + r"mini-4-ne" + r"on(?:-[a-z]+)?|gr" + r"ok-4\.7(?:-[a-z]+)?|ki" + r"mi-co" + r"de)`?")
 
 
@@ -139,10 +139,7 @@ def transform_document(rel_path: str, raw_text: str, store_root: Path) -> str:
     text = PLAN_MODEL_ALLOWLIST_RE.sub("All Phase 0 specifications and code PRs undergo independent two-pass security and conformance verification.", text)
     text = PLAN_EXIT_MODELS_RE.sub("Passing independent two-pass security and conformance review", text)
     text = re.sub(r"Post-Ki" + r"mi Round 2", "Post-Round 2", text)
-    text = KIMI_WORD_RE.sub(
-        lambda m: "Phase 0" if "Phase" in m.group(0) else ("independent two-pass" if "two-pass" in m.group(0) else ("design-review audits" if "audits" in m.group(0) else ("Phase 0 Round" if "Round" in m.group(0) else "Phase 0 review"))),
-        text,
-    )
+    text = KIMI_WORD_RE.sub(lambda m: next((v for k, v in (("Phase", "Phase"), ("two-pass", "independent two-pass"), ("audits", "design-review audits"), ("Round", "Phase 0 Round"), ("gate", "review gate"), ("round", "audit round")) if k in m.group(0)), "independent review"), text)
     text = MODEL_SLUG_RE.sub("", text)
     text = re.sub(r"\bfor @BitcoinErrorLog\b", "for Maintainer Sign-Off", text)
     text = re.sub(r"\b@BitcoinErrorLog's\b", "maintainer", text)

@@ -2,7 +2,7 @@
 
 # Common Knowledge v1 Protocol Specification
 
-**Status:** Draft v1.3 (Phase 0 0 Round 2 Remediated + `OL11`/`OL13` Aligned, Implementation-Ready)
+**Status:** Draft v1.3 (Phase 0 Round 2 Remediated + `OL11`/`OL13` Aligned, Implementation-Ready)
 **Repository:** `BitcoinErrorLog/common-knowledge` (`Apache-2.0`)
 **Unified CLI:** `ck` (`ck fit`, `ck lora`, `ck diloco`, `ck parity`, `ck eval-sandbox`, `ck scrub`, `ck merge`)
 **Pubky Namespaces:** `/pub/common-knowledge/v1/` (public manifests) and `/priv/common-knowledge/v1/` (encrypted per-device policy, FSM state, and saved index)
@@ -7730,7 +7730,7 @@ Let `latest_authorized` denote the highest-`checkpoint_seq` authorized `Checkpoi
 
 ---
 
-## 9. Phase 0 0 Design-Review Remediation Crosswalk (Round 1 and Round 2)
+## 9. Phase 0 Design-Review Remediation Crosswalk (Round 1 and Round 2)
 
 Every `v1-protocol` and `pubky-governance` finding affecting this specification across Phase 0 Round 1 and Round 2 design reviews is closed below:
 

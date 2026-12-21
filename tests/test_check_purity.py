@@ -33,15 +33,9 @@ def _synth_macho64(dylib_path: bytes, fat: bool = False) -> bytes:
 
 def _synth_pe64(dll_name: bytes, extra_utf16: bytes = b"") -> bytes:
     buf = bytearray(0x500)
-    buf[0:2] = b"MZ"
-    struct.pack_into("<I", buf, 0x3C, 0x80)
-    buf[0x80:0x84] = b"PE\x00\x00"
-    struct.pack_into("<H", buf, 0x86, 1)
-    struct.pack_into("<H", buf, 0x94, 240)
-    struct.pack_into("<H", buf, 0x98, 0x20B)
-    struct.pack_into("<II", buf, 0x98 + 120, 0x1000, 40)
-    struct.pack_into("<IIII", buf, 0x98 + 240 + 8, 0x300, 0x1000, 0x300, 0x200)
-    struct.pack_into("<IIIII", buf, 0x200, 1, 0, 0, 0x1040, 1)
+    buf[0:2], buf[0x80:0x84] = b"MZ", b"PE\x00\x00"
+    for fmt, off, vals in (("<I", 0x3C, (0x80,)), ("<H", 0x86, (1,)), ("<H", 0x94, (240,)), ("<H", 0x98, (0x20B,)), ("<II", 0x98 + 120, (0x1000, 40)), ("<IIII", 0x98 + 240 + 8, (0x300, 0x1000, 0x300, 0x200)), ("<IIIII", 0x200, (1, 0, 0, 0x1040, 1))):
+        struct.pack_into(fmt, buf, off, *vals)
     buf[0x240 : 0x240 + len(dll_name) + 1] = dll_name + b"\x00"
     if extra_utf16:
         buf[0x300 : 0x300 + len(extra_utf16)] = extra_utf16
@@ -49,65 +43,54 @@ def _synth_pe64(dll_name: bytes, extra_utf16: bytes = b"") -> bytes:
 
 
 def test_a8_selected_branch_spdx_provenance_and_cli_parity() -> None:
+    ds, tp = "dataset_and_base_weights", "third_party_code"
     assert (len(THIRD_PARTY_CODE_SPDX), len(DATASET_AND_BASE_WEIGHTS_SPDX), len(PUBLIC_DOMAIN_PROVENANCE)) == (12, 12, 4)
-    # Selected-branch provenance: MIT OR CC0-1.0 chooses MIT without provenance; GPL OR CC0-1.0 requires provenance.
-    assert evaluate_spdx("MIT OR CC0-1.0", "dataset_and_base_weights") == "MIT"
-    assert evaluate_spdx("CC0-1.0 OR MIT", "dataset_and_base_weights") == "MIT"
-    assert evaluate_spdx("(CC0-1.0 OR Apache-2.0) AND MIT", "dataset_and_base_weights") == "(Apache-2.0 AND MIT)"
-    assert evaluate_spdx("GPL-3.0-only OR CC0-1.0", "dataset_and_base_weights", "cc0_dedication") == "CC0-1.0"
-    assert evaluate_spdx("Apache-2.0 WITH LLVM-exception", "third_party_code") == "Apache-2.0 WITH LLVM-exception"
-    assert evaluate_spdx("BSL-1.0", "third_party_code") == "BSL-1.0"
-
+    for expr, cat, prov, exp in (
+        ("MIT OR CC0-1.0", ds, None, "MIT"), ("CC0-1.0 OR MIT", ds, None, "MIT"),
+        ("(CC0-1.0 OR Apache-2.0) AND MIT", ds, None, "(Apache-2.0 AND MIT)"),
+        ("GPL-3.0-only OR CC0-1.0", ds, "cc0_dedication", "CC0-1.0"),
+        ("Apache-2.0 WITH LLVM-exception", tp, None, "Apache-2.0 WITH LLVM-exception"), ("BSL-1.0", tp, None, "BSL-1.0"),
+    ):
+        assert evaluate_spdx(expr, cat, prov) == exp
     for bad in (
-        ("GPL-3.0-only OR CC0-1.0", "dataset_and_base_weights", None),
-        ("CC0-1.0 AND MIT", "dataset_and_base_weights", None),
-        ("CC0-1.0", "dataset_and_base_weights", "pdm_1_0"),
-        ("PDM-1.0", "dataset_and_base_weights", "cc0_dedication"),
-        ("Apache-2.0", "dataset_and_base_weights", "cc0_dedication"),
-        ("CC0-1.0", "third_party_code", "cc0_dedication"),
-        ("CC0-1.0 WITH LLVM-exception", "dataset_and_base_weights", "cc0_dedication"),
-        ("MIT\u00a0OR\u00a0GPL-3.0-only", "third_party_code", None),
-        ("(" * 33 + "MIT" + ")" * 33, "third_party_code", None),
-        ("BUSL-1.1", "third_party_code", None),
-        ("MPL-2.0", "third_party_code", None),
+        ("GPL-3.0-only OR CC0-1.0", ds, None), ("CC0-1.0 AND MIT", ds, None), ("CC0-1.0", ds, "pdm_1_0"),
+        ("PDM-1.0", ds, "cc0_dedication"), ("Apache-2.0", ds, "cc0_dedication"), ("CC0-1.0", tp, "cc0_dedication"),
+        ("CC0-1.0 WITH LLVM-exception", ds, "cc0_dedication"), ("MIT\u00a0OR\u00a0GPL-3.0-only", tp, None),
+        ("(" * 33 + "MIT" + ")" * 33, tp, None), ("BUSL-1.1", tp, None), ("MPL-2.0", tp, None),
     ):
         with pytest.raises(SpdxError):
             evaluate_spdx(*bad)
-
-    # Mixed multi-license dataset passes provenance only to PD expressions; spurious provenance fails.
     assert validate_dataset_record_licenses(["CC0-1.0", "Apache-2.0"], "cc0_dedication") == []
     assert validate_dataset_record_licenses(["Apache-2.0"], "cc0_dedication")
-    assert ck_cli_main(["spdx-check", "CC0-1.0", "--category", "dataset_and_base_weights"]) == 2
-    assert ck_cli_main(["spdx-check", "CC0-1.0", "--category", "dataset_and_base_weights", "--provenance", "cc0_dedication"]) == 0
+    assert ck_cli_main(["spdx-check", "CC0-1.0", "--category", ds]) == 2
+    assert ck_cli_main(["spdx-check", "CC0-1.0", "--category", ds, "--provenance", "cc0_dedication"]) == 0
     if shutil.which("cargo"):
-        assert subprocess.run(["cargo", "run", "-q", "--locked", "--", "spdx-check", "CC0-1.0", "--category", "dataset_and_base_weights"], cwd=REPO_ROOT, capture_output=True).returncode != 0
-        assert subprocess.run(["cargo", "run", "-q", "--locked", "--", "spdx-check", "CC0-1.0", "--category", "dataset_and_base_weights", "--provenance", "cc0_dedication"], cwd=REPO_ROOT, capture_output=True).returncode == 0
+        assert subprocess.run(["cargo", "run", "-q", "--locked", "--", "spdx-check", "CC0-1.0", "--category", ds], cwd=REPO_ROOT, capture_output=True).returncode != 0
+        assert subprocess.run(["cargo", "run", "-q", "--locked", "--", "spdx-check", "CC0-1.0", "--category", ds, "--provenance", "cc0_dedication"], cwd=REPO_ROOT, capture_output=True).returncode == 0
 
 
-@pytest.mark.parametrize(
-    "bad_code",
-    [
+def test_a1_a2_python_ast_bypasses_blocked() -> None:
+    for bad_code in (
         "import torch as t\nt.load('m.pt')\ndef helper():\n    import numpy as t\n",
         "import torch\na, b = torch.load, 1\na('m.pt')\n",
         "import torch\ntorch.__dict__['load']('m.pt')\n",
         "import torch\nvars(torch)['load']('m.pt')\n",
         "import ctypes\nctypes.__dict__['CDLL']('libcuda.so.1')\n",
         "import cffi\ncffi.FFI().dlopen('libmkl_rt.so')\n",
-        "__import__('pickle')\n",
-        "import importlib\nimportlib.import_module(mod_name)\n",
-        "getattr(mod, 'loads')(b'')\n",
-        "import operator\noperator.attrgetter('read_pickle')(pd)\n",
-        "eval('1 + 1')\n",
-        "import marshal\nmarshal.loads(b'')\n",
-        "import yaml\nyaml.load('a: 1')\n",
+        "__import__('pickle')\n", "import importlib\nimportlib.import_module(mod_name)\n",
+        "getattr(mod, 'loads')(b'')\n", "import operator\noperator.attrgetter('read_pickle')(pd)\n",
+        "eval('1 + 1')\n", "import marshal\nmarshal.loads(b'')\n", "import yaml\nyaml.load('a: 1')\n",
         "import numpy as np\nnp.load('a.npy', None, True)\n",
         "import ctypes\nctypes.CDLL(name='libnvidia-ml.so.1')\n",
         "import ctypes\nctypes.CDLL('lib' + 'cuda.so.1')\n",
         "import ctypes.util\nctypes.util.find_library('cuda')\n",
-    ],
-)
-def test_a1_a2_python_ast_bypasses_blocked(bad_code: str) -> None:
-    assert scan_python_ast(bad_code, filename="python/ck_core/bad.py", ban_eval_exec=True)
+        "import torch\ntorch.__dict__.get('load')('m.pt')\n",
+        "import torch\nvars(torch).get('load')('m.pt')\n",
+        "import ctypes\nctypes.__dict__.get('CDLL')('libcuda.so.1')\n",
+        "import torch\ntorch.__dict__.pop('load')('m.pt')\n",
+        "import torch\ntorch.__dict__.setdefault('load', None)\n",
+    ):
+        assert scan_python_ast(bad_code, filename="python/ck_core/bad.py", ban_eval_exec=True), bad_code
 
 
 def test_a1_lexical_scope_safe_json_pep263_and_polyglots(tmp_path: Path) -> None:
@@ -134,17 +117,22 @@ def test_a1_lexical_scope_safe_json_pep263_and_polyglots(tmp_path: Path) -> None
         zf.writestr("archive/data.pkl", b"\x80\x04")
     zbuf.write_bytes(b'{"ok":1}\n' + zbuf.read_bytes())
     (tmp_path / "proto0.dat").write_bytes(b"cbuiltins\neval\n(S'1+1'\ntR.")
+    (tmp_path / "inst0.dat").write_bytes(b"i__main__\nEvil\n.")
+    (tmp_path / "benign0.dat").write_bytes(b"S'hello'\np0\n.")
     (tmp_path / "fake.safetensors").write_bytes(b"\x7fELF" + b"\x00" * 64)
     joined = "\n".join(check_banned_artifact_files(tmp_path))
-    assert "archive/data.pkl" in joined and "ASCII protocol-0/1 pickle" in joined and "disguised native" in joined
+    assert all(k in joined for k in ("archive/data.pkl", "proto0.dat", "inst0.dat", "benign0.dat", "disguised native"))
 
 
 def test_a2_utf16le_pe_substring_truncated_and_multiline_sources(tmp_path: Path) -> None:
-    assert scan_non_python_source('dlopen("lib" "cuda.so.1", 1);', "a.c")
-    assert scan_non_python_source('LoadLibraryW(L"nvml" L".dll");', "w.c")
-    assert scan_non_python_source('libloading::Library::new(concat!("lib", "nvidia-ml.so.1"));', "a.rs")
-    assert scan_non_python_source('import "@qvac/sdk";', "side.ts")
-    assert scan_non_python_source('export { x } from "hyperswarm";', "reexp.ts")
+    for src, fn in (
+        ('dlopen("lib" "cuda.so.1", 1);', "a.c"), ('LoadLibraryW(L"nvml" L".dll");', "w.c"),
+        ('libloading::Library::new(concat!("lib", "nvidia-ml.so.1"));', "a.rs"),
+        ('import "@qvac/sdk";', "s.ts"), ('export { x } from "hyperswarm";', "r.ts"),
+        ('import{x}from"@qvac/sdk";', "m1.ts"), ('export{x}from"hyperswarm";', "m2.ts"),
+        ('import/*c*/"@qvac/sdk";', "m3.ts"),
+    ):
+        assert scan_non_python_source(src, fn), f"missed {src}"
 
     # PE UTF-16LE LoadLibraryW string + embedded substring + truncated ELF/PE/Mach-O fail closed
     pe_u16 = tmp_path / "u16.exe"
@@ -199,15 +187,34 @@ def test_a3_a4_a5_a6_headers_lockfiles_overrides_and_strict_sbom(tmp_path: Path)
 
     sbom = generate_cyclonedx_sbom(comps)
     assert validate_cyclonedx_sbom(sbom) == []
-    bad_serial = dict(sbom, serialNumber="not-a-uuid")
-    assert validate_cyclonedx_sbom(bad_serial)
-    bad_no_hash = dict(sbom, components=[{k: v for k, v in comps[0].items() if k != "hashes"}])
-    assert validate_cyclonedx_sbom(bad_no_hash)
+    assert validate_cyclonedx_sbom(dict(sbom, serialNumber="not-a-uuid"))
+    assert validate_cyclonedx_sbom(dict(sbom, metadata={**sbom["metadata"], "timestamp": "2026-99-99T99:99:99Z"}))
+    assert validate_cyclonedx_sbom(dict(sbom, components=[{**comps[0], "purl": "pkg:"}]))
+    assert validate_cyclonedx_sbom(dict(sbom, components=[{k: v for k, v in comps[0].items() if k != "hashes"}]))
 
-    # pnpm-lock.yaml missing license in node_modules fails closed
-    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {integrity: " + sri + "}\n")
-    _, pnpm_errs = check_lockfiles_and_node(tmp_path, ovs, artifact_dir=art_dir, static_only=False)
-    assert any("pnpm-lock.yaml" in e for e in pnpm_errs)
+    # pnpm-lock.yaml: v6 leading-/ banned key + installed-vs-locked version mismatch fails closed; uv.lock version mismatch fails closed
+    (tmp_path / "node_modules" / "foo").mkdir(parents=True)
+    (tmp_path / "node_modules" / "foo" / "package.json").write_text(json.dumps({"name": "foo", "version": "9.9.9", "license": "MIT"}))
+    (tmp_path / "pnpm-lock.yaml").write_text(
+        f"lockfileVersion: '6.0'\npackages:\n  /nvidia-cublas-cu12@12.0.0:\n    resolution: {{integrity: {sri}}}\n"
+        f"  foo@1.0.0:\n    resolution: {{integrity: {sri}}}\n"
+    )
+    (tmp_path / "uv.lock").write_text('version = 1\n[[package]]\nname = "blake3"\nversion = "0.0.1"\n')
+    _, lk_errs = check_lockfiles_and_node(tmp_path, ovs, artifact_dir=art_dir, static_only=False)
+    lk_txt = "\n".join(lk_errs)
+    assert "nvidia-cublas-cu12" in lk_txt and "foo==1.0.0" in lk_txt and "blake3==0.0.1" in lk_txt
+
+    # Item 7: PyPI override compares wheel archive bytes against ov["sha256"], not unpacked installed-payload hash; Item 4: optional group extra propagation
+    from ci.check_purity import _build_verified_component, _collect_python_components
+    whl = art_dir / "blake3-1.0.12.whl"
+    whl.write_bytes(b"fake-wheel-bytes")
+    wsha = hashlib.sha256(b"fake-wheel-bytes").hexdigest()
+    py_ov = {("pypi", "blake3", "1.0.12"): {"ecosystem": "pypi", "name": "blake3", "version": "1.0.12", "spdx": "Apache-2.0", "sha256": wsha, "artifact_filename": whl.name, "copying_commit": "b" * 40, "reason": "ok"}}
+    c_py, e_py = _build_verified_component("pypi", "blake3", "1.0.12", "pkg:pypi/blake3@1.0.12", None, {"alg": "SHA-256", "content": "0" * 64}, py_ov, art_dir, lock_hash_is_archive=False)
+    assert e_py is None and c_py is not None and c_py["hashes"][0]["content"] == wsha
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nlicense = {text = "Apache-2.0"}\n[project.optional-dependencies]\ngpu = ["tqdm; extra == \'gpu\'"]\n')
+    _, opt_errs, _ = _collect_python_components(tmp_path, {}, static_only=True)
+    assert any("tqdm" in e for e in opt_errs)
 
 
 def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:
