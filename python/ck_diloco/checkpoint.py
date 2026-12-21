@@ -1,0 +1,513 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Four-slot crash-atomic zero-pickle checkpointing with streaming 2 GiB verification, mmap resume, WAL journal, and real SBOM."""
+
+from __future__ import annotations
+
+import hashlib, importlib.metadata as importlib_metadata, json, math, mmap, os, shutil, stat, struct, uuid
+from collections.abc import Iterator, Mapping as MappingABC, Sequence as SequenceABC
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import blake3
+from jsonschema import ValidationError
+
+from ck_core.constants import BANNED_ARTIFACT_EXTENSIONS, SAFETENSORS_HEADER_HARD_CAP
+from ck_core.crypto import CryptoContractError, record_canonical_blake3, verify_publisher_authorization
+from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
+from ck_core.paths import _sha256_merkle_root, build_checkpoint_path, compute_bundle_merkle_blake3, step_bucket, validate_relative_path
+from ck_core.validators import ArtifactValidationError, MAX_TENSOR_NUMEL, SAFETENSORS_DTYPE_BYTES, _max_json_depth, reject_banned_magic_and_polyglots, validate_safetensors_bytes, validate_unpacked_source_tree
+from ck_diloco.codec import _check_bf16_bytes_finite, decode_safetensors_dict, encode_safetensors_dict, pack_f32_bytes, unpack_f32_bytes
+from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_dict, build_canonical_locators, crockford_encode_timestamp_id, file_digests, pubkey_z32_from_seed, read_apache_license_bytes, read_file_bounded_nofollow, serialize_records_bundle_jsonl, sign_public_record, validate_against_v1_schema, validate_records_bundle_acyclic, verify_public_record_strict, write_file_nofollow
+
+_PKG_DIR = Path(__file__).resolve().parent
+_CK_DILOCO_MODULES = ("__init__.py", "checkpoint.py", "cli.py", "codec.py", "parity.py", "records.py", "runner.py", "spdx_gate.py", "transport.py")
+DEFAULT_MAX_CKPT_FILE_BYTES, DEFAULT_MAX_TENSOR_BYTES, DEFAULT_MAX_MATERIALIZE_BYTES = 16_777_216, 2_147_483_648, 67_108_864
+_FLOAT_DTYPES, _ZERO32 = frozenset({"F32", "BF16", "F16", "F64", "F8_E5M2", "F8_E4M3"}), b"\x00" * 32
+
+
+class CheckpointError(ValueError):
+    """Raised when a 4-slot checkpoint fails integrity, trust-anchor auth, acyclicity, or schema checks."""
+    def __init__(self, message: str, *, stages: Mapping[str, bool] | None = None) -> None:
+        super().__init__(message)
+        self.stages: dict[str, bool] = dict(stages or {"schema_valid": False, "zero_pickle_verified": False, "bundle_hashes_verified": False, "state_roles_complete": False, "publisher_authorized": False})
+
+
+class _F32MmapView(SequenceABC):
+    """Read-only zero-copy F32 Sequence[float] backed by a verified mmap safetensors slice."""
+    def __init__(self, mm: mmap.mmap, start: int, end: int) -> None:
+        self._mm, self._start, self._end, self._n = mm, start, end, (end - start) // 4
+    def __len__(self) -> int: return self._n
+    def __getitem__(self, idx: int | slice) -> Any:
+        if isinstance(idx, slice): return [struct.unpack_from("<f", self._mm, self._start + i * 4)[0] for i in range(*idx.indices(self._n))]
+        i = idx + self._n if idx < 0 else idx
+        if not (0 <= i < self._n): raise IndexError(idx)
+        return struct.unpack_from("<f", self._mm, self._start + i * 4)[0]
+    def __iter__(self) -> Iterator[float]: return (v for (v,) in struct.iter_unpack("<f", memoryview(self._mm)[self._start : self._end]))
+    def to_list(self) -> list[float]: return [v for (v,) in struct.iter_unpack("<f", memoryview(self._mm)[self._start : self._end])]
+    def __deepcopy__(self, memo: dict[int, Any]) -> list[float]: return self.to_list()
+
+
+class MmapSafetensorsDict(MappingABC):
+    """Lazy mmap-backed F32 state-dict view supporting verified checkpoints up to 2 GiB without list OOM."""
+    def __init__(self, path: Path, *, include_prefix: str | None = None, exclude_prefix: str | None = None, strip_prefix: str | None = None, skip_keys: frozenset[str] = frozenset()) -> None:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or not (10 <= st.st_size <= DEFAULT_MAX_TENSOR_BYTES):
+                raise CheckpointError(f"unsafe mmap safetensors target: {path}")
+            self._mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+        finally:
+            os.close(fd)
+        hdr_len = int(struct.unpack_from("<Q", self._mm, 0)[0]); base = 8 + hdr_len
+        hdr = loads_strict_ijson(self._mm[8:base]); self._entries: dict[str, tuple[list[int], int, int]] = {}
+        for k, v in hdr.items():
+            if k == "__metadata__" or k in skip_keys or (include_prefix and not k.startswith(include_prefix)) or (exclude_prefix and k.startswith(exclude_prefix)):
+                continue
+            if v["dtype"] != "F32":
+                self.close(); raise CheckpointError(f"expected F32 checkpoint tensor for {k!r}, got {v['dtype']!r}")
+            out_k = k[len(strip_prefix) :] if (strip_prefix and k.startswith(strip_prefix)) else k
+            self._entries[out_k] = (list(v["shape"]), base + int(v["data_offsets"][0]), base + int(v["data_offsets"][1]))
+    def __getitem__(self, key: str) -> tuple[list[int], _F32MmapView]:
+        sh, s0, s1 = self._entries[key]; return list(sh), _F32MmapView(self._mm, s0, s1)
+    def __iter__(self) -> Iterator[str]: return iter(self._entries)
+    def __len__(self) -> int: return len(self._entries)
+    def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, tuple[list[int], list[float]]]:
+        return {k: (list(sh), _F32MmapView(self._mm, s0, s1).to_list()) for k, (sh, s0, s1) in self._entries.items()}
+    def close(self) -> None:
+        if getattr(self, "_mm", None) is not None and not self._mm.closed: self._mm.close()
+    def __del__(self) -> None: self.close()
+
+
+class StreamingBep52Hasher:
+    """O(piece_length)-RAM streaming SHA-256, BLAKE3, and exact BEP 52 pieces_root computer."""
+    def __init__(self, piece_length: int = 262_144) -> None:
+        self.piece_length, self.blocks_per_piece = piece_length, piece_length // 16_384
+        self._sha, self._b3, self.byte_length, self._buf, self._first_blocks, self._piece_hashes = hashlib.sha256(), blake3.blake3(), 0, bytearray(), None, []
+
+    def _flush_piece(self, chunk: bytes | memoryview) -> None:
+        blocks = [hashlib.sha256(chunk[i : i + 16_384]).digest() for i in range(0, len(chunk), 16_384)]
+        if self._first_blocks is None and not self._piece_hashes:
+            self._first_blocks = blocks; return
+        if self._first_blocks is not None:
+            self._piece_hashes.append(_sha256_merkle_root(self._first_blocks + [_ZERO32] * (self.blocks_per_piece - len(self._first_blocks)), _ZERO32)); self._first_blocks = None
+        self._piece_hashes.append(_sha256_merkle_root(blocks + [_ZERO32] * (self.blocks_per_piece - len(blocks)), _ZERO32))
+
+    def update(self, data: bytes | bytearray | memoryview) -> None:
+        if not data: return
+        self._sha.update(data); self._b3.update(data); self.byte_length += len(data); self._buf.extend(data)
+        if len(self._buf) >= (pl := self.piece_length):
+            mv, off = memoryview(self._buf), 0
+            while len(mv) - off >= pl:
+                self._flush_piece(mv[off : off + pl]); off += pl
+            mv.release(); del self._buf[:off]
+
+    def digests(self) -> dict[str, Any]:
+        if self._buf:
+            self._flush_piece(memoryview(self._buf)); self._buf.clear()
+        if self.byte_length == 0: root: str | None = None
+        elif not self._piece_hashes: assert self._first_blocks is not None; root = _sha256_merkle_root(self._first_blocks, _ZERO32).hex()
+        else: root = _sha256_merkle_root(self._piece_hashes, _sha256_merkle_root([_ZERO32] * self.blocks_per_piece, _ZERO32)).hex()
+        return {"byte_length": self.byte_length, "sha256": self._sha.hexdigest(), "blake3": self._b3.hexdigest(), "pieces_root": root}
+
+
+def _check_float_chunk_finite(dtype: str, aligned: bytes) -> None:
+    if not aligned: return
+    if dtype == "F32":
+        for marker in (b"\x7f", b"\xff"):
+            pos = aligned.find(marker)
+            while pos != -1:
+                if (pos & 3) == 3 and aligned[pos - 1] >= 0x80: raise ArtifactValidationError("non-finite F32 value (NaN or Inf) detected")
+                pos = aligned.find(marker, pos + 1)
+    elif dtype == "BF16": _check_bf16_bytes_finite(aligned)
+    elif (dtype == "F16" and any((b & 0x7C00) == 0x7C00 for (b,) in struct.iter_unpack("<H", aligned))) or (dtype == "F64" and any(not math.isfinite(v) for (v,) in struct.iter_unpack("<d", aligned))) or (dtype == "F8_E5M2" and any((b & 0x7C) == 0x7C for b in aligned)) or (dtype == "F8_E4M3" and any((b & 0x7F) == 0x7F for b in aligned)):
+        raise ArtifactValidationError(f"non-finite {dtype} value (NaN or Inf) detected")
+
+
+def _pread_exact(fd: int, n: int, offset: int) -> bytes:
+    chunks, rem, pos = [], n, offset
+    while rem > 0 and (c := os.pread(fd, rem, pos)): chunks.append(c); rem -= len(c); pos += len(c)
+    return b"".join(chunks)
+
+
+def stream_file_digests_nofollow(path: Path, *, max_bytes: int, piece_length: int = 262_144) -> dict[str, Any]:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or st.st_size > max_bytes:
+            raise ValueError(f"disallowed or oversized file {path} (nlink={st.st_nlink}, size={st.st_size})")
+        h = StreamingBep52Hasher(piece_length)
+        while chunk := os.read(fd, piece_length):
+            if h.byte_length + len(chunk) > max_bytes: raise ValueError(f"file {path} exceeded {max_bytes}-byte cap")
+            h.update(chunk)
+        return h.digests()
+    finally: os.close(fd)
+
+
+def _verify_safetensors_file_streaming(path: Path, *, max_bytes: int = DEFAULT_MAX_TENSOR_BYTES, piece_length: int = 262_144) -> tuple[dict[str, Any], dict[str, Any]]:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or not (10 <= st.st_size <= max_bytes):
+            raise ArtifactValidationError(f"invalid safetensors file {path} (nlink={st.st_nlink}, size={st.st_size})")
+        size = st.st_size; prefix = _pread_exact(fd, min(size, 65_536), 0); reject_banned_magic_and_polyglots(prefix)
+        if size > 65_536 and b"PK\x05\x06" in _pread_exact(fd, min(size, 65_557), max(0, size - 65_557)):
+            raise ArtifactValidationError("rejected trailing ZIP EOCD polyglot marker")
+        hdr_len = int(struct.unpack_from("<Q", prefix, 0)[0])
+        if hdr_len < 2 or hdr_len > SAFETENSORS_HEADER_HARD_CAP or 8 + hdr_len > size:
+            raise ArtifactValidationError(f"safetensors header_len {hdr_len} out of bounds")
+        try: hdr = loads_strict_ijson(prefix[8 : 8 + hdr_len] if 8 + hdr_len <= len(prefix) else _pread_exact(fd, hdr_len, 8))
+        except Exception as exc: raise ArtifactValidationError(f"invalid safetensors JSON header: {exc}") from exc
+        if not isinstance(hdr, dict) or _max_json_depth(hdr, limit=4) > 4:
+            raise ArtifactValidationError("safetensors header must be JSON object with depth <= 4")
+        data_base, data_len, intervals, tensor_count = 8 + hdr_len, size - (8 + hdr_len), [], 0
+        for key, val in hdr.items():
+            if key == "__metadata__":
+                if not isinstance(val, dict) or not all(isinstance(mk, str) and isinstance(mv, str) for mk, mv in val.items()) or len(json.dumps(val, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 65_536:
+                    raise ArtifactValidationError("safetensors __metadata__ invalid or > 65,536 bytes")
+                continue
+            tensor_count += 1
+            if tensor_count > 65_536 or not isinstance(val, dict) or set(val.keys()) != {"dtype", "shape", "data_offsets"}:
+                raise ArtifactValidationError(f"malformed tensor descriptor for {key!r}")
+            dtype, shape, offs = val["dtype"], val["shape"], val["data_offsets"]
+            if not isinstance(dtype, str) or dtype not in SAFETENSORS_DTYPE_BYTES or not isinstance(shape, list) or any(not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in shape) or not isinstance(offs, list) or len(offs) != 2 or any(not isinstance(o, int) or isinstance(o, bool) or o < 0 for o in offs):
+                raise ArtifactValidationError(f"invalid dtype/shape/data_offsets for {key!r}")
+            numel = 1
+            for d in shape:
+                numel *= d
+                if numel > MAX_TENSOR_NUMEL: raise ArtifactValidationError(f"tensor element count exceeds 2^62 ceiling for {key!r}")
+            s0, s1 = offs
+            if s0 > s1 or s1 > data_len or (s1 - s0) != numel * SAFETENSORS_DTYPE_BYTES[dtype]:
+                raise ArtifactValidationError(f"invalid data_offsets [{s0}, {s1}) for {key!r}")
+            intervals.append((s0, s1, dtype, key, list(shape)))
+        intervals.sort(key=lambda it: (it[0], it[1])); cur = 0
+        for s0, s1, _, name, _ in intervals:
+            if s0 != cur: raise ArtifactValidationError(f"gap or overlap in safetensors offsets at {name!r}")
+            cur = s1
+        if cur != data_len: raise ArtifactValidationError(f"safetensors trailing unreferenced bytes ({data_len - cur} B)")
+        hasher, file_pos, iv_idx, carry = StreamingBep52Hasher(piece_length), 0, 0, b""
+        while chunk := os.read(fd, piece_length):
+            if hasher.byte_length + len(chunk) > max_bytes: raise ArtifactValidationError(f"safetensors exceeded {max_bytes}-byte cap")
+            hasher.update(chunk); c_start, c_end = file_pos, file_pos + len(chunk); file_pos = c_end
+            if c_end <= data_base: continue
+            d_off, d_pos = max(0, data_base - c_start), max(0, c_start - data_base)
+            while d_off < len(chunk) and iv_idx < len(intervals):
+                _, s1, dtype, _, _ = intervals[iv_idx]; take = min(len(chunk) - d_off, s1 - d_pos)
+                if dtype in _FLOAT_DTYPES:
+                    es, buf = SAFETENSORS_DTYPE_BYTES[dtype], (carry + chunk[d_off : d_off + take]) if carry else chunk[d_off : d_off + take]
+                    rem = len(buf) % es; carry, aligned = (buf[len(buf) - rem :], buf[: len(buf) - rem]) if rem else (b"", buf)
+                    _check_float_chunk_finite(dtype, aligned)
+                d_off += take; d_pos += take
+                if d_pos == s1:
+                    if carry: raise ArtifactValidationError("unaligned float tail in safetensors stream")
+                    iv_idx += 1
+        if file_pos != size: raise ArtifactValidationError("TOCTOU file size change during safetensors stream")
+        return hasher.digests(), {"tensor_count": tensor_count, "header_bytes": hdr_len, "data_bytes": data_len, "tensors": {n: (dt, sh) for _, _, dt, n, sh in intervals}}
+    finally: os.close(fd)
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
+def _fsync_tree_dirs(root: Path) -> None:
+    for cur, _, _ in os.walk(root, topdown=False, followlinks=False): _fsync_dir(Path(cur))
+
+
+def _pack_f32_state_dict(tensors: Mapping[str, tuple[Sequence[int], Sequence[float]]], metadata: Mapping[str, str]) -> tuple[bytes, int]:
+    packed = {n: ("F32", [int(d) for d in sh], pack_f32_bytes(v)) for n, (sh, v) in tensors.items()} or {"_empty_sentinel": ("F32", [1], pack_f32_bytes([0.0]))}
+    return encode_safetensors_dict(packed, metadata=metadata), len(packed)
+
+
+def _unpack_f32_state_dict(raw: bytes) -> dict[str, tuple[list[int], list[float]]]:
+    _, tensors, _ = decode_safetensors_dict(raw)
+    if any(dt != "F32" for dt, _, _ in tensors.values()): raise CheckpointError("expected F32 checkpoint tensor")
+    return {n: (sh, unpack_f32_bytes(buf)) for n, (_, sh, buf) in tensors.items()}
+
+
+def _encode_rng_and_schedule_safetensors(rng_state: Mapping[str, Any], global_step: int, outer_round: int, inner_lr: float, outer_lr: float) -> tuple[bytes, int]:
+    slots = rng_state.get("slots", {}); s_ids = sorted(int(k) for k in slots)
+    packed = {"rng.slot_seeds": ("I64", [len(s_ids)], struct.pack(f"<{len(s_ids)}q", *(int(slots[str(s)]["seed"]) for s in s_ids))), "rng.slot_counters": ("I64", [len(s_ids)], struct.pack(f"<{len(s_ids)}q", *(int(slots[str(s)]["counter"]) for s in s_ids))), "schedule.counters": ("I64", [2], struct.pack("<2q", int(global_step), int(outer_round))), "schedule.lrs": ("F32", [2], pack_f32_bytes([float(inner_lr), float(outer_lr)]))}
+    return encode_safetensors_dict(packed, metadata={"format": "ck-rng-schedule-v1"}), len(packed)
+
+
+def _default_cyclonedx_sbom() -> bytes:
+    comps = []
+    for pkg_name, spdx_expr in (("blake3", "CC0-1.0 OR Apache-2.0"), ("jsonschema", "MIT")):
+        dist, h = importlib_metadata.distribution(pkg_name), hashlib.sha256()
+        for f in sorted(list(dist.files or []), key=lambda p: p.as_posix()):
+            if f.name != "RECORD" and (loc := Path(str(dist.locate_file(f)))).is_file() and not loc.is_symlink():
+                h.update(f.as_posix().encode("utf-8") + b"\x00" + loc.read_bytes())
+        comps.append({"type": "library", "name": pkg_name, "version": dist.version, "purl": f"pkg:pypi/{pkg_name}@{dist.version}", "licenses": [{"expression": spdx_expr}], "hashes": [{"alg": "SHA-256", "content": h.hexdigest()}]})
+    seed = hashlib.sha256(json.dumps(comps, sort_keys=True, separators=(",", ":")).encode("utf-8")).digest()
+    return json.dumps({"$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json", "bomFormat": "CycloneDX", "specVersion": "1.6", "serialNumber": f"urn:uuid:{uuid.UUID(bytes=seed[:16], version=4)}", "version": 1, "metadata": {"component": {"type": "application", "name": "common-knowledge", "version": "0.1.0", "licenses": [{"expression": "Apache-2.0"}]}}, "components": comps}, indent=2, sort_keys=True).encode("utf-8") + b"\n"
+
+
+def _default_ck_diloco_source_map() -> dict[str, str]:
+    return {f"src/ck_diloco/{m}": read_file_bounded_nofollow(_PKG_DIR / m, max_bytes=1_048_576).decode("utf-8") for m in _CK_DILOCO_MODULES}
+
+
+def _dir_complete(root: Path, expected_files: Sequence[str]) -> bool:
+    return root.is_dir() and not root.is_symlink() and all((p := root / rel).is_file() and not p.is_symlink() for rel in expected_files)
+
+
+def _restore_wal_backups(ckpt_dir: Path, m_path: Path, backup_dir: Path, backup_m: Path, stage_dir: Path, stage_m: Path, txn_path: Path) -> None:
+    if backup_dir.exists():
+        if ckpt_dir.exists(): shutil.rmtree(ckpt_dir, ignore_errors=True)
+        os.replace(backup_dir, ckpt_dir)
+    if backup_m.exists(): os.replace(backup_m, m_path)
+    if stage_dir.exists(): shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_m.unlink(missing_ok=True); txn_path.unlink(missing_ok=True); _fsync_dir(ckpt_dir.parent)
+    if m_path.parent != ckpt_dir.parent: _fsync_dir(m_path.parent)
+
+
+def recover_checkpoint_journal(checkpoint_dir: Path) -> bool:
+    """Idempotently roll forward committed .txn-<name>.json WAL journal, restoring backups if any target is missing."""
+    ckpt_dir = assert_no_symlink_components(Path(checkpoint_dir)); txn_path = ckpt_dir.parent / f".txn-{ckpt_dir.name}.json"
+    if not os.path.lexists(txn_path): return False
+    txn = loads_strict_ijson(read_file_bounded_nofollow(txn_path, max_bytes=65_536))
+    if not isinstance(txn, dict) or txn.get("state") != "COMMITTING": raise CheckpointError(f"corrupt checkpoint WAL journal: {txn_path}")
+    t_ckpt, stage_dir, backup_dir = (assert_no_symlink_components(Path(str(txn[k]))) for k in ("ckpt_dir", "stage_dir", "backup_dir"))
+    m_path, stage_m, backup_m = (assert_no_symlink_components(Path(str(txn[k])).parent, Path(str(txn[k])).name) for k in ("m_path", "stage_manifest", "backup_manifest"))
+    exp_files = [str(f) for f in txn.get("expected_files", ())]
+    if t_ckpt != ckpt_dir or stage_dir.parent != ckpt_dir.parent or backup_dir.parent != ckpt_dir.parent or stage_m.parent != m_path.parent or backup_m.parent != m_path.parent:
+        raise CheckpointError("WAL journal paths escape checkpoint/manifest parents")
+    if stage_dir.exists():
+        if not _dir_complete(stage_dir, exp_files):
+            _restore_wal_backups(ckpt_dir, m_path, backup_dir, backup_m, stage_dir, stage_m, txn_path)
+            raise CheckpointError("WAL recovery aborted: staged checkpoint directory incomplete; backup restored")
+        if ckpt_dir.exists() and not backup_dir.exists(): os.replace(ckpt_dir, backup_dir); _fsync_dir(ckpt_dir.parent)
+        if not ckpt_dir.exists(): os.replace(stage_dir, ckpt_dir); _fsync_dir(ckpt_dir.parent)
+    if stage_m.exists():
+        if not (stage_m.is_file() and not stage_m.is_symlink() and stage_m.stat().st_size > 0):
+            _restore_wal_backups(ckpt_dir, m_path, backup_dir, backup_m, stage_dir, stage_m, txn_path)
+            raise CheckpointError("WAL recovery aborted: staged manifest invalid; backup restored")
+        if m_path.exists() and not backup_m.exists(): os.replace(m_path, backup_m); _fsync_dir(m_path.parent)
+        if not m_path.exists(): os.replace(stage_m, m_path); _fsync_dir(m_path.parent)
+    if not (_dir_complete(ckpt_dir, exp_files) and m_path.is_file() and not m_path.is_symlink() and m_path.stat().st_size > 0):
+        _restore_wal_backups(ckpt_dir, m_path, backup_dir, backup_m, stage_dir, stage_m, txn_path)
+        raise CheckpointError("WAL recovery aborted: final target files missing; backup restored")
+    if backup_dir.exists(): shutil.rmtree(backup_dir)
+    backup_m.unlink(missing_ok=True); txn_path.unlink(missing_ok=True); _fsync_dir(ckpt_dir.parent)
+    if m_path.parent != ckpt_dir.parent: _fsync_dir(m_path.parent)
+    return True
+
+
+def save_four_slot_checkpoint(
+    *, checkpoint_dir: Path, manifest_out_path: Path | None = None,
+    project_record: Mapping[str, Any], experiment_record: Mapping[str, Any],
+    seed_32b: bytes, created_at_micros: int, checkpoint_seq: int, global_step: int, outer_round: int, tokens_consumed: int,
+    dataset_manifest_blake3: str, code_commit_sha: str, metrics: Mapping[str, float],
+    data_stream_cursor: Mapping[str, Any], rng_state: Mapping[str, Any],
+    model_weights: Mapping[str, tuple[Sequence[int], Sequence[float]]], outer_opt_state: Mapping[str, tuple[Sequence[int], Sequence[float]]],
+    inner_optim_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]], ef_residuals_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]],
+    trainer_state: Mapping[str, Any], config: Mapping[str, Any], prior_records: Sequence[Mapping[str, Any]] = (),
+    slot_weights_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]] | None = None,
+    parent_checkpoint_record: Mapping[str, Any] | None = None, source_files: Mapping[str, str] | None = None,
+    sbom_bytes: bytes | None = None, tokenizer_bytes: bytes | None = None, attributions_bytes: bytes | None = None,
+    mirror_base_url: str = "https://mirror.example.org/ck/checkpoints/",
+) -> tuple[dict[str, Any], Path]:
+    expected_slots = set(range(int(config.get("logical_worker_slots", 4))))
+    if not expected_slots.issubset(inner_optim_slots.keys()) or not expected_slots.issubset(ef_residuals_slots.keys()):
+        raise CheckpointError(f"all {len(expected_slots)} logical worker slots required on checkpoint save")
+    if global_step % max(1, int(config.get("inner_steps_h", 125))) != 0 and (not slot_weights_slots or not expected_slots.issubset(slot_weights_slots.keys())):
+        raise CheckpointError("mid-round checkpoint requires slot_weights_slots for all logical worker slots")
+    if (checkpoint_seq > 0 and parent_checkpoint_record is None) or (checkpoint_seq == 0 and (global_step != 0 or parent_checkpoint_record is not None)):
+        raise CheckpointError("invalid checkpoint_seq / parent_checkpoint_record / global_step lineage")
+
+    proj_b3, exp_b3 = verify_public_record_strict(project_record), verify_public_record_strict(experiment_record)
+    project_slug, experiment_id = str(project_record["project_slug"]), str(experiment_record["experiment_id"])
+    project_uri = f"pubky://{project_record['author_pubkey']}{project_record['signature']['canonical_storage_path']}"
+    experiment_uri = f"pubky://{experiment_record['author_pubkey']}{experiment_record['signature']['canonical_storage_path']}"
+    p_b3 = verify_public_record_strict(parent_checkpoint_record) if parent_checkpoint_record is not None else None
+    p_uri = f"pubky://{parent_checkpoint_record['author_pubkey']}{parent_checkpoint_record['signature']['canonical_storage_path']}" if parent_checkpoint_record is not None else None
+    p_merkle = str(parent_checkpoint_record["bundle_merkle_blake3"]) if parent_checkpoint_record is not None else None
+
+    author_pubkey, ckpt_id, bucket = pubkey_z32_from_seed(seed_32b), crockford_encode_timestamp_id(created_at_micros), step_bucket(global_step)
+    storage_path, raw_ckpt_dir = build_checkpoint_path(project_slug, experiment_id, global_step, ckpt_id), Path(checkpoint_dir)
+    raw_m_path = Path(manifest_out_path) if manifest_out_path is not None else raw_ckpt_dir.with_suffix(".manifest.json")
+    try: ckpt_dir, m_path = assert_no_symlink_components(raw_ckpt_dir), assert_no_symlink_components(raw_m_path.parent, raw_m_path.name)
+    except ValueError as exc: raise CheckpointError(f"unsafe checkpoint or manifest path: {exc}") from exc
+    recover_checkpoint_journal(ckpt_dir); ckpt_dir.parent.mkdir(parents=True, exist_ok=True); m_path.parent.mkdir(parents=True, exist_ok=True)
+    nonce = uuid.uuid4().hex[:8]
+    stage_dir, backup_dir = ckpt_dir.parent / f".gen-{ckpt_dir.name}-{nonce}", ckpt_dir.parent / f".old-{ckpt_dir.name}-{nonce}"
+    stage_m_name, backup_m_name = f"gen-{nonce}-{m_path.name}", f"old-{nonce}-{m_path.name}"
+    stage_manifest, backup_manifest = m_path.parent / stage_m_name, m_path.parent / backup_m_name
+    tmp_txn_name, txn_path = f"txn-{nonce}-{ckpt_dir.name}.json", ckpt_dir.parent / f".txn-{ckpt_dir.name}.json"
+    stage_dir.mkdir(parents=True, exist_ok=False)
+
+    all_prior = {str(r["signature"]["canonical_storage_path"]): r for r in (project_record, experiment_record, *([parent_checkpoint_record] if parent_checkpoint_record is not None else []), *prior_records)}
+    committed_wal = False
+    try:
+        m_b, m_tc = _pack_f32_state_dict(model_weights, {"role": "model_weights", "step": str(global_step)})
+        o_b, o_tc = _pack_f32_state_dict(outer_opt_state, {"role": "outer_optimizer_state", "step": str(global_step)})
+        files_to_write: list[tuple[str, str, str, bytes, int | None]] = [("model_weights", "model.safetensors", "safetensors", m_b, m_tc), ("outer_optimizer_state", "outer_state.safetensors", "safetensors", o_b, o_tc)]
+        for s_idx in sorted(inner_optim_slots.keys()):
+            sc = {**inner_optim_slots[s_idx], **({f"slot_weight.{pn}": pv for pn, pv in slot_weights_slots[s_idx].items()} if (slot_weights_slots and s_idx in slot_weights_slots) else {})}
+            sb, stc = _pack_f32_state_dict(sc, {"role": "inner_optimizer_state", "slot": str(s_idx)})
+            files_to_write.append(("inner_optimizer_state", f"inner_optim_slot_{s_idx}.safetensors", "safetensors", sb, stc))
+        for s_idx in sorted(ef_residuals_slots.keys()):
+            ef_b, ef_tc = _pack_f32_state_dict(ef_residuals_slots[s_idx], {"role": "error_feedback_residuals", "slot": str(s_idx)})
+            files_to_write.append(("error_feedback_residuals", f"sparseloco_ef_slot_{s_idx}.safetensors", "safetensors", ef_b, ef_tc))
+
+        rs_b, rs_tc = _encode_rng_and_schedule_safetensors(rng_state, global_step, outer_round, float(metrics["inner_lr"]), float(metrics["outer_lr"]))
+        tok_raw = tokenizer_bytes if tokenizer_bytes is not None else json.dumps({"schema_version": "ck-bpe-32k-cp01.v1", "name": "ck-bpe-32k-cp01", "vocab_size": int(config.get("vocab_size", 32_768)), "license_spdx": "Apache-2.0"}, sort_keys=True).encode("utf-8") + b"\n"
+        records_bytes = serialize_records_bundle_jsonl(list(all_prior.values()), forbidden_storage_path=storage_path)
+        sbom_raw = sbom_bytes if sbom_bytes is not None else _default_cyclonedx_sbom(); sbom_b3 = blake3.blake3(sbom_raw).hexdigest()
+        attr_raw = attributions_bytes if attributions_bytes is not None else (json.dumps({"license_spdx": "Apache-2.0", "source": "common-knowledge", "step": global_step}, sort_keys=True) + "\n").encode("utf-8")
+        files_to_write.extend([
+            ("rng_state", "rng_and_schedule.safetensors", "safetensors", rs_b, rs_tc), ("rng_state", "rng_state.json", "json", canonicalize_jcs(dict(rng_state)) + b"\n", None),
+            ("data_stream_cursor", "data_stream_cursor.json", "json", canonicalize_jcs(dict(data_stream_cursor)) + b"\n", None), ("config", "trainer_state.json", "json", canonicalize_jcs(dict(trainer_state)) + b"\n", None),
+            ("config", "config.json", "json", canonicalize_jcs(dict(config)) + b"\n", None), ("tokenizer", "tokenizer.json", "json", tok_raw, None),
+            ("records_bundle", "meta/records_bundle.jsonl", "jsonl", records_bytes, None), ("sbom_cyclonedx", "meta/cyclonedx-sbom.json", "json", sbom_raw, None),
+            ("license_text", "meta/LICENSE", "utf8", read_apache_license_bytes(), None), ("attribution_notice", "meta/NOTICE", "utf8", f"Common Knowledge Checkpoint Bundle NOTICE (step {global_step}, SPDX: Apache-2.0)\n".encode("utf-8"), None),
+            ("attribution_notice", "meta/ATTRIBUTIONS.jsonl", "jsonl", attr_raw, None),
+            *(("source_file", rs, "utf8", cnt.encode("utf-8"), None) for rs, cnt in sorted((dict(source_files) if source_files else _default_ck_diloco_source_map()).items())),
+        ])
+        file_entries: list[dict[str, Any]] = []
+        for role, rel_path, fmt, raw, tc in files_to_write:
+            validate_relative_path(rel_path, safe_only=True); write_file_nofollow(stage_dir, rel_path, raw)
+            if fmt == "safetensors": validate_safetensors_bytes(raw)
+            entry: dict[str, Any] = {"role": role, "relative_path": rel_path, "format": fmt, **file_digests(raw, piece_length=262_144), "license_spdx": "Apache-2.0"}
+            if tc is not None: entry["tensor_count"] = tc
+            file_entries.append(entry)
+        if (stage_dir / "src").is_dir(): validate_unpacked_source_tree(stage_dir / "src", allow_executables=False)
+
+        file_entries.sort(key=lambda e: e["relative_path"].encode("utf-8"))
+        bundle_merkle, torrent_name, base_url = compute_bundle_merkle_blake3(file_entries), f"{project_slug}-step-{global_step:012d}", mirror_base_url.rstrip("/") + "/"
+        _, infohash_v2 = build_bep52_v2_info_dict(torrent_name, [(e["relative_path"], e["byte_length"], e["pieces_root"]) for e in file_entries], 262_144, is_multi_file=True)
+        body: dict[str, Any] = {
+            "schema_version": "common-knowledge.checkpoint.v1", "checkpoint_id": ckpt_id, "project_slug": project_slug, "project_uri": project_uri,
+            "project_record_blake3": proj_b3, "experiment_id": experiment_id, "experiment_uri": experiment_uri, "experiment_record_blake3": exp_b3,
+            "author_pubkey": author_pubkey, "created_at": created_at_micros, "checkpoint_seq": checkpoint_seq, "global_step": global_step,
+            "step_bucket": bucket, "outer_round": outer_round, "tokens_consumed": tokens_consumed, "parent_checkpoint_uri": p_uri,
+            "parent_checkpoint_blake3": p_b3, "parent_bundle_merkle_blake3": p_merkle, "included_contributions": [], "license_spdx": "Apache-2.0",
+            "transitive_license_closure": {"first_party_spdx": "Apache-2.0", "third_party_code_spdx_set": ["Apache-2.0", "MIT", "BSD-3-Clause"], "dataset_and_base_weights_spdx_set": ["Apache-2.0", "CC0-1.0", "CC-BY-4.0"], "sbom_blake3": sbom_b3},
+            "dataset_manifest_blake3": dataset_manifest_blake3, "code_commit_sha": code_commit_sha, "metrics": {k: float(v) for k, v in metrics.items()},
+            "data_stream_cursor": dict(data_stream_cursor), "rng_state_summary": {"format": "safetensors", "file_path": "rng_and_schedule.safetensors", "cross_device_deterministic": True, "seed_base": int(rng_state.get("seed_base", 0))},
+            "bundle_merkle_blake3": bundle_merkle, "bundle_locators": build_canonical_locators(torrent_name=torrent_name, infohash_v2=infohash_v2, https_url=f"{base_url}{torrent_name}/", piece_length=262_144, is_multi_file=True, mirror_operator=author_pubkey, web_seed_base=base_url), "files": file_entries,
+        }
+        manifest = sign_public_record(body, storage_path, seed_32b)
+        validate_against_v1_schema(manifest, "common-knowledge.checkpoint.v1")
+        verify_publisher_authorization(manifest, project_record, experiment_record, parent_checkpoint=parent_checkpoint_record)
+        m_b3 = record_canonical_blake3(manifest)
+        validate_records_bundle_acyclic(records_bytes, forbidden_storage_path=storage_path, forbidden_record_blake3=m_b3, forbidden_checkpoint_id=ckpt_id)
+
+        _fsync_tree_dirs(stage_dir)
+        write_file_nofollow(m_path.parent, stage_m_name, canonicalize_jcs(manifest) + b"\n"); _fsync_dir(m_path.parent)
+        tmp_txn = write_file_nofollow(ckpt_dir.parent, tmp_txn_name, canonicalize_jcs({"state": "COMMITTING", "nonce": nonce, "ckpt_dir": str(ckpt_dir), "m_path": str(m_path), "stage_dir": str(stage_dir), "stage_manifest": str(stage_manifest), "backup_dir": str(backup_dir), "backup_manifest": str(backup_manifest), "manifest_blake3": m_b3, "expected_files": [e["relative_path"] for e in file_entries]}) + b"\n")
+        _fsync_dir(ckpt_dir.parent); os.replace(tmp_txn, txn_path); _fsync_dir(ckpt_dir.parent); committed_wal = True
+        recover_checkpoint_journal(ckpt_dir)
+        return manifest, m_path
+    except Exception:
+        if not committed_wal:
+            if stage_dir.exists(): shutil.rmtree(stage_dir, ignore_errors=True)
+            stage_manifest.unlink(missing_ok=True); (ckpt_dir.parent / tmp_txn_name).unlink(missing_ok=True)
+        raise
+
+
+def _audit_checkpoint_tree(root: Path, expected_paths: set[str], stages: dict[str, bool]) -> None:
+    on_disk: set[str] = set()
+    for cur, dirs, files in os.walk(root, followlinks=False):
+        cpath = Path(cur)
+        if any(stat.S_ISLNK(os.lstat(cpath / d).st_mode) for d in dirs): raise CheckpointError("symlink directory disallowed in checkpoint", stages=stages)
+        for fname in files:
+            fpath = cpath / fname; rel, st = fpath.relative_to(root).as_posix(), os.lstat(fpath)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1: raise CheckpointError(f"symlink, non-regular, or hardlinked file disallowed in checkpoint: {rel!r}", stages=stages)
+            if fpath.suffix.lower() in BANNED_ARTIFACT_EXTENSIONS: raise CheckpointError(f"banned pickle/archive extension in checkpoint bundle: {rel!r}", stages=stages)
+            on_disk.add(rel)
+    if on_disk != expected_paths: raise CheckpointError(f"checkpoint file inventory mismatch (extra={sorted(on_disk - expected_paths)[:3]}, missing={sorted(expected_paths - on_disk)[:3]})", stages=stages)
+
+
+def load_and_verify_checkpoint(
+    checkpoint_dir: Path, manifest: Mapping[str, Any], *, expected_dataset_manifest_blake3: str | None = None,
+    project_record: Mapping[str, Any] | None = None, experiment_record: Mapping[str, Any] | None = None,
+    parent_checkpoint_record: Mapping[str, Any] | None = None, expected_project_uri: str | None = None,
+    expected_project_blake3: str | None = None, expected_coordinator_pubkey: str | None = None, materialize_tensors: bool = True,
+) -> dict[str, Any]:
+    stages: dict[str, bool] = {"schema_valid": False, "zero_pickle_verified": False, "bundle_hashes_verified": False, "state_roles_complete": False, "publisher_authorized": False}
+    try: manifest_b3 = verify_public_record_strict(manifest); validate_against_v1_schema(manifest, "common-knowledge.checkpoint.v1"); stages["schema_valid"] = True
+    except Exception as exc: raise CheckpointError(f"CheckpointManifest signature or schema invalid: {exc}", stages=stages) from exc
+    if expected_dataset_manifest_blake3 and manifest["dataset_manifest_blake3"] != expected_dataset_manifest_blake3:
+        raise CheckpointError("dataset_manifest_blake3 mismatch against CheckpointManifest", stages=stages)
+    try: root = assert_no_symlink_components(Path(checkpoint_dir)); recover_checkpoint_journal(root); root_st = os.lstat(root)
+    except (OSError, ValueError) as exc: raise CheckpointError(f"checkpoint directory inaccessible or symlinked: {exc}", stages=stages) from exc
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise CheckpointError(f"checkpoint directory missing or symlinked: {checkpoint_dir}", stages=stages)
+
+    try:
+        _audit_checkpoint_tree(root, {str(e["relative_path"]) for e in manifest["files"]}, stages)
+        verified_entries, loaded_raw, st_headers, computed_digs, total_st_bytes = [], {}, {}, {}, 0
+        for entry in manifest["files"]:
+            rel = str(entry["relative_path"]); validate_relative_path(rel, safe_only=True)
+            if entry["format"] == "safetensors":
+                dig, hinfo = _verify_safetensors_file_streaming(root / rel, max_bytes=DEFAULT_MAX_TENSOR_BYTES)
+                st_headers[rel], computed_digs[rel], total_st_bytes = hinfo, dig, total_st_bytes + int(dig["byte_length"])
+            else:
+                raw = read_file_bounded_nofollow(root / rel, max_bytes=DEFAULT_MAX_CKPT_FILE_BYTES)
+                loaded_raw[rel], computed_digs[rel] = raw, file_digests(raw, piece_length=262_144)
+            verified_entries.append(dict(entry))
+        if (root / "src").is_dir(): validate_unpacked_source_tree(root / "src", allow_executables=False)
+        stages["zero_pickle_verified"] = True
+
+        for entry in verified_entries:
+            rel, dig = str(entry["relative_path"]), computed_digs[str(entry["relative_path"])]
+            if any(dig[k] != entry[k] for k in ("byte_length", "sha256", "blake3", "pieces_root")):
+                raise CheckpointError(f"cryptographic digest mismatch on checkpoint file {rel!r}", stages=stages)
+        if compute_bundle_merkle_blake3(verified_entries) != manifest["bundle_merkle_blake3"] or "meta/records_bundle.jsonl" not in loaded_raw:
+            raise CheckpointError("bundle_merkle_blake3 mismatch or missing meta/records_bundle.jsonl", stages=stages)
+        prior_records = validate_records_bundle_acyclic(loaded_raw["meta/records_bundle.jsonl"], forbidden_storage_path=str(manifest["signature"]["canonical_storage_path"]), forbidden_record_blake3=manifest_b3, forbidden_checkpoint_id=str(manifest["checkpoint_id"]))
+        stages["bundle_hashes_verified"] = True
+
+        cursor = loads_strict_ijson(loaded_raw["data_stream_cursor.json"])
+        if cursor != manifest["data_stream_cursor"]: raise CheckpointError("data_stream_cursor.json disagrees with signed CheckpointManifest", stages=stages)
+        outer_rel = "outer_state.safetensors" if "outer_state.safetensors" in st_headers else ("outer_opt.safetensors" if "outer_opt.safetensors" in st_headers else None)
+        if "model.safetensors" not in st_headers or outer_rel is None or "rng_and_schedule.safetensors" not in st_headers:
+            raise CheckpointError("missing required model, outer_state, or rng_and_schedule safetensors file", stages=stages)
+        inner_rels = {int(r[17:-12]): r for r in st_headers if r.startswith("inner_optim_slot_") and r.endswith(".safetensors")}
+        ef_rels = {int(r[19:-12]): r for r in st_headers if r.startswith("sparseloco_ef_slot_") and r.endswith(".safetensors")}
+        _, rng_st_tensors, _ = decode_safetensors_dict(read_file_bounded_nofollow(root / "rng_and_schedule.safetensors", max_bytes=DEFAULT_MAX_CKPT_FILE_BYTES))
+        sched_step, sched_round = struct.unpack("<2q", rng_st_tensors["schedule.counters"][2])
+        if sched_step != int(manifest["global_step"]) or sched_round != int(manifest["outer_round"]) or sched_step != int(cursor["global_step"]):
+            raise CheckpointError("rng_and_schedule.safetensors counters disagree with manifest/cursor", stages=stages)
+        rng_json, trainer_state, config = loads_strict_ijson(loaded_raw["rng_state.json"]), loads_strict_ijson(loaded_raw["trainer_state.json"]), loads_strict_ijson(loaded_raw["config.json"])
+        expected_slots = set(range(int(config.get("logical_worker_slots", 4))))
+        if not expected_slots.issubset(inner_rels.keys()) or not expected_slots.issubset(ef_rels.keys()):
+            raise CheckpointError(f"missing logical worker state slots (inner={sorted(inner_rels)}, ef={sorted(ef_rels)})", stages=stages)
+
+        storage_mode, model_weights, outer_opt, inner_slots, slot_weights, ef_slots = "none", {}, {}, {}, {}, {}
+        if materialize_tensors:
+            use_mmap = total_st_bytes > DEFAULT_MAX_MATERIALIZE_BYTES
+            storage_mode = "mmap" if use_mmap else "memory"
+            _ld = (lambda r, **kw: MmapSafetensorsDict(root / r, **kw)) if use_mmap else (lambda r, **kw: _unpack_f32_state_dict(read_file_bounded_nofollow(root / r, max_bytes=DEFAULT_MAX_MATERIALIZE_BYTES)))
+            model_weights, outer_opt = _ld("model.safetensors"), _ld(outer_rel)
+            for s_idx, rel in sorted(inner_rels.items()):
+                if use_mmap:
+                    inner_slots[s_idx] = MmapSafetensorsDict(root / rel, exclude_prefix="slot_weight.")
+                    sw_v = MmapSafetensorsDict(root / rel, include_prefix="slot_weight.", strip_prefix="slot_weight.")
+                    if len(sw_v): slot_weights[s_idx] = sw_v
+                    else: sw_v.close()
+                else:
+                    unp = _ld(rel); inner_slots[s_idx] = {k: v for k, v in unp.items() if not k.startswith("slot_weight.")}
+                    if sw_only := {k[12:]: v for k, v in unp.items() if k.startswith("slot_weight.")}: slot_weights[s_idx] = sw_only
+            for s_idx, rel in sorted(ef_rels.items()):
+                ef_slots[s_idx] = MmapSafetensorsDict(root / rel, skip_keys=frozenset({"_empty_sentinel"})) if use_mmap else {k: v for k, v in _ld(rel).items() if k != "_empty_sentinel"}
+        stages["state_roles_complete"] = True
+
+        if (project_record is None) and (expected_project_blake3 is None) and (expected_coordinator_pubkey is None):
+            raise CheckpointError("unauthorized publisher: external trust anchor required (project_record, expected_project_blake3, or expected_coordinator_pubkey)", stages=stages)
+        by_uri = {f"pubky://{r['author_pubkey']}{r['signature']['canonical_storage_path']}": r for r in prior_records}
+        proj = project_record if project_record is not None else by_uri.get(str(manifest["project_uri"]))
+        exp = experiment_record if experiment_record is not None else by_uri.get(str(manifest["experiment_uri"]))
+        parent_ckpt = parent_checkpoint_record if parent_checkpoint_record is not None else (by_uri.get(str(manifest["parent_checkpoint_uri"])) if manifest.get("parent_checkpoint_uri") is not None else None)
+        if proj is None or exp is None: raise CheckpointError("unauthorized publisher: ProjectRecord or ExperimentRecord missing", stages=stages)
+        proj_uri_actual, proj_b3_actual = f"pubky://{proj['author_pubkey']}{proj['signature']['canonical_storage_path']}", verify_public_record_strict(proj)
+        if (expected_project_uri is not None and proj_uri_actual != expected_project_uri) or (expected_project_blake3 is not None and proj_b3_actual != expected_project_blake3) or (expected_coordinator_pubkey is not None and (str(exp.get("coordinator_pubkey")) != expected_coordinator_pubkey or str(proj.get("author_pubkey")) != expected_coordinator_pubkey)):
+            raise CheckpointError("unauthorized publisher: external trust anchor mismatch (expected_project_uri / expected_project_blake3 / expected_coordinator_pubkey)", stages=stages)
+        verify_publisher_authorization(manifest, proj, exp, parent_checkpoint=parent_ckpt); stages["publisher_authorized"] = True
+    except CheckpointError: raise
+    except (ArtifactValidationError, CryptoContractError, ValidationError, KeyError, OSError, ValueError, struct.error) as exc:
+        raise CheckpointError(f"checkpoint verification failed: {exc}", stages=stages) from exc
+
+    return {"manifest_blake3": manifest_b3, "publisher_authorized": True, "stages": stages, "tensors_materialized": bool(materialize_tensors), "tensor_storage_mode": storage_mode, "safetensors_headers": st_headers, "safetensors_paths": {rel: root / rel for rel in st_headers}, "model_weights": model_weights, "outer_opt_state": outer_opt, "inner_optim_slots": inner_slots, "slot_weights_slots": slot_weights, "ef_residuals_slots": ef_slots, "rng_state": rng_json, "rng_and_schedule_tensors": rng_st_tensors, "data_stream_cursor": cursor, "trainer_state": trainer_state, "config": config, "prior_records": prior_records, "loaded_raw": loaded_raw}
