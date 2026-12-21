@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-import argparse, ast, base64, hashlib, io, json, os, pickletools, re, shutil, subprocess, sys, tempfile, tokenize, tomllib, uuid, zipfile
+import argparse, ast, base64, hashlib, io, json, os, pickletools, platform, re, shutil, subprocess, sys, tempfile, tokenize, tomllib, uuid, zipfile
 import importlib.metadata as importlib_metadata
 from datetime import datetime, timezone
 from pathlib import Path
@@ -754,6 +754,61 @@ def _parse_sri(integrity: str) -> dict[str, str] | None:
         return None
 
 
+def _npm_purl(name: str, version: str) -> str:
+    encoded = f"%40{name[1:]}" if name.startswith("@") else name
+    return f"pkg:npm/{encoded}@{version}"
+
+
+def _host_pnpm_platform() -> tuple[str, str, str]:
+    host_os = "win32" if sys.platform.startswith("win") else ("darwin" if sys.platform == "darwin" else "linux")
+    mach = platform.machine().lower()
+    host_cpu = "x64" if mach in {"x86_64", "amd64"} else ("arm64" if mach in {"aarch64", "arm64"} else ("ia32" if mach in {"i386", "i686", "x86"} else mach))
+    libc_name = platform.libc_ver()[0].lower() if host_os == "linux" else ""
+    host_libc = "glibc" if libc_name == "glibc" else ("musl" if "musl" in libc_name else "")
+    return host_os, host_cpu, host_libc
+
+
+def _pnpm_platform_mismatch(os_vals: list[str], cpu_vals: list[str], libc_vals: list[str]) -> bool:
+    if not (os_vals or cpu_vals or libc_vals):
+        return False
+    host_os, host_cpu, host_libc = _host_pnpm_platform()
+    if os_vals and host_os not in os_vals:
+        return True
+    if cpu_vals and host_cpu not in cpu_vals:
+        return True
+    if libc_vals and host_libc and host_libc not in libc_vals:
+        return True
+    return False
+
+
+def _find_pnpm_pkg_json(repo_root: Path, name: str, version: str) -> Path | None:
+    root_res = repo_root.resolve()
+    candidates: list[Path] = [repo_root / "node_modules" / name / "package.json"]
+    pnpm_store = repo_root / "node_modules" / ".pnpm"
+    if pnpm_store.is_dir() and not pnpm_store.is_symlink():
+        prefix = f"{name.replace('/', '+')}@{version}"
+        exact = pnpm_store / prefix / "node_modules" / name / "package.json"
+        candidates.append(exact)
+        for entry in sorted(pnpm_store.iterdir()):
+            if entry.name.startswith(f"{prefix}_") and not entry.is_symlink():
+                candidates.append(entry / "node_modules" / name / "package.json")
+    for cand in candidates:
+        if cand.is_file() and not cand.is_symlink():
+            try:
+                if cand.resolve().is_relative_to(root_res):
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def _parse_yaml_list_field(line: str, field: str) -> list[str] | None:
+    m = re.match(rf"^\s+{field}:\s*\[([^\]]*)\]", line)
+    if not m:
+        return None
+    return [tok.strip().strip("'\"") for tok in m.group(1).split(",") if tok.strip().strip("'\"")]
+
+
 def check_lockfiles_and_node(
     repo_root: Path, overrides: dict[tuple[str, str, str], dict[str, Any]] | None = None,
     artifact_dir: Path | None = None, static_only: bool = False,
@@ -783,7 +838,7 @@ def check_lockfiles_and_node(
                     errors.append(f"[package-lock.json] banned package {name!r}")
                     continue
                 sri = _parse_sri(str(entry.get("integrity", "")))
-                comp, err = _build_verified_component("npm", name, ver, f"pkg:npm/{name}@{ver}", str(entry.get("license") or "") or None, sri, overrides, artifact_dir)
+                comp, err = _build_verified_component("npm", name, ver, _npm_purl(name, ver), str(entry.get("license") or "") or None, sri, overrides, artifact_dir)
                 if err:
                     errors.append(err)
                 elif comp:
@@ -839,42 +894,57 @@ def check_lockfiles_and_node(
             txt = _read_bytes_nofollow(pm, repo_root).decode("utf-8")
             if "lockfileVersion" not in txt:
                 raise ValueError("missing lockfileVersion")
-            in_pkgs = False
+            pkg_re = re.compile(r"^\s{2}['\"]?/?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)[@/]([0-9][^'\":\s(]*)")
+            section = ""
+            pnpm_pkgs: dict[tuple[str, str], dict[str, Any]] = {}
+            optional_snaps: set[tuple[str, str]] = set()
             cur_pkg: tuple[str, str] | None = None
-            cur_sri: dict[str, str] | None = None
 
-            def _flush_pnpm() -> None:
-                if cur_pkg is None:
-                    return
-                n, v = cur_pkg
+            for line in txt.splitlines():
+                if re.match(r"^[A-Za-z]", line):
+                    cur_pkg = None
+                    section = "packages" if line.startswith("packages:") else ("snapshots" if line.startswith("snapshots:") else "")
+                elif section == "packages":
+                    if m := pkg_re.match(line):
+                        cur_pkg = (m.group(1).lstrip("/"), m.group(2))
+                        pnpm_pkgs.setdefault(cur_pkg, {"sri": None, "os": [], "cpu": [], "libc": [], "optional": False})
+                    elif cur_pkg:
+                        if im := re.search(r"integrity:\s*['\"]?([a-z0-9]+-[A-Za-z0-9+/=]+)['\"]?", line):
+                            pnpm_pkgs[cur_pkg]["sri"] = _parse_sri(im.group(1))
+                        elif (vals := _parse_yaml_list_field(line, "os")) is not None:
+                            pnpm_pkgs[cur_pkg]["os"] = vals
+                        elif (vals := _parse_yaml_list_field(line, "cpu")) is not None:
+                            pnpm_pkgs[cur_pkg]["cpu"] = vals
+                        elif (vals := _parse_yaml_list_field(line, "libc")) is not None:
+                            pnpm_pkgs[cur_pkg]["libc"] = vals
+                        elif re.match(r"^\s+optional:\s*true\b", line):
+                            pnpm_pkgs[cur_pkg]["optional"] = True
+                elif section == "snapshots":
+                    if m := pkg_re.match(line):
+                        cur_pkg = (m.group(1).lstrip("/"), m.group(2))
+                    elif cur_pkg and re.match(r"^\s+optional:\s*true\b", line):
+                        optional_snaps.add(cur_pkg)
+
+            for (n, v), meta in pnpm_pkgs.items():
                 if is_banned_package_name(n):
                     errors.append(f"[pnpm-lock.yaml] banned Ring 1/2 package {n!r}")
-                    return
+                    continue
                 if static_only:
-                    return
-                nm_pj = repo_root / "node_modules" / n / "package.json"
+                    continue
+                nm_pj = _find_pnpm_pkg_json(repo_root, n, v)
+                is_opt = bool(meta["optional"]) or (n, v) in optional_snaps
+                if nm_pj is None and is_opt and _pnpm_platform_mismatch(meta["os"], meta["cpu"], meta["libc"]):
+                    continue
                 raw_lic = None
-                if nm_pj.is_file() and not nm_pj.is_symlink():
+                if nm_pj is not None:
                     nm_d = json.loads(nm_pj.read_text(encoding="utf-8"))
                     if canonicalize_pep503(str(nm_d.get("name") or "")) == canonicalize_pep503(n) and str(nm_d.get("version") or "") == v:
                         raw_lic = str(nm_d.get("license") or "") or None
-                comp, err = _build_verified_component("npm", n, v, f"pkg:npm/{n}@{v}", raw_lic, cur_sri, overrides, artifact_dir)
+                comp, err = _build_verified_component("npm", n, v, _npm_purl(n, v), raw_lic, meta["sri"], overrides, artifact_dir)
                 if err:
                     errors.append(f"[pnpm-lock.yaml] {err}")
                 elif comp:
                     extra_components.append(comp)
-
-            for line in txt.splitlines():
-                if re.match(r"^[A-Za-z]", line):
-                    _flush_pnpm()
-                    cur_pkg, cur_sri = None, None
-                    in_pkgs = line.startswith("packages:")
-                elif in_pkgs and (m := re.match(r"^\s{2}['\"]?/?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)[@/]([0-9][^'\":\s(]*)['\"]?:", line)):
-                    _flush_pnpm()
-                    cur_pkg, cur_sri = (m.group(1).lstrip("/"), m.group(2)), None
-                elif in_pkgs and cur_pkg and (im := re.search(r"integrity:\s*['\"]?([a-z0-9]+-[A-Za-z0-9+/=]+)['\"]?", line)):
-                    cur_sri = _parse_sri(im.group(1))
-            _flush_pnpm()
         except Exception as exc:
             errors.append(f"[pnpm-lock.yaml] parse error: {exc}")
     return extra_components, errors

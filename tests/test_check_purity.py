@@ -217,6 +217,48 @@ def test_a3_a4_a5_a6_headers_lockfiles_overrides_and_strict_sbom(tmp_path: Path)
     assert any("tqdm" in e for e in opt_errs)
 
 
+def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path) -> None:
+    sri = "sha256-" + base64.b64encode(bytes.fromhex("11" * 32)).decode("ascii")
+    # Valid scoped package in .pnpm virtual store + peer-suffixed entry + cross-OS optional entry.
+    p1 = tmp_path / "node_modules" / ".pnpm" / "@scope+demo@1.2.3_react@19.0.0" / "node_modules" / "@scope" / "demo"
+    p1.mkdir(parents=True)
+    (p1 / "package.json").write_text(json.dumps({"name": "@scope/demo", "version": "1.2.3", "license": "MIT"}))
+    (tmp_path / "pnpm-lock.yaml").write_text(
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        "lockfileVersion: '9.0'\n"
+        "packages:\n"
+        f"  '@scope/demo@1.2.3':\n    resolution: {{integrity: {sri}}}\n"
+        f"  '@scope/only-aix@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n    cpu: [ppc64]\n"
+        "snapshots:\n"
+        "  '@scope/demo@1.2.3(react@19.0.0)': {}\n"
+        "  '@scope/only-aix@1.0.0':\n    optional: true\n",
+        encoding="utf-8",
+    )
+    comps, errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
+    assert errs == [] and len(comps) == 1
+    assert comps[0]["purl"] == "pkg:npm/%40scope/demo@1.2.3"
+    assert validate_cyclonedx_sbom(generate_cyclonedx_sbom(comps)) == []
+
+    # Fail closed on missing non-optional package, copyleft scoped package, and banned cross-OS optional package.
+    p2 = tmp_path / "node_modules" / ".pnpm" / "@evil+gpl@0.1.0" / "node_modules" / "@evil" / "gpl"
+    p2.mkdir(parents=True)
+    (p2 / "package.json").write_text(json.dumps({"name": "@evil/gpl", "version": "0.1.0", "license": "GPL-3.0-only"}))
+    (tmp_path / "pnpm-lock.yaml").write_text(
+        "# SPDX-License-Identifier: Apache-2.0\n"
+        "lockfileVersion: '9.0'\n"
+        "packages:\n"
+        f"  '@evil/gpl@0.1.0':\n    resolution: {{integrity: {sri}}}\n"
+        f"  'missing-req@2.0.0':\n    resolution: {{integrity: {sri}}}\n"
+        f"  'nvidia-cublas-cu12@12.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
+        "snapshots:\n"
+        "  'nvidia-cublas-cu12@12.0.0':\n    optional: true\n",
+        encoding="utf-8",
+    )
+    _, fail_errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
+    ftxt = "\n".join(fail_errs)
+    assert "@evil/gpl==0.1.0" in ftxt and "missing-req==2.0.0" in ftxt and "nvidia-cublas-cu12" in ftxt
+
+
 def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:
     ci_txt = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     uses = re.findall(r"uses:\s*(\S+)", ci_txt)
