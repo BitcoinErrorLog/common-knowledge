@@ -35,6 +35,7 @@ where = ["python"]
 include = ["ck_*"]
 
 [tool.setuptools.data-files]
+"share/common-knowledge" = ["LICENSE"]
 "share/common-knowledge/schemas/v1" = ["schemas/v1/*.schema.json"]
 
 [tool.setuptools.package-data]
