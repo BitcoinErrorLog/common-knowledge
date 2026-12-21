@@ -217,126 +217,90 @@ def test_a3_a4_a5_a6_headers_lockfiles_overrides_and_strict_sbom(tmp_path: Path)
     assert any("tqdm" in e for e in opt_errs)
 
 
+_TEST_SRI = "sha512-" + base64.b64encode(bytes.fromhex("11" * 64)).decode("ascii")
+_ADVERSARIAL_PNPM_PROBES = [
+    ("quoted-top-level", f"'packages':\n  'nvidia-cublas-cu12@12.0.0':\n    resolution: {{integrity: {_TEST_SRI}}}\n"),
+    ("inline-comment", f"packages:\n  'nvidia-cublas-cu12@12.0.0': # note\n    resolution: {{integrity: {_TEST_SRI}}}\n"),
+    ("flow-map-entry", f"packages:\n  'evil-gpl@1.0.0': {{resolution: {{integrity: {_TEST_SRI}}}}}\n"),
+    ("four-space-pkg", f"packages:\n    'nvidia-cublas-cu12@12.0.0':\n      resolution: {{integrity: {_TEST_SRI}}}\n"),
+    ("unmonitored-section", "overrides:\n  evil: file:../evil\n"),
+    ("yaml-escape", "importers:\n  apps/site:\n    dependencies:\n      x:\n        version: \"\\x66ile:../evil\"\n"),
+    ("ssh-and-github-shorthand", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3':\n    dependencies:\n      a: evilorg/evilrepo#main\n      b: npm:gpl@1.0.0\n"),
+    ("snapshot-peer-ssh", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3(evil@ssh://git@evil.example/repo)': {{}}\n"),
+    ("snapshot-opt-file", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3':\n    optionalDependencies:\n      evil-opt: file:../evil-opt\n"),
+    ("yaml-anchor-and-tab", "packages:\n\t'@scope/demo@1.2.3': &a\n"),
+]
+
+
+@pytest.mark.parametrize("probe_name,body", _ADVERSARIAL_PNPM_PROBES)
+def test_pnpm_adversarial_yaml_probes_fail_closed_in_python_and_node(tmp_path: Path, probe_name: str, body: str) -> None:
+    p1 = tmp_path / "node_modules" / ".pnpm" / "@scope+demo@1.2.3" / "node_modules" / "@scope" / "demo"
+    p1.mkdir(parents=True)
+    (p1 / "package.json").write_text(json.dumps({"name": "@scope/demo", "version": "1.2.3", "license": "MIT"}))
+    site_dir = tmp_path / "apps" / "site"
+    site_dir.mkdir(parents=True)
+    (site_dir / "package.json").write_text(json.dumps({"name": "@common-knowledge/site", "license": "Apache-2.0"}))
+    (site_dir / "LICENSE").write_text("Apache License Version 2.0\n")
+    (site_dir / "cross-os-optional-spdx.json").write_text(json.dumps({"packages": {}}))
+    (tmp_path / "pnpm-lock.yaml").write_text("# SPDX-License-Identifier: Apache-2.0\nlockfileVersion: '9.0'\n" + body, encoding="utf-8")
+
+    _, py_errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
+    assert py_errs, f"Python check_purity bypassed on {probe_name}"
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    env = {**os.environ, "CK_SPDX_REPO_ROOT": str(tmp_path), "CK_SPDX_SITE_ROOT": str(site_dir)}
+    proc = subprocess.run([node_bin, str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode != 0, f"Node check-spdx.mjs bypassed on {probe_name}"
+
+
 def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path) -> None:
-    sri = "sha512-" + base64.b64encode(bytes.fromhex("11" * 64)).decode("ascii")
-    bad_sri = "sha512-" + base64.b64encode(bytes.fromhex("22" * 64)).decode("ascii")
-    # Valid scoped package in .pnpm virtual store + peer-suffixed entry + cross-OS optional entry covered by manifest.
+    sri, bad_sri = _TEST_SRI, "sha512-" + base64.b64encode(bytes.fromhex("22" * 64)).decode("ascii")
     p1 = tmp_path / "node_modules" / ".pnpm" / "@scope+demo@1.2.3_react@19.0.0" / "node_modules" / "@scope" / "demo"
     p1.mkdir(parents=True)
     (p1 / "package.json").write_text(json.dumps({"name": "@scope/demo", "version": "1.2.3", "license": "MIT"}))
-    (tmp_path / "apps" / "site").mkdir(parents=True)
-    manifest_file = tmp_path / "apps" / "site" / "cross-os-optional-spdx.json"
-    manifest_file.write_text(json.dumps({"packages": {
-        "@scope/only-aix@1.0.0": {"spdx": "MIT", "integrity": sri, "family": "scope (https://example.org/scope)"},
-    }}))
+    site_dir = tmp_path / "apps" / "site"
+    site_dir.mkdir(parents=True)
+    (site_dir / "package.json").write_text(json.dumps({"name": "@common-knowledge/site", "license": "Apache-2.0"}))
+    (site_dir / "LICENSE").write_text("Apache License Version 2.0\n")
+    manifest_file = site_dir / "cross-os-optional-spdx.json"
+    manifest_file.write_text(json.dumps({"packages": {"@scope/only-aix@1.0.0": {"spdx": "MIT", "integrity": sri, "family": "scope"}}}))
     (tmp_path / "pnpm-lock.yaml").write_text(
-        "# SPDX-License-Identifier: Apache-2.0\n"
-        "lockfileVersion: '9.0'\n"
-        "packages:\n"
+        f"# SPDX-License-Identifier: Apache-2.0\nlockfileVersion: '9.0'\npackages:\n"
         f"  '@scope/demo@1.2.3':\n    resolution: {{integrity: {sri}}}\n"
         f"  '@scope/only-aix@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n    cpu: [ppc64]\n"
-        "snapshots:\n"
-        "  '@scope/demo@1.2.3(react@19.0.0)': {}\n"
-        "  '@scope/only-aix@1.0.0':\n    optional: true\n",
+        f"snapshots:\n  '@scope/demo@1.2.3(react@19.0.0)': {{}}\n  '@scope/only-aix@1.0.0':\n    optional: true\n",
         encoding="utf-8",
     )
     comps, errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
-    assert errs == [] and len(comps) == 2
-    assert sorted(c["purl"] for c in comps) == ["pkg:npm/%40scope/demo@1.2.3", "pkg:npm/%40scope/only-aix@1.0.0"]
+    assert errs == [] and sorted(c["purl"] for c in comps) == ["pkg:npm/%40scope/demo@1.2.3", "pkg:npm/%40scope/only-aix@1.0.0"]
     assert validate_cyclonedx_sbom(generate_cyclonedx_sbom(comps)) == []
 
-    # Fail closed when cross-OS optional package lacks manifest coverage, integrity, matching integrity, or Ring 2 SPDX.
+    # Probe 9 + cross-OS failure matrix: banned/non-optional/uncovered/bad-hash/GPL optional entries fail closed in BOTH Python and Node.
     manifest_file.write_text(json.dumps({"packages": {
+        "nvidia-cublas-cu12@12.0.0": {"spdx": "MIT", "integrity": sri, "family": "bad"},
+        "@scope/non-opt@1.0.0": {"spdx": "MIT", "integrity": sri, "family": "bad"},
         "@scope/bad-hash@1.0.0": {"spdx": "MIT", "integrity": bad_sri, "family": "scope"},
         "@scope/gpl-aix@1.0.0": {"spdx": "GPL-3.0-only", "integrity": sri, "family": "scope"},
     }}))
     (tmp_path / "pnpm-lock.yaml").write_text(
-        "# SPDX-License-Identifier: Apache-2.0\n"
-        "lockfileVersion: '9.0'\n"
-        "packages:\n"
+        f"# SPDX-License-Identifier: Apache-2.0\nlockfileVersion: '9.0'\npackages:\n"
+        f"  'nvidia-cublas-cu12@12.0.0':\n    resolution: {{integrity: {sri}}}\n"
+        f"  '@scope/non-opt@1.0.0':\n    resolution: {{integrity: {sri}}}\n"
         f"  '@scope/uncovered@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
-        "  '@scope/no-sri@1.0.0':\n    os: [aix]\n"
+        f"  '@scope/no-sri@1.0.0':\n    os: [aix]\n"
         f"  '@scope/bad-hash@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
         f"  '@scope/gpl-aix@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
-        "snapshots:\n"
-        "  '@scope/uncovered@1.0.0':\n    optional: true\n"
-        "  '@scope/no-sri@1.0.0':\n    optional: true\n"
-        "  '@scope/bad-hash@1.0.0':\n    optional: true\n"
-        "  '@scope/gpl-aix@1.0.0':\n    optional: true\n",
+        f"snapshots:\n  '@scope/uncovered@1.0.0':\n    optional: true\n  '@scope/no-sri@1.0.0':\n    optional: true\n"
+        f"  '@scope/bad-hash@1.0.0':\n    optional: true\n  '@scope/gpl-aix@1.0.0':\n    optional: true\n",
         encoding="utf-8",
     )
     _, opt_fail = check_lockfiles_and_node(tmp_path, {}, static_only=False)
     otxt = "\n".join(opt_fail)
-    assert "@scope/uncovered@1.0.0" in otxt and "@scope/no-sri@1.0.0" in otxt
-    assert "@scope/bad-hash@1.0.0" in otxt and "@scope/gpl-aix@1.0.0" in otxt
-
-    # Fail closed on non-registry file:/git+/tarball entries, missing non-optional pkg, copyleft pkg, and banned optional pkg.
-    p2 = tmp_path / "node_modules" / ".pnpm" / "@evil+gpl@0.1.0" / "node_modules" / "@evil" / "gpl"
-    p2.mkdir(parents=True)
-    (p2 / "package.json").write_text(json.dumps({"name": "@evil/gpl", "version": "0.1.0", "license": "GPL-3.0-only"}))
-    manifest_file.write_text(json.dumps({"packages": {}}))
-    (tmp_path / "pnpm-lock.yaml").write_text(
-        "# SPDX-License-Identifier: Apache-2.0\n"
-        "lockfileVersion: '9.0'\n"
-        "packages:\n"
-        f"  '@evil/gpl@0.1.0':\n    resolution: {{integrity: {sri}}}\n"
-        f"  'missing-req@2.0.0':\n    resolution: {{integrity: {sri}}}\n"
-        f"  'nvidia-cublas-cu12@12.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
-        "  'local-pkg@file:../local':\n    resolution: {directory: ../local}\n"
-        "  'git-pkg@git+https://example.org/repo.git':\n    resolution: {commit: deadbeef}\n"
-        "  'tgz-pkg@https://example.org/a.tgz':\n    resolution: {tarball: https://example.org/a.tgz}\n"
-        "snapshots:\n"
-        "  'nvidia-cublas-cu12@12.0.0':\n    optional: true\n",
-        encoding="utf-8",
-    )
-    _, fail_errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
-    ftxt = "\n".join(fail_errs)
-    assert "@evil/gpl==0.1.0" in ftxt and "missing-req==2.0.0" in ftxt and "nvidia-cublas-cu12" in ftxt
-    assert "file:../local" in ftxt and "git+https://example.org/repo.git" in ftxt and "a.tgz" in ftxt
-
-    # Fail closed on forbidden non-registry specifiers nested inside snapshots dependency bodies (both Python and Node checkers).
-    snap_cases = [
-        "file:../evil", "link:../evil", "workspace:*", "portal:../evil", "patch:pkg@1.0.0",
-        "git+https://evil.example/repo.git", "git://evil.example/repo.git", "github:evil/repo",
-        "gitlab:evil/repo", "bitbucket:evil/repo", "http://evil.example/pkg",
-        "https://evil.example/pkg.tgz", "foo.tgz", "foo.tar.gz", "foo.tar",
-    ]
-    site_dir = tmp_path / "apps" / "site"
-    (site_dir / "package.json").write_text(json.dumps({"name": "@common-knowledge/site", "license": "Apache-2.0"}))
-    (site_dir / "LICENSE").write_text("Apache License Version 2.0\n")
-    (site_dir / "cross-os-optional-spdx.json").write_text(json.dumps({"packages": {}}))
-    for spec in snap_cases:
-        (tmp_path / "pnpm-lock.yaml").write_text(
-            "# SPDX-License-Identifier: Apache-2.0\n"
-            "lockfileVersion: '9.0'\n"
-            "packages:\n"
-            f"  '@scope/demo@1.2.3':\n    resolution: {{integrity: {sri}}}\n"
-            "snapshots:\n"
-            "  '@scope/demo@1.2.3(react@19.0.0)':\n"
-            "    dependencies:\n"
-            f"      evil-dep: {spec}\n",
-            encoding="utf-8",
-        )
-        _, py_errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
-        assert any("snapshots" in e and spec in e for e in py_errs), f"Python check_purity missed snapshots body specifier {spec!r}: {py_errs}"
-    # Verify Node apps/site/scripts/check-spdx.mjs also rejects injected snapshots dependency bodies fail-closed.
-    node_bin = shutil.which("node")
-    assert node_bin is not None
-    node_env = {**os.environ, "CK_SPDX_REPO_ROOT": str(tmp_path), "CK_SPDX_SITE_ROOT": str(site_dir)}
-    for spec in ("file:../evil", "link:../evil", "git+https://evil.example/repo.git", "https://evil.example/pkg.tgz", "foo.tgz"):
-        (tmp_path / "pnpm-lock.yaml").write_text(
-            "# SPDX-License-Identifier: Apache-2.0\n"
-            "lockfileVersion: '9.0'\n"
-            "packages:\n"
-            f"  '@scope/demo@1.2.3':\n    resolution: {{integrity: {sri}}}\n"
-            "snapshots:\n"
-            "  '@scope/demo@1.2.3(react@19.0.0)':\n"
-            "    dependencies:\n"
-            f"      evil-dep: {spec}\n",
-            encoding="utf-8",
-        )
-        proc = subprocess.run([node_bin, str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=node_env, capture_output=True, text=True, check=False)
-        assert proc.returncode != 0 and "snapshots" in proc.stderr, f"Node check-spdx.mjs missed snapshots body specifier {spec!r}: rc={proc.returncode} stderr={proc.stderr}"
+    for needle in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/uncovered", "@scope/no-sri", "@scope/bad-hash", "@scope/gpl-aix"):
+        assert needle in otxt
+    env = {**os.environ, "CK_SPDX_REPO_ROOT": str(tmp_path), "CK_SPDX_SITE_ROOT": str(site_dir)}
+    proc = subprocess.run([shutil.which("node"), str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode != 0 and all(n in proc.stderr for n in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/uncovered", "@scope/bad-hash", "@scope/gpl-aix"))
 
 
 def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:

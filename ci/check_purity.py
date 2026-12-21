@@ -803,10 +803,73 @@ def _find_pnpm_pkg_json(repo_root: Path, name: str, version: str) -> Path | None
 
 
 _NON_REG_PNPM_RE = re.compile(
-    r"(?:\bfile:|\blink:|\bworkspace:|\bportal:|\bpatch:|\bgit\+|\bgit:|\bgithub:|\bgitlab:|\bbitbucket:|\bhttps?:|\.(?:tgz|tar\.gz|tar)\b|\btarball\s*:|\bdirectory\s*:|\bcommit\s*:)",
+    r"(?:\bfile:|\blink:|\bworkspace:|\bportal:|\bpatch:|\bgit\+|\bgit:|\bgithub:|\bgitlab:|\bbitbucket:"
+    r"|\bssh:|\bftp:|\bnpm:(?!\s)|\bjsr:(?!\s)|\bcatalog:(?!\s)|\bexec:(?!\s)|\bhttps?:|\.(?:tgz|tar\.gz|tar\.xz|tar\.bz2|tar|zip)\b"
+    r"|\btarball\s*:|\bdirectory\s*:|\bcommit\s*:)",
     re.IGNORECASE,
 )
+_PNPM_TOP_SECTIONS = frozenset({"lockfileVersion", "settings", "importers", "packages", "snapshots"})
+_PNPM_PKG_SUBKEYS = frozenset({"resolution", "engines", "cpu", "os", "libc", "hasBin", "peerDependencies", "peerDependenciesMeta", "optional", "dev", "deprecated"})
+_PNPM_SNAP_SUBKEYS = frozenset({"optional", "dependencies", "optionalDependencies", "transitivePeerDependencies"})
+_SEMVER_HEAD_RE = re.compile(r"^([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)")
+_NPM_NAME_RE = re.compile(r"^@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$")
+_YAML_ALIAS_RE = re.compile(r"(?<!')\*[A-Za-z0-9_-]")
 _CROSS_OS_ENTRY_KEYS = frozenset({"spdx", "integrity", "family"})
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in {"'", '"'}:
+        return s[1:-1]
+    return s
+
+
+def _is_valid_semver_with_peers(val: str, depth: int = 0) -> bool:
+    if depth > 8 or not val or _NON_REG_PNPM_RE.search(val):
+        return False
+    m = _SEMVER_HEAD_RE.match(val)
+    if not m:
+        return False
+    pos = m.end()
+    while pos < len(val):
+        if val[pos] != "(":
+            return False
+        lvl, end = 0, -1
+        for idx in range(pos, len(val)):
+            if val[idx] == "(":
+                lvl += 1
+            elif val[idx] == ")":
+                lvl -= 1
+                if lvl == 0:
+                    end = idx
+                    break
+        if end < 0:
+            return False
+        inner = val[pos + 1 : end]
+        at_idx = inner.find("@", 1) if inner.startswith("@") else inner.find("@")
+        if at_idx <= 0:
+            return False
+        pname, pver = inner[:at_idx], inner[at_idx + 1 :]
+        if not _NPM_NAME_RE.match(pname) or not _is_valid_semver_with_peers(pver, depth + 1):
+            return False
+        pos = end + 1
+    return True
+
+
+def _parse_pnpm_entry_key(raw: str, allow_peers: bool) -> tuple[str, str] | None:
+    s = raw[1:] if raw.startswith("/") else raw
+    sep = s.find("@", 1) if s.startswith("@") else s.find("@")
+    if sep <= 0:
+        return None
+    name, rest = s[:sep], s[sep + 1 :]
+    if not _NPM_NAME_RE.match(name):
+        return None
+    if allow_peers:
+        if not _is_valid_semver_with_peers(rest):
+            return None
+        return name, rest.split("(", 1)[0]
+    m = _SEMVER_HEAD_RE.match(rest)
+    return (name, rest) if (m and m.end() == len(rest)) else None
 
 
 def _load_cross_os_optional_spdx(repo_root: Path) -> tuple[dict[str, dict[str, str]], list[str]]:
@@ -932,71 +995,115 @@ def check_lockfiles_and_node(
                 raise ValueError("missing lockfileVersion")
             cross_os_map, cross_os_errs = _load_cross_os_optional_spdx(repo_root)
             errors.extend(cross_os_errs)
-            pkg_line_re = re.compile(r"^\s{2}(?![\s#])(.+?):\s*(?:\{\}\s*)?$")
-            reg_key_re = re.compile(r"^/?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)[@/]([0-9][A-Za-z0-9.+_-]*)(?:\(.*\))?$")
-            section = ""
+            hdr_re = re.compile(r"^(.+?):\s*(?:\{\}\s*)?$")
+            top_re = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):(?:\s*(.*))?$")
+            res_flow_re = re.compile(r"^resolution:\s*\{\s*integrity:\s*['\"]?(sha(?:256|512)-[A-Za-z0-9+/=]+)['\"]?\s*\}\s*$")
+            section, snap_sub = "", ""
             pnpm_pkgs: dict[tuple[str, str], dict[str, Any]] = {}
             optional_snaps: set[tuple[str, str]] = set()
             cur_pkg: tuple[str, str] | None = None
 
             for lineno, line in enumerate(txt.splitlines(), 1):
-                if re.match(r"^[A-Za-z]", line):
+                if not line.strip() or line.lstrip(" ").startswith("#"):
+                    continue
+                if "\t" in line or "\\" in line or "#" in line or "&" in line or "!" in line or _YAML_ALIAS_RE.search(line):
+                    errors.append(f"[pnpm-lock.yaml:{lineno}] disallowed YAML syntax (tab/escape/inline-comment/anchor/tag)")
                     cur_pkg = None
-                    if line.startswith("packages:"):
-                        section = "packages"
-                    elif line.startswith("snapshots:"):
-                        section = "snapshots"
-                    elif line.startswith("importers:"):
-                        section = "importers"
-                    else:
-                        section = ""
+                    continue
+                stripped = line.lstrip(" ")
+                indent = len(line) - len(stripped)
+                if stripped in {"---", "..."} or indent % 2 != 0 or indent > 8:
+                    errors.append(f"[pnpm-lock.yaml:{lineno}] disallowed YAML doc marker or non-canonical indent {indent}")
+                    cur_pkg = None
+                    continue
+                if indent == 0:
+                    cur_pkg, snap_sub = None, ""
+                    tm = top_re.match(stripped)
+                    if not tm or tm.group(1) not in _PNPM_TOP_SECTIONS:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] disallowed or quoted top-level key: {stripped!r}")
+                        section = "__invalid__"
+                        continue
+                    section = tm.group(1)
+                    rest_val = (tm.group(2) or "").strip()
+                    if section != "lockfileVersion" and rest_val:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] inline flow value disallowed on section {section!r}")
+                    continue
+                if section == "__invalid__":
+                    continue
+                if _NON_REG_PNPM_RE.search(stripped):
+                    errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry specifier disallowed in {section}: {stripped!r}")
+                if section == "settings":
+                    if indent != 2 or "{" in stripped or "}" in stripped:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] invalid settings entry: {stripped!r}")
                 elif section == "importers":
-                    if _NON_REG_PNPM_RE.search(line):
-                        errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry package source disallowed in importers: {line.strip()!r}")
+                    if indent == 8 and (vm := re.match(r"^version:\s*(.+)$", stripped)):
+                        if not _is_valid_semver_with_peers(_unquote_yaml_scalar(vm.group(1))):
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry importer version: {stripped!r}")
+                    elif indent == 8 and (sm := re.match(r"^specifier:\s*(.+)$", stripped)):
+                        sval = _unquote_yaml_scalar(sm.group(1))
+                        if "/" in sval or ":" in sval:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry importer specifier: {stripped!r}")
                 elif section == "packages":
-                    if m_any := pkg_line_re.match(line):
-                        raw_key = m_any.group(1).strip().strip("'\"")
-                        if _NON_REG_PNPM_RE.search(raw_key):
-                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry package key disallowed: {raw_key!r}")
-                            cur_pkg = None
-                        elif m_reg := reg_key_re.match(raw_key):
-                            cur_pkg = (m_reg.group(1), m_reg.group(2))
-                            pnpm_pkgs.setdefault(cur_pkg, {"sri": None, "raw_integrity": "", "os": [], "cpu": [], "libc": [], "optional": False})
+                    if indent == 2:
+                        cur_pkg = None
+                        hm = hdr_re.match(stripped)
+                        parsed = _parse_pnpm_entry_key(_unquote_yaml_scalar(hm.group(1)), allow_peers=False) if hm else None
+                        if not parsed:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid or flow-mapped package header: {stripped!r}")
                         else:
-                            errors.append(f"[pnpm-lock.yaml:{lineno}] malformed or non-registry package key: {raw_key!r}")
-                            cur_pkg = None
-                    elif cur_pkg:
-                        if _NON_REG_PNPM_RE.search(line):
-                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry resolution disallowed for {cur_pkg[0]}@{cur_pkg[1]}: {line.strip()!r}")
-                        if im := re.search(r"integrity:\s*['\"]?([a-z0-9]+-[A-Za-z0-9+/=]+)['\"]?", line):
-                            pnpm_pkgs[cur_pkg]["raw_integrity"] = im.group(1)
-                            pnpm_pkgs[cur_pkg]["sri"] = _parse_sri(im.group(1))
+                            cur_pkg = parsed
+                            pnpm_pkgs.setdefault(cur_pkg, {"sri": None, "raw_integrity": "", "os": [], "cpu": [], "libc": [], "optional": False})
+                    elif cur_pkg is None:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] orphan indented line in packages: {stripped!r}")
+                    elif indent == 4:
+                        subk = stripped.split(":", 1)[0].strip()
+                        if subk not in _PNPM_PKG_SUBKEYS:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] unexpected packages subkey {subk!r}")
+                        elif subk == "resolution":
+                            if rm := res_flow_re.match(stripped):
+                                pnpm_pkgs[cur_pkg]["raw_integrity"] = rm.group(1)
+                                pnpm_pkgs[cur_pkg]["sri"] = _parse_sri(rm.group(1))
+                            elif stripped != "resolution:":
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] invalid resolution format for {cur_pkg[0]}@{cur_pkg[1]}")
                         elif (vals := _parse_yaml_list_field(line, "os")) is not None:
                             pnpm_pkgs[cur_pkg]["os"] = vals
                         elif (vals := _parse_yaml_list_field(line, "cpu")) is not None:
                             pnpm_pkgs[cur_pkg]["cpu"] = vals
                         elif (vals := _parse_yaml_list_field(line, "libc")) is not None:
                             pnpm_pkgs[cur_pkg]["libc"] = vals
-                        elif re.match(r"^\s+optional:\s*true\b", line):
+                        elif re.match(r"^optional:\s*true\b", stripped):
                             pnpm_pkgs[cur_pkg]["optional"] = True
-                    elif _NON_REG_PNPM_RE.search(line):
-                        errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry resolution disallowed: {line.strip()!r}")
+                    elif im := re.match(r"^integrity:\s*['\"]?(sha(?:256|512)-[A-Za-z0-9+/=]+)['\"]?\s*$", stripped):
+                        pnpm_pkgs[cur_pkg]["raw_integrity"] = im.group(1)
+                        pnpm_pkgs[cur_pkg]["sri"] = _parse_sri(im.group(1))
                 elif section == "snapshots":
-                    if m_any := pkg_line_re.match(line):
-                        raw_key = m_any.group(1).strip().strip("'\"")
-                        if _NON_REG_PNPM_RE.search(raw_key):
-                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry snapshot key disallowed: {raw_key!r}")
-                            cur_pkg = None
-                        elif m_reg := reg_key_re.match(raw_key):
-                            cur_pkg = (m_reg.group(1), m_reg.group(2))
+                    if indent == 2:
+                        cur_pkg, snap_sub = None, ""
+                        hm = hdr_re.match(stripped)
+                        parsed = _parse_pnpm_entry_key(_unquote_yaml_scalar(hm.group(1)), allow_peers=True) if hm else None
+                        if not parsed:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid snapshot header: {stripped!r}")
                         else:
-                            errors.append(f"[pnpm-lock.yaml:{lineno}] malformed or non-registry snapshot key: {raw_key!r}")
-                            cur_pkg = None
-                    else:
-                        if _NON_REG_PNPM_RE.search(line):
-                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry specifier disallowed in snapshots: {line.strip()!r}")
-                        if cur_pkg and re.match(r"^\s+optional:\s*true\b", line):
-                            optional_snaps.add(cur_pkg)
+                            cur_pkg = parsed
+                    elif cur_pkg is None:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] orphan indented line in snapshots: {stripped!r}")
+                    elif indent == 4:
+                        subk = stripped.split(":", 1)[0].strip()
+                        if subk not in _PNPM_SNAP_SUBKEYS:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] unexpected snapshots subkey {subk!r}")
+                        else:
+                            snap_sub = subk
+                            if re.match(r"^optional:\s*true\b", stripped):
+                                optional_snaps.add(cur_pkg)
+                    elif indent == 6 and snap_sub in {"dependencies", "optionalDependencies"}:
+                        if dm := re.match(r"^(.+?):\s*(.+)$", stripped):
+                            dname, dver = _unquote_yaml_scalar(dm.group(1)), _unquote_yaml_scalar(dm.group(2))
+                            if is_banned_package_name(dname):
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] banned package {dname!r} in snapshots")
+                            if not _is_valid_semver_with_peers(dver):
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry snapshots dep version for {dname!r}: {dver!r}")
+                        else:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] malformed snapshots dependency entry: {stripped!r}")
 
             for (n, v), meta in pnpm_pkgs.items():
                 if is_banned_package_name(n):
