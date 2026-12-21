@@ -3,22 +3,15 @@
 
 from __future__ import annotations
 
-import json
-import os
-import stat
-import struct
+import json, os, stat, struct
 from pathlib import Path
 
 import pytest
 
 from ck_core.paths import PathContractError, validate_relative_path
 from ck_core.validators import (
-    ArtifactValidationError,
-    validate_archive_entry_paths,
-    validate_gguf_bytes,
-    validate_safetensors_bytes,
-    validate_tok16_bytes,
-    validate_unpacked_source_tree,
+    ArtifactValidationError, validate_archive_entry_paths, validate_gguf_bytes,
+    validate_safetensors_bytes, validate_tok16_bytes, validate_unpacked_source_tree,
 )
 
 
@@ -118,10 +111,15 @@ def test_gguf_v3_file_type_compatibility_and_alignment_cases() -> None:
     p224 = b"\x00" * 224  # 210B Q6_K padded to 224 (32B aligned)
     p96 = b"\x00" * 96    # 84B Q2_K padded to 96
     p160 = b"\x00" * 160  # 144B Q4_K padded to 160
-    with pytest.raises(ArtifactValidationError):
-        validate_gguf_bytes(_gguf(kvs_q2k, [("output.weight", [256, 1], 14, 0), ("token_embd.weight", [256, 1], 14, 224)], p224 + b"\x00" * 210))
-    with pytest.raises(ArtifactValidationError):
-        validate_gguf_bytes(_gguf(kvs_q2k, [("blk.0.ffn_up.weight", [256, 1], 10, 0), ("blk.0.ffn_gate.weight", [256, 1], 10, 96), ("blk.0.attn_q.weight", [256, 1], 14, 192)], p96 + p96 + b"\x00" * 210))
+    for bad_c2 in (
+        _gguf(kvs_q2k, [("output.weight", [256, 1], 14, 0), ("token_embd.weight", [256, 1], 14, 224)], p224 + b"\x00" * 210),
+        _gguf(kvs_q2k, [("blk.0.ffn_up.weight", [256, 1], 10, 0), ("blk.0.ffn_gate.weight", [256, 1], 10, 96), ("blk.0.attn_q.weight", [256, 1], 14, 192)], p96 + p96 + b"\x00" * 210),
+        _gguf(kvs_q2k, [("blk.0.attn_q.norm.weight", [256, 1], 14, 0), ("completely_unrelated_normalizer.weight", [256, 1], 14, 224), ("core.scale.weight", [256, 1], 14, 448)], p224 + p224 + b"\x00" * 210),
+        _gguf(kvs_q2k, [("blk.0.attn_q.weight", [256], 14, 0)], b"\x00" * 210),
+        _gguf(kvs, [("output.weight", [2, 2], 0, 0)], struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)),
+    ):
+        with pytest.raises(ArtifactValidationError):
+            validate_gguf_bytes(bad_c2, pure_training_profile=False)
     mixed_ok = _gguf(
         kvs_q4km,
         [("blk.0.attn_q.weight", [256, 1], 12, 0), ("blk.0.attn_k.weight", [256, 1], 12, 160), ("output.weight", [256, 1], 14, 320), ("output_norm.weight", [2], 0, 544)],
@@ -138,7 +136,8 @@ def test_tok16_valid_and_magic_polyglot_rejection() -> None:
         assert validate_tok16_bytes(struct.pack("<H", benign_tok), vocab_size=32000)["max_token_id"] == benign_tok
     for bad in (
         b"", b"\x01\x00\x02", struct.pack("<H", 32000), b"PK\x03\x04", b"\x80\x04\x95\x00",
-        b"cbuiltins\neval\n(S'1+1'\ntR.", b"i__main__\nEvil\n.",
+        b"cbuiltins\neval\n(S'1+1'\ntR.", b"i__main__\nEvil\n.", b"\x82\x01)R.\x00",
+        b"(" * 520 + b"cbuiltins\nlen\n()tR.", b"(" * 65_536 + b"cbuiltins\nlen\n()tR.",
     ):
         with pytest.raises(ArtifactValidationError):
             validate_tok16_bytes(bad, vocab_size=65536 if len(bad) >= 4 else 32000)

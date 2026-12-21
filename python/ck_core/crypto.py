@@ -407,8 +407,16 @@ def verify_publisher_authorization(
     parent_experiment: Mapping[str, Any] | None = None,
     parent_delegation: Mapping[str, Any] | None = None,
     parent_release: Mapping[str, Any] | None = None,
+    parent_release_project: Mapping[str, Any] | None = None,
+    parent_release_experiment: Mapping[str, Any] | None = None,
+    parent_release_delegation: Mapping[str, Any] | None = None,
+    parent_release_checkpoint: Mapping[str, Any] | None = None,
+    _explicit_delegation: Mapping[str, Any] | None = None,
+    _depth: int = 0,
 ) -> None:
     """Context-bound Stage-2 publisher authorization and parent-checkpoint/release lineage verification."""
+    if _depth > 8:
+        raise CryptoContractError("parent_release lineage depth exceeds limit")
     verify_public_record_signature(record, now_unix_us=now_unix_us)
     if not isinstance(project, Mapping) or project.get("schema_version") != "common-knowledge.project.v1":
         raise CryptoContractError("valid ProjectRecord context is required")
@@ -419,7 +427,10 @@ def verify_publisher_authorization(
 
     schema = record.get("schema_version")
     author = record.get("author_pubkey")
-    delegation = record.get("publisher_delegation")
+    emb_del = record.get("publisher_delegation")
+    if _explicit_delegation is not None and emb_del is not None and emb_del != _explicit_delegation:
+        raise CryptoContractError("explicit delegation disagrees with embedded publisher_delegation")
+    delegation = _explicit_delegation if _explicit_delegation is not None else emb_del
 
     if schema == "common-knowledge.checkpoint.v1":
         _, _, coord = _verify_proj_exp_binding(record, project, experiment, now_unix_us)
@@ -475,23 +486,28 @@ def verify_publisher_authorization(
         return
 
     if schema == "common-knowledge.release.v1":
-        pr_uri, pr_b3, pr_sha = (
-            record.get("parent_release_uri"),
-            record.get("parent_release_blake3"),
-            record.get("parent_artifact_sha256"),
-        )
+        pr_uri, pr_b3, pr_sha = record.get("parent_release_uri"), record.get("parent_release_blake3"), record.get("parent_artifact_sha256")
         if pr_uri is not None:
             if not isinstance(pr_b3, str) or not isinstance(pr_sha, str):
                 raise CryptoContractError("parent_release_uri requires non-null parent_release_blake3 and parent_artifact_sha256")
-            if parent_release is not None:
-                if not isinstance(parent_release, Mapping) or parent_release.get("schema_version") != "common-knowledge.release.v1":
-                    raise CryptoContractError("invalid parent_release context")
-                act_pr_b3 = verify_public_record_signature(parent_release, now_unix_us=now_unix_us)
-                if pr_uri != _record_uri(parent_release) or pr_b3 != act_pr_b3:
-                    raise CryptoContractError("parent_release_uri or parent_release_blake3 mismatch")
-                arts = parent_release.get("artifacts")
-                if not isinstance(arts, list) or pr_sha not in {a.get("sha256") for a in arts if isinstance(a, Mapping)}:
-                    raise CryptoContractError("parent_artifact_sha256 not found in parent_release.artifacts")
+            if not isinstance(parent_release, Mapping) or parent_release.get("schema_version") != "common-knowledge.release.v1":
+                raise CryptoContractError("parent_release context is required when parent_release_uri is set")
+            act_pr_b3 = verify_public_record_signature(parent_release, now_unix_us=now_unix_us)
+            if pr_uri != _record_uri(parent_release) or pr_b3 != act_pr_b3:
+                raise CryptoContractError("parent_release_uri or parent_release_blake3 mismatch")
+            arts = parent_release.get("artifacts")
+            if not isinstance(arts, list) or not all(isinstance(a, Mapping) and isinstance(a.get("sha256"), str) for a in arts):
+                raise CryptoContractError("invalid parent_release.artifacts entries")
+            if pr_sha not in {a["sha256"] for a in arts}:
+                raise CryptoContractError("parent_artifact_sha256 not found in parent_release.artifacts")
+            pr_proj = parent_release_project if parent_release_project is not None else (project if parent_release.get("project_uri") == proj_uri else None)
+            if pr_proj is None:
+                raise CryptoContractError("parent_release_project required for cross-project parent_release")
+            pr_exp = parent_release_experiment if parent_release_experiment is not None else (experiment if isinstance(experiment, Mapping) and parent_release.get("experiment_uri") == _record_uri(experiment) else None)
+            verify_publisher_authorization(
+                parent_release, pr_proj, pr_exp, parent_checkpoint=parent_release_checkpoint,
+                now_unix_us=now_unix_us, _explicit_delegation=parent_release_delegation, _depth=_depth + 1,
+            )
         elif pr_b3 is not None or pr_sha is not None or parent_release is not None:
             raise CryptoContractError("parent_release fields require non-null parent_release_uri")
 

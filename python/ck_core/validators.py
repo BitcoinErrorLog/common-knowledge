@@ -71,7 +71,10 @@ GGUF_FILE_TYPE_PRIMARY_GGML: dict[int, int] = {
 }
 _GGUF_UNQUANT_TYPES: frozenset[int] = frozenset({0, 1, 30})
 _GGUF_MIXED_K_FILE_TYPES: frozenset[int] = frozenset(range(10, 18))
-_GGUF_UTILITY_PATS: tuple[str, ...] = ("norm", ".bias", "rope_freqs", "ffn_gate_inp", "pos_embd", "scale")
+_GGUF_UTILITY_SUFFIXES: tuple[str, ...] = (
+    ".norm.weight", "_norm.weight", "output_norm.weight", ".bias",
+    "rope_freqs.weight", "ffn_gate_inp.weight", "pos_embd.weight",
+)
 _GGUF_FALLBACK_ROLES: frozenset[str] = frozenset(
     {"token_embd", "output", "attn_v", "attn_output", "ffn_down", "ffn_down_exps", "ssm_out"}
 )
@@ -89,27 +92,30 @@ class ArtifactValidationError(ValueError):
 
 
 def _is_executable_ascii_pickle(data: bytes) -> bool:
-    """Zero-false-positive non-executing detector for protocol-0/1 executable pickle streams."""
+    """Non-executing protocol-0..5 pickle detector failing closed on valid-op budget exhaustion."""
     if not data:
         return False
-    str_pushes, has_exec_global, saw_stop = 0, False, False
+    str_pushes, has_exec, saw_stop, op_count = 0, False, False, 0
     try:
-        for idx, (op, arg, _) in enumerate(pickletools.genops(io.BytesIO(data[:65_536]))):
-            if idx >= 512:
-                return False
+        for op, arg, _ in pickletools.genops(io.BytesIO(data[:65_536])):
+            op_count += 1
+            if op_count > 512:
+                return True
             name = op.name
             if name in _PICKLE_STR_PUSH_OPS:
                 str_pushes += 1
-            elif name in {"GLOBAL", "INST"} and isinstance(arg, str) and _PICKLE_IDENT_PAIR_RE.match(arg):
-                has_exec_global = True
-            elif name == "STACK_GLOBAL" and str_pushes >= 2:
-                has_exec_global = True
+            elif (name in {"GLOBAL", "INST"} and isinstance(arg, str) and _PICKLE_IDENT_PAIR_RE.match(arg)) or (
+                name == "STACK_GLOBAL" and str_pushes >= 2
+            ) or name in {"EXT1", "EXT2", "EXT4"}:
+                has_exec = True
             elif name == "STOP":
                 saw_stop = True
                 break
+    except ValueError as exc:
+        return len(data) > 65_536 and "exhausted before seeing STOP" in str(exc)
     except Exception:
         return False
-    return saw_stop and has_exec_global
+    return saw_stop and has_exec
 
 
 def reject_banned_magic_and_polyglots(data: bytes) -> None:
@@ -400,20 +406,19 @@ def validate_gguf_bytes(
 
         low_name = name.lower()
         segs = low_name.split(".")
-        is_util = n_dims == 1 or any(p in low_name for p in _GGUF_UTILITY_PATS)
+        is_util = ggml_type in _GGUF_UNQUANT_TYPES and (
+            n_dims == 1
+            or any(low_name.endswith(s) if s[0] in "._" else (low_name == s or low_name.endswith("." + s)) for s in _GGUF_UTILITY_SUFFIXES)
+        )
         if not is_util:
             weight_2d_total += 1
             if ggml_type == primary_ggml:
                 weight_2d_primary += 1
             elif is_mixed_k:
                 if not any(s in _GGUF_FALLBACK_ROLES for s in segs):
-                    raise ArtifactValidationError(
-                        f"GGUF fallback ggml_type={ggml_type} disallowed on core weight {name!r} under file_type={file_type}"
-                    )
+                    raise ArtifactValidationError(f"GGUF fallback ggml_type={ggml_type} disallowed on core weight {name!r} under file_type={file_type}")
             elif not (not pure_training_profile and ggml_type in _GGUF_UNQUANT_TYPES and any(s in {"token_embd", "output"} for s in segs)):
-                raise ArtifactValidationError(
-                    f"GGUF pure profile file_type={file_type} requires primary ggml_type={primary_ggml} on weight {name!r}"
-                )
+                raise ArtifactValidationError(f"GGUF pure profile file_type={file_type} requires primary ggml_type={primary_ggml} on weight {name!r}")
 
         offset = reader.u64()
         if offset % alignment != 0:
@@ -428,9 +433,9 @@ def validate_gguf_bytes(
         tensor_descs.append((offset, offset + n_bytes, tname, name))
 
     if is_mixed_k and weight_2d_total > 0 and weight_2d_primary * 2 < weight_2d_total:
-        raise ArtifactValidationError(
-            f"GGUF file_type={file_type} requires >=50% primary ggml_type={primary_ggml} on 2D weights ({weight_2d_primary}/{weight_2d_total})"
-        )
+        raise ArtifactValidationError(f"GGUF file_type={file_type} requires >=50% primary ggml_type={primary_ggml} ({weight_2d_primary}/{weight_2d_total})")
+    if (weight_2d_total > 0 or (tensor_count > 0 and primary_ggml not in _GGUF_UNQUANT_TYPES)) and weight_2d_primary == 0:
+        raise ArtifactValidationError(f"GGUF file_type={file_type} requires at least one primary ggml_type={primary_ggml} core weight tensor")
 
     data_start = ((reader.pos + alignment - 1) // alignment) * alignment
     if data_start > len(data) or any(b != 0 for b in data[reader.pos : data_start]):
@@ -515,7 +520,7 @@ def _read_regular_nofollow_fd(
     allow_executables: bool,
     max_bytes: int,
 ) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(name, flags, dir_fd=dir_fd)
     except OSError as exc:

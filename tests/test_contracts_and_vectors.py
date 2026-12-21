@@ -3,57 +3,26 @@
 
 from __future__ import annotations
 
-import copy
-import hashlib
+import copy, hashlib
 from pathlib import Path
 from typing import Any
 
-import blake3
-import pytest
+import blake3, pytest
 from jsonschema import ValidationError
 
-from ck_core.contract_gen import (
-    EXPECTED_SCHEMA_FILENAMES,
-    build_schema_registry,
-    generate_or_check,
-    make_ecma_validator,
-)
+from ck_core.contract_gen import EXPECTED_SCHEMA_FILENAMES, build_schema_registry, generate_or_check, make_ecma_validator
 from ck_core.crypto import (
-    CryptoContractError,
-    b64url_encode_nopad,
-    decode_canonical_ed25519_sig,
-    derive_paykit_app_id,
-    ed25519_pubkey_from_seed,
-    ed25519_sign,
-    ed25519_verify_strict,
-    record_canonical_blake3,
-    verify_fetched_public_record,
-    verify_metadata_torrent_descriptor,
-    verify_mirror_challenge_proof,
-    verify_public_record_signature,
-    verify_publisher_authorization,
-    verify_publisher_delegation,
-    z32_encode,
+    CryptoContractError, b64url_encode_nopad, decode_canonical_ed25519_sig, derive_paykit_app_id,
+    ed25519_pubkey_from_seed, ed25519_sign, ed25519_verify_strict, record_canonical_blake3,
+    verify_fetched_public_record, verify_metadata_torrent_descriptor, verify_mirror_challenge_proof,
+    verify_public_record_signature, verify_publisher_authorization, verify_publisher_delegation, z32_encode,
 )
 from ck_core.jcs import JsonContractError, canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import (
-    PathContractError,
-    build_attestation_path,
-    build_checkpoint_path,
-    build_common_knowledge_uri,
-    build_contribution_path,
-    build_dataset_path,
-    build_experiment_path,
-    build_fork_path,
-    build_project_path,
-    build_release_path,
-    compute_bep52_merkle,
-    compute_bundle_merkle_blake3,
-    compute_dataset_id,
-    compute_dataset_urn,
-    day_bucket,
-    parse_common_knowledge_uri,
-    step_bucket,
+    PathContractError, build_attestation_path, build_checkpoint_path, build_common_knowledge_uri,
+    build_contribution_path, build_dataset_path, build_experiment_path, build_fork_path,
+    build_project_path, build_release_path, compute_bep52_merkle, compute_bundle_merkle_blake3,
+    compute_dataset_id, compute_dataset_urn, day_bucket, parse_common_knowledge_uri, step_bucket,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -349,11 +318,29 @@ def test_bep52_adversarial_buckets_and_p1_auth_context_regressions(golden_bundle
     with pytest.raises(CryptoContractError):
         verify_publisher_delegation(bad_roles, experiment["coordinator_pubkey"], step500, "checkpoint")
     rel_quant = recs[11]
+    with pytest.raises(CryptoContractError):
+        verify_publisher_authorization(rel_quant, project, experiment, parent_release=None)
+    rogue_rel = copy.deepcopy(release_base)
+    rogue_rel.pop("publisher_delegation", None)
+    rogue_rel = _resign_public_record(rogue_rel, vol_seed)
+    child_rogue_rel = copy.deepcopy(rel_quant)
+    child_rogue_rel.update({"parent_release_uri": f"pubky://{rogue_rel['author_pubkey']}{rogue_rel['signature']['canonical_storage_path']}", "parent_release_blake3": record_canonical_blake3(rogue_rel)})
+    child_rogue_rel = _resign_public_record(child_rogue_rel, coord_seed)
+    with pytest.raises(CryptoContractError):
+        verify_publisher_authorization(child_rogue_rel, project, experiment, parent_release=rogue_rel)
     bad_q = copy.deepcopy(rel_quant)
     bad_q["parent_artifact_sha256"] = "0" * 64
     bad_q = _resign_public_record(bad_q, coord_seed)
     with pytest.raises(CryptoContractError):
         verify_publisher_authorization(bad_q, project, experiment, parent_release=release_base)
+    bad_art_rel = copy.deepcopy(release_base)
+    bad_art_rel["artifacts"][0]["sha256"] = []
+    bad_art_rel = _resign_public_record(bad_art_rel, coord_seed)
+    child_bad_art = copy.deepcopy(rel_quant)
+    child_bad_art["parent_release_blake3"] = record_canonical_blake3(bad_art_rel)
+    child_bad_art = _resign_public_record(child_bad_art, coord_seed)
+    with pytest.raises(CryptoContractError):
+        verify_publisher_authorization(child_bad_art, project, experiment, parent_release=bad_art_rel)
 
     # C5: JCS exception containment (non-string key, surrogate key, deep nesting) + strict lowercase hex in compute_dataset_id.
     deep: list[Any] = []
