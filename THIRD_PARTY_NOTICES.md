@@ -25,6 +25,8 @@ Common Knowledge (`BitcoinErrorLog/common-knowledge`) enforces the three-ring pe
 | `rpds-py` | `2026.9.1` | `MIT` | `MIT` | https://github.com/crate-py/rpds | Transitive dependency of jsonschema |
 | `setuptools` | `75.8.2` | `MIT` | `MIT` | https://github.com/pypa/setuptools | PEP 517 build backend for editable installs |
 | `typing-extensions` | `4.16.0` | `PSF-2.0` | `PSF-2.0` | https://github.com/python/typing_extensions | Transitive dependency of referencing |
+| `unicode-ucd-derived-core-properties` | `16.0.0` | `Unicode-3.0` | `Unicode-3.0` | https://www.unicode.org/Public/16.0.0/ucd/DerivedCoreProperties.txt | Pinned Unicode 16.0.0 Default_Ignorable_Code_Point table |
+| `bip39-english-wordlist` | `BIP-0039` | `MIT` | `MIT` | https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt | Pinned 2,048-word BIP-39 English mnemonic checksum wordlist |
 
 ## Upstream Attribution & Copyright Notices
 
