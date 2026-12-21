@@ -998,7 +998,9 @@ def check_lockfiles_and_node(
             hdr_re = re.compile(r"^(.+?):\s*(?:\{\}\s*)?$")
             top_re = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):(?:\s*(.*))?$")
             res_flow_re = re.compile(r"^resolution:\s*\{\s*integrity:\s*['\"]?(sha(?:256|512)-[A-Za-z0-9+/=]+)['\"]?\s*\}\s*$")
-            section, snap_sub = "", ""
+            eng_flow_re = re.compile(r"^engines:\s*\{[A-Za-z0-9_.,:\s'\"><=|^~+-]+\}\s*$")
+            plat_flow_re = re.compile(r"^(?:os|cpu|libc):\s*\[[A-Za-z0-9_.,\s'-]+\]\s*$")
+            section, snap_sub, imp_open, imp_grp, imp_dep = "", "", False, "", ""
             pnpm_pkgs: dict[tuple[str, str], dict[str, Any]] = {}
             optional_snaps: set[tuple[str, str]] = set()
             cur_pkg: tuple[str, str] | None = None
@@ -1017,32 +1019,69 @@ def check_lockfiles_and_node(
                     cur_pkg = None
                     continue
                 if indent == 0:
-                    cur_pkg, snap_sub = None, ""
+                    cur_pkg, snap_sub, imp_open, imp_grp, imp_dep = None, "", False, "", ""
                     tm = top_re.match(stripped)
                     if not tm or tm.group(1) not in _PNPM_TOP_SECTIONS:
                         errors.append(f"[pnpm-lock.yaml:{lineno}] disallowed or quoted top-level key: {stripped!r}")
                         section = "__invalid__"
                         continue
                     section = tm.group(1)
-                    rest_val = (tm.group(2) or "").strip()
-                    if section != "lockfileVersion" and rest_val:
+                    if section != "lockfileVersion" and (tm.group(2) or "").strip():
                         errors.append(f"[pnpm-lock.yaml:{lineno}] inline flow value disallowed on section {section!r}")
                     continue
                 if section == "__invalid__":
                     continue
+                if any(ch in stripped for ch in "{}[]"):
+                    ok_flow = (
+                        (indent == 2 and section in {"importers", "snapshots"} and re.match(r"^[^:{}[\]]+:\s*\{\}\s*$", stripped))
+                        or (indent == 4 and section == "packages" and (res_flow_re.match(stripped) or eng_flow_re.match(stripped) or plat_flow_re.match(stripped)))
+                    )
+                    if not ok_flow:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] disallowed YAML flow collection in {section}: {stripped!r}")
+                        cur_pkg = None if indent == 2 else cur_pkg
+                        continue
                 if _NON_REG_PNPM_RE.search(stripped):
                     errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry specifier disallowed in {section}: {stripped!r}")
                 if section == "settings":
-                    if indent != 2 or "{" in stripped or "}" in stripped:
+                    if indent != 2:
                         errors.append(f"[pnpm-lock.yaml:{lineno}] invalid settings entry: {stripped!r}")
                 elif section == "importers":
-                    if indent == 8 and (vm := re.match(r"^version:\s*(.+)$", stripped)):
-                        if not _is_valid_semver_with_peers(_unquote_yaml_scalar(vm.group(1))):
-                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry importer version: {stripped!r}")
-                    elif indent == 8 and (sm := re.match(r"^specifier:\s*(.+)$", stripped)):
-                        sval = _unquote_yaml_scalar(sm.group(1))
-                        if "/" in sval or ":" in sval:
-                            errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry importer specifier: {stripped!r}")
+                    if indent == 2:
+                        imp_grp, imp_dep = "", ""
+                        if re.match(r"^[^:{}[\]]+:\s*\{\}\s*$", stripped):
+                            imp_open = False
+                        elif re.match(r"^[^:{}[\]]+:\s*$", stripped):
+                            imp_open = True
+                        else:
+                            imp_open = False
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid importer header: {stripped!r}")
+                    elif indent == 4:
+                        imp_dep = ""
+                        if imp_open and stripped in {"dependencies:", "devDependencies:", "optionalDependencies:"}:
+                            imp_grp = stripped[:-1]
+                        else:
+                            imp_grp = ""
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid importer dep group: {stripped!r}")
+                    elif indent == 6:
+                        if imp_grp and re.match(r"^[^:{}[\]]+:\s*$", stripped):
+                            imp_dep = _unquote_yaml_scalar(stripped[:-1])
+                            if is_banned_package_name(imp_dep):
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] banned importer dependency {imp_dep!r}")
+                        else:
+                            imp_dep = ""
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid importer dependency header: {stripped!r}")
+                    elif indent == 8 and imp_dep:
+                        if vm := re.match(r"^version:\s*(.+)$", stripped):
+                            if not _is_valid_semver_with_peers(_unquote_yaml_scalar(vm.group(1))):
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry importer version: {stripped!r}")
+                        elif sm := re.match(r"^specifier:\s*(.+)$", stripped):
+                            sval = _unquote_yaml_scalar(sm.group(1))
+                            if "/" in sval or ":" in sval:
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry importer specifier: {stripped!r}")
+                        else:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] unexpected importer dep field: {stripped!r}")
+                    else:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] orphan importer line: {stripped!r}")
                 elif section == "packages":
                     if indent == 2:
                         cur_pkg = None
@@ -1085,16 +1124,18 @@ def check_lockfiles_and_node(
                             errors.append(f"[pnpm-lock.yaml:{lineno}] invalid snapshot header: {stripped!r}")
                         else:
                             cur_pkg = parsed
-                    elif cur_pkg is None:
-                        errors.append(f"[pnpm-lock.yaml:{lineno}] orphan indented line in snapshots: {stripped!r}")
+                    elif cur_pkg is None or indent > 6:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] invalid indent {indent} in snapshots: {stripped!r}")
                     elif indent == 4:
-                        subk = stripped.split(":", 1)[0].strip()
-                        if subk not in _PNPM_SNAP_SUBKEYS:
-                            errors.append(f"[pnpm-lock.yaml:{lineno}] unexpected snapshots subkey {subk!r}")
-                        else:
-                            snap_sub = subk
-                            if re.match(r"^optional:\s*true\b", stripped):
+                        if stripped in {"dependencies:", "optionalDependencies:", "transitivePeerDependencies:"}:
+                            snap_sub = stripped[:-1]
+                        elif re.match(r"^optional:\s*(?:true|false)\s*$", stripped):
+                            snap_sub = "optional"
+                            if stripped.endswith("true"):
                                 optional_snaps.add(cur_pkg)
+                        else:
+                            snap_sub = ""
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid snapshots subheader: {stripped!r}")
                     elif indent == 6 and snap_sub in {"dependencies", "optionalDependencies"}:
                         if dm := re.match(r"^(.+?):\s*(.+)$", stripped):
                             dname, dver = _unquote_yaml_scalar(dm.group(1)), _unquote_yaml_scalar(dm.group(2))
@@ -1104,6 +1145,11 @@ def check_lockfiles_and_node(
                                 errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry snapshots dep version for {dname!r}: {dver!r}")
                         else:
                             errors.append(f"[pnpm-lock.yaml:{lineno}] malformed snapshots dependency entry: {stripped!r}")
+                    elif indent == 6 and snap_sub == "transitivePeerDependencies":
+                        if not re.match(r"^-\s+[@A-Za-z0-9_./'-]+\s*$", stripped):
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid transitivePeerDependencies item: {stripped!r}")
+                    else:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] unexpected line under snapshots.{snap_sub or 'none'}: {stripped!r}")
 
             for (n, v), meta in pnpm_pkgs.items():
                 if is_banned_package_name(n):

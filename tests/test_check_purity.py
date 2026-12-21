@@ -229,6 +229,9 @@ _ADVERSARIAL_PNPM_PROBES = [
     ("snapshot-peer-ssh", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3(evil@ssh://git@evil.example/repo)': {{}}\n"),
     ("snapshot-opt-file", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3':\n    optionalDependencies:\n      evil-opt: file:../evil-opt\n"),
     ("yaml-anchor-and-tab", "packages:\n\t'@scope/demo@1.2.3': &a\n"),
+    ("new-11-snap-flow-map", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3':\n    dependencies: {{evil: evilorg/repo, nvidia-cublas-cu12: 12.0.0}}\n"),
+    ("new-12-importer-flow-map", "importers:\n  apps/site:\n    dependencies:\n      evil: {specifier: evilorg/repo, version: evilorg/repo}\n"),
+    ("new-15-snap-indent-8", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3':\n    dependencies:\n        evil: evilorg/repo\n"),
 ]
 
 
@@ -275,10 +278,12 @@ def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path)
     assert errs == [] and sorted(c["purl"] for c in comps) == ["pkg:npm/%40scope/demo@1.2.3", "pkg:npm/%40scope/only-aix@1.0.0"]
     assert validate_cyclonedx_sbom(generate_cyclonedx_sbom(comps)) == []
 
-    # Probe 9 + cross-OS failure matrix: banned/non-optional/uncovered/bad-hash/GPL optional entries fail closed in BOTH Python and Node.
+    # Probe 9 + new_13 + cross-OS failure matrix: banned/non-optional/host-matching/uncovered/bad-hash/GPL fail closed in BOTH Python and Node.
+    host_os = "win32" if os.name == "nt" else ("darwin" if os.uname().sysname.lower() == "darwin" else "linux")
     manifest_file.write_text(json.dumps({"packages": {
         "nvidia-cublas-cu12@12.0.0": {"spdx": "MIT", "integrity": sri, "family": "bad"},
         "@scope/non-opt@1.0.0": {"spdx": "MIT", "integrity": sri, "family": "bad"},
+        "@scope/same-host@1.0.0": {"spdx": "MIT", "integrity": sri, "family": "same"},
         "@scope/bad-hash@1.0.0": {"spdx": "MIT", "integrity": bad_sri, "family": "scope"},
         "@scope/gpl-aix@1.0.0": {"spdx": "GPL-3.0-only", "integrity": sri, "family": "scope"},
     }}))
@@ -286,21 +291,22 @@ def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path)
         f"# SPDX-License-Identifier: Apache-2.0\nlockfileVersion: '9.0'\npackages:\n"
         f"  'nvidia-cublas-cu12@12.0.0':\n    resolution: {{integrity: {sri}}}\n"
         f"  '@scope/non-opt@1.0.0':\n    resolution: {{integrity: {sri}}}\n"
+        f"  '@scope/same-host@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [{host_os}]\n"
         f"  '@scope/uncovered@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
         f"  '@scope/no-sri@1.0.0':\n    os: [aix]\n"
         f"  '@scope/bad-hash@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
         f"  '@scope/gpl-aix@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
-        f"snapshots:\n  '@scope/uncovered@1.0.0':\n    optional: true\n  '@scope/no-sri@1.0.0':\n    optional: true\n"
-        f"  '@scope/bad-hash@1.0.0':\n    optional: true\n  '@scope/gpl-aix@1.0.0':\n    optional: true\n",
+        f"snapshots:\n  '@scope/same-host@1.0.0':\n    optional: true\n  '@scope/uncovered@1.0.0':\n    optional: true\n"
+        f"  '@scope/no-sri@1.0.0':\n    optional: true\n  '@scope/bad-hash@1.0.0':\n    optional: true\n  '@scope/gpl-aix@1.0.0':\n    optional: true\n",
         encoding="utf-8",
     )
     _, opt_fail = check_lockfiles_and_node(tmp_path, {}, static_only=False)
     otxt = "\n".join(opt_fail)
-    for needle in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/uncovered", "@scope/no-sri", "@scope/bad-hash", "@scope/gpl-aix"):
+    for needle in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/same-host", "@scope/uncovered", "@scope/no-sri", "@scope/bad-hash", "@scope/gpl-aix"):
         assert needle in otxt
     env = {**os.environ, "CK_SPDX_REPO_ROOT": str(tmp_path), "CK_SPDX_SITE_ROOT": str(site_dir)}
     proc = subprocess.run([shutil.which("node"), str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=env, capture_output=True, text=True, check=False)
-    assert proc.returncode != 0 and all(n in proc.stderr for n in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/uncovered", "@scope/bad-hash", "@scope/gpl-aix"))
+    assert proc.returncode != 0 and all(n in proc.stderr for n in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/same-host", "@scope/uncovered", "@scope/bad-hash", "@scope/gpl-aix"))
 
 
 def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:

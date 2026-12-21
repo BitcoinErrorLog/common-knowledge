@@ -30,6 +30,8 @@ const SEMVER_HEAD_RE = /^([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Z
 const NPM_NAME_RE = /^@?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?$/;
 const YAML_ALIAS_RE = /(?<!')\*[A-Za-z0-9_-]/;
 const RES_FLOW_RE = /^resolution:\s*\{\s*integrity:\s*['"]?(sha(?:256|512)-[A-Za-z0-9+/=]+)['"]?\s*\}\s*$/;
+const ENG_FLOW_RE = /^engines:\s*\{[A-Za-z0-9_.,:\s'"><=|^~+-]+\}\s*$/;
+const PLAT_FLOW_RE = /^(os|cpu|libc):\s*\[([A-Za-z0-9_.,\s'-]+)\]\s*$/;
 
 const isBannedPkg = (n) => {
   const norm = n.toLowerCase().replace(/[_.-]+/g, "-");
@@ -39,6 +41,14 @@ const unquote = (s) => {
   const t = s.trim();
   return t.length >= 2 && t[0] === t[t.length - 1] && (t[0] === "'" || t[0] === '"') ? t.slice(1, -1) : t;
 };
+function isPlatformMismatch(osVals, cpuVals, libcVals) {
+  if (!osVals.length && !cpuVals.length && !libcVals.length) return false;
+  if (osVals.length && !osVals.includes(process.platform)) return true;
+  if (cpuVals.length && !cpuVals.includes(process.arch)) return true;
+  const hostLibc = process.platform === "linux" && process.report?.getReport?.()?.header?.glibcVersionRuntime ? "glibc" : "";
+  if (libcVals.length && hostLibc && !libcVals.includes(hostLibc)) return true;
+  return false;
+}
 
 function isValidSemverWithPeers(val, depth = 0) {
   if (depth > 8 || !val || NON_REG_RE.test(val)) return false;
@@ -156,7 +166,7 @@ function auditLockfile(installed) {
   const crossMap = JSON.parse(fs.readFileSync(crossPath, "utf8")).packages ?? {};
   const lines = fs.readFileSync(lockPath, "utf8").split("\n");
   const failures = [], pkgs = new Map(), optSnaps = new Set();
-  let section = "", snapSub = "", curKey = null;
+  let section = "", snapSub = "", impOpen = false, impGrp = "", impDep = "", curKey = null;
 
   lines.forEach((line, idx) => {
     const ln = idx + 1;
@@ -173,7 +183,7 @@ function auditLockfile(installed) {
       return;
     }
     if (indent === 0) {
-      curKey = null; snapSub = "";
+      curKey = null; snapSub = ""; impOpen = false; impGrp = ""; impDep = "";
       const tm = /^([A-Za-z][A-Za-z0-9_-]*):(?:\s*(.*))?$/.exec(stripped);
       if (!tm || !TOP_SECTIONS.has(tm[1])) { failures.push(`pnpm-lock.yaml:${ln}: disallowed top-level key "${stripped}"`); section = "__invalid__"; return; }
       section = tm[1];
@@ -181,31 +191,59 @@ function auditLockfile(installed) {
       return;
     }
     if (section === "__invalid__") return;
+    if (/[{}\[\]]/.test(stripped)) {
+      const okFlow =
+        (indent === 2 && (section === "importers" || section === "snapshots") && /^[^:{}[\]]+:\s*\{\}\s*$/.test(stripped)) ||
+        (indent === 4 && section === "packages" && (RES_FLOW_RE.test(stripped) || ENG_FLOW_RE.test(stripped) || PLAT_FLOW_RE.test(stripped)));
+      if (!okFlow) {
+        failures.push(`pnpm-lock.yaml:${ln}: disallowed YAML flow collection in ${section}`);
+        if (indent === 2) curKey = null;
+        return;
+      }
+    }
     if (NON_REG_RE.test(stripped)) failures.push(`pnpm-lock.yaml:${ln}: non-registry specifier disallowed in ${section}`);
     if (section === "settings") {
-      if (indent !== 2 || /[{}]/.test(stripped)) failures.push(`pnpm-lock.yaml:${ln}: invalid settings entry`);
+      if (indent !== 2) failures.push(`pnpm-lock.yaml:${ln}: invalid settings entry`);
     } else if (section === "importers") {
-      const vm = indent === 8 && /^version:\s*(.+)$/.exec(stripped);
-      if (vm && !isValidSemverWithPeers(unquote(vm[1]))) failures.push(`pnpm-lock.yaml:${ln}: non-registry importer version`);
-      const sm = indent === 8 && /^specifier:\s*(.+)$/.exec(stripped);
-      if (sm && /[/:]/.test(unquote(sm[1]))) failures.push(`pnpm-lock.yaml:${ln}: non-registry importer specifier`);
+      if (indent === 2) {
+        impGrp = ""; impDep = "";
+        if (/^[^:{}[\]]+:\s*\{\}\s*$/.test(stripped)) impOpen = false;
+        else if (/^[^:{}[\]]+:\s*$/.test(stripped)) impOpen = true;
+        else { impOpen = false; failures.push(`pnpm-lock.yaml:${ln}: invalid importer header`); }
+      } else if (indent === 4) {
+        impDep = "";
+        if (impOpen && (stripped === "dependencies:" || stripped === "devDependencies:" || stripped === "optionalDependencies:")) impGrp = stripped.slice(0, -1);
+        else { impGrp = ""; failures.push(`pnpm-lock.yaml:${ln}: invalid importer dep group`); }
+      } else if (indent === 6) {
+        if (impGrp && /^[^:{}[\]]+:\s*$/.test(stripped)) {
+          impDep = unquote(stripped.slice(0, -1));
+          if (isBannedPkg(impDep)) failures.push(`pnpm-lock.yaml:${ln}: banned importer dependency "${impDep}"`);
+        } else { impDep = ""; failures.push(`pnpm-lock.yaml:${ln}: invalid importer dependency header`); }
+      } else if (indent === 8 && impDep) {
+        const vm = /^version:\s*(.+)$/.exec(stripped);
+        const sm = /^specifier:\s*(.+)$/.exec(stripped);
+        if (vm) { if (!isValidSemverWithPeers(unquote(vm[1]))) failures.push(`pnpm-lock.yaml:${ln}: non-registry importer version`); }
+        else if (sm) { if (/[/:]/.test(unquote(sm[1]))) failures.push(`pnpm-lock.yaml:${ln}: non-registry importer specifier`); }
+        else failures.push(`pnpm-lock.yaml:${ln}: unexpected importer dep field`);
+      } else failures.push(`pnpm-lock.yaml:${ln}: orphan importer line`);
     } else if (section === "packages") {
       if (indent === 2) {
         curKey = null;
         const hm = /^(.+?):\s*(?:\{\}\s*)?$/.exec(stripped);
         const parsed = hm ? parseEntryKey(unquote(hm[1]), false) : null;
         if (!parsed) failures.push(`pnpm-lock.yaml:${ln}: invalid or flow-mapped package header "${stripped}"`);
-        else { curKey = `${parsed[0]}@${parsed[1]}`; pkgs.set(curKey, { name: parsed[0], integrity: "", optional: false, hasPlatform: false }); }
+        else { curKey = `${parsed[0]}@${parsed[1]}`; pkgs.set(curKey, { name: parsed[0], integrity: "", optional: false, os: [], cpu: [], libc: [] }); }
       } else if (!curKey) {
         failures.push(`pnpm-lock.yaml:${ln}: orphan indented line in packages`);
       } else if (indent === 4) {
         const subk = stripped.split(":", 1)[0].trim();
+        const pm = PLAT_FLOW_RE.exec(stripped);
         if (!PKG_SUBKEYS.has(subk)) failures.push(`pnpm-lock.yaml:${ln}: unexpected packages subkey "${subk}"`);
         else if (subk === "resolution") {
           const rm = RES_FLOW_RE.exec(stripped);
           if (rm) pkgs.get(curKey).integrity = rm[1];
           else if (stripped !== "resolution:") failures.push(`pnpm-lock.yaml:${ln}: invalid resolution format`);
-        } else if (/^(?:os|cpu|libc):\s*\[[^\]]+\]/.test(stripped)) pkgs.get(curKey).hasPlatform = true;
+        } else if (pm) pkgs.get(curKey)[pm[1]] = pm[2].split(",").map(unquote).filter(Boolean);
         else if (/^optional:\s*true\b/.test(stripped)) pkgs.get(curKey).optional = true;
       } else {
         const im = /^integrity:\s*['"]?(sha(?:256|512)-[A-Za-z0-9+/=]+)['"]?\s*$/.exec(stripped);
@@ -218,12 +256,12 @@ function auditLockfile(installed) {
         const parsed = hm ? parseEntryKey(unquote(hm[1]), true) : null;
         if (!parsed) failures.push(`pnpm-lock.yaml:${ln}: invalid snapshot header "${stripped}"`);
         else curKey = `${parsed[0]}@${parsed[1]}`;
-      } else if (!curKey) {
-        failures.push(`pnpm-lock.yaml:${ln}: orphan indented line in snapshots`);
+      } else if (!curKey || indent > 6) {
+        failures.push(`pnpm-lock.yaml:${ln}: invalid indent ${indent} in snapshots`);
       } else if (indent === 4) {
-        const subk = stripped.split(":", 1)[0].trim();
-        if (!SNAP_SUBKEYS.has(subk)) failures.push(`pnpm-lock.yaml:${ln}: unexpected snapshots subkey "${subk}"`);
-        else { snapSub = subk; if (/^optional:\s*true\b/.test(stripped)) optSnaps.add(curKey); }
+        if (stripped === "dependencies:" || stripped === "optionalDependencies:" || stripped === "transitivePeerDependencies:") snapSub = stripped.slice(0, -1);
+        else if (/^optional:\s*(?:true|false)\s*$/.test(stripped)) { snapSub = "optional"; if (stripped.endsWith("true")) optSnaps.add(curKey); }
+        else { snapSub = ""; failures.push(`pnpm-lock.yaml:${ln}: invalid snapshots subheader "${stripped}"`); }
       } else if (indent === 6 && (snapSub === "dependencies" || snapSub === "optionalDependencies")) {
         const dm = /^(.+?):\s*(.+)$/.exec(stripped);
         if (!dm) failures.push(`pnpm-lock.yaml:${ln}: malformed snapshots dependency`);
@@ -232,6 +270,10 @@ function auditLockfile(installed) {
           if (isBannedPkg(dn)) failures.push(`pnpm-lock.yaml:${ln}: banned package "${dn}" in snapshots`);
           if (!isValidSemverWithPeers(dv)) failures.push(`pnpm-lock.yaml:${ln}: non-registry snapshots dep version "${dv}"`);
         }
+      } else if (indent === 6 && snapSub === "transitivePeerDependencies") {
+        if (!/^-\s+[@A-Za-z0-9_./'-]+\s*$/.test(stripped)) failures.push(`pnpm-lock.yaml:${ln}: invalid transitivePeerDependencies item`);
+      } else {
+        failures.push(`pnpm-lock.yaml:${ln}: unexpected line under snapshots.${snapSub || "none"}`);
       }
     }
   });
@@ -241,7 +283,7 @@ function auditLockfile(installed) {
     if (!meta.integrity) { failures.push(`pnpm-lock.yaml:${key}: missing sha256/sha512 resolution.integrity`); continue; }
     if (installed.has(key)) continue;
     const isOpt = meta.optional || optSnaps.has(key);
-    if (!isOpt || !meta.hasPlatform) { failures.push(`pnpm-lock.yaml:${key}: uninstalled non-optional or non-platform package`); continue; }
+    if (!isOpt || !isPlatformMismatch(meta.os, meta.cpu, meta.libc)) { failures.push(`pnpm-lock.yaml:${key}: uninstalled non-optional or host-matching package`); continue; }
     const cov = crossMap[key];
     if (!cov) { failures.push(`pnpm-lock.yaml:${key}: missing from apps/site/cross-os-optional-spdx.json`); continue; }
     if (cov.integrity !== meta.integrity) { failures.push(`pnpm-lock.yaml:${key}: integrity mismatch against cross-os-optional-spdx.json`); continue; }
@@ -283,6 +325,9 @@ function runSelfTest() {
   for (const b of badSpecs) if (!NON_REG_RE.test(b)) throw new Error(`Expected non-registry reject for "${b}"`);
   if (!isValidSemverWithPeers("6.4.6(@types/node@26.6.12)") || isValidSemverWithPeers("evilorg/evilrepo#main") || isValidSemverWithPeers("1.2.3(evil@ssh://git@x/y)")) {
     throw new Error("Semver/peer grammar self-test failed");
+  }
+  if (!isPlatformMismatch(["aix"], [], []) || isPlatformMismatch([process.platform], [process.arch], [])) {
+    throw new Error("Platform mismatch parity self-test failed");
   }
   console.log(`OL9 SPDX Self-Test PASSED: verified ${allowed.length} allowed, ${rejected.length} rejected, and ${badSpecs.length} non-registry rejections.`);
 }
