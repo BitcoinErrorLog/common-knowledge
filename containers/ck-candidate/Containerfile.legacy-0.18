@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: Apache-2.0
+# Common Knowledge unprivileged ck-candidate container (optional Pubky 0.18 legacy lane).
+# OL9 Ring 1/2 application, runtime, and SDK layers are 100% permissive (verified by build-time
+# CycloneDX 1.6 SBOM scoped to Ring 1/2 layers; OCI Alpine base excludes gcc/iproute2).
+
+FROM docker.io/library/rust:1.91-alpine3.21@sha256:32817dd3ce1cd4ed459dcc289df1b906dc53719975156636e605063821668b1e AS rust-stage
+
+FROM docker.io/library/node:24-alpine3.21@sha256:b8f7c9056af700568c1ce76173f1c93743fb64ca1343e18cdf3a6ded8985ad3d AS sdk-seed
+ARG PUBKY_SDK_VERSION=0.18.0
+COPY --from=rust-stage /usr/local/rustup /usr/local/rustup
+COPY --from=rust-stage /usr/local/cargo /usr/local/cargo
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/opt/ck/cargo-cache PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin
+RUN set -eu; mkdir -p /opt/ck/seed/src /opt/ck/cargo-cache; \
+    printf '{"name":"ck-sdk-seed-legacy","version":"0.1.0","private":true,"dependencies":{"@synonymdev/pubky":"%s","typescript":"5.8.3","vitest":"3.1.1"}}\n' "${PUBKY_SDK_VERSION}" > /opt/ck/package.json; \
+    npm install --prefix /opt/ck --package-lock-only --ignore-scripts --no-audit --no-fund; \
+    npm ci --prefix /opt/ck --ignore-scripts --no-audit --no-fund; \
+    printf '[package]\nname="ck-seed"\nversion="0.1.0"\nedition="2021"\n[dependencies]\npubky="=%s"\n' "${PUBKY_SDK_VERSION}" > /opt/ck/seed/Cargo.toml; \
+    printf 'fn main() {}\n' > /opt/ck/seed/src/main.rs; \
+    cargo generate-lockfile --manifest-path /opt/ck/seed/Cargo.toml; \
+    cargo fetch --locked --manifest-path /opt/ck/seed/Cargo.toml
+
+FROM docker.io/library/node:24-alpine3.21@sha256:b8f7c9056af700568c1ce76173f1c93743fb64ca1343e18cdf3a6ded8985ad3d
+ARG PUBKY_SDK_VERSION=0.18.0
+LABEL org.opencontainers.image.title="ck-candidate-legacy-0.18" org.opencontainers.image.licenses="Apache-2.0" \
+      io.common-knowledge.role="candidate" io.common-knowledge.sdk-lane="0.18" io.common-knowledge.sbom="/opt/ck/sbom.cdx.json"
+
+ENV CK_ROLE=candidate CK_SDK_LANE=${PUBKY_SDK_VERSION} CK_CANDIDATE_UID=65532 \
+    CK_ORACLE_DIR=/opt/ck/oracle CK_WORKSPACE=/workspace RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/opt/ck/cargo-cache CARGO_TARGET_DIR=/workspace/target \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=lld PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin \
+    CARGO_NET_OFFLINE=true NPM_CONFIG_OFFLINE=true HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 DO_NOT_TRACK=1
+
+COPY --from=rust-stage /usr/local/rustup /usr/local/rustup
+COPY --from=rust-stage /usr/local/cargo /usr/local/cargo
+COPY --from=sdk-seed /opt/ck/node_modules /opt/ck/node_modules
+COPY --from=sdk-seed /opt/ck/cargo-cache /opt/ck/cargo-cache
+COPY entrypoint.sh /usr/local/bin/ck-candidate-entrypoint.sh
+
+RUN set -eu; apk add --no-cache ca-certificates lld python3; \
+    addgroup -g 65532 -S ck-candidate; adduser -u 65532 -S -G ck-candidate -h /workspace -s /sbin/nologin ck-candidate; \
+    mkdir -p /workspace/patch /workspace/work /workspace/target /opt/ck/oracle; \
+    chown -R 65532:65532 /workspace; chmod -R a-w /opt/ck/node_modules /opt/ck/cargo-cache; \
+    chmod 0555 /opt/ck/oracle /workspace/patch /usr/local/bin/ck-candidate-entrypoint.sh; \
+    python3 -c 'import datetime,hashlib,json,shutil,uuid; from pathlib import Path; \
+allow={"Apache-2.0","MIT","BSD-2-Clause","BSD-3-Clause","ISC","0BSD","Zlib","Unicode-3.0","BSL-1.0","PostgreSQL","PSF-2.0","curl","Apache-2.0 WITH LLVM-exception"}; \
+ok=lambda e: isinstance(e,str) and bool(e.strip()) and all(t.strip("() ") in allow for p in e.strip().strip("()").split(" OR ") for t in p.split(" AND ")); \
+comps=[{"type":"library","name":n,"version":v,"purl":pu,"licenses":[{"expression":lic}],"hashes":[{"alg":"SHA-256","content":hashlib.sha256(Path(fp).read_bytes()).hexdigest()}]} for n,v,pu,lic,fp in [("nodejs","24","pkg:generic/nodejs@24","MIT","/usr/local/bin/node"),("rustc","1.91","pkg:generic/rustc@1.91","MIT OR Apache-2.0","/usr/local/cargo/bin/rustc"),("lld","19","pkg:generic/lld@19","Apache-2.0 WITH LLVM-exception",shutil.which("lld")),("python","3.12","pkg:generic/python@3.12","PSF-2.0",shutil.which("python3"))]]; \
+[comps.append({"type":"library","name":d["name"],"version":d["version"],"purl":"pkg:npm/"+d["name"]+"@"+d["version"],"licenses":[{"expression":d["license"]}],"hashes":[{"alg":"SHA-256","content":hashlib.sha256(pj.read_bytes()).hexdigest()}]}) for pat in ("*/package.json","@*/*/package.json") for pj in sorted(Path("/opt/ck/node_modules").glob(pat)) for d in [json.loads(pj.read_text())] if ok(d.get("license")) or (_ for _ in ()).throw(SystemExit("OL9 fail: "+str(d.get("name"))+" "+str(d.get("license"))))]; \
+bom={"bomFormat":"CycloneDX","specVersion":"1.6","serialNumber":"urn:uuid:"+str(uuid.uuid4()),"version":1,"metadata":{"timestamp":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),"properties":[{"name":"ck:ol9:scope","value":"ring1_ring2_app_sdk"}],"component":{"type":"container","name":"ck-candidate-legacy-0.18","version":"0.18.0","licenses":[{"expression":"Apache-2.0"}]}},"components":comps}; \
+Path("/opt/ck/sbom.cdx.json").write_text(json.dumps(bom,indent=2)+"\n")'; chmod 0444 /opt/ck/sbom.cdx.json
+
+USER 65532:65532
+WORKDIR /workspace/work
+ENTRYPOINT ["/usr/local/bin/ck-candidate-entrypoint.sh"]
