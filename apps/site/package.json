@@ -1,0 +1,34 @@
+{
+  "name": "@common-knowledge/site",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Common Knowledge promotional product website",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BitcoinErrorLog/common-knowledge.git",
+    "directory": "apps/site"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 4173",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "check:spdx": "node scripts/check-spdx.mjs --self-test",
+    "test": "playwright test",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+:root {
+  --bg-canvas: #07090d;
+  --bg-surface: #0d121a;
+  --bg-elevated: #121926;
+  --bg-interactive: #182233;
+  --bg-terminal: #090d14;
+
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.26);
+  --border-accent: rgba(45, 212, 191, 0.42);
+  --border-exit: rgba(245, 158, 11, 0.45);
+
+  --ink-primary: #f1f5f9;
+  --ink-secondary: #b0bccf;
+  --ink-muted: #8b99b0;
+  --ink-inverse: #051316;
+
+  --accent-teal: #2dd4bf;
+  --accent-teal-bright: #5eead4;
+  --accent-teal-soft: rgba(45, 212, 191, 0.12);
+  --accent-emerald: #34d399;
+  --accent-amber: #f59e0b;
+  --accent-amber-soft: rgba(245, 158, 11, 0.13);
+  --accent-rose: #fb7185;
+  --accent-rose-soft: rgba(251, 113, 133, 0.12);
+
+  --font-sans: "Inter", "SF Pro Display", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, "Cascadia Code", Menlo, Monaco, Consolas, monospace;
+
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-pill: 999px;
+
+  --container-max: 1180px;
+  --gutter: clamp(1.125rem, 3vw, 2.25rem);
+  --shadow-panel: 0 22px 48px -24px rgba(0, 0, 0, 0.72);
+  --transition-fast: 170ms cubic-bezier(0.22, 1, 0.36, 1);
+  --transition-med: 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}

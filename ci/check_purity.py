@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-import argparse, ast, base64, hashlib, io, json, os, pickletools, re, shutil, subprocess, sys, tempfile, tokenize, tomllib, uuid, zipfile
+import argparse, ast, base64, hashlib, io, json, os, pickletools, platform, re, shutil, subprocess, sys, tempfile, tokenize, tomllib, uuid, zipfile
 import importlib.metadata as importlib_metadata
 from datetime import datetime, timezone
 from pathlib import Path
@@ -754,6 +754,160 @@ def _parse_sri(integrity: str) -> dict[str, str] | None:
         return None
 
 
+def _npm_purl(name: str, version: str) -> str:
+    encoded = f"%40{name[1:]}" if name.startswith("@") else name
+    return f"pkg:npm/{encoded}@{version}"
+
+
+def _host_pnpm_platform() -> tuple[str, str, str]:
+    host_os = "win32" if sys.platform.startswith("win") else ("darwin" if sys.platform == "darwin" else "linux")
+    mach = platform.machine().lower()
+    host_cpu = "x64" if mach in {"x86_64", "amd64"} else ("arm64" if mach in {"aarch64", "arm64"} else ("ia32" if mach in {"i386", "i686", "x86"} else mach))
+    libc_name = platform.libc_ver()[0].lower() if host_os == "linux" else ""
+    host_libc = "glibc" if libc_name == "glibc" else ("musl" if "musl" in libc_name else "")
+    return host_os, host_cpu, host_libc
+
+
+def _pnpm_platform_mismatch(os_vals: list[str], cpu_vals: list[str], libc_vals: list[str]) -> bool:
+    if not (os_vals or cpu_vals or libc_vals):
+        return False
+    host_os, host_cpu, host_libc = _host_pnpm_platform()
+    if os_vals and host_os not in os_vals:
+        return True
+    if cpu_vals and host_cpu not in cpu_vals:
+        return True
+    if libc_vals and host_libc and host_libc not in libc_vals:
+        return True
+    return False
+
+
+def _find_pnpm_pkg_json(repo_root: Path, name: str, version: str) -> Path | None:
+    root_res = repo_root.resolve()
+    candidates: list[Path] = [repo_root / "node_modules" / name / "package.json"]
+    pnpm_store = repo_root / "node_modules" / ".pnpm"
+    if pnpm_store.is_dir() and not pnpm_store.is_symlink():
+        prefix = f"{name.replace('/', '+')}@{version}"
+        exact = pnpm_store / prefix / "node_modules" / name / "package.json"
+        candidates.append(exact)
+        for entry in sorted(pnpm_store.iterdir()):
+            if entry.name.startswith(f"{prefix}_") and not entry.is_symlink():
+                candidates.append(entry / "node_modules" / name / "package.json")
+    for cand in candidates:
+        if cand.is_file() and not cand.is_symlink():
+            try:
+                if cand.resolve().is_relative_to(root_res):
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+_NON_REG_PNPM_RE = re.compile(
+    r"(?:\bfile:|\blink:|\bworkspace:|\bportal:|\bpatch:|\bgit\+|\bgit:|\bgithub:|\bgitlab:|\bbitbucket:"
+    r"|\bssh:|\bftp:|\bnpm:(?!\s)|\bjsr:(?!\s)|\bcatalog:(?!\s)|\bexec:(?!\s)|\bhttps?:|\.(?:tgz|tar\.gz|tar\.xz|tar\.bz2|tar|zip)\b"
+    r"|\btarball\s*:|\bdirectory\s*:|\bcommit\s*:)",
+    re.IGNORECASE,
+)
+_PNPM_TOP_SECTIONS = frozenset({"lockfileVersion", "settings", "importers", "packages", "snapshots"})
+_PNPM_PKG_SUBKEYS = frozenset({"resolution", "engines", "cpu", "os", "libc", "hasBin", "peerDependencies", "peerDependenciesMeta", "optional", "dev", "deprecated"})
+_PNPM_SNAP_SUBKEYS = frozenset({"optional", "dependencies", "optionalDependencies", "transitivePeerDependencies"})
+_SEMVER_HEAD_RE = re.compile(r"^([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)")
+_NPM_NAME_RE = re.compile(r"^@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?$")
+_YAML_ALIAS_RE = re.compile(r"(?<!')\*[A-Za-z0-9_-]")
+_CROSS_OS_ENTRY_KEYS = frozenset({"spdx", "integrity", "family"})
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in {"'", '"'}:
+        return s[1:-1]
+    return s
+
+
+def _is_valid_semver_with_peers(val: str, depth: int = 0) -> bool:
+    if depth > 8 or not val or _NON_REG_PNPM_RE.search(val):
+        return False
+    m = _SEMVER_HEAD_RE.match(val)
+    if not m:
+        return False
+    pos = m.end()
+    while pos < len(val):
+        if val[pos] != "(":
+            return False
+        lvl, end = 0, -1
+        for idx in range(pos, len(val)):
+            if val[idx] == "(":
+                lvl += 1
+            elif val[idx] == ")":
+                lvl -= 1
+                if lvl == 0:
+                    end = idx
+                    break
+        if end < 0:
+            return False
+        inner = val[pos + 1 : end]
+        at_idx = inner.find("@", 1) if inner.startswith("@") else inner.find("@")
+        if at_idx <= 0:
+            return False
+        pname, pver = inner[:at_idx], inner[at_idx + 1 :]
+        if not _NPM_NAME_RE.match(pname) or not _is_valid_semver_with_peers(pver, depth + 1):
+            return False
+        pos = end + 1
+    return True
+
+
+def _parse_pnpm_entry_key(raw: str, allow_peers: bool) -> tuple[str, str] | None:
+    s = raw[1:] if raw.startswith("/") else raw
+    sep = s.find("@", 1) if s.startswith("@") else s.find("@")
+    if sep <= 0:
+        return None
+    name, rest = s[:sep], s[sep + 1 :]
+    if not _NPM_NAME_RE.match(name):
+        return None
+    if allow_peers:
+        if not _is_valid_semver_with_peers(rest):
+            return None
+        return name, rest.split("(", 1)[0]
+    m = _SEMVER_HEAD_RE.match(rest)
+    return (name, rest) if (m and m.end() == len(rest)) else None
+
+
+def _load_cross_os_optional_spdx(repo_root: Path) -> tuple[dict[str, dict[str, str]], list[str]]:
+    errors: list[str] = []
+    entries: dict[str, dict[str, str]] = {}
+    mpath = repo_root / "apps" / "site" / "cross-os-optional-spdx.json"
+    if not mpath.exists():
+        return entries, errors
+    try:
+        data = _strict_json_loads(_read_bytes_nofollow(mpath, repo_root).decode("utf-8"))
+        assert isinstance(data, dict) and isinstance(data.get("packages"), dict)
+    except Exception as exc:
+        return entries, [f"[cross-os-spdx] invalid apps/site/cross-os-optional-spdx.json: {exc}"]
+    for key, val in data["packages"].items():
+        if not isinstance(key, str) or "@" not in key or not isinstance(val, dict) or set(val.keys()) != _CROSS_OS_ENTRY_KEYS:
+            errors.append(f"[cross-os-spdx] malformed entry {key!r}")
+            continue
+        spdx, integ, fam = str(val["spdx"]), str(val["integrity"]), str(val["family"])
+        sri = _parse_sri(integ)
+        if not sri or sri["alg"] not in {"SHA-256", "SHA-512"} or not fam.strip():
+            errors.append(f"[cross-os-spdx] {key}: invalid integrity or family")
+            continue
+        try:
+            evaluate_spdx(spdx, category="third_party_code")
+        except SpdxError as exc:
+            errors.append(f"[cross-os-spdx] {key}: {exc}")
+            continue
+        entries[key] = {"spdx": spdx, "integrity": integ, "family": fam}
+    return entries, errors
+
+
+def _parse_yaml_list_field(line: str, field: str) -> list[str] | None:
+    m = re.match(rf"^\s+{field}:\s*\[([^\]]*)\]", line)
+    if not m:
+        return None
+    return [tok.strip().strip("'\"") for tok in m.group(1).split(",") if tok.strip().strip("'\"")]
+
+
 def check_lockfiles_and_node(
     repo_root: Path, overrides: dict[tuple[str, str, str], dict[str, Any]] | None = None,
     artifact_dir: Path | None = None, static_only: bool = False,
@@ -783,7 +937,7 @@ def check_lockfiles_and_node(
                     errors.append(f"[package-lock.json] banned package {name!r}")
                     continue
                 sri = _parse_sri(str(entry.get("integrity", "")))
-                comp, err = _build_verified_component("npm", name, ver, f"pkg:npm/{name}@{ver}", str(entry.get("license") or "") or None, sri, overrides, artifact_dir)
+                comp, err = _build_verified_component("npm", name, ver, _npm_purl(name, ver), str(entry.get("license") or "") or None, sri, overrides, artifact_dir)
                 if err:
                     errors.append(err)
                 elif comp:
@@ -839,42 +993,196 @@ def check_lockfiles_and_node(
             txt = _read_bytes_nofollow(pm, repo_root).decode("utf-8")
             if "lockfileVersion" not in txt:
                 raise ValueError("missing lockfileVersion")
-            in_pkgs = False
+            cross_os_map, cross_os_errs = _load_cross_os_optional_spdx(repo_root)
+            errors.extend(cross_os_errs)
+            hdr_re = re.compile(r"^(.+?):\s*(?:\{\}\s*)?$")
+            top_re = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):(?:\s*(.*))?$")
+            res_flow_re = re.compile(r"^resolution:\s*\{\s*integrity:\s*['\"]?(sha(?:256|512)-[A-Za-z0-9+/=]+)['\"]?\s*\}\s*$")
+            eng_flow_re = re.compile(r"^engines:\s*\{[A-Za-z0-9_.,:\s'\"><=|^~+-]+\}\s*$")
+            plat_flow_re = re.compile(r"^(?:os|cpu|libc):\s*\[[A-Za-z0-9_.,\s'-]+\]\s*$")
+            section, snap_sub, imp_open, imp_grp, imp_dep = "", "", False, "", ""
+            pnpm_pkgs: dict[tuple[str, str], dict[str, Any]] = {}
+            optional_snaps: set[tuple[str, str]] = set()
             cur_pkg: tuple[str, str] | None = None
-            cur_sri: dict[str, str] | None = None
 
-            def _flush_pnpm() -> None:
-                if cur_pkg is None:
-                    return
-                n, v = cur_pkg
+            for lineno, line in enumerate(txt.splitlines(), 1):
+                if not line.strip() or line.lstrip(" ").startswith("#"):
+                    continue
+                if "\t" in line or "\\" in line or "#" in line or "&" in line or "!" in line or _YAML_ALIAS_RE.search(line):
+                    errors.append(f"[pnpm-lock.yaml:{lineno}] disallowed YAML syntax (tab/escape/inline-comment/anchor/tag)")
+                    cur_pkg = None
+                    continue
+                stripped = line.lstrip(" ")
+                indent = len(line) - len(stripped)
+                if stripped in {"---", "..."} or indent % 2 != 0 or indent > 8:
+                    errors.append(f"[pnpm-lock.yaml:{lineno}] disallowed YAML doc marker or non-canonical indent {indent}")
+                    cur_pkg = None
+                    continue
+                if indent == 0:
+                    cur_pkg, snap_sub, imp_open, imp_grp, imp_dep = None, "", False, "", ""
+                    tm = top_re.match(stripped)
+                    if not tm or tm.group(1) not in _PNPM_TOP_SECTIONS:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] disallowed or quoted top-level key: {stripped!r}")
+                        section = "__invalid__"
+                        continue
+                    section = tm.group(1)
+                    if section != "lockfileVersion" and (tm.group(2) or "").strip():
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] inline flow value disallowed on section {section!r}")
+                    continue
+                if section == "__invalid__":
+                    continue
+                if any(ch in stripped for ch in "{}[]"):
+                    ok_flow = (
+                        (indent == 2 and section in {"importers", "snapshots"} and re.match(r"^[^:{}[\]]+:\s*\{\}\s*$", stripped))
+                        or (indent == 4 and section == "packages" and (res_flow_re.match(stripped) or eng_flow_re.match(stripped) or plat_flow_re.match(stripped)))
+                    )
+                    if not ok_flow:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] disallowed YAML flow collection in {section}: {stripped!r}")
+                        cur_pkg = None if indent == 2 else cur_pkg
+                        continue
+                if _NON_REG_PNPM_RE.search(stripped):
+                    errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry specifier disallowed in {section}: {stripped!r}")
+                if section == "settings":
+                    if indent != 2:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] invalid settings entry: {stripped!r}")
+                elif section == "importers":
+                    if indent == 2:
+                        imp_grp, imp_dep = "", ""
+                        if re.match(r"^[^:{}[\]]+:\s*\{\}\s*$", stripped):
+                            imp_open = False
+                        elif re.match(r"^[^:{}[\]]+:\s*$", stripped):
+                            imp_open = True
+                        else:
+                            imp_open = False
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid importer header: {stripped!r}")
+                    elif indent == 4:
+                        imp_dep = ""
+                        if imp_open and stripped in {"dependencies:", "devDependencies:", "optionalDependencies:"}:
+                            imp_grp = stripped[:-1]
+                        else:
+                            imp_grp = ""
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid importer dep group: {stripped!r}")
+                    elif indent == 6:
+                        if imp_grp and re.match(r"^[^:{}[\]]+:\s*$", stripped):
+                            imp_dep = _unquote_yaml_scalar(stripped[:-1])
+                            if is_banned_package_name(imp_dep):
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] banned importer dependency {imp_dep!r}")
+                        else:
+                            imp_dep = ""
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid importer dependency header: {stripped!r}")
+                    elif indent == 8 and imp_dep:
+                        if vm := re.match(r"^version:\s*(.+)$", stripped):
+                            if not _is_valid_semver_with_peers(_unquote_yaml_scalar(vm.group(1))):
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry importer version: {stripped!r}")
+                        elif sm := re.match(r"^specifier:\s*(.+)$", stripped):
+                            sval = _unquote_yaml_scalar(sm.group(1))
+                            if "/" in sval or ":" in sval:
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry importer specifier: {stripped!r}")
+                        else:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] unexpected importer dep field: {stripped!r}")
+                    else:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] orphan importer line: {stripped!r}")
+                elif section == "packages":
+                    if indent == 2:
+                        cur_pkg = None
+                        hm = hdr_re.match(stripped)
+                        parsed = _parse_pnpm_entry_key(_unquote_yaml_scalar(hm.group(1)), allow_peers=False) if hm else None
+                        if not parsed:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid or flow-mapped package header: {stripped!r}")
+                        else:
+                            cur_pkg = parsed
+                            pnpm_pkgs.setdefault(cur_pkg, {"sri": None, "raw_integrity": "", "os": [], "cpu": [], "libc": [], "optional": False})
+                    elif cur_pkg is None:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] orphan indented line in packages: {stripped!r}")
+                    elif indent == 4:
+                        subk = stripped.split(":", 1)[0].strip()
+                        if subk not in _PNPM_PKG_SUBKEYS:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] unexpected packages subkey {subk!r}")
+                        elif subk == "resolution":
+                            if rm := res_flow_re.match(stripped):
+                                pnpm_pkgs[cur_pkg]["raw_integrity"] = rm.group(1)
+                                pnpm_pkgs[cur_pkg]["sri"] = _parse_sri(rm.group(1))
+                            elif stripped != "resolution:":
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] invalid resolution format for {cur_pkg[0]}@{cur_pkg[1]}")
+                        elif (vals := _parse_yaml_list_field(line, "os")) is not None:
+                            pnpm_pkgs[cur_pkg]["os"] = vals
+                        elif (vals := _parse_yaml_list_field(line, "cpu")) is not None:
+                            pnpm_pkgs[cur_pkg]["cpu"] = vals
+                        elif (vals := _parse_yaml_list_field(line, "libc")) is not None:
+                            pnpm_pkgs[cur_pkg]["libc"] = vals
+                        elif re.match(r"^optional:\s*true\b", stripped):
+                            pnpm_pkgs[cur_pkg]["optional"] = True
+                    elif im := re.match(r"^integrity:\s*['\"]?(sha(?:256|512)-[A-Za-z0-9+/=]+)['\"]?\s*$", stripped):
+                        pnpm_pkgs[cur_pkg]["raw_integrity"] = im.group(1)
+                        pnpm_pkgs[cur_pkg]["sri"] = _parse_sri(im.group(1))
+                elif section == "snapshots":
+                    if indent == 2:
+                        cur_pkg, snap_sub = None, ""
+                        hm = hdr_re.match(stripped)
+                        parsed = _parse_pnpm_entry_key(_unquote_yaml_scalar(hm.group(1)), allow_peers=True) if hm else None
+                        if not parsed:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid snapshot header: {stripped!r}")
+                        else:
+                            cur_pkg = parsed
+                    elif cur_pkg is None or indent > 6:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] invalid indent {indent} in snapshots: {stripped!r}")
+                    elif indent == 4:
+                        if stripped in {"dependencies:", "optionalDependencies:", "transitivePeerDependencies:"}:
+                            snap_sub = stripped[:-1]
+                        elif re.match(r"^optional:\s*(?:true|false)\s*$", stripped):
+                            snap_sub = "optional"
+                            if stripped.endswith("true"):
+                                optional_snaps.add(cur_pkg)
+                        else:
+                            snap_sub = ""
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid snapshots subheader: {stripped!r}")
+                    elif indent == 6 and snap_sub in {"dependencies", "optionalDependencies"}:
+                        if dm := re.match(r"^(.+?):\s*(.+)$", stripped):
+                            dname, dver = _unquote_yaml_scalar(dm.group(1)), _unquote_yaml_scalar(dm.group(2))
+                            if is_banned_package_name(dname):
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] banned package {dname!r} in snapshots")
+                            if not _is_valid_semver_with_peers(dver):
+                                errors.append(f"[pnpm-lock.yaml:{lineno}] non-registry snapshots dep version for {dname!r}: {dver!r}")
+                        else:
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] malformed snapshots dependency entry: {stripped!r}")
+                    elif indent == 6 and snap_sub == "transitivePeerDependencies":
+                        if not re.match(r"^-\s+[@A-Za-z0-9_./'-]+\s*$", stripped):
+                            errors.append(f"[pnpm-lock.yaml:{lineno}] invalid transitivePeerDependencies item: {stripped!r}")
+                    else:
+                        errors.append(f"[pnpm-lock.yaml:{lineno}] unexpected line under snapshots.{snap_sub or 'none'}: {stripped!r}")
+
+            for (n, v), meta in pnpm_pkgs.items():
                 if is_banned_package_name(n):
                     errors.append(f"[pnpm-lock.yaml] banned Ring 1/2 package {n!r}")
-                    return
+                    continue
+                sri = meta["sri"]
+                if not sri or sri.get("alg") not in {"SHA-256", "SHA-512"}:
+                    errors.append(f"[pnpm-lock.yaml] {n}@{v}: missing or weak resolution.integrity (SHA-256/SHA-512 required)")
+                    continue
                 if static_only:
-                    return
-                nm_pj = repo_root / "node_modules" / n / "package.json"
+                    continue
+                nm_pj = _find_pnpm_pkg_json(repo_root, n, v)
+                is_opt = bool(meta["optional"]) or (n, v) in optional_snaps
                 raw_lic = None
-                if nm_pj.is_file() and not nm_pj.is_symlink():
+                if nm_pj is not None:
                     nm_d = json.loads(nm_pj.read_text(encoding="utf-8"))
                     if canonicalize_pep503(str(nm_d.get("name") or "")) == canonicalize_pep503(n) and str(nm_d.get("version") or "") == v:
                         raw_lic = str(nm_d.get("license") or "") or None
-                comp, err = _build_verified_component("npm", n, v, f"pkg:npm/{n}@{v}", raw_lic, cur_sri, overrides, artifact_dir)
+                elif is_opt and _pnpm_platform_mismatch(meta["os"], meta["cpu"], meta["libc"]):
+                    manifest_key = f"{n}@{v}"
+                    cov = cross_os_map.get(manifest_key)
+                    if cov is None:
+                        errors.append(f"[pnpm-lock.yaml] {manifest_key}: uninstalled cross-OS optional package missing from apps/site/cross-os-optional-spdx.json")
+                        continue
+                    if cov["integrity"] != meta["raw_integrity"]:
+                        errors.append(f"[pnpm-lock.yaml] {manifest_key}: cross-OS optional integrity mismatch against apps/site/cross-os-optional-spdx.json")
+                        continue
+                    raw_lic = cov["spdx"]
+                comp, err = _build_verified_component("npm", n, v, _npm_purl(n, v), raw_lic, sri, overrides, artifact_dir)
                 if err:
                     errors.append(f"[pnpm-lock.yaml] {err}")
                 elif comp:
                     extra_components.append(comp)
-
-            for line in txt.splitlines():
-                if re.match(r"^[A-Za-z]", line):
-                    _flush_pnpm()
-                    cur_pkg, cur_sri = None, None
-                    in_pkgs = line.startswith("packages:")
-                elif in_pkgs and (m := re.match(r"^\s{2}['\"]?/?(@?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)[@/]([0-9][^'\":\s(]*)['\"]?:", line)):
-                    _flush_pnpm()
-                    cur_pkg, cur_sri = (m.group(1).lstrip("/"), m.group(2)), None
-                elif in_pkgs and cur_pkg and (im := re.search(r"integrity:\s*['\"]?([a-z0-9]+-[A-Za-z0-9+/=]+)['\"]?", line)):
-                    cur_sri = _parse_sri(im.group(1))
-            _flush_pnpm()
         except Exception as exc:
             errors.append(f"[pnpm-lock.yaml] parse error: {exc}")
     return extra_components, errors

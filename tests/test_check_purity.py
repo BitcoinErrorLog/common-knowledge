@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import base64, hashlib, json, re, shutil, struct, subprocess, zipfile
+import base64, hashlib, json, os, re, shutil, struct, subprocess, zipfile
 from pathlib import Path
 
 import pytest
@@ -215,6 +215,98 @@ def test_a3_a4_a5_a6_headers_lockfiles_overrides_and_strict_sbom(tmp_path: Path)
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nlicense = {text = "Apache-2.0"}\n[project.optional-dependencies]\ngpu = ["tqdm; extra == \'gpu\'"]\n')
     _, opt_errs, _ = _collect_python_components(tmp_path, {}, static_only=True)
     assert any("tqdm" in e for e in opt_errs)
+
+
+_TEST_SRI = "sha512-" + base64.b64encode(bytes.fromhex("11" * 64)).decode("ascii")
+_ADVERSARIAL_PNPM_PROBES = [
+    ("quoted-top-level", f"'packages':\n  'nvidia-cublas-cu12@12.0.0':\n    resolution: {{integrity: {_TEST_SRI}}}\n"),
+    ("inline-comment", f"packages:\n  'nvidia-cublas-cu12@12.0.0': # note\n    resolution: {{integrity: {_TEST_SRI}}}\n"),
+    ("flow-map-entry", f"packages:\n  'evil-gpl@1.0.0': {{resolution: {{integrity: {_TEST_SRI}}}}}\n"),
+    ("four-space-pkg", f"packages:\n    'nvidia-cublas-cu12@12.0.0':\n      resolution: {{integrity: {_TEST_SRI}}}\n"),
+    ("unmonitored-section", "overrides:\n  evil: file:../evil\n"),
+    ("yaml-escape", "importers:\n  apps/site:\n    dependencies:\n      x:\n        version: \"\\x66ile:../evil\"\n"),
+    ("ssh-and-github-shorthand", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3':\n    dependencies:\n      a: evilorg/evilrepo#main\n      b: npm:gpl@1.0.0\n"),
+    ("snapshot-peer-ssh", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3(evil@ssh://git@evil.example/repo)': {{}}\n"),
+    ("snapshot-opt-file", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3':\n    optionalDependencies:\n      evil-opt: file:../evil-opt\n"),
+    ("yaml-anchor-and-tab", "packages:\n\t'@scope/demo@1.2.3': &a\n"),
+    ("new-11-snap-flow-map", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3':\n    dependencies: {{evil: evilorg/repo, nvidia-cublas-cu12: 12.0.0}}\n"),
+    ("new-12-importer-flow-map", "importers:\n  apps/site:\n    dependencies:\n      evil: {specifier: evilorg/repo, version: evilorg/repo}\n"),
+    ("new-15-snap-indent-8", f"packages:\n  '@scope/demo@1.2.3':\n    resolution: {{integrity: {_TEST_SRI}}}\nsnapshots:\n  '@scope/demo@1.2.3':\n    dependencies:\n        evil: evilorg/repo\n"),
+]
+
+
+@pytest.mark.parametrize("probe_name,body", _ADVERSARIAL_PNPM_PROBES)
+def test_pnpm_adversarial_yaml_probes_fail_closed_in_python_and_node(tmp_path: Path, probe_name: str, body: str) -> None:
+    p1 = tmp_path / "node_modules" / ".pnpm" / "@scope+demo@1.2.3" / "node_modules" / "@scope" / "demo"
+    p1.mkdir(parents=True)
+    (p1 / "package.json").write_text(json.dumps({"name": "@scope/demo", "version": "1.2.3", "license": "MIT"}))
+    site_dir = tmp_path / "apps" / "site"
+    site_dir.mkdir(parents=True)
+    (site_dir / "package.json").write_text(json.dumps({"name": "@common-knowledge/site", "license": "Apache-2.0"}))
+    (site_dir / "LICENSE").write_text("Apache License Version 2.0\n")
+    (site_dir / "cross-os-optional-spdx.json").write_text(json.dumps({"packages": {}}))
+    (tmp_path / "pnpm-lock.yaml").write_text("# SPDX-License-Identifier: Apache-2.0\nlockfileVersion: '9.0'\n" + body, encoding="utf-8")
+
+    _, py_errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
+    assert py_errs, f"Python check_purity bypassed on {probe_name}"
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    env = {**os.environ, "CK_SPDX_REPO_ROOT": str(tmp_path), "CK_SPDX_SITE_ROOT": str(site_dir)}
+    proc = subprocess.run([node_bin, str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode != 0, f"Node check-spdx.mjs bypassed on {probe_name}"
+
+
+def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path) -> None:
+    sri, bad_sri = _TEST_SRI, "sha512-" + base64.b64encode(bytes.fromhex("22" * 64)).decode("ascii")
+    p1 = tmp_path / "node_modules" / ".pnpm" / "@scope+demo@1.2.3_react@19.0.0" / "node_modules" / "@scope" / "demo"
+    p1.mkdir(parents=True)
+    (p1 / "package.json").write_text(json.dumps({"name": "@scope/demo", "version": "1.2.3", "license": "MIT"}))
+    site_dir = tmp_path / "apps" / "site"
+    site_dir.mkdir(parents=True)
+    (site_dir / "package.json").write_text(json.dumps({"name": "@common-knowledge/site", "license": "Apache-2.0"}))
+    (site_dir / "LICENSE").write_text("Apache License Version 2.0\n")
+    manifest_file = site_dir / "cross-os-optional-spdx.json"
+    manifest_file.write_text(json.dumps({"packages": {"@scope/only-aix@1.0.0": {"spdx": "MIT", "integrity": sri, "family": "scope"}}}))
+    (tmp_path / "pnpm-lock.yaml").write_text(
+        f"# SPDX-License-Identifier: Apache-2.0\nlockfileVersion: '9.0'\npackages:\n"
+        f"  '@scope/demo@1.2.3':\n    resolution: {{integrity: {sri}}}\n"
+        f"  '@scope/only-aix@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n    cpu: [ppc64]\n"
+        f"snapshots:\n  '@scope/demo@1.2.3(react@19.0.0)': {{}}\n  '@scope/only-aix@1.0.0':\n    optional: true\n",
+        encoding="utf-8",
+    )
+    comps, errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
+    assert errs == [] and sorted(c["purl"] for c in comps) == ["pkg:npm/%40scope/demo@1.2.3", "pkg:npm/%40scope/only-aix@1.0.0"]
+    assert validate_cyclonedx_sbom(generate_cyclonedx_sbom(comps)) == []
+
+    # Probe 9 + new_13 + cross-OS failure matrix: banned/non-optional/host-matching/uncovered/bad-hash/GPL fail closed in BOTH Python and Node.
+    host_os = "win32" if os.name == "nt" else ("darwin" if os.uname().sysname.lower() == "darwin" else "linux")
+    manifest_file.write_text(json.dumps({"packages": {
+        "nvidia-cublas-cu12@12.0.0": {"spdx": "MIT", "integrity": sri, "family": "bad"},
+        "@scope/non-opt@1.0.0": {"spdx": "MIT", "integrity": sri, "family": "bad"},
+        "@scope/same-host@1.0.0": {"spdx": "MIT", "integrity": sri, "family": "same"},
+        "@scope/bad-hash@1.0.0": {"spdx": "MIT", "integrity": bad_sri, "family": "scope"},
+        "@scope/gpl-aix@1.0.0": {"spdx": "GPL-3.0-only", "integrity": sri, "family": "scope"},
+    }}))
+    (tmp_path / "pnpm-lock.yaml").write_text(
+        f"# SPDX-License-Identifier: Apache-2.0\nlockfileVersion: '9.0'\npackages:\n"
+        f"  'nvidia-cublas-cu12@12.0.0':\n    resolution: {{integrity: {sri}}}\n"
+        f"  '@scope/non-opt@1.0.0':\n    resolution: {{integrity: {sri}}}\n"
+        f"  '@scope/same-host@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [{host_os}]\n"
+        f"  '@scope/uncovered@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
+        f"  '@scope/no-sri@1.0.0':\n    os: [aix]\n"
+        f"  '@scope/bad-hash@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
+        f"  '@scope/gpl-aix@1.0.0':\n    resolution: {{integrity: {sri}}}\n    os: [aix]\n"
+        f"snapshots:\n  '@scope/same-host@1.0.0':\n    optional: true\n  '@scope/uncovered@1.0.0':\n    optional: true\n"
+        f"  '@scope/no-sri@1.0.0':\n    optional: true\n  '@scope/bad-hash@1.0.0':\n    optional: true\n  '@scope/gpl-aix@1.0.0':\n    optional: true\n",
+        encoding="utf-8",
+    )
+    _, opt_fail = check_lockfiles_and_node(tmp_path, {}, static_only=False)
+    otxt = "\n".join(opt_fail)
+    for needle in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/same-host", "@scope/uncovered", "@scope/no-sri", "@scope/bad-hash", "@scope/gpl-aix"):
+        assert needle in otxt
+    env = {**os.environ, "CK_SPDX_REPO_ROOT": str(tmp_path), "CK_SPDX_SITE_ROOT": str(site_dir)}
+    proc = subprocess.run([shutil.which("node"), str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode != 0 and all(n in proc.stderr for n in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/same-host", "@scope/uncovered", "@scope/bad-hash", "@scope/gpl-aix"))
 
 
 def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:
