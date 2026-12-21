@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Common Knowledge Wave 1E evaluation harness and rootless two-container sandbox package."""
+"""Common Knowledge Wave 1E evaluation, sandbox, decontamination, and Track C drill package."""
 
 from __future__ import annotations
 
@@ -8,6 +8,18 @@ from ck_eval.benchmark import (
     build_signed_reproduction_attestation, compute_bep52_v2_infohash, compute_pool_seal_hash,
     evaluate_ol10_gate, resolve_schemas_dir, sign_pool_seal_envelope, validate_benchmark_suite,
     verify_pool_seal_envelope,
+)
+from ck_eval.decontaminate import (
+    Budget, DecontaminationIndex, ScrubFinding, check_decontamination, compute_unicode16_tables_blake3,
+    get_bip39_word_to_idx, normalize_code_tokens, preview_scrub, scan_file_safe, scrub_text, winnow_fingerprints,
+)
+from ck_eval.drill import (
+    DrillConfig, DrillContractError, DrillScorecard, build_signed_fork_record,
+    build_signed_host_isolation_attestation, build_signed_operator_fork_approval,
+    generate_dnsmasq_config, generate_nftables_ruleset, generate_step0_script,
+    parse_nft_blocked_sets, parse_nft_json_counters, verify_cold_cache_attestation,
+    verify_drill_receipts, verify_fork_record_and_observer_approval,
+    verify_host_isolation_attestation, verify_nft_drop_deltas,
 )
 from ck_eval.mcnemar import (
     BootstrapCI, McNemarResult, PowerPoint, cluster_bootstrap_ci,
@@ -22,15 +34,24 @@ from ck_eval.sandbox import (
 )
 
 __all__ = [
-    "BootstrapCI", "EvalGateError", "McNemarResult", "OracleManifest", "PowerPoint",
+    "BootstrapCI", "Budget", "DecontaminationIndex", "DrillConfig", "DrillContractError",
+    "DrillScorecard", "EvalGateError", "McNemarResult", "OracleManifest", "PowerPoint",
     "SandboxCommandPlan", "SandboxConfig", "SandboxExecutionReceipt", "SandboxSecurityError",
-    "SuiteManifestError", "bencode", "build_sandbox_plan", "build_signed_documentation_bundle_release",
-    "build_signed_reproduction_attestation", "cluster_bootstrap_ci", "compute_bep52_v2_infohash",
-    "compute_pool_seal_hash", "compute_verdict_hmac", "evaluate_ol10_gate", "evaluate_synthetic_batch",
-    "exact_mcnemar_fraction", "exact_mcnemar_test", "execute_sandbox_plan", "inspect_image_digest",
-    "open_regular_nofollow", "pool_c_regression_rejection_prob", "resolve_schemas_dir",
-    "scrub_patch_4view", "sign_pool_seal_envelope", "sign_sandbox_receipt", "snapshot_oracle_digests",
+    "ScrubFinding", "SuiteManifestError", "bencode", "build_sandbox_plan",
+    "build_signed_documentation_bundle_release", "build_signed_fork_record",
+    "build_signed_host_isolation_attestation", "build_signed_operator_fork_approval",
+    "build_signed_reproduction_attestation", "check_decontamination", "cluster_bootstrap_ci",
+    "compute_bep52_v2_infohash", "compute_pool_seal_hash", "compute_unicode16_tables_blake3",
+    "compute_verdict_hmac", "evaluate_ol10_gate", "evaluate_synthetic_batch",
+    "exact_mcnemar_fraction", "exact_mcnemar_test", "execute_sandbox_plan",
+    "generate_dnsmasq_config", "generate_nftables_ruleset", "generate_step0_script",
+    "get_bip39_word_to_idx", "inspect_image_digest", "normalize_code_tokens", "open_regular_nofollow",
+    "parse_nft_blocked_sets", "parse_nft_json_counters", "pool_c_regression_rejection_prob",
+    "preview_scrub", "resolve_schemas_dir", "scan_file_safe", "scrub_patch_4view", "scrub_text",
+    "sign_pool_seal_envelope", "sign_sandbox_receipt", "snapshot_oracle_digests",
     "trinomial_mcnemar_power", "validate_benchmark_suite", "validate_verifier_security_config",
-    "verify_authenticated_verdict", "verify_oracle_integrity", "verify_pool_seal_envelope",
-    "verify_sandbox_receipt", "write_regular_nofollow",
+    "verify_authenticated_verdict", "verify_cold_cache_attestation", "verify_drill_receipts",
+    "verify_fork_record_and_observer_approval", "verify_host_isolation_attestation",
+    "verify_nft_drop_deltas", "verify_oracle_integrity", "verify_pool_seal_envelope",
+    "verify_sandbox_receipt", "winnow_fingerprints", "write_regular_nofollow",
 ]
