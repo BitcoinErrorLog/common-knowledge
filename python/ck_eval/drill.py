@@ -1,0 +1,866 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Track C Credible-Exit Step 0 emitter, signed HostIsolationAttestation/ForkRecord/OperatorForkApproval, and C-01..C-07 verifier."""
+
+from __future__ import annotations
+
+import ipaddress, math, re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import blake3
+
+from ck_core.constants import RECORD_SIG_DOMAIN
+from ck_core.contract_gen import EXPECTED_SCHEMA_FILENAMES, build_schema_registry, make_ecma_validator
+from ck_core.crypto import (
+    MIN_TIMESTAMP_MICROS, CryptoContractError, b64url_encode_nopad, decode_canonical_ed25519_sig,
+    ed25519_pubkey_from_seed, ed25519_sign, ed25519_verify_strict, record_canonical_blake3,
+    verify_public_record_signature, verify_publisher_authorization, z32_decode, z32_encode,
+)
+from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
+from ck_core.paths import CROCKFORD_ALPHABET, build_common_knowledge_uri, build_fork_path
+from ck_eval.benchmark import resolve_schemas_dir
+
+OPERATOR_APPROVAL_SIG_DOMAIN = b"common-knowledge-fork-approval-v1\x00"
+HOST_ISOLATION_SIG_DOMAIN = b"common-knowledge-host-isolation-v1\x00"
+
+SYNONYM_DOMAINS: tuple[str, ...] = (
+    "homeserver.pubky.app", "nexus.pubky.app", "nexus-scout.pubky.app",
+    "pkarr.pubky.app", "pkarr.pubky.org", "relay.pkarr.org",
+    "pubky.app", "pubky.org", "pkarr.org", "synonym.to",
+    "staging.pubky.app", "dispatch.staging.pubky.app",
+)
+HUGGINGFACE_DOMAINS: tuple[str, ...] = ("huggingface.co", "hf.co", "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co", "cdn-lfs.hf.co")
+TETHER_QVAC_DOMAINS: tuple[str, ...] = ("tether.io", "qv.ac", "www.qv.ac", "qvac.tether.io", "registry.qvac.tether.io")
+EXTERNAL_CATALOG_DOMAINS: tuple[str, ...] = ("pypi.org", "files.pythonhosted.org", "crates.io", "index.crates.io", "static.crates.io", "registry.npmjs.org")
+SINKHOLE_ROOT_DOMAINS: tuple[str, ...] = (
+    "homeserver.pubky.app", "nexus.pubky.app", "pkarr.pubky.app", "pkarr.pubky.org", "relay.pkarr.org",
+    "pubky.app", "pubky.org", "pkarr.org", "synonym.to", "huggingface.co", "hf.co",
+    "tether.io", "qv.ac", "pypi.org", "files.pythonhosted.org", "crates.io", "index.crates.io",
+    "static.crates.io", "registry.npmjs.org",
+)
+ALL_BLOCKED_DOMAINS: tuple[str, ...] = tuple(dict.fromkeys((*SYNONYM_DOMAINS, *HUGGINGFACE_DOMAINS, *TETHER_QVAC_DOMAINS, *EXTERNAL_CATALOG_DOMAINS)))
+REQUIRED_BLOCKED_PORTS: tuple[int, ...] = (53, 853, 80, 443, 3128, 8080, 1080)
+REQUIRED_COLD_CACHE_DIRS: tuple[str, ...] = ("~/.cache/huggingface", "~/.cache/pip", "~/.cargo/registry", "~/.npm", "$CK_HOME/store")
+REQUIRED_GATES: tuple[str, ...] = ("C-01", "C-02", "C-03", "C-04", "C-05", "C-06", "C-07")
+ALLOWED_FORK_REASON_CODES: frozenset[str] = frozenset({"infrastructure_outage", "credible_exit_drill"})
+LOCKED_PARITY_LIMITS: dict[str, dict[str, float]] = {
+    "same_arch_deterministic": {"step1_rel": 1e-5, "step1_abs": 5e-5, "mean_rel": 1e-4, "mean_abs": 5e-4, "max_rel": 5e-4, "max_abs": 2e-3},
+    "heterogeneous_accel": {"step1_rel": 2e-3, "step1_abs": 1e-2, "mean_rel": 5e-3, "mean_abs": 2e-2, "max_rel": 1e-2, "max_abs": 4e-2},
+}
+_HOST_ISO_KEYS: frozenset[str] = frozenset({
+    "schema_version", "captured_at", "signer_pubkey", "step0_dns_snapshot", "snapshot_blake3",
+    "sysctl_disable_ipv6", "nft_drop_proof", "cold_cache_attestation", "sig",
+})
+_OBS_APPROVAL_KEYS: frozenset[str] = frozenset({
+    "schema_version", "observer_pubkey", "approved_at", "observer_state_before", "observer_state_after",
+    "explicit_operator_approval", "approved_fork_uri", "approved_fork_blake3",
+    "pkarr_resolved_independently", "synonym_relays_used", "silent_paykit_transfer", "signature",
+})
+_SIG_ENVELOPE_KEYS: frozenset[str] = frozenset({"alg", "signer", "canonicalization", "canonical_storage_path", "payload_blake3", "sig"})
+_CHAIN_SCHEMA_MAP: dict[str, str] = {
+    "parent_project": "common-knowledge.project.v1.schema.json",
+    "parent_experiment": "common-knowledge.experiment.v1.schema.json",
+    "parent_checkpoint": "common-knowledge.checkpoint.v1.schema.json",
+    "new_project": "common-knowledge.project.v1.schema.json",
+    "new_experiment": "common-knowledge.experiment.v1.schema.json",
+    "new_checkpoint": "common-knowledge.checkpoint.v1.schema.json",
+    "new_attestation": "common-knowledge.attestation.v1.schema.json",
+    "new_release": "common-knowledge.release.v1.schema.json",
+    "new_dataset": "common-knowledge.dataset.v1.schema.json",
+}
+_DOMAIN_RE, _DIGEST_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z"), re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+
+
+class DrillContractError(ValueError):
+    """Raised when Track C drill config, ruleset, HostIsolationAttestation, ForkRecord, or approval fails."""
+
+
+@dataclass(frozen=True)
+class DrillConfig:
+    orig_coordinator_ipv4: str
+    orig_homeserver_ipv4s: tuple[str, ...]
+    allowed_mirror_ipv4s: tuple[str, ...]
+    orig_coordinator_ipv6: str | None = None
+    orig_homeserver_ipv6s: tuple[str, ...] = ()
+    allowed_mirror_ipv6s: tuple[str, ...] = ()
+    orig_coordinator_domain: str | None = None
+    allowed_mirror_domains: tuple[str, ...] = ()
+    blocked_ipv4_extras: tuple[str, ...] = ()
+    blocked_ipv6_extras: tuple[str, ...] = ()
+    upstream_resolver_ipv4: str = "127.0.0.53"
+    disable_ipv6: bool = False
+    probe_v6_subnet: str = "fd00:c006::/64"
+
+    def all_blocked_v4(self) -> tuple[str, ...]:
+        return tuple(sorted({str(ipaddress.IPv4Address(ip)) for ip in (self.orig_coordinator_ipv4, *self.orig_homeserver_ipv4s, *self.blocked_ipv4_extras)}))
+
+    def all_blocked_v6(self) -> tuple[str, ...]:
+        raw = [*([] if self.orig_coordinator_ipv6 is None else [self.orig_coordinator_ipv6]), *self.orig_homeserver_ipv6s, *self.blocked_ipv6_extras]
+        return tuple(sorted({str(ipaddress.IPv6Address(ip)) for ip in raw}))
+
+    def all_allowed_v4(self) -> tuple[str, ...]:
+        return tuple(sorted({str(ipaddress.IPv4Address(ip)) for ip in self.allowed_mirror_ipv4s}))
+
+    def all_allowed_v6(self) -> tuple[str, ...]:
+        return tuple(sorted({str(ipaddress.IPv6Address(ip)) for ip in self.allowed_mirror_ipv6s}))
+
+    def required_sinkhole_domains(self) -> tuple[str, ...]:
+        doms = list(SINKHOLE_ROOT_DOMAINS)
+        if self.orig_coordinator_domain and (d := _validate_domain(self.orig_coordinator_domain, "orig_coordinator_domain")) not in doms:
+            doms.append(d)
+        return tuple(doms)
+
+
+@dataclass(frozen=True)
+class DrillScorecard:
+    passed: bool
+    gates: dict[str, bool]
+    errors: dict[str, list[str]] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"passed": self.passed, "gates": dict(self.gates), "errors": {k: list(v) for k, v in self.errors.items()}}
+
+
+def _validate_domain(dom: str, label: str) -> str:
+    norm = dom.strip().lower().rstrip(".")
+    if not _DOMAIN_RE.match(norm):
+        raise DrillContractError(f"invalid {label} domain: {dom!r}")
+    return norm
+
+
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_finite_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def validate_drill_config(config: DrillConfig) -> None:
+    if not isinstance(config.disable_ipv6, bool):
+        raise DrillContractError("DrillConfig.disable_ipv6 must be a boolean")
+    try:
+        ipaddress.IPv4Address(config.upstream_resolver_ipv4)
+        bv4, av4, bv6, av6 = set(config.all_blocked_v4()), set(config.all_allowed_v4()), set(config.all_blocked_v6()), set(config.all_allowed_v6())
+        ipaddress.IPv6Network(config.probe_v6_subnet, strict=True)
+    except ValueError as exc:
+        raise DrillContractError(f"invalid IP/subnet in DrillConfig: {exc}") from exc
+    if not bv4 or not av4:
+        raise DrillContractError("blocked_v4 and allowed_mirror_ipv4s must be non-empty")
+    if bv4 & av4 or bv6 & av6:
+        raise DrillContractError("allowed mirror IPs overlap blocked IPs")
+    if not config.disable_ipv6 and not bv6:
+        raise DrillContractError("IPv6 enabled (disable_ipv6=False) but blocked_v6 is empty")
+    roots = list(config.required_sinkhole_domains())
+    for ad in config.allowed_mirror_domains:
+        norm = _validate_domain(ad, "allowed_mirror_domain")
+        if any(norm == r or norm.endswith("." + r) for r in roots):
+            raise DrillContractError(f"allowed_mirror_domain {norm!r} matches sinkholed domain")
+
+
+def generate_dnsmasq_config(config: DrillConfig) -> str:
+    validate_drill_config(config)
+    lines = [
+        "# SPDX-License-Identifier: Apache-2.0", "no-resolv", "no-poll", "listen-address=127.0.0.1", "bind-interfaces",
+        *(f"address=/{dom}/" for dom in config.required_sinkhole_domains()),
+        *(f"server=/{_validate_domain(ad, 'allowed_mirror_domain')}/{config.upstream_resolver_ipv4}" for ad in config.allowed_mirror_domains),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def generate_nftables_ruleset(config: DrillConfig) -> str:
+    validate_drill_config(config)
+    bv4, bv6, av4, av6 = ", ".join(config.all_blocked_v4()), ", ".join(config.all_blocked_v6()), ", ".join(config.all_allowed_v4()), ", ".join(config.all_allowed_v6())
+
+    def _chain(ch: str) -> list[str]:
+        rules = [
+            '        oifname "lo" accept',
+            f'        ip daddr @blocked_v4 counter drop comment "ck_{ch}_blocked_v4"',
+            f'        ip6 daddr @blocked_v6 counter drop comment "ck_{ch}_blocked_v6"',
+        ]
+        if config.disable_ipv6:
+            rules.append(f'        meta nfproto ipv6 counter drop comment "ck_{ch}_drop_all_v6"')
+        rules.extend([
+            f'        ip daddr != 127.0.0.1 udp dport {{ 53, 853 }} counter drop comment "ck_{ch}_block_ext_dns_udp"',
+            f'        ip daddr != 127.0.0.1 tcp dport {{ 53, 853 }} counter drop comment "ck_{ch}_block_ext_dns_tcp"',
+            f'        meta nfproto ipv6 udp dport {{ 53, 853 }} counter drop comment "ck_{ch}_block_ext_dns_v6_udp"',
+            f'        meta nfproto ipv6 tcp dport {{ 53, 853 }} counter drop comment "ck_{ch}_block_ext_dns_v6_tcp"',
+            "        ip daddr @allowed_https_v4 tcp dport { 80, 443 } accept",
+            "        ip6 daddr @allowed_https_v6 tcp dport { 80, 443 } accept",
+            f'        tcp dport {{ 80, 443, 3128, 8080, 1080 }} counter drop comment "ck_{ch}_drop_http_proxy_tcp"',
+            f'        udp dport {{ 80, 443, 3128, 8080, 1080 }} counter drop comment "ck_{ch}_drop_http_proxy_udp"',
+        ])
+        return rules
+
+    return "\n".join([
+        "#!/usr/sbin/nft -f", "# SPDX-License-Identifier: Apache-2.0", "table inet ck_drill {",
+        f"    set blocked_v4 {{ type ipv4_addr; flags interval; elements = {{ {bv4} }} }}",
+        f"    set blocked_v6 {{ type ipv6_addr; flags interval; {('elements = { ' + bv6 + ' }') if bv6 else ''} }}",
+        f"    set allowed_https_v4 {{ type ipv4_addr; flags interval; elements = {{ {av4} }} }}",
+        f"    set allowed_https_v6 {{ type ipv6_addr; flags interval; {('elements = { ' + av6 + ' }') if av6 else ''} }}",
+        "    chain output {", "        type filter hook output priority 0; policy accept;", *_chain("output"), "    }",
+        "    chain forward {", "        type filter hook forward priority 0; policy accept;", *_chain("forward"), "    }",
+        "}",
+    ]) + "\n"
+
+
+def generate_step0_script(config: DrillConfig) -> str:
+    """Emit executable Step 0 script resolving all blocked domains, probing sinkhole, and using --pull=never probes."""
+    dnsmasq_conf, nft_ruleset = generate_dnsmasq_config(config), generate_nftables_ruleset(config)
+    all_doms = list(ALL_BLOCKED_DOMAINS)
+    if config.orig_coordinator_domain and (d := _validate_domain(config.orig_coordinator_domain, "orig_coordinator_domain")) not in all_doms:
+        all_doms.append(d)
+    dom_arr = " ".join(f'"{d}"' for d in all_doms)
+    bv4_arr = " ".join(f'"{ip}"' for ip in config.all_blocked_v4())
+    bv6_arr = " ".join(f'"{ip}"' for ip in config.all_blocked_v6())
+
+    return "\n".join([
+        "#!/usr/bin/env bash", "# SPDX-License-Identifier: Apache-2.0", "set -euo pipefail",
+        "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY",
+        'export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 DO_NOT_TRACK=1 CK_PKARR_RELAYS="none"',
+        f'UPSTREAM_RESOLVER="{config.upstream_resolver_ipv4}"',
+        f'DISABLE_IPV6="{"1" if config.disable_ipv6 else "0"}"',
+        f"BLOCKED_DOMAINS=({dom_arr})", f"RESOLVED_V4=({bv4_arr})", f"RESOLVED_V6=({bv6_arr})",
+        'for d in "${BLOCKED_DOMAINS[@]}"; do',
+        '  for ip4 in $(dig +short A "${d}" @"${UPSTREAM_RESOLVER}" 2>/dev/null | grep -E "^[0-9]+\\." || true); do RESOLVED_V4+=("${ip4}"); done',
+        '  for ip6 in $(dig +short AAAA "${d}" @"${UPSTREAM_RESOLVER}" 2>/dev/null | grep ":" || true); do RESOLVED_V6+=("${ip6}"); done',
+        "done",
+        "cat > /etc/dnsmasq.d/ck-drill.conf <<'EOF'", dnsmasq_conf.rstrip("\n"), "EOF",
+        "systemctl restart dnsmasq",
+        "printf 'nameserver 127.0.0.1\\noptions edns0\\n' > /etc/resolv.conf",
+        'for d in "${BLOCKED_DOMAINS[@]}"; do',
+        '  ans4="$(dig +short @127.0.0.1 A "${d}" | grep -vE "^(0\\.0\\.0\\.0)?$" || true)"',
+        '  ans6="$(dig +short @127.0.0.1 AAAA "${d}" | grep -vE "^(::)?$" || true)"',
+        '  [ -z "${ans4}" ] && [ -z "${ans6}" ] || { echo "FAIL: dnsmasq sinkhole leaked ${d}" >&2; exit 1; }',
+        "done",
+        "nft delete table inet ck_drill 2>/dev/null || true",
+        "nft -f - <<'EOF'", nft_ruleset.rstrip("\n"), "EOF",
+        'mapfile -t UNIQUE_V4 < <(printf "%s\\n" "${RESOLVED_V4[@]}" | sort -u)',
+        'for ip4 in "${UNIQUE_V4[@]}"; do nft add element inet ck_drill blocked_v4 "{ ${ip4} }" 2>/dev/null || true; done',
+        'mapfile -t UNIQUE_V6 < <(printf "%s\\n" "${RESOLVED_V6[@]}" | sort -u)',
+        'for ip6 in "${UNIQUE_V6[@]}"; do [ -n "${ip6}" ] && nft add element inet ck_drill blocked_v6 "{ ${ip6} }" 2>/dev/null || true; done',
+        'if [ "${DISABLE_IPV6}" = "1" ]; then sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null; sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null; fi',
+        'get_drops() { nft -j list table inet ck_drill | python3 -c "import sys,json; d=json.load(sys.stdin); print(sum(e[\'counter\'][\'packets\'] for it in d[\'nftables\'] if \'rule\' in it and it[\'rule\'].get(\'comment\')==sys.argv[1] for e in it[\'rule\'][\'expr\'] if \'counter\' in e))" "$1"; }',
+        'for ip4 in "${UNIQUE_V4[@]}"; do',
+        '  b="$(get_drops ck_output_blocked_v4)"; nc -4 -z -w 1 "${ip4}" 443 2>/dev/null && exit 1; a="$(get_drops ck_output_blocked_v4)"; [ "${a}" -gt "${b}" ] || exit 1',
+        '  fb="$(get_drops ck_forward_blocked_v4)"; podman run --rm --pull=never --network bridge alpine:3.21 sh -c \'nc -4 -zw2 "$1" 443; rc=$?; [ "$rc" -ne 0 ]\' sh "${ip4}"; fa="$(get_drops ck_forward_blocked_v4)"; [ "${fa}" -gt "${fb}" ] || exit 1',
+        "done",
+        'if [ "$(sysctl -n net.ipv6.conf.all.disable_ipv6)" != "1" ]; then',
+        '  [ "${#UNIQUE_V6[@]}" -gt 0 ] || exit 1',
+        "  cleanup_v6_net() { podman network rm -f ck-probe-v6 >/dev/null 2>&1 || true; }",
+        "  trap cleanup_v6_net EXIT",
+        f"  podman network exists ck-probe-v6 || podman network create --ipv6 --subnet {config.probe_v6_subnet} ck-probe-v6 >/dev/null",
+        '  for ip6 in "${UNIQUE_V6[@]}"; do',
+        '    [ -n "${ip6}" ] || continue',
+        '    b6="$(get_drops ck_output_blocked_v6)"; nc -6 -z -w 1 "${ip6}" 443 2>/dev/null && exit 1; a6="$(get_drops ck_output_blocked_v6)"; [ "${a6}" -gt "${b6}" ] || exit 1',
+        '    fb6="$(get_drops ck_forward_blocked_v6)"; podman run --rm --pull=never --network ck-probe-v6 alpine:3.21 sh -c \'nc -6 -zw2 "$1" 443; rc=$?; [ "$rc" -ne 0 ]\' sh "${ip6}"; fa6="$(get_drops ck_forward_blocked_v6)"; [ "${fa6}" -gt "${fb6}" ] || exit 1',
+        "  done",
+        "  cleanup_v6_net; trap - EXIT",
+        "fi",
+        'echo "PASS: Track C Step 0 IPv4 + IPv6 (output + forward) + dnsmasq sinkhole verified"', "",
+    ])
+
+
+def _has_exact_daddr_match(exprs: Sequence[Any], proto: str, set_ref: str) -> bool:
+    for e in exprs:
+        if not isinstance(e, Mapping) or not isinstance(e.get("match"), Mapping):
+            continue
+        m = e["match"]
+        left = m.get("left")
+        payload = left.get("payload") if isinstance(left, Mapping) else None
+        if (
+            m.get("op") == "==" and m.get("right") == set_ref and isinstance(payload, Mapping)
+            and payload.get("protocol") == proto and payload.get("field") == "daddr"
+        ):
+            return True
+    return False
+
+
+def parse_nft_json_counters(nft_json: Mapping[str, Any]) -> dict[str, int]:
+    """Extract packet counters strictly from verified `inet ck_drill` daddr-matched DROP rules."""
+    if not isinstance(nft_json, Mapping) or not isinstance(nft_json.get("nftables"), list):
+        raise DrillContractError("nftables JSON must contain a 'nftables' array")
+    counters: dict[str, int] = {}
+    for entry in nft_json["nftables"]:
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("rule"), Mapping):
+            continue
+        rule = entry["rule"]
+        if rule.get("family") != "inet" or rule.get("table") != "ck_drill":
+            continue
+        chain, comment, exprs = rule.get("chain"), rule.get("comment"), rule.get("expr")
+        if chain not in {"output", "forward"} or not isinstance(comment, str) or not isinstance(exprs, list):
+            continue
+        if not comment.startswith(f"ck_{chain}_") or not any(isinstance(e, Mapping) and "drop" in e for e in exprs):
+            continue
+        if comment.endswith("_blocked_v4") and not _has_exact_daddr_match(exprs, "ip", "@blocked_v4"):
+            continue
+        if comment.endswith("_blocked_v6") and not _has_exact_daddr_match(exprs, "ip6", "@blocked_v6"):
+            continue
+        for expr in exprs:
+            if isinstance(expr, Mapping) and isinstance(expr.get("counter"), Mapping) and _is_int(expr["counter"].get("packets")) and expr["counter"]["packets"] >= 0:
+                counters[comment] = counters.get(comment, 0) + expr["counter"]["packets"]
+    return counters
+
+
+def parse_nft_blocked_sets(nft_json: Mapping[str, Any]) -> dict[str, set[str]]:
+    """Extract normalized IPv4/IPv6 members of `inet ck_drill` sets `blocked_v4` and `blocked_v6`."""
+    if not isinstance(nft_json, Mapping) or not isinstance(nft_json.get("nftables"), list):
+        raise DrillContractError("nftables JSON must contain a 'nftables' array")
+    sets: dict[str, set[str]] = {"blocked_v4": set(), "blocked_v6": set()}
+    for entry in nft_json["nftables"]:
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("set"), Mapping):
+            continue
+        st = entry["set"]
+        if st.get("family") != "inet" or st.get("table") != "ck_drill" or st.get("name") not in sets:
+            continue
+        name = str(st["name"])
+        cls = ipaddress.IPv4Address if name == "blocked_v4" else ipaddress.IPv6Address
+        for el in (st.get("elem") or []):
+            if isinstance(el, str):
+                try: sets[name].add(str(cls(el)))
+                except ValueError: pass
+    return sets
+
+
+def _verify_family_probes(
+    probes: Any, *, family: str, expected_ips: Sequence[str], errors: list[str],
+) -> None:
+    if not isinstance(probes, list) or not probes:
+        errors.append(f"missing non-empty {family}_probes")
+        return
+    cls = ipaddress.IPv4Address if family == "ipv4" else ipaddress.IPv6Address
+    sfx, set_name = ("v4", "blocked_v4") if family == "ipv4" else ("v6", "blocked_v6")
+    out_cmt, fwd_cmt = f"ck_output_blocked_{sfx}", f"ck_forward_blocked_{sfx}"
+    probed: set[str] = set()
+    prev_out = prev_fwd = -1
+    exp_norm = {str(cls(ip)) for ip in expected_ips}
+
+    for p in probes:
+        if not isinstance(p, Mapping) or not isinstance(p.get("ip"), str):
+            errors.append(f"malformed {family} probe"); continue
+        try: ip_str = str(cls(p["ip"]))
+        except ValueError: errors.append(f"invalid {family} address {p.get('ip')!r}"); continue
+        probed.add(ip_str)
+        for label, key, cmt, prev in (("output", "output", out_cmt, prev_out), ("forward", "forward", fwd_cmt, prev_fwd)):
+            sub = p.get(key)
+            if not isinstance(sub, Mapping) or sub.get("connect_succeeded") is not False:
+                errors.append(f"{family} {label} probe missing connect_succeeded=false for {ip_str}"); continue
+            if "before_nft_json" not in sub or "after_nft_json" not in sub:
+                errors.append(f"{family} {label} missing before/after nft JSON for {ip_str}"); continue
+            try:
+                bc, ac = parse_nft_json_counters(sub["before_nft_json"]), parse_nft_json_counters(sub["after_nft_json"])
+                b_sets, a_sets = parse_nft_blocked_sets(sub["before_nft_json"]), parse_nft_blocked_sets(sub["after_nft_json"])
+            except DrillContractError as exc:
+                errors.append(f"{family} {label} invalid nft JSON: {exc}"); continue
+            if not exp_norm.issubset(b_sets[set_name]) or not exp_norm.issubset(a_sets[set_name]):
+                errors.append(f"{family} {label} nft set @{set_name} missing canonical/dynamic blocked IPs for {ip_str}")
+            if cmt not in bc or cmt not in ac or ac[cmt] <= bc[cmt] or bc[cmt] < prev:
+                errors.append(f"{cmt} non-monotonic or <=0 daddr-matched DROP delta for {ip_str}")
+            elif label == "output":
+                prev_out = ac[cmt]
+            else:
+                prev_fwd = ac[cmt]
+    for missing in sorted(exp_norm - probed):
+        errors.append(f"missing {family} DROP proof for blocked endpoint {missing}")
+
+
+def verify_nft_drop_deltas(
+    proof: Mapping[str, Any], *, expected_blocked_v4: Sequence[str], expected_blocked_v6: Sequence[str] = (),
+    required_sinkhole_domains: Sequence[str] = SINKHOLE_ROOT_DOMAINS, expected_ipv6_disabled: bool | None = None,
+) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    if not isinstance(proof, Mapping) or not expected_blocked_v4:
+        return False, ["nft_drop_proof must be a mapping and expected_blocked_v4 must be non-empty"]
+    ipv6_dis = proof.get("ipv6_disabled")
+    if not isinstance(ipv6_dis, bool):
+        return False, ["nft_drop_proof.ipv6_disabled must be a boolean"]
+    if expected_ipv6_disabled is not None and ipv6_dis is not expected_ipv6_disabled:
+        errors.append(f"nft_drop_proof.ipv6_disabled ({ipv6_dis}) != config.disable_ipv6 ({expected_ipv6_disabled})")
+
+    sink_q = proof.get("sinkhole_queries")
+    if not isinstance(sink_q, Mapping):
+        errors.append("nft_drop_proof missing sinkhole_queries")
+    else:
+        for dom in required_sinkhole_domains:
+            rec = sink_q.get(dom)
+            if not isinstance(rec, Mapping) or rec.get("sinkholed") is not True:
+                errors.append(f"dnsmasq sinkhole query missing/failed for {dom!r}")
+                continue
+            ips = rec.get("resolved_ips", [])
+            if not isinstance(ips, list) or any(str(ip) not in {"0.0.0.0", "::"} for ip in ips):
+                errors.append(f"dnsmasq sinkhole leaked routable IP(s) {ips!r} for {dom!r}")
+
+    _verify_family_probes(proof.get("ipv4_probes"), family="ipv4", expected_ips=expected_blocked_v4, errors=errors)
+    if not ipv6_dis:
+        if not expected_blocked_v6:
+            errors.append("IPv6 enabled but expected_blocked_v6 is empty")
+        if proof.get("ck_probe_v6_cleaned_up") is not True:
+            errors.append("ck-probe-v6 podman network cleanup not verified")
+        if expected_blocked_v6:
+            _verify_family_probes(proof.get("ipv6_probes"), family="ipv6", expected_ips=expected_blocked_v6, errors=errors)
+    return (not errors), errors
+
+
+def verify_cold_cache_attestation(attestation: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    if not isinstance(attestation, Mapping):
+        return False, ["cold_cache_attestation must be an object"]
+    cdirs = attestation.get("cache_dirs")
+    if not isinstance(cdirs, Mapping):
+        errors.append("cold_cache_attestation missing cache_dirs")
+    else:
+        for d in REQUIRED_COLD_CACHE_DIRS:
+            info = cdirs.get(d)
+            if not isinstance(info, Mapping) or info.get("empty") is not True or info.get("file_count") != 0:
+                errors.append(f"cold-cache dir {d!r} not verified empty (file_count=0)")
+    for flag, exp, msg in (
+        ("baked_weights_present", False, "container images contain baked model weights"),
+        ("baked_eval_fixtures_present", False, "container images contain baked eval fixtures"),
+        ("synonym_tokens_present", False, "Synonym auth tokens present"),
+        ("hf_tokens_present", False, "Hugging Face auth tokens present"),
+        ("proxy_env_cleared", True, "proxy env vars not cleared"),
+    ):
+        if attestation.get(flag) is not exp:
+            errors.append(msg)
+    digests = attestation.get("container_image_digests")
+    if not isinstance(digests, list) or not digests or not all(isinstance(d, str) and _DIGEST_RE.match(d) for d in digests):
+        errors.append("cold_cache_attestation requires pinned sha256:<64-hex> container_image_digests")
+    return (not errors), errors
+
+
+def build_signed_host_isolation_attestation(
+    *, runner_seed_hex: str, captured_at: int, step0_dns_snapshot: Mapping[str, Mapping[str, Sequence[str]]],
+    sysctl_disable_ipv6: int, nft_drop_proof: Mapping[str, Any], cold_cache_attestation: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Emit a closed-world Ed25519-signed HostIsolationAttestation binding Step-0 DNS, sysctl, nft drops, and cold-cache."""
+    seed = bytes.fromhex(runner_seed_hex)
+    signer = z32_encode(ed25519_pubkey_from_seed(seed))
+    snap = {str(d): {"a": list(v.get("a") or ()), "aaaa": list(v.get("aaaa") or ())} for d, v in step0_dns_snapshot.items()}
+    unsigned = {
+        "schema_version": "common-knowledge.host-isolation-attestation.v1",
+        "captured_at": captured_at, "signer_pubkey": signer,
+        "step0_dns_snapshot": snap, "snapshot_blake3": blake3.blake3(canonicalize_jcs(snap)).hexdigest(),
+        "sysctl_disable_ipv6": sysctl_disable_ipv6, "nft_drop_proof": dict(nft_drop_proof),
+        "cold_cache_attestation": dict(cold_cache_attestation),
+    }
+    sig = b64url_encode_nopad(ed25519_sign(seed, HOST_ISOLATION_SIG_DOMAIN + canonicalize_jcs(unsigned)))
+    return {**unsigned, "sig": sig}
+
+
+def verify_host_isolation_attestation(
+    attestation: Mapping[str, Any], *, config: DrillConfig, trusted_drill_runner_pubkeys: frozenset[str] | set[str],
+) -> tuple[bool, list[str]]:
+    """Verify signed HostIsolationAttestation, sysctl parity, dynamic DNS merge, nft daddr/set drops, and cold cache."""
+    if not trusted_drill_runner_pubkeys:
+        return False, ["trusted_drill_runner_pubkeys must be non-empty (fail-closed)"]
+    if not isinstance(attestation, Mapping) or set(attestation.keys()) != _HOST_ISO_KEYS:
+        return False, ["HostIsolationAttestation failed closed-world schema key check"]
+    errors: list[str] = []
+    if attestation["schema_version"] != "common-knowledge.host-isolation-attestation.v1":
+        errors.append("invalid HostIsolationAttestation schema_version")
+    if not _is_int(attestation["captured_at"]) or attestation["captured_at"] < MIN_TIMESTAMP_MICROS:
+        errors.append("invalid HostIsolationAttestation captured_at")
+    signer = attestation["signer_pubkey"]
+    if not isinstance(signer, str) or signer not in trusted_drill_runner_pubkeys:
+        errors.append(f"untrusted drill runner signer_pubkey: {signer!r}")
+    else:
+        try:
+            unsigned = {k: v for k, v in attestation.items() if k != "sig"}
+            ed25519_verify_strict(z32_decode(signer, 32), decode_canonical_ed25519_sig(str(attestation["sig"])), HOST_ISOLATION_SIG_DOMAIN + canonicalize_jcs(unsigned))
+        except Exception as exc:
+            errors.append(f"HostIsolationAttestation Ed25519 signature failed: {exc}")
+
+    expected_sysctl = 1 if config.disable_ipv6 else 0
+    if not _is_int(attestation["sysctl_disable_ipv6"]) or attestation["sysctl_disable_ipv6"] != expected_sysctl:
+        errors.append(f"sysctl_disable_ipv6 ({attestation['sysctl_disable_ipv6']!r}) != expected ({expected_sysctl})")
+
+    snap = attestation["step0_dns_snapshot"]
+    dyn_v4, dyn_v6 = set(config.all_blocked_v4()), set(config.all_blocked_v6())
+    if not isinstance(snap, Mapping):
+        errors.append("step0_dns_snapshot must be an object")
+    else:
+        if attestation["snapshot_blake3"] != blake3.blake3(canonicalize_jcs(dict(snap))).hexdigest():
+            errors.append("step0_dns_snapshot snapshot_blake3 mismatch")
+        req_doms = set(config.required_sinkhole_domains()) | set(ALL_BLOCKED_DOMAINS)
+        if missing_doms := sorted(req_doms - set(snap.keys())):
+            errors.append(f"step0_dns_snapshot missing required blocked domain(s): {missing_doms[:5]}")
+        for dom, rec in snap.items():
+            if not isinstance(rec, Mapping):
+                errors.append(f"malformed step0_dns_snapshot entry for {dom!r}"); continue
+            for ip4 in (rec.get("a") or ()):
+                try: dyn_v4.add(str(ipaddress.IPv4Address(ip4)))
+                except ValueError: errors.append(f"invalid dynamic IPv4 {ip4!r} for {dom!r}")
+            for ip6 in (rec.get("aaaa") or ()):
+                try: dyn_v6.add(str(ipaddress.IPv6Address(ip6)))
+                except ValueError: errors.append(f"invalid dynamic IPv6 {ip6!r} for {dom!r}")
+
+    ok_nft, nft_e = verify_nft_drop_deltas(
+        attestation["nft_drop_proof"], expected_blocked_v4=sorted(dyn_v4), expected_blocked_v6=sorted(dyn_v6),
+        required_sinkhole_domains=config.required_sinkhole_domains(), expected_ipv6_disabled=config.disable_ipv6,
+    )
+    if not ok_nft:
+        errors.extend(nft_e)
+    ok_cc, cc_e = verify_cold_cache_attestation(attestation["cold_cache_attestation"])
+    if not ok_cc:
+        errors.extend(cc_e)
+    return (not errors), errors
+
+
+def crockford_encode_timestamp_id(unix_micros: int) -> str:
+    if not _is_int(unix_micros) or unix_micros < 0:
+        raise DrillContractError(f"invalid unix_micros: {unix_micros!r}")
+    val = unix_micros << 1
+    return "".join(CROCKFORD_ALPHABET[(val >> shift) & 0x1F] for shift in range(60, -1, -5))
+
+
+def _load_schema_pack(schemas_dir: Path | None = None) -> tuple[dict[str, dict[str, Any]], Any]:
+    sdir = resolve_schemas_dir(schemas_dir)
+    schemas = {f: loads_strict_ijson((sdir / f).read_text(encoding="utf-8")) for f in EXPECTED_SCHEMA_FILENAMES}
+    return schemas, build_schema_registry(schemas)
+
+
+def build_signed_fork_record(
+    *, signing_seed_hex: str, created_at: int, parent_project_slug: str,
+    parent_project_uri: str, parent_project_blake3: str, parent_experiment_uri: str, parent_experiment_blake3: str,
+    parent_checkpoint_uri: str, parent_checkpoint_blake3: str, parent_bundle_merkle_blake3: str, parent_global_step: int,
+    new_project_uri: str, new_project_blake3: str, new_experiment_uri: str, new_experiment_blake3: str,
+    new_checkpoint_uri: str, new_checkpoint_blake3: str, reason_code: str, rationale: str,
+    inherited_checkpoint_locators: Sequence[Mapping[str, Any]], fork_lineage: Sequence[Mapping[str, Any]] = (),
+    sponsorship: Mapping[str, Any] | None = None, schemas_dir: Path | None = None,
+) -> dict[str, Any]:
+    if reason_code not in ALLOWED_FORK_REASON_CODES:
+        raise DrillContractError(f"Track C ForkRecord reason_code must be in {sorted(ALLOWED_FORK_REASON_CODES)}")
+    seed = bytes.fromhex(signing_seed_hex)
+    author_pk, ts_id = z32_encode(ed25519_pubkey_from_seed(seed)), crockford_encode_timestamp_id(created_at)
+    spath = build_fork_path(parent_project_slug, ts_id)
+    unsigned: dict[str, Any] = {
+        "schema_version": "common-knowledge.fork.v1", "timestamp_id": ts_id, "created_at": created_at, "author_pubkey": author_pk,
+        "parent_project_slug": parent_project_slug, "parent_project_uri": parent_project_uri, "parent_project_blake3": parent_project_blake3,
+        "parent_experiment_uri": parent_experiment_uri, "parent_experiment_blake3": parent_experiment_blake3,
+        "parent_checkpoint_uri": parent_checkpoint_uri, "parent_checkpoint_blake3": parent_checkpoint_blake3,
+        "parent_bundle_merkle_blake3": parent_bundle_merkle_blake3, "parent_global_step": parent_global_step,
+        "fork_lineage": [dict(x) for x in fork_lineage],
+        "new_project_uri": new_project_uri, "new_project_blake3": new_project_blake3,
+        "new_experiment_uri": new_experiment_uri, "new_experiment_blake3": new_experiment_blake3,
+        "new_checkpoint_uri": new_checkpoint_uri, "new_checkpoint_blake3": new_checkpoint_blake3,
+        "reason_code": reason_code, "rationale": rationale,
+        "inherited_checkpoint_locators": [dict(loc) for loc in inherited_checkpoint_locators], "license_spdx": "Apache-2.0",
+    }
+    if sponsorship is not None:
+        unsigned["sponsorship"] = dict(sponsorship)
+    jcs_b = canonicalize_jcs(unsigned)
+    signed = {
+        **unsigned,
+        "signature": {
+            "alg": "Ed25519", "signer": author_pk, "canonicalization": "JCS-RFC8785",
+            "canonical_storage_path": spath, "payload_blake3": blake3.blake3(jcs_b).hexdigest(),
+            "sig": b64url_encode_nopad(ed25519_sign(seed, RECORD_SIG_DOMAIN + spath.encode("utf-8") + b"\x00" + jcs_b)),
+        },
+    }
+    schemas, reg = _load_schema_pack(schemas_dir)
+    make_ecma_validator(schemas["common-knowledge.fork.v1.schema.json"], reg).validate(signed)
+    verify_public_record_signature(signed)
+    return signed
+
+
+def build_signed_operator_fork_approval(
+    *, observer_seed_hex: str, fork_record: Mapping[str, Any], approved_at: int,
+    observer_state_before: str = "PAUSED", observer_state_after: str = "FORKED",
+    explicit_operator_approval: bool = True, pkarr_resolved_independently: bool = True,
+    synonym_relays_used: bool = False, silent_paykit_transfer: bool = False,
+) -> dict[str, Any]:
+    seed = bytes.fromhex(observer_seed_hex)
+    obs_pk = z32_encode(ed25519_pubkey_from_seed(seed))
+    fork_uri = build_common_knowledge_uri(str(fork_record["author_pubkey"]), str(fork_record["signature"]["canonical_storage_path"]))
+    unsigned = {
+        "schema_version": "common-knowledge.fork-approval.v1", "observer_pubkey": obs_pk, "approved_at": approved_at,
+        "observer_state_before": observer_state_before, "observer_state_after": observer_state_after,
+        "explicit_operator_approval": explicit_operator_approval, "approved_fork_uri": fork_uri,
+        "approved_fork_blake3": record_canonical_blake3(fork_record),
+        "pkarr_resolved_independently": pkarr_resolved_independently,
+        "synonym_relays_used": synonym_relays_used, "silent_paykit_transfer": silent_paykit_transfer,
+    }
+    sig = b64url_encode_nopad(ed25519_sign(seed, OPERATOR_APPROVAL_SIG_DOMAIN + canonicalize_jcs(unsigned)))
+    return {**unsigned, "signature": {"alg": "Ed25519", "signer": obs_pk, "canonicalization": "JCS-RFC8785", "sig": sig}}
+
+
+def _rec_uri(rec: Mapping[str, Any]) -> str:
+    return build_common_knowledge_uri(str(rec["author_pubkey"]), str(rec["signature"]["canonical_storage_path"]))
+
+
+def verify_fork_record_and_observer_approval(
+    fork_record: Mapping[str, Any], observer_approval: Mapping[str, Any], *,
+    authorized_observer_pubkeys: frozenset[str] | set[str],
+    record_chain: Mapping[str, Mapping[str, Any]], schemas_dir: Path | None = None,
+) -> tuple[bool, list[str]]:
+    """Verify ForkRecord, full 8-record C-06 chain (Draft 2020-12 schemas + auth + release + launch_gate attestation), and signed OperatorForkApproval."""
+    if not authorized_observer_pubkeys:
+        return False, ["authorized_observer_pubkeys must be non-empty"]
+    if not (isinstance(fork_record, Mapping) and isinstance(observer_approval, Mapping) and isinstance(record_chain, Mapping)):
+        return False, ["fork_record, observer_approval, and record_chain must be objects"]
+
+    errors: list[str] = []
+    schemas, reg = _load_schema_pack(schemas_dir)
+
+    def _verify_schema_and_sig(rec: Mapping[str, Any], sfile: str, label: str) -> tuple[str, str] | None:
+        try:
+            make_ecma_validator(schemas[sfile], reg).validate(dict(rec))
+            sig = rec.get("signature")
+            if not isinstance(sig, Mapping) or set(sig.keys()) != _SIG_ENVELOPE_KEYS:
+                raise CryptoContractError("signature failed closed-world 6-key envelope check")
+            rb3 = verify_public_record_signature(rec)
+            return _rec_uri(rec), rb3
+        except Exception as exc:
+            errors.append(f"{label} schema/signature failed: {exc}")
+            return None
+
+    fork_res = _verify_schema_and_sig(fork_record, "common-knowledge.fork.v1.schema.json", "ForkRecord")
+    fork_uri, fork_b3 = fork_res if fork_res else (None, None)
+    if fork_record.get("reason_code") not in ALLOWED_FORK_REASON_CODES:
+        errors.append(f"ForkRecord reason_code must be in {sorted(ALLOWED_FORK_REASON_CODES)}")
+    if fork_record.get("parent_project_uri") == fork_record.get("new_project_uri"):
+        errors.append("ForkRecord parent_project_uri must differ from new_project_uri")
+
+    # Walk fork_lineage resolving every referenced ForkRecord URI from lineage_records,
+    # validating Draft 2020-12 schema + strict Ed25519 signature, recomputing canonical BLAKE3, and rejecting cycles!
+    raw_lin_store = record_chain.get("lineage_records") or {}
+    lin_store: dict[str, Mapping[str, Any]] = {}
+    if isinstance(raw_lin_store, Mapping):
+        lin_store = {str(k): v for k, v in raw_lin_store.items() if isinstance(v, Mapping)}
+    elif isinstance(raw_lin_store, list):
+        for item in raw_lin_store:
+            if isinstance(item, Mapping) and isinstance(item.get("author_pubkey"), str) and isinstance((item.get("signature") or {}).get("canonical_storage_path"), str):
+                lin_store[_rec_uri(item)] = item
+
+    seen_u, seen_h = set(), set()
+    walk_q: list[tuple[str, str]] = [
+        (str(e.get("fork_uri", "")), str(e.get("fork_record_blake3", "")))
+        for e in (fork_record.get("fork_lineage") if isinstance(fork_record.get("fork_lineage"), list) else ())
+        if isinstance(e, Mapping)
+    ]
+    while walk_q:
+        u, h = walk_q.pop(0)
+        if not u or not h or u in seen_u or h in seen_h or u == fork_uri or h == fork_b3:
+            errors.append(f"cycle or duplicate in fork_lineage: ({u!r}, {h!r})"); continue
+        seen_u.add(u); seen_h.add(h)
+        anc = lin_store.get(u)
+        if anc is None:
+            errors.append(f"fork_lineage referenced ForkRecord URI unresolvable in lineage_records: {u!r}"); continue
+        anc_res = _verify_schema_and_sig(anc, "common-knowledge.fork.v1.schema.json", f"fork_lineage[{u!r}]")
+        if anc_res is None:
+            continue
+        anc_uri, anc_b3 = anc_res
+        if anc_uri != u or anc_b3 != h or record_canonical_blake3(anc) != h:
+            errors.append(f"fork_lineage digest/URI mismatch for {u!r}: expected {h}, got {anc_b3}")
+        for parent_e in (anc.get("fork_lineage") if isinstance(anc.get("fork_lineage"), list) else ()):
+            if isinstance(parent_e, Mapping):
+                pu, ph = str(parent_e.get("fork_uri", "")), str(parent_e.get("fork_record_blake3", ""))
+                if pu == fork_uri or ph == fork_b3 or pu == u or ph == h:
+                    errors.append(f"cycle detected in ancestor fork_lineage: {pu!r}")
+                elif pu not in seen_u:
+                    walk_q.append((pu, ph))
+
+    # Verify complete 8-record chain (+ optional new_dataset) against Draft 2020-12 schemas and publisher authority!
+    req_keys = ("parent_project", "parent_experiment", "parent_checkpoint", "new_project", "new_experiment", "new_checkpoint", "new_attestation", "new_release")
+    verified: dict[str, tuple[Mapping[str, Any], str, str]] = {}
+    for k in req_keys:
+        rec = record_chain.get(k)
+        if not isinstance(rec, Mapping):
+            errors.append(f"C-06 record_chain missing required record {k!r}"); continue
+        if (vr := _verify_schema_and_sig(rec, _CHAIN_SCHEMA_MAP[k], f"record_chain[{k!r}]")) is not None:
+            verified[k] = (rec, vr[0], vr[1])
+    if isinstance(record_chain.get("new_dataset"), Mapping):
+        _verify_schema_and_sig(record_chain["new_dataset"], _CHAIN_SCHEMA_MAP["new_dataset"], "record_chain['new_dataset']")
+
+    if len(verified) == len(req_keys):
+        p_proj, p_proj_u, p_proj_b3 = verified["parent_project"]
+        p_exp, p_exp_u, p_exp_b3 = verified["parent_experiment"]
+        p_ckpt, p_ckpt_u, p_ckpt_b3 = verified["parent_checkpoint"]
+        n_proj, n_proj_u, n_proj_b3 = verified["new_project"]
+        n_exp, n_exp_u, n_exp_b3 = verified["new_experiment"]
+        n_ckpt, n_ckpt_u, n_ckpt_b3 = verified["new_checkpoint"]
+        n_att, _, _ = verified["new_attestation"]
+        n_rel, _, _ = verified["new_release"]
+
+        try:
+            verify_publisher_authorization(n_ckpt, n_proj, n_exp, parent_checkpoint=p_ckpt, allow_cross_project_fork_anchor=True, parent_project=p_proj, parent_experiment=p_exp)
+        except CryptoContractError as exc:
+            errors.append(f"new_checkpoint publisher/fork-anchor authorization failed: {exc}")
+        try:
+            verify_publisher_authorization(n_rel, n_proj, n_exp)
+        except CryptoContractError as exc:
+            errors.append(f"new_release publisher authorization failed: {exc}")
+
+        if fork_record.get("author_pubkey") not in {n_proj.get("author_pubkey"), n_exp.get("coordinator_pubkey")}:
+            errors.append("ForkRecord author_pubkey not authorized by new_project/new_experiment")
+
+        for fn, exp in (
+            ("parent_project_uri", p_proj_u), ("parent_project_blake3", p_proj_b3),
+            ("parent_experiment_uri", p_exp_u), ("parent_experiment_blake3", p_exp_b3),
+            ("parent_checkpoint_uri", p_ckpt_u), ("parent_checkpoint_blake3", p_ckpt_b3),
+            ("parent_bundle_merkle_blake3", p_ckpt.get("bundle_merkle_blake3")), ("parent_global_step", p_ckpt.get("global_step")),
+            ("new_project_uri", n_proj_u), ("new_project_blake3", n_proj_b3),
+            ("new_experiment_uri", n_exp_u), ("new_experiment_blake3", n_exp_b3),
+            ("new_checkpoint_uri", n_ckpt_u), ("new_checkpoint_blake3", n_ckpt_b3),
+        ):
+            if fork_record.get(fn) != exp:
+                errors.append(f"ForkRecord.{fn} disagrees with verified record_chain")
+
+        for fn, exp in (
+            ("project_uri", n_proj_u), ("project_record_blake3", n_proj_b3),
+            ("experiment_uri", n_exp_u), ("experiment_record_blake3", n_exp_b3),
+            ("source_checkpoint_uri", n_ckpt_u), ("source_checkpoint_blake3", n_ckpt_b3),
+            ("source_bundle_merkle_blake3", n_ckpt.get("bundle_merkle_blake3")),
+        ):
+            if n_rel.get(fn) != exp:
+                errors.append(f"new_release.{fn} disagrees with verified fork chain")
+
+        ct = (n_att.get("checks") or {}).get("continuation_test") if isinstance(n_att.get("checks"), Mapping) else None
+        if (
+            n_att.get("verdict") != "pass" or n_att.get("target_uri") != n_ckpt_u
+            or n_att.get("target_record_blake3") != n_ckpt_b3
+            or n_att.get("target_bundle_merkle_blake3") != n_ckpt.get("bundle_merkle_blake3")
+            or n_att.get("author_pubkey") == n_ckpt.get("author_pubkey")
+            or not isinstance(ct, Mapping) or ct.get("executed") is not True or ct.get("passed") is not True
+            or ct.get("test_profile") != "launch_gate" or not (_is_int(ct.get("resumed_steps")) and ct["resumed_steps"] >= 20)
+        ):
+            errors.append("new_attestation failed non-self, target_bundle_merkle_blake3, or launch_gate resumed_steps>=20 check")
+
+    # Closed-world signed Ed25519 OperatorForkApproval check + approved_at >= fork_record.created_at.
+    if set(observer_approval.keys()) != _OBS_APPROVAL_KEYS:
+        errors.append("observer_approval failed closed-world schema key check")
+    obs_pk = observer_approval.get("observer_pubkey")
+    if not isinstance(obs_pk, str) or obs_pk not in authorized_observer_pubkeys:
+        errors.append(f"observer_pubkey {obs_pk!r} not authorized")
+    elif obs_pk == fork_record.get("author_pubkey"):
+        errors.append("observer_pubkey must differ from ForkRecord author_pubkey")
+    if not (_is_int(observer_approval.get("approved_at")) and _is_int(fork_record.get("created_at")) and observer_approval["approved_at"] >= fork_record["created_at"]):
+        errors.append("observer_approval.approved_at must be integer >= fork_record.created_at")
+
+    sig_obj = observer_approval.get("signature")
+    if not isinstance(sig_obj, Mapping) or set(sig_obj.keys()) != {"alg", "signer", "canonicalization", "sig"} or sig_obj.get("alg") != "Ed25519" or sig_obj.get("canonicalization") != "JCS-RFC8785" or sig_obj.get("signer") != obs_pk:
+        errors.append("observer_approval missing closed-world Ed25519 signature envelope")
+    else:
+        try:
+            unsigned_app = {k: v for k, v in observer_approval.items() if k != "signature"}
+            ed25519_verify_strict(z32_decode(str(obs_pk), 32), decode_canonical_ed25519_sig(str(sig_obj["sig"])), OPERATOR_APPROVAL_SIG_DOMAIN + canonicalize_jcs(unsigned_app))
+        except Exception as exc:
+            errors.append(f"observer_approval Ed25519 signature failed: {exc}")
+
+    for k, exp_v, msg in (
+        ("schema_version", "common-knowledge.fork-approval.v1", "invalid observer_approval schema_version"),
+        ("observer_state_before", "PAUSED", "observer must transition from PAUSED"),
+        ("observer_state_after", "FORKED", "observer must transition to FORKED"),
+        ("explicit_operator_approval", True, "explicit operator approval mandatory"),
+        ("silent_paykit_transfer", False, "silent Paykit transfer forbidden"),
+        ("pkarr_resolved_independently", True, "independent ck-dht PKARR required"),
+        ("synonym_relays_used", False, "Synonym PKARR relays forbidden"),
+    ):
+        if observer_approval.get(k) != exp_v:
+            errors.append(msg)
+    if fork_uri is not None and observer_approval.get("approved_fork_uri") != fork_uri:
+        errors.append("observer approved_fork_uri mismatch")
+    if fork_b3 is not None and observer_approval.get("approved_fork_blake3") != fork_b3:
+        errors.append("observer approved_fork_blake3 mismatch")
+    return (not errors), errors
+
+
+def _check_bools(section: Mapping[str, Any], keys: Sequence[str], errs: list[str], prefix: str) -> None:
+    for k in keys:
+        if section.get(k) is not True:
+            errs.append(f"{prefix}: required check {k!r} is not true")
+
+
+def verify_drill_receipts(
+    receipts: Mapping[str, Any], *, config: DrillConfig,
+    trusted_drill_runner_pubkeys: frozenset[str] | set[str],
+    authorized_observer_pubkeys: frozenset[str] | set[str],
+    schemas_dir: Path | None = None,
+) -> DrillScorecard:
+    """Fail-closed Track C C-01..C-07 verifier requiring signed HostIsolationAttestation and signed OperatorForkApproval."""
+    if not isinstance(receipts, Mapping):
+        return DrillScorecard(False, {g: False for g in REQUIRED_GATES}, {"root": ["receipts must be an object"]})
+    try:
+        validate_drill_config(config)
+    except DrillContractError as exc:
+        return DrillScorecard(False, {g: False for g in REQUIRED_GATES}, {"config": [str(exc)]})
+
+    gate_pass: dict[str, bool] = {}
+    gate_errs: dict[str, list[str]] = {}
+
+    def _run_gate(gid: str, fn: Any) -> None:
+        errs: list[str] = []
+        try:
+            sec = receipts.get(gid)
+            if not isinstance(sec, Mapping): errs.append(f"missing {gid} receipt")
+            else: fn(sec, errs)
+        except Exception as exc:
+            errs.append(f"{gid}: malformed receipt ({type(exc).__name__}: {exc})")
+        gate_pass[gid], gate_errs[gid] = (not errs), errs
+
+    def _c1(c1: Mapping[str, Any], e: list[str]) -> None:
+        _check_bools(c1, ("dnsmasq_sinkhole_verified",), e, "C-01")
+        ports = set(c1["blocked_ports_enforced"]) if isinstance(c1.get("blocked_ports_enforced"), list) else set()
+        if missing := sorted(set(REQUIRED_BLOCKED_PORTS) - ports):
+            e.append(f"C-01: missing default-drop ports {missing}")
+        ok_iso, iso_e = verify_host_isolation_attestation(
+            c1.get("host_isolation_attestation") or {}, config=config,
+            trusted_drill_runner_pubkeys=trusted_drill_runner_pubkeys,
+        )
+        if not ok_iso:
+            e.extend(f"C-01: {m}" for m in iso_e)
+
+    def _c2(c2: Mapping[str, Any], e: list[str]) -> None:
+        _check_bools(c2, ("indexer_crawl_verified", "cold_start_manifest_verified", "strict_ed25519_jcs_verified"), e, "C-02")
+        if c2.get("libtorrent_enable_dht") is not False: e.append("C-02: libtorrent enable_dht must be false")
+        if not (_is_int(c2.get("hermetic_dht_seeder_count")) and c2["hermetic_dht_seeder_count"] >= 2): e.append("C-02: hermetic_dht_seeder_count >= 2 required")
+        if not (_is_int(c2.get("public_mainline_seeder_count")) and c2["public_mainline_seeder_count"] >= 2): e.append("C-02: public_mainline_seeder_count >= 2 required")
+        if c2.get("synonym_relays_contacted") != 0: e.append("C-02: synonym_relays_contacted must be 0")
+
+    def _c3(c3: Mapping[str, Any], e: list[str]) -> None:
+        _check_bools(c3, ("bt_v2_retrieved", "https_bep19_mirror_retrieved", "bt_https_byte_identical", "one_byte_corruption_rejected", "exp1_bundle_complete", "exp2_bundle_complete"), e, "C-03")
+
+    def _c4(c4: Mapping[str, Any], e: list[str]) -> None:
+        _check_bools(c4, ("pieces_root_verified", "sha256_blake3_verified", "bundle_merkle_verified", "zero_pickle_verified", "sbom_verified"), e, "C-04")
+        if c4.get("banned_extensions_count") != 0 or c4.get("ol9_spdx_violations") != 0:
+            e.append("C-04: banned_extensions_count and ol9_spdx_violations must be 0")
+
+    def _c5(c5: Mapping[str, Any], e: list[str]) -> None:
+        _check_bools(c5, ("a_v3_passed", "a_v4_passed"), e, "C-05")
+        if not (_is_finite_num(c5.get("a_v4_neg_prev_shift")) and float(c5["a_v4_neg_prev_shift"]) >= 1e-2): e.append("C-05: A-V4-NEG (s-1) >= 1e-2 required")
+        if not (_is_finite_num(c5.get("a_v4_neg_next_shift")) and float(c5["a_v4_neg_next_shift"]) >= 1e-2): e.append("C-05: A-V4-NEG (s+1) >= 1e-2 required")
+        if not (_is_int(c5.get("resumed_steps")) and c5["resumed_steps"] >= 20): e.append("C-05: resumed_steps >= 20 required")
+        if not (_is_finite_num(c5.get("lr_rel_diff")) and 0.0 <= float(c5["lr_rel_diff"]) <= 1e-6): e.append("C-05: lr_rel_diff outside [0, 1e-6]")
+        if not (_is_finite_num(c5.get("max_loss_spike")) and 0.0 <= float(c5["max_loss_spike"]) <= 0.05): e.append("C-05: max_loss_spike outside [0, 0.05]")
+        if c5.get("nan_or_inf_count") != 0: e.append("C-05: nan_or_inf_count must be 0")
+        prof = c5.get("hardware_parity_profile")
+        if prof not in LOCKED_PARITY_LIMITS:
+            e.append(f"C-05: unknown hardware_parity_profile {prof!r}")
+        else:
+            for mk, lim in LOCKED_PARITY_LIMITS[prof].items():
+                if not (_is_finite_num(c5.get(mk)) and 0.0 <= float(c5[mk]) <= lim):
+                    e.append(f"C-05: {prof} {mk} outside [0, {lim}]")
+
+    def _c6(c6: Mapping[str, Any], e: list[str]) -> None:
+        _check_bools(c6, ("open_reg_signup_without_synonym", "pkarr_published_via_ck_dht"), e, "C-06")
+        ok_fk, fk_e = verify_fork_record_and_observer_approval(
+            c6.get("fork_record") or {}, c6.get("observer_approval") or {},
+            authorized_observer_pubkeys=authorized_observer_pubkeys,
+            record_chain=c6.get("record_chain") or {}, schemas_dir=schemas_dir,
+        )
+        if not ok_fk: e.extend(f"C-06: {m}" for m in fk_e)
+
+    def _c7(c7: Mapping[str, Any], e: list[str]) -> None:
+        _check_bools(c7, ("air_gapped_network_none", "internal_bridge_isolated", "zero_external_sockets", "zero_account_login_prompts", "bundled_bm25_prompt_reconstructed", "admin_port_6288_unreachable_from_candidate", "postgres_5432_unreachable_from_candidate"), e, "C-07")
+        ctxs = set(c7["context_lengths_verified"]) if isinstance(c7.get("context_lengths_verified"), list) else set()
+        if not {2048, 4096, 8192}.issubset(ctxs): e.append("C-07: must verify {2048, 4096, 8192}")
+        total, sp, pp = c7.get("agent_skills_smoke_task_count"), c7.get("smoke_pass_count"), c7.get("published_pass_count")
+        if total != 20 or not _is_int(sp) or not _is_int(pp) or not (0 <= sp <= 20) or not (0 <= pp <= 20):
+            e.append("C-07: requires agent_skills_smoke_task_count==20 and pass counts in [0, 20]")
+        elif abs(sp - pp) > 1:
+            e.append(f"C-07: smoke_pass_count ({sp}) diverges from published_pass_count ({pp}) by > 1")
+
+    for gid, fn in (("C-01", _c1), ("C-02", _c2), ("C-03", _c3), ("C-04", _c4), ("C-05", _c5), ("C-06", _c6), ("C-07", _c7)):
+        _run_gate(gid, fn)
+    return DrillScorecard(all(gate_pass.get(g, False) for g in REQUIRED_GATES), gate_pass, {k: v for k, v in gate_errs.items() if v})
