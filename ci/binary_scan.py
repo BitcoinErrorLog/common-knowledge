@@ -191,7 +191,10 @@ def scan_binary_artifact(path: Path) -> list[str]:
     strings = [m.group(0).decode("ascii") for m in _ASCII_STR_RE.finditer(raw)] + [m.group(0).decode("utf-16-le") for m in _UTF16LE_STR_RE.finditer(raw)]
     has_dlopen = has_dlopen or any(s in {"dlopen", "dlsym", "dlmopen", "LoadLibraryA", "LoadLibraryW", "LoadLibraryExW"} for s in strings)
     dep_set = set(deps)
-    bad_strs = {c for s in strings for c in _LIB_SUBSTR_RE.findall(s) if c not in dep_set and is_banned_native_lib(c)}
+    bad_strs = {
+        c for s in strings if any(ext in s.lower() for ext in (".so", ".dll", ".dylib"))
+        for c in _LIB_SUBSTR_RE.findall(s) if c not in dep_set and is_banned_native_lib(c)
+    }
     note = "with dynamic loader symbol" if has_dlopen else "in binary strings"
     errors.extend(f"[{kind}-dlopen] {path}: banned native library reference {b!r} ({note})" for b in sorted(bad_strs))
     return errors
