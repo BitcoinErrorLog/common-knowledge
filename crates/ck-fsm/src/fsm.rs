@@ -1,0 +1,1205 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Credible-Exit 4-state FSM, Stage-1/2 authority & Draft 2020-12 schema checks,
+//! 3-axis mirrors, authenticated WoT quorum & fork verification, locked WAL, and CRDT merge.
+
+use std::collections::{HashMap, HashSet};
+use std::{cmp::Reverse, fs, net::IpAddr, path::PathBuf};
+
+use ck_core::crypto::{
+    record_canonical_blake3 as rec_b3, verify_mirror_challenge_proof,
+    verify_public_record_signature as vsig, verify_publisher_authorization as vauth,
+    verify_publisher_delegation as vdel, ParentAuthContext,
+};
+use ck_core::jcs::{parse_strict_ijson, JsonValue as Jv};
+use ck_core::paths::parse_common_knowledge_uri as puri;
+use ck_core::spdx::{evaluate_spdx, LicenseCategory as LC};
+use serde::{Deserialize, Serialize};
+
+use crate::rwe::{acquire_file_lock, atomic_write_synced, PrivateFsmState};
+use crate::FsmError::{self, *};
+use crate::{ga, gb, hex_s, jf_val, js as gs, ju as gu, validate_schema_v1};
+
+type Res<T> = Result<T, FsmError>;
+type SRes<T> = Result<T, String>;
+pub type FsmActions = (ComputeAction, PaykitAction, SeedingAction);
+
+pub const EMERGENCY_ALLOWANCE_END_MS: u64 = 300_000;
+pub const MAX_MIRROR_REFRESH_AGE_SEC: u64 = 86_400;
+pub const MAX_CLOCK_FUTURE_SKEW_SEC: u64 = 300;
+pub const PARITY_DENOM_GUARD: f64 = 1e-8;
+const PARITY_LIM: [[f64; 6]; 2] = [
+    [1e-5, 5e-5, 1e-4, 5e-4, 5e-4, 2e-3],
+    [2e-3, 1e-2, 5e-3, 2e-2, 1e-2, 4e-2],
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputeAction {
+    Continue,
+    FinishStepHaltPublish,
+    Halt,
+    SwitchToFork,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaykitAction {
+    ExecuteWithinBounds,
+    Defer,
+    Suspend,
+    EmitAllowanceEnd,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedingAction {
+    SeedVerified,
+    SeedExitAndFork,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardwareParityClass {
+    SameArchDeterministic,
+    HeterogeneousAccel,
+}
+
+fn ruri(r: &Jv) -> Option<String> {
+    let p = gs(r.get("signature")?, "canonical_storage_path")?;
+    Some(format!("pubky://{}{p}", gs(r, "author_pubkey")?))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestOutcome {
+    DroppedUnauthorized(String),
+    AcceptedAuthorized {
+        record_blake3: String,
+        checkpoint_seq: Option<u64>,
+        global_step: Option<u64>,
+    },
+    AuthorizedHardViolation {
+        evidence_blake3: String,
+        reason: String,
+    },
+}
+type CkptKey = (u64, u64, String, String);
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointHistoryIndex {
+    pub by_seq: HashMap<u64, CkptKey>,
+    pub by_step: HashMap<u64, CkptKey>,
+}
+impl CheckpointHistoryIndex {
+    pub fn insert_record(&mut self, r: &Jv) -> Res<()> {
+        let b3 = rec_b3(r).map_err(|e| Crypto(e.0))?;
+        let q = gu(r, "checkpoint_seq").ok_or(Schema("seq".into()))?;
+        let t = gu(r, "global_step").ok_or(Schema("step".into()))?;
+        let b = gs(r, "bundle_merkle_blake3").ok_or(Schema("b".into()))?;
+        let e = (q, t, b.into(), b3);
+        self.by_seq.insert(q, e.clone());
+        self.by_step.insert(t, e);
+        Ok(())
+    }
+    fn conflict(&self, q: u64, t: u64, bmk: &str, b3: &str) -> SRes<bool> {
+        let sm = |e: &CkptKey| e.0 == q && e.1 == t && e.2 == bmk && e.3 == b3;
+        chk!(self.by_seq.get(&q).is_none_or(sm), "seq".into());
+        chk!(self.by_step.get(&t).is_none_or(sm), "step".into());
+        Ok(self.by_seq.contains_key(&q) || self.by_step.contains_key(&t))
+    }
+}
+
+fn bound_p(r: &Jv, p: &Jv, now: Option<u64>) -> Option<String> {
+    let (pb, pu) = (vsig(p, None, now).ok()?, ruri(p)?);
+    let b = gs(r, "project_uri") == Some(&pu) && gs(r, "project_record_blake3") == Some(&pb);
+    (b && gs(r, "author_pubkey") == gs(p, "author_pubkey")).then_some(pb)
+}
+fn auth_ckpt(ck: &Jv, p: &Jv, exp: Option<&Jv>, now: Option<u64>) -> Option<()> {
+    let e = exp?;
+    let (pb, eb) = (bound_p(e, p, now)?, vsig(e, None, now).ok()?);
+    let (pu, eu) = (ruri(p)?, ruri(e)?);
+    let (co, au) = (gs(e, "coordinator_pubkey")?, gs(ck, "author_pubkey")?);
+    let eq = |v, k, x: &str| gs(v, k) == Some(x);
+    let s1 = eq(p, "schema_version", "common-knowledge.project.v1");
+    let s2 = eq(e, "schema_version", "common-knowledge.experiment.v1");
+    let b1 = eq(ck, "project_uri", &pu) && eq(ck, "project_record_blake3", &pb);
+    let b2 = eq(ck, "experiment_uri", &eu) && eq(ck, "experiment_record_blake3", &eb);
+    let del = ck
+        .get("publisher_delegation")
+        .filter(|v| !matches!(v, Jv::Null));
+    let dok =
+        (au == co && del.is_none()) || del.is_some_and(|d| vdel(d, co, ck, "checkpoint").is_ok());
+    (s1 && s2 && b1 && b2 && dok).then_some(())
+}
+fn ckpt_prog(
+    rec: &Jv,
+    b3: String,
+    h: &CheckpointHistoryIndex,
+    (ls, lt, full): (u64, u64, bool),
+    sbom: Option<&[&str]>,
+) -> IngestOutcome {
+    use IngestOutcome::*;
+    let hv = |b, r: &str| AuthorizedHardViolation {
+        evidence_blake3: b,
+        reason: r.into(),
+    };
+    let ac = |b, q, t| AcceptedAuthorized {
+        record_blake3: b,
+        checkpoint_seq: q,
+        global_step: t,
+    };
+    let (Some(q), Some(t)) = (gu(rec, "checkpoint_seq"), gu(rec, "global_step")) else {
+        return DroppedUnauthorized("f".into());
+    };
+    let Some(bmk) = gs(rec, "bundle_merkle_blake3") else {
+        return DroppedUnauthorized("f".into());
+    };
+    match h.conflict(q, t, bmk, &b3) {
+        Err(r) => hv(b3, &r),
+        Ok(true) if full || stage2_validate_authorized_content(rec, sbom).is_ok() => {
+            ac(b3, Some(q), Some(t))
+        }
+        Ok(true) => hv(b3, "stage2"),
+        Ok(false) => {
+            let g0 = (q == 0 && t == 0) || (q == 1 && t > 0);
+            let gen = ls == 0 && lt == 0 && h.by_seq.is_empty() && g0;
+            let inv = (q <= ls && t > lt) || (q > ls && t <= lt);
+            if !gen && inv && (ls > 0 || lt > 0) {
+                hv(b3, "inv")
+            } else if full && (gen || (q == ls.saturating_add(1) && t > lt)) {
+                ac(b3, Some(q), Some(t))
+            } else {
+                DroppedUnauthorized("order".into())
+            }
+        }
+    }
+}
+
+pub fn ingest_authorized_record(
+    raw: &[u8],
+    uri: Option<&str>,
+    (p, exp, par): (&Jv, Option<&Jv>, Option<&Jv>),
+    h: &CheckpointHistoryIndex,
+    (ls, lt, now): (u64, u64, Option<u64>),
+    sbom: Option<&[&str]>,
+) -> IngestOutcome {
+    use IngestOutcome::*;
+    let Ok(r) = parse_strict_ijson(raw) else {
+        return DroppedUnauthorized("ijson".into());
+    };
+    let Ok(b3) = vsig(&r, uri, now) else {
+        return DroppedUnauthorized("sig".into());
+    };
+    let sv = gs(&r, "schema_version").unwrap_or("");
+    let is_ck = sv == "common-knowledge.checkpoint.v1";
+    let pck = is_ck.then_some(par).flatten();
+    let ok = match sv {
+        "common-knowledge.project.v1" => ruri(&r) == ruri(p),
+        "common-knowledge.experiment.v1" => bound_p(&r, p, now).is_some(),
+        "common-knowledge.dataset.v1" => exp.is_some_and(|e| {
+            let dref = e.get("dataset_manifest_ref");
+            let dm = dref.and_then(|x| gs(x, "manifest_uri"));
+            let db = dref.and_then(|x| gs(x, "record_blake3"));
+            let b = vsig(e, None, now).is_ok() && bound_p(e, p, now).is_some();
+            b && dm == ruri(&r).as_deref()
+                && db == Some(b3.as_str())
+                && gs(&r, "author_pubkey") == gs(p, "author_pubkey")
+        }),
+        _ => vauth(&r, p, exp, pck, false, now, ParentAuthContext::default()).is_ok(),
+    };
+    if !ok {
+        return if is_ck && auth_ckpt(&r, p, exp, now).is_some() {
+            ckpt_prog(&r, b3, h, (ls, lt, false), sbom)
+        } else {
+            DroppedUnauthorized("auth".into())
+        };
+    }
+    if let Err(reason) = stage2_validate_authorized_content(&r, sbom) {
+        return AuthorizedHardViolation {
+            evidence_blake3: b3,
+            reason,
+        };
+    }
+    if is_ck {
+        ckpt_prog(&r, b3, h, (ls, lt, true), sbom)
+    } else {
+        AcceptedAuthorized {
+            record_blake3: b3,
+            checkpoint_seq: None,
+            global_step: None,
+        }
+    }
+}
+
+fn chk_fork_lineage(v: &Jv) -> SRes<Vec<(&str, &str)>> {
+    let a = ga(v, "fork_lineage").ok_or("lin")?;
+    let (mut out, mut su, mut sb) = (Vec::with_capacity(a.len()), HashSet::new(), HashSet::new());
+    for it in a {
+        let fu = gs(it, "fork_uri").ok_or("lin")?;
+        let fb = gs(it, "fork_record_blake3").ok_or("lin")?;
+        let uok = puri(fu).is_ok_and(|(_, p)| p.schema_version == "common-knowledge.fork.v1");
+        let ok = uok && hex_s(fb, 64, 64) && su.insert(fu) && sb.insert(fb);
+        chk!(ok, "lin".into());
+        out.push((fu, fb));
+    }
+    Ok(out)
+}
+
+const PARITY_MATCH_TOL: f64 = 1e-9;
+
+fn recompute_parity_metrics(lref: &[f64], lrep: &[f64]) -> Option<[f64; 6]> {
+    if lref.is_empty() || lref.len() != lrep.len() {
+        return None;
+    }
+    let (mut s1r, mut s1a) = (0.0f64, 0.0f64);
+    let (mut sr, mut sa, mut mxr, mut mxa) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for (i, (&rf, &rp)) in lref.iter().zip(lrep).enumerate() {
+        if !rf.is_finite() || !rp.is_finite() || rf <= 0.0 || rp <= 0.0 {
+            return None;
+        }
+        let ad = (rp - rf).abs();
+        let rd = ad / rf.abs().max(PARITY_DENOM_GUARD);
+        if i == 0 {
+            (s1r, s1a) = (rd, ad);
+        }
+        (sr, sa, mxr, mxa) = (sr + rd, sa + ad, mxr.max(rd), mxa.max(ad));
+    }
+    let n = lref.len() as f64;
+    Some([s1r, s1a, sr / n, sa / n, mxr, mxa])
+}
+
+fn parse_continuation_parity(
+    r: &Jv,
+) -> Option<(HardwareParityClass, u64, u64, f64, f64, [f64; 6])> {
+    use HardwareParityClass::*;
+    let ct = r.get("checks")?.get("continuation_test")?;
+    let ms = match gs(ct, "test_profile") {
+        Some("launch_gate") => 20u64,
+        Some("smoke") => 1,
+        _ => return None,
+    };
+    let cls = match gs(ct, "hardware_parity_profile") {
+        Some("same_arch_deterministic") => SameArchDeterministic,
+        Some("heterogeneous_accel") => HeterogeneousAccel,
+        _ => return None,
+    };
+    let jf = |k| ct.get(k).and_then(jf_val);
+    let (rep, repro) = (jf("reported_loss")?, jf("reproduced_loss")?);
+    let steps = gu(ct, "resumed_steps")?;
+    let h1 = gb(ct, "executed") == Some(true) && gb(ct, "passed") == Some(true);
+    if !(h1 && steps >= ms && rep > 0.0 && repro > 0.0) {
+        return None;
+    }
+    let ks = "step1_rel_loss_delta step1_abs_loss_delta mean_rel_loss_delta mean_abs_loss_delta max_rel_loss_delta max_abs_loss_delta";
+    let (lim, mut dv) = (PARITY_LIM[cls as usize], [0.0f64; 6]);
+    for (i, k) in ks.split_whitespace().enumerate() {
+        let x = jf(k).filter(|x| (0.0..=lim[i]).contains(x))?;
+        dv[i] = x;
+    }
+    let s1a = (repro - rep).abs();
+    let s1r = s1a / rep.abs().max(PARITY_DENOM_GUARD);
+    let s1_ok = s1r <= lim[0]
+        && s1a <= lim[1]
+        && (dv[0] - s1r).abs() <= PARITY_MATCH_TOL
+        && (dv[1] - s1a).abs() <= PARITY_MATCH_TOL;
+    let ord_ok = dv[4] >= dv[2].max(dv[0]) && dv[5] >= dv[3].max(dv[1]);
+    (s1_ok && ord_ok).then_some((cls, ms, steps, rep, repro, dv))
+}
+
+fn attestation_record_parity_ok(r: &Jv) -> bool {
+    parse_continuation_parity(r).is_some()
+}
+
+pub fn attestation_parity_ok(r: &Jv, lr: Option<&[f64]>, lp: Option<&[f64]>) -> bool {
+    let Some((cls, ms, steps, rep, repro, dv)) = parse_continuation_parity(r) else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (lr, lp) else {
+        return false;
+    };
+    if a.len() != b.len() || (a.len() as u64) < ms || (a.len() as u64) != steps {
+        return false;
+    }
+    if (a[0] - rep).abs() > PARITY_MATCH_TOL || (b[0] - repro).abs() > PARITY_MATCH_TOL {
+        return false;
+    }
+    let Some(got) = recompute_parity_metrics(a, b) else {
+        return false;
+    };
+    let lim = PARITY_LIM[cls as usize];
+    (0..6).all(|i| got[i] <= lim[i] && (got[i] - dv[i]).abs() <= PARITY_MATCH_TOL)
+}
+
+pub fn stage2_validate_authorized_content(rec: &Jv, sbom: Option<&[&str]>) -> SRes<()> {
+    let sv = gs(rec, "schema_version").ok_or("schema")?;
+    validate_schema_v1(sv, rec)?;
+    if sv == "common-knowledge.dataset.v1" {
+        for sh in ga(rec, "shards").unwrap() {
+            let pv = sh.get("provenance").unwrap();
+            let l = gs(pv, "license_spdx").unwrap();
+            let pd = gs(pv, "public_domain_provenance");
+            let ok = evaluate_spdx(l, LC::DatasetAndBaseWeights, pd).is_ok();
+            chk!(ok, "prov".into());
+        }
+    } else if sv == "common-knowledge.fork.v1" {
+        chk_fork_lineage(rec)?;
+    } else if sv == "common-knowledge.attestation.v1" {
+        let ct = rec.get("checks").unwrap().get("continuation_test").unwrap();
+        let pok = gb(ct, "passed") != Some(true) || attestation_record_parity_ok(rec);
+        let lok = gs(rec, "verdict") != Some("pass") || has_reachable_verified_locators(rec);
+        chk!(pok && lok, "att".into());
+    }
+    for &l in sbom.unwrap_or(&[]) {
+        let ok = evaluate_spdx(l, LC::ThirdPartyCode, None).is_ok();
+        chk!(ok, "sbom".into());
+    }
+    Ok(())
+}
+
+fn is_public_unicast_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            let blk = matches!(a, 0 | 10 | 127 | 224..=255)
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && (b == 168 || (b == 0 && matches!(c, 0 | 2))))
+                || (a == 198 && (matches!(b, 18 | 19) || (b == 51 && c == 100)))
+                || (a == 203 && b == 0 && c == 113);
+            !blk
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            let sp = (s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0DB8))
+                || s[0] == 0x2002
+                || (s[0] == 0x3FFF && s[1] < 0x1000);
+            (s[0] & 0xE000) == 0x2000 && !sp
+        }
+    }
+}
+
+fn parse_https_authority(url: &str) -> Option<(String, Option<u16>, bool, bool)> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return None;
+    }
+    let auth = url
+        .strip_prefix("https://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    if auth.is_empty() || auth.contains('@') {
+        return None;
+    }
+    let (raw_host, port_str, bracketed) = if let Some(r6) = auth.strip_prefix('[') {
+        let (h, tail) = r6.split_once(']')?;
+        let p = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?)
+        };
+        (h, p, true)
+    } else {
+        if auth.contains(['[', ']']) {
+            return None;
+        }
+        let (h, p) = auth
+            .split_once(':')
+            .map_or((auth, None), |(a, b)| (a, Some(b)));
+        (h, p, false)
+    };
+    let port = match port_str {
+        None => None,
+        Some(p) => {
+            if p.is_empty() || p.starts_with('0') || !p.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let n: u16 = p.parse().ok()?;
+            Some((n > 0).then_some(n)?)
+        }
+    };
+    if raw_host.ends_with("..") {
+        return None;
+    }
+    let trailing_dot = raw_host.ends_with('.');
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port, bracketed, trailing_dot))
+}
+
+fn canonical_https_origin(url: &str, exact_origin: bool) -> Option<String> {
+    let target = if exact_origin {
+        let trimmed = url.trim_end_matches('/');
+        let rest = trimmed.strip_prefix("https://")?;
+        if rest.contains(['/', '?', '#']) {
+            return None;
+        }
+        trimmed
+    } else {
+        url
+    };
+    let (host, port, bracketed, _) = parse_https_authority(target)?;
+    let hp = if bracketed { format!("[{host}]") } else { host };
+    match port {
+        None | Some(443) => Some(format!("https://{hp}")),
+        Some(p) => Some(format!("https://{hp}:{p}")),
+    }
+}
+
+pub fn is_non_synonym_https_host(url: &str) -> bool {
+    let Some((host, _, bracketed, trailing_dot)) = parse_https_authority(url) else {
+        return false;
+    };
+    const BLK: &[&str] = &[
+        "synonym.to",
+        "pubky.app",
+        "pubky.org",
+        "localhost",
+        "local",
+        "internal",
+        "invalid",
+        "test",
+        "example",
+        "onion",
+    ];
+    if BLK
+        .iter()
+        .any(|&d| host == d || host.ends_with(&format!(".{d}")))
+    {
+        return false;
+    }
+    if bracketed {
+        return matches!(host.parse::<IpAddr>(), Ok(IpAddr::V6(v6)) if is_public_unicast_ip(IpAddr::V6(v6)));
+    }
+    match host.parse::<IpAddr>() {
+        Ok(ip) => !trailing_dot && is_public_unicast_ip(ip),
+        Err(_) => {
+            if !host.contains('.') || host.len() > 253 {
+                return false;
+            }
+            let labels: Vec<&str> = host.split('.').collect();
+            let valid_label = |l: &&str| {
+                (1..=63).contains(&l.len())
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+                    && l.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            };
+            if !labels.iter().all(valid_label) {
+                return false;
+            }
+            let tld = *labels.last().unwrap();
+            let alpha_tld = tld.len() >= 2 && tld.bytes().all(|c| c.is_ascii_lowercase());
+            let puny_tld = tld.len() >= 5 && tld.starts_with("xn--");
+            alpha_tld || puny_tld
+        }
+    }
+}
+fn has_independent_bep52_bep19(locs: &[Jv]) -> bool {
+    let bt = |l: &Jv| {
+        gs(l, "scheme") == Some("btih-v2") && gs(l, "infohash_v2").is_some_and(|h| hex_s(h, 64, 64))
+    };
+    let hs = |l: &Jv| {
+        let r = gb(l, "supports_range") == Some(true) && gb(l, "bep19_webseed") == Some(true);
+        gs(l, "scheme") == Some("https") && r && gs(l, "url").is_some_and(is_non_synonym_https_host)
+    };
+    locs.iter().any(bt) && locs.iter().any(hs)
+}
+fn has_reachable_verified_locators(att: &Jv) -> bool {
+    let Some(lv) = att.get("checks").and_then(|c| ga(c, "locators_verified")) else {
+        return false;
+    };
+    let ok = |l: &Jv, sc| {
+        let r = gb(l, "reachable") == Some(true) && gu(l, "bytes_verified").unwrap_or(0) >= 1;
+        gs(l, "scheme") == Some(sc) && r
+    };
+    let all = lv.iter().all(|l| gb(l, "reachable") == Some(true));
+    all && lv.iter().any(|l| ok(l, "btih-v2")) && lv.iter().any(|l| ok(l, "https"))
+}
+
+#[derive(Debug, Clone)]
+pub struct MirrorObservation<'a> {
+    pub receipt_record: &'a Jv,
+    pub resolved_ip: IpAddr,
+    pub https_origin: String,
+    pub last_full_retrieval_unix_sec: u64,
+}
+pub fn network_prefix_key(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v) => format!("v4:{}.{}.{}", v.octets()[0], v.octets()[1], v.octets()[2]),
+        IpAddr::V6(v) => match v.to_ipv4_mapped() {
+            Some(v4) => network_prefix_key(IpAddr::V4(v4)),
+            None => {
+                let s = v.segments();
+                format!("v6:{:x}:{:x}:{:x}", s[0], s[1], s[2])
+            }
+        },
+    }
+}
+pub fn count_independent_mirrors(
+    obs: &[MirrorObservation<'_>],
+    self_ops: &HashSet<&str>,
+    muted: &HashSet<&str>,
+    tb3: &str,
+    now: u64,
+) -> usize {
+    let (mut ops, mut pfxs, mut origs) = (HashSet::new(), HashSet::new(), HashSet::new());
+    for o in obs {
+        let (r, t) = (o.receipt_record, o.last_full_retrieval_unix_sec);
+        let tok = t <= now.saturating_add(MAX_CLOCK_FUTURE_SKEW_SEC)
+            && now.saturating_sub(t) <= MAX_MIRROR_REFRESH_AGE_SEC;
+        let Some(op) = gs(r, "mirror_operator") else {
+            continue;
+        };
+        let Some(orig) = canonical_https_origin(&o.https_origin, true) else {
+            continue;
+        };
+        let ob = ga(r, "served_locators").is_some_and(|ls| {
+            ls.iter().any(|l| {
+                let hm = gs(l, "url")
+                    .and_then(|u| canonical_https_origin(u, false))
+                    .as_deref()
+                    == Some(orig.as_str());
+                gs(l, "scheme") == Some("https") && hm
+            })
+        });
+        let sig = vsig(r, None, Some(now.saturating_mul(1_000_000))).is_ok();
+        let a = tok && ob && !self_ops.contains(op) && !muted.contains(op);
+        let b = gs(r, "target_record_blake3") == Some(tb3)
+            && sig
+            && verify_mirror_challenge_proof(r).is_ok();
+        let pfx = network_prefix_key(o.resolved_ip);
+        let fresh = !ops.contains(op) && !pfxs.contains(&pfx) && !origs.contains(&orig);
+        if a && b && fresh {
+            ops.insert(op.to_owned());
+            pfxs.insert(pfx);
+            origs.insert(orig);
+        }
+    }
+    ops.len()
+}
+
+#[derive(Debug, Clone)]
+pub struct AttestationInput<'a> {
+    pub record: &'a Jv,
+    pub fetched_uri: Option<&'a str>,
+    pub homeserver_domain: String,
+    pub wot_hop: u8,
+    pub loss_ref: Option<Vec<f64>>,
+    pub loss_repro: Option<Vec<f64>>,
+}
+pub fn parity_matrix_passes(c: HardwareParityClass, lref: &[f64], lrep: &[f64]) -> bool {
+    let Some(got) = recompute_parity_metrics(lref, lrep) else {
+        return false;
+    };
+    let lim = PARITY_LIM[c as usize];
+    (0..6).all(|i| got[i] <= lim[i])
+}
+pub fn evaluate_attestation_quorum(
+    atts: &[AttestationInput<'_>],
+    tb3: &str,
+    (max_h, excl_s, now): (u8, bool, Option<u64>),
+    self_pks: &HashSet<&str>,
+    muted: &HashSet<&str>,
+) -> (usize, bool) {
+    let (mut aus, mut doms, mut pass, mut hf) = (HashSet::new(), HashSet::new(), 0usize, false);
+    for a in atts {
+        let r = a.record;
+        let h1 = (1..=max_h).contains(&a.wot_hop) && vsig(r, a.fetched_uri, now).is_ok();
+        let h2 = gs(r, "schema_version") == Some("common-knowledge.attestation.v1");
+        let h_ok = h1 && h2 && gs(r, "target_record_blake3") == Some(tb3);
+        let Some(au) = h_ok.then(|| gs(r, "author_pubkey")).flatten() else {
+            continue;
+        };
+        let drop = muted.contains(au) || (excl_s && self_pks.contains(au));
+        if drop || stage2_validate_authorized_content(r, None).is_err() {
+            continue;
+        }
+        if gs(r, "verdict") == Some("hard_fail") {
+            hf = true;
+            continue;
+        }
+        let (lr, lp) = (a.loss_ref.as_deref(), a.loss_repro.as_deref());
+        let pok = gs(r, "verdict") == Some("pass") && attestation_parity_ok(r, lr, lp);
+        let dom = a.homeserver_domain.to_ascii_lowercase();
+        if pok && !aus.contains(au) && !doms.contains(&dom) {
+            aus.insert(au);
+            doms.insert(dom);
+            pass += 1;
+        }
+    }
+    (pass, hf)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedForkTarget {
+    fork_uri: String,
+    fork_blake3: String,
+}
+impl VerifiedForkTarget {
+    pub fn fork_uri(&self) -> &str {
+        &self.fork_uri
+    }
+}
+pub type ForkEndorsement<'a> = AttestationInput<'a>;
+#[derive(Debug, Clone)]
+pub struct ForkCandidate<'a> {
+    pub fork_record: &'a Jv,
+    pub fork_fetched_uri: Option<&'a str>,
+    pub parent: (&'a Jv, &'a Jv, &'a Jv),
+    pub next: (&'a Jv, &'a Jv, &'a Jv),
+    pub endorsements: Vec<ForkEndorsement<'a>>,
+}
+
+pub fn verify_fork_target(
+    st: &PrivateFsmState,
+    c: &ForkCandidate<'_>,
+    now: Option<u64>,
+) -> Res<VerifiedForkTarget> {
+    let ce = |e: ck_core::crypto::CryptoError| Crypto(e.0);
+    let sv = |r| vsig(r, None, now).map_err(ce);
+    let (((pp, pe, pc), (np, ne, nc)), fr) = ((c.parent, c.next), c.fork_record);
+    let is_f = gs(fr, "schema_version") == Some("common-knowledge.fork.v1");
+    chk!(is_f, Schema("fork".into()));
+    let fb3 = vsig(fr, c.fork_fetched_uri, now).map_err(ce)?;
+    let (ppb, peb, pcb, npb, neb, ncb) = (sv(pp)?, sv(pe)?, sv(pc)?, sv(np)?, sv(ne)?, sv(nc)?);
+    for r in [fr, np, ne, nc] {
+        stage2_validate_authorized_content(r, None).map_err(Schema)?;
+    }
+    let furi = ruri(fr).ok_or(Schema("uri".into()))?;
+    let m = |k, v: &str| gs(fr, k) == Some(v);
+    let u = |k, r| gs(fr, k) == ruri(r).as_deref();
+    let p1 = m("parent_project_uri", &st.project_uri) && m("parent_project_blake3", &ppb);
+    let p2 = m("parent_experiment_uri", &st.experiment_uri) && m("parent_experiment_blake3", &peb);
+    let (cu, cb) = (
+        &st.last_verified_checkpoint_uri,
+        &st.last_verified_checkpoint_blake3,
+    );
+    let bm = &st.last_verified_bundle_merkle_blake3;
+    let p3 = m("parent_checkpoint_uri", cu) && m("parent_checkpoint_blake3", cb);
+    let p4 = m("parent_checkpoint_blake3", &pcb) && m("parent_bundle_merkle_blake3", bm);
+    let n1 = u("new_project_uri", np) && m("new_project_blake3", &npb);
+    let n2 = u("new_experiment_uri", ne) && m("new_experiment_blake3", &neb);
+    let n3 = u("new_checkpoint_uri", nc) && m("new_checkpoint_blake3", &ncb);
+    let lin = chk_fork_lineage(fr).map_err(Schema)?;
+    let cont = match (gs(pp, "parent_fork_uri"), gs(pp, "parent_fork_blake3")) {
+        (Some(u), Some(b)) => lin.last().copied() == Some((u, b)),
+        (None, None) => lin.is_empty(),
+        _ => false,
+    };
+    let l1 = has_independent_bep52_bep19(ga(fr, "inherited_checkpoint_locators").unwrap());
+    let l2 = has_independent_bep52_bep19(ga(nc, "bundle_locators").unwrap());
+    let cyc = lin.iter().all(|&(u, b)| u != furi && b != fb3);
+    let ok = p1 && p2 && p3 && p4 && n1 && n2 && n3 && cont && l1 && l2 && cyc;
+    chk!(ok, Schema("fork".into()));
+    let pctx = ParentAuthContext {
+        project: Some(pp),
+        experiment: Some(pe),
+        ..Default::default()
+    };
+    vauth(nc, np, Some(ne), Some(pc), true, now, pctx).map_err(ce)?;
+    Ok(VerifiedForkTarget {
+        fork_uri: furi,
+        fork_blake3: fb3,
+    })
+}
+
+pub fn select_auto_fork_candidate(
+    st: &PrivateFsmState,
+    (mode, min_score, now): (&str, u32, Option<u64>),
+    cands: &[ForkCandidate<'_>],
+    muted: &HashSet<&str>,
+) -> Option<VerifiedForkTarget> {
+    if st.fsm_state != "PAUSED" || mode != "auto_follow_quorum" {
+        return None;
+    }
+    let mut elig = Vec::new();
+    for c in cands {
+        let Ok(vt) = verify_fork_target(st, c, now) else {
+            continue;
+        };
+        let (mut sc, mut ids, mut h2, mut h1) = (0u32, HashSet::new(), HashSet::new(), false);
+        for e in &c.endorsements {
+            let r = e.record;
+            let (lr, lp) = (e.loss_ref.as_deref(), e.loss_repro.as_deref());
+            let b1 = vsig(r, e.fetched_uri, now).is_ok()
+                && gs(r, "schema_version") == Some("common-knowledge.attestation.v1");
+            let b2 = gs(r, "target_uri") == Some(&vt.fork_uri)
+                && gs(r, "target_record_blake3") == Some(&vt.fork_blake3);
+            let b3 = gs(r, "verdict") == Some("pass")
+                && stage2_validate_authorized_content(r, None).is_ok();
+            let b4 = has_reachable_verified_locators(r) && attestation_parity_ok(r, lr, lp);
+            let Some(epk) = (b1 && b2 && b3 && b4)
+                .then(|| gs(r, "author_pubkey"))
+                .flatten()
+            else {
+                continue;
+            };
+            if muted.contains(epk) || !ids.insert(epk) {
+                continue;
+            }
+            match e.wot_hop {
+                1 => (sc, h1) = (sc + 2, true),
+                2 if h2.insert(e.homeserver_domain.to_ascii_lowercase()) => sc += 1,
+                _ => {}
+            }
+        }
+        if h1 && sc >= min_score {
+            let cr = gu(c.fork_record, "created_at").unwrap_or(0);
+            elig.push((sc, cr, gs(c.fork_record, "timestamp_id").unwrap_or(""), vt));
+        }
+    }
+    elig.sort_by_key(|(s, cr, tid, _)| (Reverse(*s), *cr, *tid));
+    elig.into_iter().next().map(|(_, _, _, vt)| vt)
+}
+
+#[derive(Debug, Clone)]
+pub struct FsmConfig {
+    pub checkpoint_cadence_sec: u64,
+    pub max_manifest_staleness_sec: u64,
+    pub grace_sec: u64,
+    pub min_mirrors_k: u32,
+    pub min_wot_attestations_m: u32,
+    pub allowance_end_after_pause_sec: u64,
+    pub auto_fork_quorum: bool,
+}
+impl Default for FsmConfig {
+    fn default() -> Self {
+        Self {
+            checkpoint_cadence_sec: 1_200,
+            max_manifest_staleness_sec: 3_600,
+            grace_sec: 600,
+            min_mirrors_k: 3,
+            min_wot_attestations_m: 2,
+            allowance_end_after_pause_sec: 86_400,
+            auto_fork_quorum: false,
+        }
+    }
+}
+#[derive(Debug, Clone, Default)]
+pub struct TickInputs {
+    pub now_unix_ms: u64,
+    pub elapsed_since_last_tick_ms: u64,
+    pub offline: bool,
+    pub latest_checkpoint_created_at_sec: Option<u64>,
+    pub latest_checkpoint_step: u64,
+    pub license_clean: bool,
+    pub format_safe: bool,
+    pub independent_mirrors: u32,
+    pub wot_attestations: u32,
+    pub unrefuted_hard_fail: bool,
+    pub authorized_hard_violation_blake3: Option<String>,
+    pub operator_approved_fork: Option<VerifiedForkTarget>,
+    pub auto_fork_ready: Option<VerifiedForkTarget>,
+}
+
+fn state_implies_allowance_ended(s: &PrivateFsmState) -> bool {
+    s.fsm_state == "FORKED"
+        || s.hard_violation_locked
+        || s.allowance_end_deadline_unix_ms
+            .is_some_and(|dl| s.fsm_state != "PAUSED" || (s.updated_at / 1_000) >= dl)
+}
+
+#[derive(Debug, Clone)]
+pub struct CredibleExitFsm {
+    pub state: PrivateFsmState,
+    pub cfg: FsmConfig,
+    allowance_ended: bool,
+}
+impl CredibleExitFsm {
+    pub fn new(state: PrivateFsmState, cfg: FsmConfig) -> Res<Self> {
+        state.validate()?;
+        let allowance_ended = state_implies_allowance_ended(&state);
+        Ok(Self {
+            state,
+            cfg,
+            allowance_ended,
+        })
+    }
+    pub fn from_anchor(anchor: WalAnchor, cfg: FsmConfig) -> Res<Self> {
+        anchor.state.validate()?;
+        let allowance_ended =
+            anchor.allowance_ended || state_implies_allowance_ended(&anchor.state);
+        Ok(Self {
+            state: anchor.state,
+            cfg,
+            allowance_ended,
+        })
+    }
+    pub fn from_wal(wal: &LocalStateWal, cfg: FsmConfig) -> Res<Option<Self>> {
+        wal.load()?.map(|a| Self::from_anchor(a, cfg)).transpose()
+    }
+    pub fn allowance_ended(&self) -> bool {
+        self.allowance_ended
+    }
+    pub fn commit_to_wal(&self, wal: &LocalStateWal) -> Res<WalAnchor> {
+        wal.commit_with_allowance(&self.state, self.allowance_ended)
+    }
+    pub fn tick_and_commit(
+        &mut self,
+        inp: &TickInputs,
+        wal: &LocalStateWal,
+    ) -> Res<(FsmActions, WalAnchor)> {
+        let mut next = self.clone();
+        let act = next.tick(inp)?;
+        let anc = wal.commit_with_allowance(&next.state, next.allowance_ended)?;
+        self.state = anc.state.clone();
+        self.allowance_ended = anc.allowance_ended || state_implies_allowance_ended(&anc.state);
+        Ok((act, anc))
+    }
+    pub fn reauthorize_allowance(
+        &mut self,
+        now_ms: u64,
+        wal: Option<&LocalStateWal>,
+    ) -> Res<Option<WalAnchor>> {
+        self.state.validate()?;
+        chk!(
+            self.state.fsm_state == "HEALTHY" && !self.state.hard_violation_locked,
+            RollbackDetected("cannot reauthorize allowance".into())
+        );
+        let prev = LocalStateWal::state_hash(&self.state)?;
+        let mut next = self.state.clone();
+        next.allowance_end_deadline_unix_ms = None;
+        next.state_seq = next.state_seq.saturating_add(1);
+        next.prev_state_blake3 = Some(prev);
+        next.updated_at = now_ms.saturating_mul(1_000);
+        next.validate()?;
+        let anc = match wal {
+            Some(w) => Some(w.reauthorize_allowance(&next)?),
+            None => None,
+        };
+        self.state = next;
+        self.allowance_ended = false;
+        Ok(anc)
+    }
+    pub fn effective_warning_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let cap = now_ms.saturating_add(self.cfg.grace_sec.saturating_mul(1_000));
+        self.state.warning_deadline_unix_ms.map(|dl| dl.min(cap))
+    }
+    pub fn tick(&mut self, inp: &TickInputs) -> Res<FsmActions> {
+        use ComputeAction::*;
+        use PaykitAction::*;
+        use SeedingAction::*;
+        self.state.validate()?;
+        let cur = self.state.fsm_state.clone();
+        if cur == "FORKED" {
+            self.allowance_ended = true;
+            return Ok((SwitchToFork, EmitAllowanceEnd, SeedExitAndFork));
+        }
+        let prev = LocalStateWal::state_hash(&self.state)?;
+        let (now, nsec, c) = (inp.now_unix_ms, inp.now_unix_ms / 1_000, &self.cfg);
+        let p_fr = inp.latest_checkpoint_created_at_sec.is_some_and(|ct| {
+            let f = nsec <= ct.saturating_add(c.max_manifest_staleness_sec);
+            f && ct <= nsec.saturating_add(MAX_CLOCK_FUTURE_SKEW_SEC)
+                && inp.latest_checkpoint_step >= self.state.local_step
+        });
+        let p_hd = inp.authorized_hard_violation_blake3.is_some() || inp.unrefuted_hard_fail;
+        let qk = inp.independent_mirrors >= c.min_mirrors_k
+            && inp.wot_attestations >= c.min_wot_attestations_m;
+        let p_all = p_fr && inp.license_clean && inp.format_safe && !p_hd && qk;
+        let stab = (c.checkpoint_cadence_sec / 4).clamp(60, 300) * 1_000;
+        let eff_dl = self.effective_warning_deadline_ms(now);
+        let (gr_ms, ae_ms) = (c.grace_sec * 1_000, c.allowance_end_after_pause_sec * 1_000);
+        let af = (cur == "PAUSED" && c.auto_fork_quorum).then_some(inp.auto_fork_ready.as_ref());
+        let fk = inp.operator_approved_fork.as_ref().or_else(|| af.flatten());
+        let s = &mut self.state;
+        s.local_connectivity = if inp.offline { "OFFLINE" } else { "ONLINE" }.into();
+        let ae_due = s.allowance_end_deadline_unix_ms.is_some_and(|d| now >= d);
+        self.allowance_ended |= cur == "PAUSED" && ae_due;
+        let pe = |e| if e { EmitAllowanceEnd } else { Suspend };
+        let act = if p_hd {
+            (s.fsm_state, s.hard_violation_locked) = ("PAUSED".into(), true);
+            let ev = inp
+                .authorized_hard_violation_blake3
+                .as_ref()
+                .or(s.hard_violation_evidence_blake3.as_ref());
+            let fb = ev.unwrap_or(&s.last_verified_checkpoint_blake3);
+            s.hard_violation_evidence_blake3 = Some(fb.clone());
+            (s.warning_deadline_unix_ms, s.healthy_since_unix_ms) = (None, None);
+            s.pause_started_unix_ms.get_or_insert(now);
+            let em = now.saturating_add(EMERGENCY_ALLOWANCE_END_MS);
+            let dl = s.allowance_end_deadline_unix_ms.map_or(em, |o| o.min(em));
+            s.allowance_end_deadline_unix_ms = Some(dl);
+            self.allowance_ended |= now >= dl;
+            (Halt, pe(self.allowance_ended), SeedVerified)
+        } else if let Some(vt) = fk {
+            puri(&vt.fork_uri).map_err(|e| Schema(e.0))?;
+            (self.allowance_ended, s.fsm_state) = (true, "FORKED".into());
+            s.fork_target_uri = Some(vt.fork_uri.clone());
+            (s.warning_deadline_unix_ms, s.healthy_since_unix_ms) = (None, None);
+            (SwitchToFork, EmitAllowanceEnd, SeedExitAndFork)
+        } else if inp.offline {
+            let dt = inp.elapsed_since_last_tick_ms;
+            s.warning_deadline_unix_ms = s.warning_deadline_unix_ms.map(|v| v.saturating_add(dt));
+            s.healthy_since_unix_ms = s.healthy_since_unix_ms.map(|v| v.saturating_add(dt));
+            let p = if cur == "PAUSED" {
+                (Halt, pe(self.allowance_ended))
+            } else {
+                (FinishStepHaltPublish, Defer)
+            };
+            (p.0, p.1, SeedVerified)
+        } else {
+            if p_all && !s.hard_violation_locked {
+                s.healthy_since_unix_ms.get_or_insert(now);
+            } else {
+                s.healthy_since_unix_ms = None;
+            }
+            let p_st = s
+                .healthy_since_unix_ms
+                .is_some_and(|h| now.saturating_sub(h) >= stab);
+            let ok_p = if self.allowance_ended {
+                EmitAllowanceEnd
+            } else {
+                ExecuteWithinBounds
+            };
+            match cur.as_str() {
+                "HEALTHY" if p_all => (Continue, ok_p, SeedVerified),
+                "HEALTHY" => {
+                    s.fsm_state = "WARNING".into();
+                    s.warning_deadline_unix_ms = Some(now.saturating_add(gr_ms));
+                    (FinishStepHaltPublish, Defer, SeedVerified)
+                }
+                "WARNING" if now >= eff_dl.unwrap_or(now) => {
+                    (s.fsm_state, s.warning_deadline_unix_ms) = ("PAUSED".into(), None);
+                    s.pause_started_unix_ms = Some(now);
+                    s.allowance_end_deadline_unix_ms
+                        .get_or_insert(now.saturating_add(ae_ms));
+                    (Halt, pe(self.allowance_ended), SeedVerified)
+                }
+                "WARNING" if p_st => {
+                    (s.fsm_state, s.warning_deadline_unix_ms) = ("HEALTHY".into(), None);
+                    (Continue, ok_p, SeedVerified)
+                }
+                "WARNING" => {
+                    s.warning_deadline_unix_ms = eff_dl;
+                    (FinishStepHaltPublish, Defer, SeedVerified)
+                }
+                "PAUSED" if !s.hard_violation_locked && p_st => {
+                    (s.fsm_state, s.pause_started_unix_ms) = ("HEALTHY".into(), None);
+                    if self.allowance_ended {
+                        s.allowance_end_deadline_unix_ms.get_or_insert(now);
+                    } else {
+                        s.allowance_end_deadline_unix_ms = None;
+                    }
+                    (Continue, ok_p, SeedVerified)
+                }
+                _ => (Halt, pe(self.allowance_ended), SeedVerified),
+            }
+        };
+        s.state_seq = s.state_seq.saturating_add(1);
+        s.prev_state_blake3 = Some(prev);
+        s.updated_at = now.saturating_mul(1_000);
+        Ok(act)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalAnchor {
+    pub state: PrivateFsmState,
+    pub state_blake3: String,
+    pub allowance_ended: bool,
+    pub anchor_blake3: String,
+}
+pub struct LocalStateWal(pub PathBuf);
+impl LocalStateWal {
+    fn state_hash(c: &PrivateFsmState) -> Res<String> {
+        let jv = parse_strict_ijson(&serde_json::to_vec(c).unwrap()).map_err(|e| Schema(e.0))?;
+        rec_b3(&jv).map_err(|e| Schema(e.0))
+    }
+    fn anchor_hash(state_blake3: &str, allowance_ended: bool) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"ck-wal-anchor-v1\0");
+        h.update(state_blake3.as_bytes());
+        h.update(&[0u8, u8::from(allowance_ended)]);
+        h.finalize().to_hex().to_string()
+    }
+    fn check_tip(an: &WalAnchor, c: &PrivateFsmState, cb3: &str) -> Res<()> {
+        let a = &an.state;
+        let pm = c.prev_state_blake3.as_deref() == Some(an.state_blake3.as_str());
+        let gap = c.state_seq > a.state_seq && (c.state_seq != a.state_seq + 1 || !pm);
+        let fk = a.fsm_state == "FORKED"
+            && (c.fsm_state != "FORKED" || c.fork_target_uri != a.fork_target_uri);
+        let ctx = c.project_uri == a.project_uri && c.experiment_uri == a.experiment_uri;
+        let eq =
+            c.state_seq > a.state_seq || (c.state_seq == a.state_seq && cb3 == an.state_blake3);
+        let ok = ctx && eq && !gap && !fk && (!a.hard_violation_locked || c.hard_violation_locked);
+        chk!(ok, RollbackDetected("WAL rollback".into()));
+        Ok(())
+    }
+    pub fn load(&self) -> Res<Option<WalAnchor>> {
+        if !self.0.exists() {
+            return Ok(None);
+        }
+        let s = fs::read_to_string(&self.0).map_err(|e| Io(e.to_string()))?;
+        let a: WalAnchor = serde_json::from_str(&s).map_err(|e| RollbackDetected(e.to_string()))?;
+        a.state.validate()?;
+        chk!(
+            Self::state_hash(&a.state)? == a.state_blake3,
+            RollbackDetected("WAL digest mismatch".into())
+        );
+        chk!(
+            Self::anchor_hash(&a.state_blake3, a.allowance_ended) == a.anchor_blake3,
+            RollbackDetected("WAL anchor digest mismatch".into())
+        );
+        Ok(Some(a))
+    }
+    pub fn verify_no_rollback(&self, c: &PrivateFsmState) -> Res<String> {
+        c.validate()?;
+        let cb3 = Self::state_hash(c)?;
+        if let Some(an) = self.load()? {
+            Self::check_tip(&an, c, &cb3)?;
+        }
+        Ok(cb3)
+    }
+    pub fn commit(&self, st: &PrivateFsmState) -> Res<WalAnchor> {
+        self.commit_with_allowance(st, state_implies_allowance_ended(st))
+    }
+    pub fn commit_with_allowance(
+        &self,
+        st: &PrivateFsmState,
+        allowance_ended: bool,
+    ) -> Res<WalAnchor> {
+        let _lk = acquire_file_lock(&self.0)?;
+        st.validate()?;
+        let (st_b3, cur) = (Self::state_hash(st)?, self.load()?);
+        let prev_ae = cur.as_ref().is_some_and(|a| a.allowance_ended);
+        let mut eff = st.clone();
+        if let Some(ref an) = cur {
+            let a = &an.state;
+            let ctx = st.project_uri == a.project_uri && st.experiment_uri == a.experiment_uri;
+            chk!(
+                ctx && st.project_slug == a.project_slug,
+                RollbackDetected("WAL cross".into())
+            );
+            if st.state_seq == a.state_seq && st_b3 == an.state_blake3 {
+                let merged_ae =
+                    an.allowance_ended || allowance_ended || state_implies_allowance_ended(st);
+                if merged_ae == an.allowance_ended {
+                    return Ok(an.clone());
+                }
+                let anc = WalAnchor {
+                    state: an.state.clone(),
+                    state_blake3: an.state_blake3.clone(),
+                    allowance_ended: merged_ae,
+                    anchor_blake3: Self::anchor_hash(&an.state_blake3, merged_ae),
+                };
+                let bytes = serde_json::to_vec(&anc).map_err(|e| Io(e.to_string()))?;
+                atomic_write_synced(&self.0, &bytes)?;
+                return Ok(anc);
+            }
+            let same = st.state_seq == a.state_seq && st.prev_state_blake3 == a.prev_state_blake3;
+            let hv_l = st.hard_violation_locked && !a.hard_violation_locked;
+            let late = st.state_seq <= a.state_seq && hv_l && st.prev_state_blake3.is_some();
+            if same || late {
+                let mut m = merge_peer_states(a, st)?;
+                let seq = a
+                    .state_seq
+                    .checked_add(1)
+                    .ok_or(RollbackDetected("seq".into()))?;
+                (m.device_id, m.state_seq) = (a.device_id.clone(), seq);
+                m.prev_state_blake3 = Some(an.state_blake3.clone());
+                m.updated_at = a.updated_at.max(st.updated_at);
+                if a.fsm_state == "FORKED" {
+                    (m.fsm_state, m.fork_target_uri) = ("FORKED".into(), a.fork_target_uri.clone());
+                    (m.warning_deadline_unix_ms, m.healthy_since_unix_ms) = (None, None);
+                }
+                eff = m;
+            }
+        }
+        eff.validate()?;
+        let state_blake3 = Self::state_hash(&eff)?;
+        if let Some(ref an) = cur {
+            Self::check_tip(an, &eff, &state_blake3)?;
+        }
+        let eff_ae = prev_ae || allowance_ended || state_implies_allowance_ended(&eff);
+        let anchor_blake3 = Self::anchor_hash(&state_blake3, eff_ae);
+        let anc = WalAnchor {
+            state: eff,
+            state_blake3,
+            allowance_ended: eff_ae,
+            anchor_blake3,
+        };
+        let bytes = serde_json::to_vec(&anc).map_err(|e| Io(e.to_string()))?;
+        atomic_write_synced(&self.0, &bytes)?;
+        Ok(anc)
+    }
+    pub fn reauthorize_allowance(&self, st: &PrivateFsmState) -> Res<WalAnchor> {
+        let _lk = acquire_file_lock(&self.0)?;
+        st.validate()?;
+        chk!(
+            st.fsm_state == "HEALTHY"
+                && !st.hard_violation_locked
+                && st.allowance_end_deadline_unix_ms.is_none(),
+            RollbackDetected("cannot reauthorize allowance".into())
+        );
+        let (state_blake3, cur) = (Self::state_hash(st)?, self.load()?);
+        if let Some(ref an) = cur {
+            Self::check_tip(an, st, &state_blake3)?;
+        }
+        let anchor_blake3 = Self::anchor_hash(&state_blake3, false);
+        let anc = WalAnchor {
+            state: st.clone(),
+            state_blake3,
+            allowance_ended: false,
+            anchor_blake3,
+        };
+        let bytes = serde_json::to_vec(&anc).map_err(|e| Io(e.to_string()))?;
+        atomic_write_synced(&self.0, &bytes)?;
+        Ok(anc)
+    }
+}
+
+pub fn merge_peer_states(a: &PrivateFsmState, b: &PrivateFsmState) -> Res<PrivateFsmState> {
+    fn ms<T: Ord + Clone>(a: &Option<T>, b: &Option<T>) -> Option<T> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y).clone()),
+            _ => a.clone().or_else(|| b.clone()),
+        }
+    }
+    fn tk(s: &PrivateFsmState) -> (u64, u64, &str, &str, &str) {
+        let u = s.last_verified_checkpoint_uri.as_str();
+        let c = s.last_verified_checkpoint_blake3.as_str();
+        let m = s.last_verified_bundle_merkle_blake3.as_str();
+        (s.local_checkpoint_seq, s.local_step, u, c, m)
+    }
+    fn mk(s: &PrivateFsmState) -> (u64, u64, Option<&str>, &str) {
+        let p = s.prev_state_blake3.as_deref();
+        (s.state_seq, s.updated_at, p, &s.local_connectivity)
+    }
+    fn sk(s: &PrivateFsmState) -> (u64, usize, Reverse<u64>, Option<u64>, Option<&str>) {
+        let st = ["HEALTHY", "WARNING", "PAUSED", "FORKED"];
+        let r = st.iter().position(|&x| x == s.fsm_state).unwrap_or(0);
+        let w = Reverse(s.warning_deadline_unix_ms.unwrap_or(u64::MAX));
+        let (h, f) = (s.healthy_since_unix_ms, s.fork_target_uri.as_deref());
+        (s.local_checkpoint_seq, r, w, h, f)
+    }
+    a.validate()?;
+    b.validate()?;
+    let ok = a.project_uri == b.project_uri && a.experiment_uri == b.experiment_uri;
+    chk!(
+        ok && a.project_slug == b.project_slug,
+        Schema("cross".into())
+    );
+    let mut out = if tk(b) > tk(a) { b } else { a }.clone();
+    let meta = if mk(b) > mk(a) { b } else { a };
+    let stat = if sk(b) > sk(a) { b } else { a };
+    let locked = a.hard_violation_locked || b.hard_violation_locked;
+    out.device_id = a.device_id.clone().min(b.device_id.clone());
+    (out.state_seq, out.updated_at) = (meta.state_seq, meta.updated_at);
+    out.prev_state_blake3 = meta.prev_state_blake3.clone();
+    out.local_connectivity = meta.local_connectivity.clone();
+    out.hard_violation_locked = locked;
+    let ev = &a.hard_violation_evidence_blake3;
+    let ad = &a.allowance_end_deadline_unix_ms;
+    out.hard_violation_evidence_blake3 = ms(ev, &b.hard_violation_evidence_blake3);
+    out.pause_started_unix_ms = ms(&a.pause_started_unix_ms, &b.pause_started_unix_ms);
+    out.allowance_end_deadline_unix_ms = ms(ad, &b.allowance_end_deadline_unix_ms);
+    out.nonce_write_counter = a.nonce_write_counter.max(b.nonce_write_counter);
+    (out.warning_deadline_unix_ms, out.healthy_since_unix_ms) = (None, None);
+    out.fork_target_uri = None;
+    if stat.fsm_state == "FORKED" {
+        (out.fsm_state, out.fork_target_uri) = ("FORKED".into(), stat.fork_target_uri.clone());
+    } else if locked {
+        out.fsm_state = "PAUSED".into();
+    } else {
+        out.fsm_state = stat.fsm_state.clone();
+        out.warning_deadline_unix_ms = stat.warning_deadline_unix_ms;
+        out.healthy_since_unix_ms = stat.healthy_since_unix_ms;
+    }
+    out.validate()?;
+    Ok(out)
+}

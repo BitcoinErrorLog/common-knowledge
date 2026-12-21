@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Ring 1 Rust CLI entrypoint for `ck-core` (`spdx-check`, `p2p`, `seed`).
+//! Ring 1 Rust CLI entrypoint for `ck-core` (`spdx-check`, `p2p`, `seed`, `fsm`).
 
 #![forbid(unsafe_code)]
 
@@ -13,12 +13,13 @@ use ck_core::spdx::{evaluate_spdx, LicenseCategory};
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h") {
-        println!("Usage: ck-core <spdx-check|p2p|seed> [ARGS...]");
+        println!("Usage: ck-core <spdx-check|p2p|seed|fsm> [ARGS...]");
         return ExitCode::SUCCESS;
     }
     match args[0].as_str() {
         "spdx-check" => run_spdx_check(&args[1..]),
         "p2p" | "seed" => dispatch_sibling_binary("ck-p2p", &args),
+        "fsm" => dispatch_sibling_binary("ck-fsm", &args),
         other => {
             eprintln!("ERROR: unrecognized subcommand '{other}'");
             ExitCode::from(2)
