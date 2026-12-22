@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import assert from "node:assert/strict";
+import { createPrivateKey, createPublicKey, sign as cryptoSign } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  blake3Hex, buildEventsStreamQuery, canonicalizeJcs, COMMON_KNOWLEDGE_PATH_GROUPS,
+  compilePerspectiveQuery, computeBlake3Etag, computeBundleMerkleBlake3, computeDatasetId,
+  computeDatasetUrn, computeSocialTagId, crawlShardedListing, createCommonKnowledgeDomain,
+  crockfordDecodeTimestampId, dayBucket, decodeCanonicalEd25519Sig, ed25519VerifyStrict,
+  evaluateSpdx, EventStreamCursorTracker, matchesBlake3Hash, paginateHomeserverList,
+  parseCanonicalStoragePath, parseEventsStreamFrame, parseNumericCursor, parseStrictIJson,
+  recordCanonicalBlake3, stepBucket, validateRecordSpdx, validateSchema, validateSocialTagRecord,
+  verifyFetchedPublicRecord, verifyMirrorChallengeProof, z32Decode,
+} from "../src/index.mjs";
+
+const Z32_ALPHA = "ybndrfg8ejkmcpqxot1uwisza345h769";
+const CROCK = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+const REC_SIG_DOM = new TextEncoder().encode("common-knowledge-record-v1\0");
+const MIRROR_SIG_DOM = new TextEncoder().encode("common-knowledge-mirror-challenge-v1\0");
+const GOLDEN_NOW_US = 1_797_800_000_000_000;
+
+function z32Encode(bytes) {
+  let out = "", buf = 0, bits = 0;
+  for (const b of bytes) {
+    buf = (buf << 8) | b; bits += 8;
+    while (bits >= 5) { bits -= 5; out += Z32_ALPHA[(buf >>> bits) & 0x1f]; }
+  }
+  return bits > 0 ? out + Z32_ALPHA[(buf << (5 - bits)) & 0x1f] : out;
+}
+
+function encodeTimestampId(micros) {
+  let v = BigInt(micros) << 1n, out = "";
+  for (let shift = 60n; shift >= 0n; shift -= 5n) out += CROCK[Number((v >> shift) & 31n)];
+  return out;
+}
+
+function keyFromSeed(seedByte) {
+  const priv = createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, Buffer.alloc(32, seedByte)]), format: "der", type: "pkcs8" });
+  const pk = z32Encode(createPublicKey(priv).export({ format: "der", type: "spki" }).subarray(-32));
+  return { priv, pk };
+}
+
+function resignRecord(rec, seedByte, mutateFn, customPathFn = null) {
+  const { priv, pk } = keyFromSeed(seedByte);
+  const copy = JSON.parse(JSON.stringify(rec));
+  let path = copy.signature.canonical_storage_path;
+  delete copy.signature;
+  copy.author_pubkey = pk;
+  if (mutateFn) mutateFn(copy, pk);
+  if (customPathFn) path = customPathFn(copy, path);
+  const jcs = canonicalizeJcs(copy);
+  const pre = Buffer.concat([Buffer.from(REC_SIG_DOM), Buffer.from(path, "utf8"), Buffer.from([0]), Buffer.from(jcs)]);
+  copy.signature = {
+    alg: "Ed25519", signer: pk, canonicalization: "JCS-RFC8785",
+    canonical_storage_path: path, payload_blake3: blake3Hex(jcs),
+    sig: cryptoSign(null, pre, priv).toString("base64url"),
+  };
+  return { rec: copy, raw: canonicalizeJcs(copy), uri: `pubky://${pk}${path}`, path };
+}
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const GOLDEN = parseStrictIJson(readFileSync(resolve(REPO_ROOT, "vectors/v1/golden-vectors.v1.json")));
+const uriOf = (r) => `pubky://${r.author_pubkey}${r.signature.canonical_storage_path}`;
+const putEvt = (x, extra = {}) => (x.raw ? { type: "PUT", fetchedUri: x.uri, path: x.path, rawBytes: x.raw, nowUnixUs: GOLDEN_NOW_US, ...extra } : { type: "PUT", fetchedUri: uriOf(x), path: x.signature.canonical_storage_path, rawBytes: canonicalizeJcs(x), nowUnixUs: GOLDEN_NOW_US, ...extra });
+
+function seedBaseState(domain, records = GOLDEN.public_records.slice(0, 4)) {
+  const st = domain.createEmptyState();
+  for (const r of records) { const raw = canonicalizeJcs(r); domain.reduce(st, putEvt(r, { rawBytes: raw, etag: computeBlake3Etag(raw) })); }
+  return st;
+}
+
+test("verifies all 16 golden signed public records across all 8 path types, ETags, schemas, and OL9 SPDX", () => {
+  const domain = createCommonKnowledgeDomain(), state = domain.createEmptyState();
+  assert.equal(COMMON_KNOWLEDGE_PATH_GROUPS.length, 7);
+  assert.equal(stepBucket(0), "s000000000000"); assert.equal(stepBucket(999), "s000000000500");
+  assert.equal(dayBucket(1_797_773_400_000_000), "d20261220");
+
+  const collectionsSeen = new Set();
+  for (const rec of GOLDEN.public_records) {
+    const path = rec.signature.canonical_storage_path, raw = canonicalizeJcs(rec), etag = computeBlake3Etag(raw);
+    assert.match(etag, /^"[A-Za-z0-9+/]{43}="$/);
+    assert.equal(domain.matchesHash(raw, etag), true); assert.equal(domain.matchesHash(raw, etag.slice(1, -1)), true);
+    collectionsSeen.add(parseCanonicalStoragePath(path).collection);
+    const res = domain.reduce(state, putEvt(rec, { rawBytes: raw, etag }));
+    assert.equal(res.accepted, true); assert.equal(res.entry.etag, etag);
+  }
+  assert.equal(collectionsSeen.size, 8); assert.equal(state.records.size, 16);
+
+  const firstUri = [...state.records.keys()][0];
+  domain.reduce(state, { type: "DEL", fetchedUri: firstUri, path: state.records.get(firstUri).path, cursor: 1n });
+  assert.equal(state.records.has(firstUri), false);
+  const revived = domain.reviveData({ records: { __proto__: { hacked: true }, [firstUri]: { ok: true } }, collections: { constructor: {} }, mutes: { prototype: {} } });
+  assert.equal(revived.records.has("__proto__"), false); assert.equal(revived.records.has(firstUri), true);
+  assert.equal(revived.collections.size, 0); assert.equal(revived.mutes.size, 0);
+});
+
+test("rejects adversarial JCS, duplicate keys, non-canonical base64url, small-order Ed25519, spoofed fetched_uri, and bad SPDX", () => {
+  const adv = GOLDEN.adversarial_vectors;
+  const jcsBytes = canonicalizeJcs(parseStrictIJson('{"\\uE000":"bmp_private_use","\\uD800\\uDC00":"non_bmp_surrogate"}'));
+  assert.equal(Buffer.from(jcsBytes).toString("hex"), adv.non_bmp_utf16_jcs.expected_rfc8785_jcs_hex);
+  assert.equal(blake3Hex(jcsBytes), adv.non_bmp_utf16_jcs.expected_blake3);
+
+  assert.throws(() => parseStrictIJson(adv.duplicate_json_key_rejection.raw_json), /duplicate JSON key/);
+  assert.throws(() => parseStrictIJson(Buffer.from([0xef, 0xbb, 0xbf, 0x7b, 0x7d])), /BOM/);
+  assert.throws(() => decodeCanonicalEd25519Sig(adv.non_canonical_base64url_pad_bits.mutated_non_canonical_sig));
+  assert.throws(() => ed25519VerifyStrict(z32Decode(adv.small_order_ed25519_identity_point.pubkey_z32, 32), new Uint8Array(64), new Uint8Array([1])), /torsion/);
+
+  const proj = GOLDEN.public_records[0], projRaw = canonicalizeJcs(proj);
+  const spoofedUri = `pubky://${GOLDEN.test_seeds.fork_coordinator.pubkey_z32}${proj.signature.canonical_storage_path}`;
+  assert.throws(() => verifyFetchedPublicRecord(projRaw, spoofedUri, GOLDEN_NOW_US), /fetched_uri mismatch/);
+
+  const domain = createCommonKnowledgeDomain(), st = domain.createEmptyState();
+  assert.throws(() => domain.reduce(st, putEvt(proj, { rawBytes: projRaw, etag: `"${"A".repeat(43)}="` })), /ETag mismatch/);
+  assert.equal(evaluateSpdx("MIT OR CC0-1.0", "dataset_and_base_weights"), "MIT");
+  assert.equal(evaluateSpdx("Apache-2.0 WITH LLVM-exception", "third_party_code"), "Apache-2.0 WITH LLVM-exception");
+  for (const [e, c] of [["MPL-2.0", "third_party_code"], ["BUSL-1.1", "third_party_code"], ["CC-BY-NC-4.0", "dataset_and_base_weights"]]) assert.throws(() => evaluateSpdx(e, c));
+});
+
+test("enforces Draft 2020-12 JSON Schema, semantic attestation checks, and singular/plural artifact & locator bans", () => {
+  const domain = createCommonKnowledgeDomain();
+  const [proj, ds, exp, , contribGrad, ckpt1, , , att, rel0] = GOLDEN.public_records;
+  const st = seedBaseState(domain);
+
+  for (const [rec, seed, fn, re] of [
+    [proj, 0x11, (c) => { delete c.name; }, /missing required property 'name'/],
+    [proj, 0x11, (c) => { c.unexpected_extra = 42; }, /additional property 'unexpected_extra'/],
+    [proj, 0x11, (c) => { c.code_repository.first_party_license_spdx = "Apache-2.0 OR MIT"; }, /enum/],
+    [att, 0x44, (c) => { c.checks.sbom_verified = false; }, /./],
+    [att, 0x44, (c) => { c.checks.continuation_test.passed = false; }, /./],
+    [contribGrad, 0x33, (c) => { c.artifact.relative_path = "delta.pkl"; }, /banned artifact extension/],
+    [ds, 0x11, (c) => { c.attribution_notice_file.relative_path = "meta/attr.zip"; }, /banned artifact extension/],
+    [contribGrad, 0x33, (c) => { c.artifact.locators[1].url = "https://mirror.example.org/evil.pkl"; }, /banned artifact extension/],
+  ]) assert.throws(() => domain.reduce(st, putEvt(resignRecord(rec, seed, fn))), re);
+
+  assert.throws(() => validateSchema(1.5, { type: "integer" }), /expected type integer/);
+  assert.throws(() => validateSchema({ x_1: "bad" }, { type: "object", patternProperties: { "^x_": { type: "integer" } } }), /expected type integer/);
+  assert.throws(() => validateSchema([1, 1], { type: "array", uniqueItems: true }), /uniqueItems/);
+  assert.throws(() => validateSchema({ a: 1 }, { if: { properties: { a: { const: 1 } } }, then: { required: ["b"] } }), /missing required property 'b'/);
+  assert.throws(() => validateSchema("banned", { not: { const: "banned" } }), /forbidden 'not'/);
+
+  for (const [src, mutate, re] of [
+    [att, (x) => { x.checks.publisher_authorized = false; }, /publisher_authorized/],
+    [proj, (x) => { x.license_policy.allow_non_commercial = true; }, /./],
+    [exp, (x) => { x.model_architecture.base_model_license_spdx = "CC-BY-NC-4.0"; }, /./],
+    [ds, (x) => { x.aggregate_license_spdx = "CC-BY-NC-4.0"; }, /./],
+    [ds, (x) => { delete x.shards[0].provenance.public_domain_provenance; }, /./],
+    [ckpt1, (x) => { x.transitive_license_closure.third_party_code_spdx_set = ["GPL-3.0-only"]; }, /./],
+    [ckpt1, (x) => { x.files[0].license_spdx = "MPL-2.0"; }, /./],
+    [rel0, (x) => { x.artifacts[0].license_spdx = "GPL-3.0-only"; }, /./],
+  ]) { const c = structuredClone(src); mutate(c); assert.throws(() => validateRecordSpdx(c), re); }
+});
+
+test("enforces exact hard-drop order (auth before schema/artifact), event.path binding, and multi-gen parent_release", () => {
+  const domain = createCommonKnowledgeDomain();
+  const [proj, ds, exp, ckpt0, , ckpt1, , , , rel0, , rel1] = GOLDEN.public_records;
+  const st = seedBaseState(domain, [proj, ds, exp, ckpt0, ckpt1, rel0, rel1]);
+
+  const unauthPkl = resignRecord(ckpt0, 0x33, (c) => { delete c.publisher_delegation; c.files[0].relative_path = "model/evil.pkl"; });
+  assert.throws(() => domain.reduce(st, putEvt(unauthPkl)), /unauthorized CheckpointManifest publisher/);
+
+  const authPkl = resignRecord(ckpt0, 0x11, (c) => { delete c.publisher_delegation; c.files[0].relative_path = "model/evil.pkl"; c.bundle_merkle_blake3 = computeBundleMerkleBlake3(c.files); });
+  assert.throws(() => domain.reduce(st, putEvt(authPkl)), /banned artifact extension/);
+
+  assert.throws(() => domain.reduce(st, putEvt(proj, { path: ds.signature.canonical_storage_path })), /disagrees with fetched_uri path/);
+
+  const rel1Uri = uriOf(rel1), rel1B3 = recordCanonicalBlake3(rel1);
+  const rel2 = resignRecord(rel1, 0x11, (c) => {
+    delete c.publisher_delegation; c.release_id = "v0-1-0-olmicro-150m-q4-0-gen3";
+    c.parent_release_uri = rel1Uri; c.parent_release_blake3 = rel1B3; c.parent_artifact_sha256 = rel1.artifacts[0].sha256;
+  }, (c) => `/pub/common-knowledge/v1/releases/${c.project_slug}/${c.release_id}.json`);
+  assert.equal(domain.reduce(st, putEvt(rel2)).accepted, true);
+
+  const stMissingRoot = seedBaseState(domain, [proj, ds, exp, ckpt0, ckpt1]);
+  stMissingRoot.records.set(rel1Uri, st.records.get(rel1Uri));
+  assert.throws(() => domain.reduce(stMissingRoot, putEvt(rel2)), /verified parent ReleaseRecord required/);
+});
+
+test("recomputes dataset_id/dataset_urn and verifies mirror_receipt challenger Ed25519 signature", () => {
+  const domain = createCommonKnowledgeDomain(), st = seedBaseState(domain);
+  const ds = GOLDEN.public_records[1], mr = GOLDEN.public_records[7], sm = computeBundleMerkleBlake3(ds.shards);
+  assert.equal(sm, ds.shards_merkle_blake3);
+  assert.equal(computeDatasetId(ds.author_pubkey, ds.project_slug, sm), ds.dataset_id);
+  assert.equal(computeDatasetUrn(ds.author_pubkey, ds.project_slug, ds.dataset_id), ds.dataset_urn);
+
+  const fakeId = "00000000000000000000000000";
+  const badDsId = resignRecord(ds, 0x11, (c, pk) => { c.dataset_id = fakeId; c.dataset_urn = `urn:common-knowledge:dataset:${pk}/${c.project_slug}/${fakeId}`; }, (c) => `/pub/common-knowledge/v1/datasets/${c.project_slug}/${fakeId}.json`);
+  assert.throws(() => domain.reduce(st, putEvt(badDsId)), /dataset_id mismatch/);
+  const badDsUrn = resignRecord(ds, 0x11, (c) => { c.dataset_urn = `urn:common-knowledge:dataset:${GOLDEN.test_seeds.fork_coordinator.pubkey_z32}/${c.project_slug}/${c.dataset_id}`; });
+  assert.throws(() => domain.reduce(st, putEvt(badDsUrn)), /dataset_urn mismatch/);
+
+  verifyMirrorChallengeProof(mr);
+  const forgedMr = resignRecord(mr, 0x44, (c) => { const s = c.bep52_challenge_proof.challenger_signature.sig; c.bep52_challenge_proof.challenger_signature.sig = (s[0] === "A" ? "B" : "A") + s.slice(1); });
+  assert.throws(() => domain.reduce(st, putEvt(forgedMr)), /Ed25519/);
+  const selfMr = resignRecord(mr, 0x33, (c, pk) => { c.mirror_operator = pk; c.bep52_challenge_proof.challenger_pubkey = pk; c.bep52_challenge_proof.challenger_signature.signer = pk; });
+  assert.throws(() => domain.reduce(st, putEvt(selfMr)), /self-challenged/);
+
+  const { priv: chPriv, pk: chPk } = keyFromSeed(0x33);
+  const expiredMr = resignRecord(mr, 0x44, (c) => {
+    c.bep52_challenge_proof.expires_at = c.bep52_challenge_proof.issued_at + 3_700_000_000;
+    const chObj = { challenger_pubkey: chPk, challenge_nonce: c.bep52_challenge_proof.challenge_nonce, target_record_blake3: c.bep52_challenge_proof.target_record_blake3, endpoint_uri: c.bep52_challenge_proof.endpoint_uri, issued_at: c.bep52_challenge_proof.issued_at, expires_at: c.bep52_challenge_proof.expires_at };
+    c.bep52_challenge_proof.challenger_signature.sig = cryptoSign(null, Buffer.concat([Buffer.from(MIRROR_SIG_DOM), Buffer.from(canonicalizeJcs(chObj))]), chPriv).toString("base64url");
+  });
+  assert.throws(() => domain.reduce(st, putEvt(expiredMr)), /challenge validity window/);
+});
+
+test("enforces mandatory tag fetchedUri, byte ceiling, NFC/lowercase labels, collections, mutes, and mandatory future-skew", () => {
+  const domain = createCommonKnowledgeDomain(), st = domain.createEmptyState();
+  const ckpt = GOLDEN.public_records[5], ckptUri = uriOf(ckpt);
+  const author = GOLDEN.test_seeds.independent_verifier.pubkey_z32;
+  const tagId = computeSocialTagId(ckptUri, "ck-verified");
+  assert.equal(tagId, "S5Z5XCR95V8A4KJ16Q5FWVV5ER");
+
+  // Missing fetchedUri MUST fail closed; oversized >64 KiB tag MUST fail closed!
+  const tagPath = `/pub/social/v1/tags/${tagId}.json`, tagUri = `pubky://${author}${tagPath}`;
+  const tagPayload = JSON.stringify({ uri: ckptUri, label: "ck-verified", created_at: 1_797_773_400_000_000, exec: "rm -rf /" });
+  assert.throws(() => validateSocialTagRecord(tagPath, tagPayload, undefined, GOLDEN_NOW_US), /fetched_uri/);
+  assert.throws(() => validateSocialTagRecord(tagPath, JSON.stringify({ uri: ckptUri, label: "ck-verified", created_at: 1_797_773_400_000_000, pad: "x".repeat(70_000) }), tagUri, GOLDEN_NOW_US), /ceiling/);
+
+  // Valid tag strips RCE fields and enforces Unicode NFC + lowercase canonicalization!
+  const vtag = validateSocialTagRecord(tagPath, tagPayload, tagUri, GOLDEN_NOW_US);
+  assert.equal(vtag.authority, "discovery_only");
+  assert.equal(vtag.canAuthorizeExecution, false);
+  assert.equal("exec" in vtag, false);
+
+  const nfdLabel = "Cafe\u0301", nfcLabel = "caf\u00e9";
+  const nfcTagId = computeSocialTagId(ckptUri, nfdLabel);
+  assert.equal(nfcTagId, computeSocialTagId(ckptUri, nfcLabel));
+  const nfcPath = `/pub/social/v1/tags/${nfcTagId}.json`;
+  const nfcTag = validateSocialTagRecord(nfcPath, JSON.stringify({ uri: ckptUri, label: nfdLabel, created_at: 1_797_773_400_000_000 }), `pubky://${author}${nfcPath}`, GOLDEN_NOW_US);
+  assert.equal(nfcTag.label, nfcLabel);
+
+  // /priv/ target, traversal, and evil:// fetchedUri MUST fail!
+  const pk = GOLDEN.test_seeds.coordinator.pubkey_z32;
+  for (const badTarget of [
+    `pubky://${pk}/priv/common-knowledge/v1/state/a/b.json.enc`,
+    `pubky://${pk}/pub/../priv/a.enc`, `pubky://${pk}//priv/a.enc`,
+    `PUBKY://${pk}/pub/a.json`, "javascript:alert(1)", `pubky://${pk}/pub/%2e%2e/priv/a.enc`,
+  ]) {
+    const tid = computeSocialTagId(badTarget, "ck-verified"), tp = `/pub/social/v1/tags/${tid}.json`;
+    assert.throws(() => validateSocialTagRecord(tp, JSON.stringify({ uri: badTarget, label: "ck-verified", created_at: 1_797_773_400_000_000 }), `pubky://${author}${tp}`, GOLDEN_NOW_US));
+  }
+  assert.throws(() => validateSocialTagRecord(tagPath, tagPayload, `evil://attacker${tagPath}`, GOLDEN_NOW_US), /fetched_uri/);
+
+  // Social collections (/pub/social/v1/collections/ & collection posts) + private mutes (/priv/social/v1/mutes/) PUT & DEL!
+  const colPath = "/pub/social/v1/collections/curated-open-models.json", colUri = `pubky://${author}${colPath}`;
+  const colRaw = JSON.stringify({ title: "Open Models", items: [{ uri: ckptUri, note: "verified" }], created_at: 1_797_773_400_000_000 });
+  const colRes = domain.reduce(st, { type: "PUT", fetchedUri: colUri, path: colPath, rawBytes: colRaw, cursor: 1n, nowUnixUs: GOLDEN_NOW_US });
+  assert.equal(colRes.action, "indexed_social_collection");
+  assert.equal(st.collections.get(colUri).authority, "discovery_only");
+  const postColPath = `/pub/social/v1/posts/${encodeTimestampId(1_797_773_400_000_000)}/${encodeTimestampId(1_797_773_400_000_000)}.json`;
+  const postColUri = `pubky://${author}${postColPath}`;
+  assert.equal(domain.reduce(st, { type: "PUT", fetchedUri: postColUri, path: postColPath, rawBytes: JSON.stringify({ kind: "collection", items: [{ uri: ckptUri }], created_at: 1_797_773_400_000_000 }), cursor: 2n, nowUnixUs: GOLDEN_NOW_US }).action, "indexed_social_collection");
+  assert.throws(() => domain.reduce(st, { type: "PUT", fetchedUri: colUri, path: colPath, rawBytes: JSON.stringify({ items: [{ uri: `pubky://${pk}/priv/secret.json` }], created_at: 1_797_773_400_000_000 }), nowUnixUs: GOLDEN_NOW_US }), /\/pub\//);
+
+  const mutee = GOLDEN.test_seeds.fork_coordinator.pubkey_z32;
+  const mutePath = `/priv/social/v1/mutes/${mutee}.json`, muteUri = `pubky://${author}${mutePath}`;
+  const muteRes = domain.reduce(st, { type: "PUT", fetchedUri: muteUri, path: mutePath, rawBytes: JSON.stringify({ mutee, created_at: 1_797_773_400_000_000 }), cursor: 3n, nowUnixUs: GOLDEN_NOW_US });
+  assert.equal(muteRes.action, "indexed_social_mute");
+  assert.equal(st.mutes.get(muteUri).mutee, mutee);
+  assert.throws(() => domain.reduce(st, { type: "PUT", fetchedUri: muteUri, path: mutePath, rawBytes: JSON.stringify({ mutee: pk, created_at: 1_797_773_400_000_000 }), nowUnixUs: GOLDEN_NOW_US }), /disagrees/);
+
+  domain.reduce(st, { type: "DEL", fetchedUri: colUri, path: colPath, cursor: 4n });
+  domain.reduce(st, { type: "DEL", fetchedUri: postColUri, path: postColPath, cursor: 5n });
+  domain.reduce(st, { type: "DEL", fetchedUri: muteUri, path: mutePath, cursor: 6n });
+  assert.equal(st.collections.has(colUri), false);
+  assert.equal(st.collections.has(postColUri), false);
+  assert.equal(st.mutes.has(muteUri), false);
+
+  // Mandatory future-timestamp skew check: omitting nowUnixUs OR passing null MUST still reject > now + 2h!
+  const futureUs = Date.now() * 1000 + 8_000_000_000;
+  const futureProj = resignRecord(GOLDEN.public_records[0], 0x11, (c) => { c.created_at = futureUs; c.updated_at = futureUs; });
+  assert.throws(() => domain.reduce(st, { type: "PUT", fetchedUri: futureProj.uri, path: futureProj.path, rawBytes: futureProj.raw }), /exceeds now \+ 2h/);
+  assert.throws(() => domain.reduce(st, { type: "PUT", fetchedUri: futureProj.uri, path: futureProj.path, rawBytes: futureProj.raw, nowUnixUs: null }), /exceeds now \+ 2h/);
+  const okFuture = domain.reduce(st, { type: "PUT", fetchedUri: futureProj.uri, path: futureProj.path, rawBytes: futureProj.raw, nowUnixUs: futureUs });
+  assert.equal(okFuture.accepted, true);
+});
+
+test("enforces sharded-list pagination, complete linksOf(), cursor rollback snapshots, and validated DEL", async () => {
+  const domain = createCommonKnowledgeDomain();
+  const [proj, , exp, ckpt0, , ckpt1, , mr, att, rel0, , rel1, , , , fork] = GOLDEN.public_records;
+
+  // Sharded-list reverse discovery + limit=1000 exclusive cursor pagination over 2,500 entries + 404 stop!
+  const s500 = Array.from({ length: 2500 }, (_, i) => `/pub/common-knowledge/v1/contributions/p/e/s000000000500/f${String(i).padStart(4, "0")}.json`);
+  const s000 = ["/pub/common-knowledge/v1/contributions/p/e/s000000000000/f0000.json"];
+  const calls = [];
+  const fetchPage = async ({ path, limit, reverse, shallow, cursor }) => {
+    calls.push({ path, limit, reverse, shallow, cursor });
+    if (shallow) {
+      const shards = ["s000000000000/", "s000000000500/", "s000000001000/"];
+      const ordered = reverse ? [...shards].reverse() : shards;
+      const start = cursor ? ordered.indexOf(cursor) + 1 : 0;
+      return ordered.slice(start, start + limit);
+    }
+    if (path.includes("s000000001000")) return { status: 404 };
+    const list = path.includes("s000000000500") ? s500 : s000;
+    const start = cursor ? list.indexOf(cursor) + 1 : 0;
+    return { body: list.slice(start, start + limit).join("\n") };
+  };
+  const crawled = await crawlShardedListing({ collectionPath: "/pub/common-knowledge/v1/contributions/p/e/", fetchPage });
+  assert.deepEqual(crawled.shards, ["s000000001000/", "s000000000500/", "s000000000000/"]);
+  assert.equal(crawled.entries.length, 2501);
+  assert.equal(calls.some((c) => c.shallow && c.reverse), true);
+  assert.equal(calls.filter((c) => c.path.includes("s000000000500") && c.limit === 1000).length, 3);
+  await assert.rejects(() => paginateHomeserverList({ dirPath: "/pub/a/", limit: 1, fetchPage: async () => ["same"] }), /non-advancing/);
+
+  // Complete linksOf() across all lineage/reference URIs on Experiment, Checkpoint, Contribution, Attestation, Release, Fork!
+  assert.ok(domain.linksOf(exp).includes(exp.dataset_manifest_ref.manifest_uri));
+  assert.ok(domain.linksOf(ckpt1).includes(ckpt1.included_contributions[0].contribution_uri));
+  assert.ok(domain.linksOf(mr).includes(mr.target_uri));
+  assert.ok(domain.linksOf(att).includes(att.target_uri));
+  assert.ok(domain.linksOf(rel0).includes(rel0.source_checkpoint_uri));
+  assert.ok(domain.linksOf(rel0).includes(rel0.supporting_attestations[0].attestation_uri));
+  assert.ok(domain.linksOf(rel1).includes(rel1.parent_release_uri));
+  assert.ok(domain.linksOf(fork).includes(fork.parent_project_uri) && domain.linksOf(fork).includes(fork.parent_experiment_uri));
+
+  // State rollback on decreasing cursor (standalone reduce AND reduceBatch)!
+  const st = domain.createEmptyState();
+  const p0 = { type: "PUT", fetchedUri: uriOf(proj), path: proj.signature.canonical_storage_path, rawBytes: canonicalizeJcs(proj), homeserverKey: "hs1", cursor: 10n, nowUnixUs: GOLDEN_NOW_US };
+  const p1 = { type: "PUT", fetchedUri: uriOf(exp), path: exp.signature.canonical_storage_path, rawBytes: canonicalizeJcs(exp), homeserverKey: "hs1", cursor: 20n, nowUnixUs: GOLDEN_NOW_US };
+  const p2 = { type: "PUT", fetchedUri: uriOf(ckpt0), path: ckpt0.signature.canonical_storage_path, rawBytes: canonicalizeJcs(ckpt0), homeserverKey: "hs1", cursor: 15n, nowUnixUs: GOLDEN_NOW_US };
+  domain.reduce(st, p0);
+  domain.reduce(st, p1);
+  assert.equal(st.records.size, 2);
+  assert.throws(() => domain.reduce(st, p2), (err) => err.code === "CURSOR_ROLLBACK" && err.rolledBack === true && err.restoredCursor === 10n);
+  assert.equal(st.records.size, 1);
+  assert.equal(st.records.has(uriOf(proj)), true);
+  assert.equal(st.records.has(uriOf(exp)), false);
+  assert.equal(st.cursors.get("hs1").cursor, 10n);
+
+  // Batch rollback restores pre-batch snapshot atomically!
+  assert.throws(() => domain.reduceBatch(st, [p1, p2]), (err) => err.rolledBack === true);
+  assert.equal(st.records.size, 1);
+  assert.equal(st.cursors.get("hs1").cursor, 10n);
+
+  // Validated DEL rejects missing cursor, decreasing cursor, mismatched path, and bad fetchedUri without mutating state!
+  assert.throws(() => domain.reduce(st, { type: "DEL", fetchedUri: uriOf(proj), path: proj.signature.canonical_storage_path }), /cursor/);
+  assert.throws(() => domain.reduce(st, { type: "DEL", fetchedUri: uriOf(proj), path: proj.signature.canonical_storage_path, homeserverKey: "hs1", cursor: 5n }), /rollback/);
+  domain.reduce(st, p0);
+  assert.throws(() => domain.reduce(st, { type: "DEL", fetchedUri: uriOf(proj), path: exp.signature.canonical_storage_path, homeserverKey: "hs1", cursor: 11n }), /disagrees/);
+  assert.throws(() => domain.reduce(st, { type: "DEL", fetchedUri: "evil://x/pub/a.json", path: "/pub/a.json", cursor: 12n }), /fetched_uri/);
+  assert.equal(st.records.has(uriOf(proj)), true);
+  domain.reduce(st, { type: "DEL", fetchedUri: uriOf(proj), path: proj.signature.canonical_storage_path, homeserverKey: "hs1", cursor: 12n });
+  assert.equal(st.records.has(uriOf(proj)), false);
+});
+
+test("enforces /events-stream numeric BIGINT cursors, hard query caps, and untrusted pubky-nexus accelerator boundary", async () => {
+  const pk = GOLDEN.test_seeds.coordinator.pubkey_z32;
+  const q = buildEventsStreamQuery({ users: [pk], cursor: "42", limit: 100, live: true });
+  assert.ok(q.includes(`user=${pk}`) && q.includes("cursor=42") && q.includes("live=true"));
+  assert.throws(() => parseNumericCursor("003663WYSAB00"), /non-decimal/);
+  assert.throws(() => parseNumericCursor(Number.MAX_SAFE_INTEGER + 1), /unsafe/);
+  assert.throws(() => crockfordDecodeTimestampId("ZZZZZZZZZZZZY"), /MAX_SAFE_INTEGER/);
+  assert.throws(() => buildEventsStreamQuery({ users: [`pubky${pk}`] }), /pubky-prefixed/);
+  assert.throws(() => buildEventsStreamQuery({ users: [`${pk}:1:2`] }), /malformed/);
+  assert.throws(() => buildEventsStreamQuery({ users: [pk], live: true, reverse: true }), /400/);
+  assert.throws(() => buildEventsStreamQuery({ users: Array(51).fill(pk) }), /1\.\.=50/);
+  assert.throws(() => buildEventsStreamQuery({ users: [pk], paths: ["/a/", "/b/", "/c/", "/d/", "/e/", "/f/"] }), /1\.\.=5/);
+  assert.throws(() => buildEventsStreamQuery({ users: [pk, GOLDEN.test_seeds.fork_coordinator.pubkey_z32], paths: ["/priv/common-knowledge/v1/state/"] }), /1 owner user/);
+
+  const proj = GOLDEN.public_records[0], projRaw = canonicalizeJcs(proj), projUri = uriOf(proj);
+  const frame = ["event: PUT", `data: ${projUri}`, "data: cursor: 9007199254740993", `data: content_hash: ${computeBlake3Etag(projRaw).slice(1, -1)}`, "data: event_time: 2026-12-20T12:00:00Z", ""].join("\n");
+  const evt = parseEventsStreamFrame(frame);
+  assert.equal(evt.cursor, 9007199254740993n);
+  assert.equal(matchesBlake3Hash(projRaw, evt.contentHash), true);
+  const tracker = new EventStreamCursorTracker();
+  tracker.advance("hs1", evt);
+  assert.equal(tracker.cursorOf("hs1"), 9007199254740993n);
+  assert.throws(() => tracker.advance("hs1", { ...evt, cursor: 9007199254740992n }), /rollback/);
+
+  // Malleated signature envelope rejected (closed-world 6-key)!
+  const malleated = structuredClone(proj); malleated.signature.evil_extra = "malleate";
+  assert.throws(() => verifyFetchedPublicRecord(canonicalizeJcs(malleated), projUri, GOLDEN_NOW_US), /closed-world 6-key/);
+
+  // Typed Perspective AST + untrusted accelerator + sovereign fallback!
+  for (const badAst of [
+    { kind: "perspective_ast_v1", collection: "projects", cypher: "MATCH (n) RETURN n" },
+    { kind: "perspective_ast_v1", collection: "projects", filters: [{ field: "project_slug", op: "eq", value: "x MATCH (n) DELETE n" }] },
+    { kind: "perspective_ast_v1", collection: "projects", filters: [{ field: "project_slug", op: "in", value: [["nested"]] }] },
+    { kind: "perspective_ast_v1", collection: "projects", filters: [{ field: "label", op: "eq", value: "UNION" }] },
+    { kind: "perspective_ast_v1", collection: "projects", filters: [{ field: "min_step", op: "eq", value: 10 }] },
+  ]) assert.throws(() => compilePerspectiveQuery(badAst));
+
+  const compiled = compilePerspectiveQuery({ kind: "perspective_ast_v1", collection: "projects", filters: [{ field: "project_slug", op: "in", value: ["olmicro-150m-diloco"] }], limit: 1 });
+  assert.equal(Object.isFrozen(compiled.filters[0].value), true);
+
+  const domain = createCommonKnowledgeDomain(), stAcc = domain.createEmptyState();
+  const proj2 = GOLDEN.public_records[12], proj2Uri = uriOf(proj2), expUri = uriOf(GOLDEN.public_records[2]);
+  const rawMap = new Map([[projUri, projRaw], [proj2Uri, canonicalizeJcs(proj2)], [expUri, canonicalizeJcs(GOLDEN.public_records[2])]]);
+  const resAcc = await domain.resolveWithUntrustedAccelerator({
+    ast: { kind: "perspective_ast_v1", collection: "projects", filters: [{ field: "project_slug", op: "eq", value: "olmicro-150m-diloco" }], limit: 1 },
+    acceleratorQuery: async () => [
+      { uri: "hf://org/model" }, { uri: projUri, catalog_license: "Apache-2.0 AND ODbL-1.0" },
+      { uri: `pubky://${GOLDEN.test_seeds.fork_coordinator.pubkey_z32}${proj.signature.canonical_storage_path}` },
+      { uri: expUri }, { uri: proj2Uri }, { uri: projUri },
+    ],
+    sovereignCrawl: async () => [],
+    fetchCanonicalUri: async (u) => ({ rawBytes: rawMap.get(u) ?? projRaw, etag: computeBlake3Etag(rawMap.get(u) ?? projRaw) }),
+    state: stAcc, nowUnixUs: GOLDEN_NOW_US,
+  });
+  assert.equal(resAcc.usedSovereignFallback, false);
+  assert.equal(resAcc.verified.length, 1);
+  assert.equal(resAcc.rejected.length, 5);
+
+  const resFb = await domain.resolveWithUntrustedAccelerator({
+    ast: { kind: "perspective_ast_v1", collection: "projects" },
+    acceleratorQuery: async () => { throw new Error("nexus offline"); },
+    sovereignCrawl: async () => [projUri],
+    fetchCanonicalUri: async () => ({ rawBytes: projRaw, etag: computeBlake3Etag(projRaw) }),
+    state: domain.createEmptyState(), nowUnixUs: GOLDEN_NOW_US,
+  });
+  assert.equal(resFb.usedSovereignFallback, true);
+  assert.equal(resFb.verified.length, 1);
+});
+
+test("P1-IDX-R1 & P1-IDX-R2: per-homeserver scoped rollback and pubky:// sharded listing containment", async () => {
+  const domain = createCommonKnowledgeDomain(), st = domain.createEmptyState();
+  const [projA, , expA, , , , , , , , , , projB, expB] = GOLDEN.public_records;
+  const ownerB = projB.author_pubkey, mutee = projA.author_pubkey;
+  const tagIdB = computeSocialTagId(uriOf(projB), "ck-verified");
+  const tagPathB = `/pub/social/v1/tags/${tagIdB}.json`, tagUriB = `pubky://${ownerB}${tagPathB}`;
+  const colPathB = "/pub/social/v1/collections/hsb-curated.json", colUriB = `pubky://${ownerB}${colPathB}`;
+  const mutePathB = `/priv/social/v1/mutes/${mutee}.json`, muteUriB = `pubky://${ownerB}${mutePathB}`;
+
+  // P1-IDX-R1: hsA puts cursor=1 (projA), hsB puts cursor=1..4 (projB, tagB, colB, muteB), hsA puts cursor=2 (expA), then hsA regresses to cursor=1!
+  domain.reduce(st, { type: "PUT", fetchedUri: uriOf(projA), path: projA.signature.canonical_storage_path, rawBytes: canonicalizeJcs(projA), homeserverKey: "hsA", cursor: 1n, nowUnixUs: GOLDEN_NOW_US });
+  domain.reduce(st, { type: "PUT", fetchedUri: uriOf(projB), path: projB.signature.canonical_storage_path, rawBytes: canonicalizeJcs(projB), homeserverKey: "hsB", cursor: 1n, nowUnixUs: GOLDEN_NOW_US });
+  domain.reduce(st, { type: "PUT", fetchedUri: tagUriB, path: tagPathB, rawBytes: JSON.stringify({ uri: uriOf(projB), label: "ck-verified", created_at: 1_797_773_400_000_000 }), homeserverKey: "hsB", cursor: 2n, nowUnixUs: GOLDEN_NOW_US });
+  domain.reduce(st, { type: "PUT", fetchedUri: colUriB, path: colPathB, rawBytes: JSON.stringify({ items: [{ uri: uriOf(projB) }], created_at: 1_797_773_400_000_000 }), homeserverKey: "hsB", cursor: 3n, nowUnixUs: GOLDEN_NOW_US });
+  domain.reduce(st, { type: "PUT", fetchedUri: muteUriB, path: mutePathB, rawBytes: JSON.stringify({ mutee, created_at: 1_797_773_400_000_000 }), homeserverKey: "hsB", cursor: 4n, nowUnixUs: GOLDEN_NOW_US });
+  domain.reduce(st, { type: "PUT", fetchedUri: uriOf(expA), path: expA.signature.canonical_storage_path, rawBytes: canonicalizeJcs(expA), homeserverKey: "hsA", cursor: 2n, nowUnixUs: GOLDEN_NOW_US });
+
+  const assertHsBIntact = () => {
+    assert.equal(st.records.has(uriOf(projB)), true);
+    assert.equal(st.tags.has(tagUriB), true);
+    assert.equal(st.collections.has(colUriB), true);
+    assert.equal(st.mutes.has(muteUriB), true);
+    assert.equal(st.cursors.get("hsB")?.cursor, 4n);
+  };
+
+  assert.throws(
+    () => domain.reduce(st, { type: "PUT", fetchedUri: uriOf(expA), path: expA.signature.canonical_storage_path, rawBytes: canonicalizeJcs(expA), homeserverKey: "hsA", cursor: 1n, nowUnixUs: GOLDEN_NOW_US }),
+    (err) => err.code === "CURSOR_ROLLBACK" && err.restoredCursor === 1n && err.hsKey === "hsA",
+  );
+  assert.equal(st.records.has(uriOf(projA)), true);
+  assert.equal(st.records.has(uriOf(expA)), false);
+  assert.equal(st.cursors.get("hsA")?.cursor, 1n);
+  assertHsBIntact();
+
+  // DEL on hsA at cursor=2 followed by hsA rollback to cursor=1 restores hsA's deleted projA without touching hsB!
+  domain.reduce(st, { type: "DEL", fetchedUri: uriOf(projA), path: projA.signature.canonical_storage_path, homeserverKey: "hsA", cursor: 2n });
+  assert.equal(st.records.has(uriOf(projA)), false);
+  assert.throws(
+    () => domain.reduce(st, { type: "PUT", fetchedUri: uriOf(expA), path: expA.signature.canonical_storage_path, rawBytes: canonicalizeJcs(expA), homeserverKey: "hsA", cursor: 1n, nowUnixUs: GOLDEN_NOW_US }),
+    (err) => err.code === "CURSOR_ROLLBACK" && err.restoredCursor === 1n,
+  );
+  assert.equal(st.records.has(uriOf(projA)), true);
+  assert.equal(st.cursors.get("hsA")?.cursor, 1n);
+  assertHsBIntact();
+
+  // Mixed reduceBatch: hsB uncommitted event undone, hsB pre-batch state untouched, hsA deep rollback to 0n preserved!
+  const hsBEvt = { type: "PUT", fetchedUri: uriOf(expB), path: expB.signature.canonical_storage_path, rawBytes: canonicalizeJcs(expB), homeserverKey: "hsB", cursor: 5n, nowUnixUs: GOLDEN_NOW_US };
+  const hsAE2 = { type: "PUT", fetchedUri: uriOf(expA), path: expA.signature.canonical_storage_path, rawBytes: canonicalizeJcs(expA), homeserverKey: "hsA", cursor: 2n, nowUnixUs: GOLDEN_NOW_US };
+  const hsAE0 = { type: "PUT", fetchedUri: uriOf(expA), path: expA.signature.canonical_storage_path, rawBytes: canonicalizeJcs(expA), homeserverKey: "hsA", cursor: 0n, nowUnixUs: GOLDEN_NOW_US };
+  assert.throws(() => domain.reduceBatch(st, [hsBEvt, hsAE2, hsAE0]), (err) => err.code === "CURSOR_ROLLBACK" && err.rolledBack === true);
+  assert.equal(st.records.has(uriOf(expB)), false);
+  assert.equal(st.records.has(uriOf(projA)), false);
+  assert.equal(st.cursors.has("hsA"), false);
+  assertHsBIntact();
+
+  // P1-IDX-R2: crawlShardedListing normalizes canonical pubky://<z32>/pub/... lines and enforces collectionPath containment & pubkey binding!
+  const colDir = "/pub/common-knowledge/v1/contributions/p/e/";
+  const ownerA = projA.author_pubkey;
+  const queried = [];
+  const resPubky = await crawlShardedListing({
+    collectionPath: colDir,
+    expectedPubkey: ownerA,
+    fetchPage: async ({ path, shallow }) => {
+      queried.push(path);
+      if (shallow) return [`pubky://${ownerA}${colDir}s000000000500/`, `${colDir}s000000000000/`];
+      return [`pubky://${ownerA}${path}0036642HKBT00.json`];
+    },
+  });
+  assert.deepEqual(queried, [colDir, `${colDir}s000000000500/`, `${colDir}s000000000000/`]);
+  assert.equal(resPubky.entries.length, 2);
+
+  for (const [badShards, expPk, errRe] of [
+    [[`pubky://${ownerB}${colDir}s000000000500/`], ownerA, /cross-origin/],
+    [[`pubky://${ownerA}${colDir}s000000000500/`, `pubky://${ownerB}${colDir}s000000000000/`], null, /cross-origin/],
+    [[`pubky://${ownerA}/pub/common-knowledge/v1/projects/other/`], ownerA, /escapes collection/],
+    [[`pubky://${ownerA}${colDir}`], ownerA, /escapes collection/],
+    [["/pub/common-knowledge/v1/other/s000000000500/"], null, /escapes collection/],
+    [[`pubky://${ownerA}${colDir}../evil/`], ownerA, /traversal/],
+    [["../evil/"], null, /traversal/],
+    [["https://evil.example/s000000000500/"], null, /invalid shard path/],
+  ]) {
+    await assert.rejects(() => crawlShardedListing({ collectionPath: colDir, expectedPubkey: expPk, fetchPage: async ({ shallow }) => (shallow ? badShards : []) }), errRe);
+  }
+});
+
+test("P1-IDX-R3-1..3: shared-URI rollback, viewer private mutes, and canonical PubkySocialCollectionContent", async () => {
+  const domain = createCommonKnowledgeDomain();
+  const [proj, , , , , ckpt1, , , , , , , proj2] = GOLDEN.public_records;
+  const projUri = uriOf(proj), projRaw = canonicalizeJcs(proj), proj2Uri = uriOf(proj2), proj2Raw = canonicalizeJcs(proj2);
+
+  // P1-IDX-R3-1: hsA & hsB both ingest shared projUri; hsA rollback preserves hsB's live record; rolling back both removes it!
+  const stSh = domain.createEmptyState();
+  const mkShared = (hs, c) => ({ type: "PUT", fetchedUri: projUri, path: proj.signature.canonical_storage_path, rawBytes: projRaw, homeserverKey: hs, cursor: c, nowUnixUs: GOLDEN_NOW_US });
+  domain.reduce(stSh, mkShared("hsA", 1n));
+  domain.reduce(stSh, mkShared("hsB", 1n));
+  assert.throws(() => domain.reduce(stSh, mkShared("hsA", 0n)), (e) => e.code === "CURSOR_ROLLBACK" && e.hsKey === "hsA");
+  assert.equal(stSh.records.has(projUri), true);
+  assert.equal(stSh.cursors.get("hsB")?.cursor, 1n);
+  assert.equal(domain.queryState(stSh).records.length, 1);
+  assert.throws(() => domain.reduce(stSh, mkShared("hsB", 0n)), (e) => e.code === "CURSOR_ROLLBACK" && e.hsKey === "hsB");
+  assert.equal(stSh.records.has(projUri), false);
+  assert.equal(domain.queryState(stSh).records.length, 0);
+
+  // Distinct-payload shared-URI rollback: hsA:t0 -> hsB:tB -> hsA:t2 -> rollback(hsA to cursor 1) MUST materialize hsB:tB!
+  const stSeq = domain.createEmptyState();
+  const tagAuthor = GOLDEN.test_seeds.independent_verifier.pubkey_z32, tagId = computeSocialTagId(projUri, "ck-verified");
+  const tagPath = `/pub/social/v1/tags/${tagId}.json`, tagUri = `pubky://${tagAuthor}${tagPath}`;
+  const mkTag = (hs, c, ts) => ({ type: "PUT", fetchedUri: tagUri, path: tagPath, rawBytes: JSON.stringify({ uri: projUri, label: "ck-verified", created_at: ts }), homeserverKey: hs, cursor: c, nowUnixUs: GOLDEN_NOW_US });
+  const t0 = 1_797_773_400_000_000, tB = 1_797_773_500_000_000, t2 = 1_797_773_600_000_000;
+  domain.reduce(stSeq, mkTag("hsA", 1n, t0));
+  domain.reduce(stSeq, mkTag("hsB", 1n, tB));
+  assert.equal(stSeq.tags.get(tagUri).createdAt, tB);
+  domain.reduce(stSeq, mkTag("hsA", 2n, t2));
+  assert.equal(stSeq.tags.get(tagUri).createdAt, t2);
+  assert.throws(() => domain.reduce(stSeq, mkTag("hsA", 1n, t0)), (e) => e.code === "CURSOR_ROLLBACK" && e.restoredCursor === 1n);
+  assert.equal(stSeq.tags.get(tagUri).createdAt, tB);
+  assert.throws(() => domain.reduce(stSeq, mkTag("hsB", 0n, tB)), (e) => e.code === "CURSOR_ROLLBACK" && e.restoredCursor === 0n);
+  assert.equal(stSeq.tags.get(tagUri).createdAt, t0);
+
+  // P1-IDX-R3-2: unscoped queries apply 0 mutes (1 or 2+ mute owners); explicit viewerPubkey enforces only that viewer's mutes!
+  const stM = domain.createEmptyState();
+  const viewerA = GOLDEN.test_seeds.independent_verifier.pubkey_z32, viewerB = GOLDEN.test_seeds.volunteer_contributor.pubkey_z32;
+  const mutedPk = proj.author_pubkey, mutePath = `/priv/social/v1/mutes/${mutedPk}.json`, muteUri = `pubky://${viewerA}${mutePath}`;
+  const mutedPk2 = proj2.author_pubkey, mutePath2 = `/priv/social/v1/mutes/${mutedPk2}.json`, muteUriB = `pubky://${viewerB}${mutePath2}`;
+  domain.reduce(stM, { type: "PUT", fetchedUri: projUri, path: proj.signature.canonical_storage_path, rawBytes: projRaw, nowUnixUs: GOLDEN_NOW_US });
+  domain.reduce(stM, { type: "PUT", fetchedUri: proj2Uri, path: proj2.signature.canonical_storage_path, rawBytes: proj2Raw, nowUnixUs: GOLDEN_NOW_US });
+  domain.reduce(stM, { type: "PUT", fetchedUri: muteUri, path: mutePath, rawBytes: JSON.stringify({ mutee: mutedPk, created_at: 1_797_773_400_000_000 }), cursor: 1n, nowUnixUs: GOLDEN_NOW_US });
+
+  const fetchMap = new Map([[projUri, projRaw], [proj2Uri, proj2Raw]]);
+  const runAcc = (viewerPubkey, offline = false) => domain.resolveWithUntrustedAccelerator({
+    ast: { kind: "perspective_ast_v1", collection: "projects" },
+    acceleratorQuery: async () => { if (offline) throw new Error("down"); return [projUri, proj2Uri]; },
+    sovereignCrawl: async () => [projUri, proj2Uri],
+    fetchCanonicalUri: async (u) => ({ rawBytes: fetchMap.get(u), etag: computeBlake3Etag(fetchMap.get(u)) }),
+    state: stM, nowUnixUs: GOLDEN_NOW_US, viewerPubkey,
+  });
+  // (a) Unscoped query with 1 mute owner in state.mutes returns unmuted results
+  assert.deepEqual(domain.queryState(stM).records.map((e) => e.uri), [projUri, proj2Uri]);
+  assert.deepEqual((await runAcc(undefined, false)).verified.map((e) => e.uri), [projUri, proj2Uri]);
+  // (b) Unscoped query with 2+ mute owners succeeds without throwing and returns unmuted results
+  domain.reduce(stM, { type: "PUT", fetchedUri: muteUriB, path: mutePath2, rawBytes: JSON.stringify({ mutee: mutedPk2, created_at: 1_797_773_400_000_000 }), cursor: 1n, nowUnixUs: GOLDEN_NOW_US });
+  assert.deepEqual(domain.queryState(stM).records.map((e) => e.uri), [projUri, proj2Uri]);
+  assert.deepEqual((await runAcc(undefined, false)).verified.map((e) => e.uri), [projUri, proj2Uri]);
+  assert.deepEqual((await runAcc(null, false)).verified.map((e) => e.uri), [projUri, proj2Uri]);
+  // (c) Scoped query with viewerPubkey enforces ONLY that viewer's mutes
+  const resA = await runAcc(viewerA, false);
+  assert.deepEqual(resA.verified.map((e) => e.uri), [proj2Uri]);
+  assert.equal(resA.rejected.some((r) => r.uri === projUri && /muted/.test(r.reason)), true);
+  assert.deepEqual((await runAcc(viewerA, true)).verified.map((e) => e.uri), [proj2Uri]);
+  assert.deepEqual((await runAcc(viewerB, false)).verified.map((e) => e.uri), [projUri]);
+  assert.equal(stM.records.has(projUri), true);
+  assert.deepEqual(domain.queryState(stM, { viewerPubkey: viewerA }).records.map((e) => e.uri), [proj2Uri]);
+  assert.deepEqual(domain.queryState(stM, { viewerPubkey: viewerB }).records.map((e) => e.uri), [projUri]);
+  await assert.rejects(() => runAcc("bad-z32-key", false), /invalid viewerPubkey/);
+  domain.reduce(stM, { type: "DEL", fetchedUri: muteUri, path: mutePath, cursor: 2n });
+  assert.deepEqual((await runAcc(viewerA, false)).verified.map((e) => e.uri), [projUri, proj2Uri]);
+
+  // P1-IDX-R3-3: canonical PubkySocialCollectionContent (`content: { items: [...] }` & JSON string) PUT, linksOf(), and DEL!
+  const stC = domain.createEmptyState();
+  const postPath = `/pub/social/v1/posts/${encodeTimestampId(1_797_773_400_000_000)}/${encodeTimestampId(1_797_773_400_000_000)}.json`;
+  const postUri = `pubky://${viewerA}${postPath}`, ckptUri = uriOf(ckpt1);
+  const canonObj = { kind: "collection", content: { title: "Curated", items: [{ uri: projUri, note: "p1" }, { uri: ckptUri }] }, created_at: 1_797_773_400_000_000 };
+  assert.deepEqual(domain.linksOf(canonObj), [projUri, ckptUri]);
+  const cRes = domain.reduce(stC, { type: "PUT", fetchedUri: postUri, path: postPath, rawBytes: JSON.stringify(canonObj), cursor: 1n, nowUnixUs: GOLDEN_NOW_US });
+  assert.equal(cRes.action, "indexed_social_collection");
+  assert.equal(cRes.collection.title, "Curated");
+  assert.deepEqual(domain.linksOf(cRes.collection), [projUri, ckptUri]);
+  const strCol = { kind: "collection", content: JSON.stringify({ items: [{ uri: projUri }] }), created_at: 1_797_773_400_000_000 };
+  assert.deepEqual(domain.linksOf(strCol), [projUri]);
+  assert.equal(domain.reduce(stC, { type: "PUT", fetchedUri: postUri, path: postPath, rawBytes: JSON.stringify(strCol), cursor: 2n, nowUnixUs: GOLDEN_NOW_US }).collection.items.length, 1);
+  assert.throws(() => domain.reduce(stC, { type: "PUT", fetchedUri: postUri, path: postPath, rawBytes: JSON.stringify({ kind: "collection", items: [{ uri: projUri }], content: { items: [{ uri: ckptUri }] }, created_at: 1_797_773_400_000_000 }), nowUnixUs: GOLDEN_NOW_US }), /dual items/);
+  assert.throws(() => domain.reduce(stC, { type: "PUT", fetchedUri: postUri, path: postPath, rawBytes: `{"kind":"collection","content":{"__proto__":{"p":1},"items":[{"uri":"${projUri}"}]},"created_at":1797773400000000}`, nowUnixUs: GOLDEN_NOW_US }), /disallowed content property/);
+  domain.reduce(stC, { type: "DEL", fetchedUri: postUri, path: postPath, cursor: 3n });
+  assert.equal(stC.collections.has(postUri), false);
+});
