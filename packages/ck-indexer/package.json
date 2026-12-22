@@ -1,0 +1,20 @@
+{
+  "name": "@common-knowledge/ck-indexer",
+  "version": "0.1.0",
+  "description": "Common Knowledge CommonKnowledgeDomain for @synonymdev/pubky-indexer 0.3.0 with fail-closed Ed25519, OL9 SPDX, zero-RCE tags, and untrusted accelerator boundaries",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "types": "./src/index.d.ts",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

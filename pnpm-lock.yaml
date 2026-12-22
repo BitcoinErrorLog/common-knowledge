@@ -37,6 +37,8 @@ importers:
         specifier: ^6.2.0
         version: 6.4.6(@types/node@26.6.12)
 
+  packages/ck-indexer: {}
+
 packages:
 
   '@esbuild/aix-ppc64@0.25.12':
