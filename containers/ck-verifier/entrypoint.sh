@@ -4,7 +4,7 @@
 set -eu
 
 [ "$(id -u)" -eq 1001 ] || { echo "FATAL: ck-verifier must run as UID 1001" >&2; exit 64; }
-PGDATA="${CK_PGDATA:-/var/lib/postgresql/data}"
+PGDATA="${CK_PGDATA:-/var/lib/ck-pgdata}"
 PGRUN="${CK_PGRUN:-/run/postgresql}"
 PG_USER="${CK_PG_USER:-ck_verifier}"
 TESTNET_DIR="${CK_TESTNET_DIR:-/var/lib/pubky-testnet}"
@@ -70,11 +70,30 @@ fi
 pg_ctl -D "${PGDATA}" -l "${TESTNET_DIR}/postgres.log" -w start >/dev/null
 PGPASSWORD="${PG_PASS}" createdb -h 127.0.0.1 -p "${PG_PORT}" -U "${PG_USER}" pubky_testnet 2>/dev/null || true
 
-export DATABASE_URL="postgres://${PG_USER}:${PG_PASS}@127.0.0.1:${PG_PORT}/pubky_testnet"
-export PUBKY_TESTNET_DATA_DIR="${TESTNET_DIR}" PUBKY_TESTNET_DHT_BOOTSTRAP="127.0.0.1:${CK_DHT_BOOTSTRAP##*:}"
-export PUBKY_TESTNET_PKARR_RELAY_BIND="0.0.0.0:${CK_PKARR_RELAY_PORT:-15411}" PUBKY_TESTNET_HTTP_RELAY_BIND="0.0.0.0:${CK_HTTP_RELAY_PORT:-15412}"
-export PUBKY_TESTNET_PUBLIC_HTTP_BIND="0.0.0.0:${CK_HOMESERVER_HTTP_PORT:-6286}" PUBKY_TESTNET_PUBLIC_HTTPS_BIND="0.0.0.0:${CK_HOMESERVER_HTTPS_PORT:-6287}"
-export PUBKY_TESTNET_ADMIN_BIND="127.0.0.1:6288" PUBKY_TESTNET_ADMIN_PASSWORD="${ADMIN_PASS}"
+HOMESERVER_TOML="${TESTNET_DIR}/homeserver.toml"
+PERSIST_DIR="${TESTNET_DIR}/persist"
+mkdir -p "${PERSIST_DIR}"
+chmod 0700 "${PERSIST_DIR}"
+rm -f "${PERSIST_DIR}/config.toml"
+cat > "${HOMESERVER_TOML}" <<EOF
+[general]
+signup_mode = "open"
+
+[admin]
+enabled = true
+listen_socket = "127.0.0.1:6288"
+admin_password = "${ADMIN_PASS}"
+
+[metrics]
+enabled = false
+listen_socket = "127.0.0.1:6289"
+
+[pkdns]
+icann_domain = "localhost"
+EOF
+chmod 0600 "${HOMESERVER_TOML}"
+
+export PUBKY_TESTNET_DATABASE_URL="postgres://${PG_USER}:${PG_PASS}@127.0.0.1:${PG_PORT}/pubky_testnet"
 
 cleanup() {
   [ -n "${TESTNET_PID:-}" ] && { kill "${TESTNET_PID}" 2>/dev/null || true; wait "${TESTNET_PID}" 2>/dev/null || true; }
@@ -82,7 +101,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-/usr/local/bin/pubky-testnet --data-dir "${TESTNET_DIR}" --admin-bind "127.0.0.1:6288" >"${TESTNET_DIR}/pubky-testnet.log" 2>&1 &
+/usr/local/bin/pubky-testnet --homeserver-config "${HOMESERVER_TOML}" persist "${PERSIST_DIR}" >"${TESTNET_DIR}/pubky-testnet.log" 2>&1 &
 TESTNET_PID=$!
 /usr/local/bin/ck-verifier-smoke-check.sh
 [ "$#" -gt 0 ] && exec "$@"

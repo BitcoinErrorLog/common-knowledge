@@ -365,7 +365,7 @@ def test_serve_mandatory_zero_egress_opencode_env_and_live_netns_bridge(tmp_path
     monkeypatch.setattr(serve_mod.sys, "platform", "darwin")
     monkeypatch.setattr(serve_mod.shutil, "which", lambda n: "/usr/bin/sandbox-exec" if n == "sandbox-exec" else None)
     mac_kind, mac_argv = detect_egress_wrapper(ck_home, host="127.0.0.1", port=9001) or ("", [])
-    assert mac_kind == "sandbox-exec" and "(deny network-outbound)" in mac_argv[2] and '"127.0.0.1:9001"' in mac_argv[2]
+    assert mac_kind == "sandbox-exec" and "(deny network-outbound)" in mac_argv[2] and "(allow network-outbound" not in mac_argv[2]
     monkeypatch.undo()
 
     # Plan checks + OpenCode CK_LOCAL_API_KEY env wiring (mock wrapper only if host lacks userns)
