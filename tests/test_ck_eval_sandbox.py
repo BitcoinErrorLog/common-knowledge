@@ -66,7 +66,7 @@ def test_sandbox_plan_verifier_limits_eval_cmd_whitelist_and_option_injection(tm
     mp.write_text("{}"); pd.mkdir()
     plan = build_sandbox_plan(SandboxConfig("net-001", "pubky_testnet", "rust", od, sdk_lane=LEGACY_SDK_LANE), oracle_manifest_path=mp, staged_patch_dir=pd)
     assert plan.verifier_cmd and "--memory=2g" in plan.verifier_cmd and "--cpus=2" in plan.verifier_cmd
-    assert any(f"uid={VERIFIER_UID},gid={VERIFIER_UID}" in a for a in plan.verifier_cmd)
+    assert f"--user={VERIFIER_UID}:{VERIFIER_UID}" in plan.verifier_cmd and any("/var/lib/ck-pgdata:" in a and ",U" in a and "uid=" not in a for a in plan.verifier_cmd)
     assert "--" in plan.candidate_cmd and all(m.endswith(":ro") for m in [plan.candidate_cmd[i + 1] for i, a in enumerate(plan.candidate_cmd) if a == "-v"])
     for bad_cmd in (("sh", "-c", "exit 0"), ("node", "/workspace/work/evil.js"), ("node", "/opt/ck/oracle/../../evil.js"), ("cargo", "test")):
         with pytest.raises(SandboxSecurityError):

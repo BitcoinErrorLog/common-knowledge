@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import hashlib, http.client, json, os, secrets, shutil, socket, stat, subprocess, sys, tempfile, threading, urllib.parse
+import hashlib, http.client, json, os, re, secrets, shutil, socket, stat, subprocess, sys, tempfile, threading, urllib.parse
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -13,28 +13,155 @@ from ck_runtime.tensor_io import assert_no_symlink_components, atomic_write_byte
 
 DEFAULT_HOST, DEFAULT_PORT = "127.0.0.1", 8787
 STRICT_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+_SEATBELT_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 MAX_SUN_PATH_BYTES = 100
 _VALID_EGRESS_KINDS = frozenset({"bwrap", "unshare", "sandbox-exec"})
 
 PINNED_QWEN3_CHAT_TEMPLATE = (
-    "{%- for message in messages -%}"
-    "<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"
-    "{%- endfor -%}"
-    "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}"
+    "{%- for message in messages %}\n"
+    "    {%- set content = '' %}\n"
+    "    {%- if message['content'] is defined and message['content'] is not none %}\n"
+    "        {%- if message['content'] is string %}\n"
+    "            {%- set content = message['content'] %}\n"
+    "        {%- else %}\n"
+    "            {%- set content = message['content'] | tojson %}\n"
+    "        {%- endif %}\n"
+    "    {%- endif %}\n"
+    "    {%- if message['role'] == 'tool' %}\n"
+    "        {%- if loop.first or messages[loop.index0 - 1]['role'] != 'tool' %}\n"
+    "            {{- '<|im_start|>user' }}\n"
+    "        {%- endif %}\n"
+    "        {{- '\\n<tool_response>\\n' }}{{- content }}{{- '\\n</tool_response>' }}\n"
+    "        {%- if loop.last or messages[loop.index0 + 1]['role'] != 'tool' %}\n"
+    "            {{- '<|im_end|>\\n' }}\n"
+    "        {%- endif %}\n"
+    "    {%- elif message['role'] == 'assistant' %}\n"
+    "        {{- '<|im_start|>assistant\\n' }}{{- content }}\n"
+    "        {%- if message['tool_calls'] is defined and message['tool_calls'] %}\n"
+    "            {%- for tool_call in message['tool_calls'] %}\n"
+    "                {%- if (loop.first and content) or (not loop.first) %}\n"
+    "                    {{- '\\n' }}\n"
+    "                {%- endif %}\n"
+    "                {%- if tool_call['function'] is defined and tool_call['function'] %}\n"
+    "                    {%- set tool_call = tool_call['function'] %}\n"
+    "                {%- endif %}\n"
+    "                {{- '<tool_call>\\n{\"name\": ' }}{{- tool_call['name'] | tojson }}{{- ', \"arguments\": ' }}\n"
+    "                {%- if tool_call['arguments'] is defined and tool_call['arguments'] is not none %}\n"
+    "                    {%- if tool_call['arguments'] is string %}\n"
+    "                        {{- tool_call['arguments'] }}\n"
+    "                    {%- else %}\n"
+    "                        {{- tool_call['arguments'] | tojson }}\n"
+    "                    {%- endif %}\n"
+    "                {%- else %}\n"
+    "                    {{- '{}' }}\n"
+    "                {%- endif %}\n"
+    "                {{- '}\\n</tool_call>' }}\n"
+    "            {%- endfor %}\n"
+    "        {%- endif %}\n"
+    "        {{- '<|im_end|>\\n' }}\n"
+    "    {%- else %}\n"
+    "        {{- '<|im_start|>' }}{{- message['role'] }}{{- '\\n' }}{{- content }}{{- '<|im_end|>\\n' }}\n"
+    "    {%- endif %}\n"
+    "{%- endfor %}\n"
+    "{%- if add_generation_prompt %}\n"
+    "    {{- '<|im_start|>assistant\\n' }}\n"
+    "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
+    "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
+    "    {%- endif %}\n"
+    "{%- endif -%}\n"
 )
 # Hardcoded literal SHA-256 pin (never derived dynamically at runtime).
-PINNED_QWEN3_TEMPLATE_SHA256 = "ff2b1046f133c1769b31955fe3db8a3ce41e7f26a8664f78e2f14efe3661e669"
-MACOS_SANDBOX_PROFILE = '(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "127.0.0.1:8787"))'
+PINNED_QWEN3_TEMPLATE_SHA256 = "ffde5de800fda830bd60bd8bb0173bfca009bc31a51ebf46adcf926c698b6ad3"
+_BUNDLED_QWEN3_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "qwen3-ck-v1.jinja"
+MACOS_SANDBOX_PROFILE = "(version 1)(allow default)(deny network-outbound)"
 _BWRAP_MINIMAL_RO = ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d")
 _FORBIDDEN_RO_DIRS = frozenset({Path("/"), Path("/home"), Path("/Users"), Path("/etc"), Path("/var"), Path("/run"), Path("/tmp"), Path("/proc"), Path("/dev")})
 _STRIPPED_ENV_KEYS = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY")
+_TRUSTED_WRAPPER_DIRS = ("/usr/bin", "/bin", "/usr/local/bin", "/run/current-system/sw/bin")
+_FORBIDDEN_WRAPPER_PREFIXES = ("/tmp/", "/private/tmp/", "/var/tmp/", "/private/var/tmp/")
+_BWRAP_ZERO_ARG_FLAGS = frozenset({"--unshare-net", "--die-with-parent"})
+_BWRAP_ONE_ARG_FLAGS = frozenset({"--dev", "--proc", "--tmpfs"})
+_BWRAP_TWO_ARG_FLAGS = frozenset({"--ro-bind", "--bind"})
+_UNSHARE_MOUNT_CMD_RUN = 'mount -t tmpfs -o mode=0700,size=16m tmpfs /run && exec "$@"'
+_UNSHARE_MOUNT_CMD_RUN_TMP = 'mount -t tmpfs -o mode=0700,size=16m tmpfs /run && mount -t tmpfs -o mode=0700,size=64m tmpfs /tmp && exec "$@"'
+_UNSHARE_MOUNT_CMDS = frozenset({_UNSHARE_MOUNT_CMD_RUN, _UNSHARE_MOUNT_CMD_RUN_TMP})
+_UNSHARE_EXACT_FLAGS = frozenset({"--net", "-n", "--mount-proc", "--map-root-user", "-r", "--mount", "-m", "--pid", "-p", "--fork", "-f", "--kill-child=SIGKILL"})
+_UNSHARE_SHORT_BUNDLE_RE = re.compile(r"\A-[rnmpf]+\Z")
+
+
+def _is_trusted_wrapper_realpath(resolved: str) -> bool:
+    if any(resolved.startswith(pfx) for pfx in _FORBIDDEN_WRAPPER_PREFIXES):
+        return False
+    trusted_parents = {os.path.realpath(d) for d in _TRUSTED_WRAPPER_DIRS} | set(_TRUSTED_WRAPPER_DIRS)
+    return str(Path(resolved).parent) in trusted_parents
+
+
+def _is_trusted_wrapper_bin(path_str: str, kind: str) -> bool:
+    if not isinstance(path_str, str) or not path_str or not os.path.isabs(path_str):
+        return False
+    if os.path.normpath(path_str) != path_str or Path(path_str).name != kind:
+        return False
+    if any(path_str.startswith(pfx) for pfx in _FORBIDDEN_WRAPPER_PREFIXES):
+        return False
+    if kind == "sandbox-exec":
+        return os.path.realpath(path_str) == os.path.realpath("/usr/bin/sandbox-exec")
+    which_p = shutil.which(kind)
+    if which_p is not None and _is_trusted_wrapper_realpath(os.path.realpath(which_p)):
+        return os.path.realpath(path_str) == os.path.realpath(which_p)
+    if str(Path(path_str).parent) not in _TRUSTED_WRAPPER_DIRS:
+        return False
+    if os.path.lexists(path_str):
+        return _is_trusted_wrapper_realpath(os.path.realpath(path_str))
+    return True
+
+
+def _validate_bwrap_opts(wrapper_opts: Sequence[str]) -> bool:
+    has_unshare_net = False
+    i, n = 0, len(wrapper_opts)
+    while i < n:
+        tok = wrapper_opts[i]
+        if tok in _BWRAP_ZERO_ARG_FLAGS:
+            if tok == "--unshare-net":
+                has_unshare_net = True
+            i += 1
+        elif tok in _BWRAP_ONE_ARG_FLAGS:
+            if i + 1 >= n or not wrapper_opts[i + 1]:
+                return False
+            i += 2
+        elif tok in _BWRAP_TWO_ARG_FLAGS:
+            if i + 2 >= n or not wrapper_opts[i + 1] or not wrapper_opts[i + 2]:
+                return False
+            if os.path.normpath(wrapper_opts[i + 1]).lstrip("/") == "" or os.path.normpath(wrapper_opts[i + 2]).lstrip("/") == "":
+                return False
+            i += 3
+        else:
+            return False
+    return has_unshare_net
+
+
+def _validate_unshare_opts(wrapper_opts: Sequence[str]) -> bool:
+    has_net = False
+    has_mount_proc = False
+    for tok in wrapper_opts:
+        if tok in _UNSHARE_EXACT_FLAGS:
+            if tok in {"--net", "-n"}:
+                has_net = True
+            elif tok == "--mount-proc":
+                has_mount_proc = True
+        elif _UNSHARE_SHORT_BUNDLE_RE.match(tok):
+            if "n" in tok[1:]:
+                has_net = True
+        else:
+            return False
+    return has_net and has_mount_proc
 
 
 def build_macos_sandbox_profile(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> str:
-    if not is_strict_loopback_host(host) or not (1 <= int(port) <= 65535):
-        raise ServeSecurityError(f"invalid sandbox loopback endpoint {host!r}:{port}")
-    h = f"[{host}]" if ":" in host else host
-    return f'(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "{h}:{int(port)}"))'
+    if not isinstance(host, str) or host not in _SEATBELT_LOOPBACK_HOSTS:
+        raise ServeSecurityError(f"invalid sandbox loopback endpoint {host!r}:{port!r}")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ServeSecurityError(f"invalid sandbox loopback port {port!r}")
+    return MACOS_SANDBOX_PROFILE
 
 
 class ServeSecurityError(ValueError):
@@ -91,6 +218,13 @@ def ensure_server_api_token(ck_home: Path) -> tuple[str, Path]:
 def ensure_pinned_chat_template(ck_home: Path, *, expected_sha256: str = PINNED_QWEN3_TEMPLATE_SHA256) -> tuple[Path, str]:
     """Verify and atomically materialize Common Knowledge's hardcoded SHA-256-pinned Qwen3 chat template."""
     raw = PINNED_QWEN3_CHAT_TEMPLATE.encode("utf-8")
+    if _BUNDLED_QWEN3_TEMPLATE_PATH.exists() or _BUNDLED_QWEN3_TEMPLATE_PATH.is_symlink():
+        try:
+            bundled = read_regular_nofollow(_BUNDLED_QWEN3_TEMPLATE_PATH, check_hardlink=True)
+        except ArtifactValidationError as exc:
+            raise ServeSecurityError(str(exc)) from exc
+        if bundled != raw or hashlib.sha256(bundled).hexdigest() != expected_sha256:
+            raise ServeSecurityError(f"bundled chat template SHA-256 {hashlib.sha256(bundled).hexdigest()} != pinned {expected_sha256}")
     mem_digest = hashlib.sha256(raw).hexdigest()
     if mem_digest != expected_sha256:
         raise ServeSecurityError(f"in-memory chat template SHA-256 {mem_digest} != pinned {expected_sha256}")
@@ -208,7 +342,7 @@ def detect_egress_wrapper(
 ) -> tuple[str, list[str]] | None:
     """Detect a functional OS zero-egress sandbox wrapper with minimal filesystem/socket exposure."""
     if sys.platform.startswith("linux"):
-        if bwrap := shutil.which("bwrap"):
+        if (bwrap := shutil.which("bwrap")) and _is_trusted_wrapper_realpath(os.path.realpath(bwrap)):
             bwrap_argv = [bwrap, "--unshare-net", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run"]
             rw_dirs = [ck_home, *extra_bind_dirs]
             for ro_s in _dedup_bwrap_ro_binds(ro_bind_paths, rw_dirs):
@@ -218,15 +352,17 @@ def detect_egress_wrapper(
             bwrap_argv.extend(["--die-with-parent", "--"])
             if subprocess.run([*bwrap_argv, "/bin/true"], capture_output=True, check=False, timeout=5).returncode == 0:
                 return ("bwrap", bwrap_argv)
-        if unshare := shutil.which("unshare"):
+        if (unshare := shutil.which("unshare")) and _is_trusted_wrapper_realpath(os.path.realpath(unshare)):
             all_paths = [ck_home, *extra_bind_dirs, *ro_bind_paths]
             uses_tmp = any(str(p).startswith("/tmp/") or str(p) == "/tmp" for p in all_paths)
-            mount_cmd = "mount -t tmpfs -o mode=0700,size=16m tmpfs /run" + ("" if uses_tmp else " && mount -t tmpfs -o mode=0700,size=64m tmpfs /tmp") + ' && exec "$@"'
+            mount_cmd = _UNSHARE_MOUNT_CMD_RUN if uses_tmp else _UNSHARE_MOUNT_CMD_RUN_TMP
             unshare_argv = [unshare, "-r", "-n", "-m", "-p", "-f", "--kill-child=SIGKILL", "--mount-proc", "--", "/bin/sh", "-c", mount_cmd, "--"]
             if subprocess.run([*unshare_argv, "/bin/true"], capture_output=True, check=False, timeout=5).returncode == 0:
                 return ("unshare", unshare_argv)
         return None
     if sys.platform == "darwin" and (sb := shutil.which("sandbox-exec")):
+        if os.path.realpath(sb) != os.path.realpath("/usr/bin/sandbox-exec"):
+            return None
         prof = build_macos_sandbox_profile(host, port)
         if subprocess.run([sb, "-p", prof, "/usr/bin/true"], capture_output=True, check=False, timeout=5).returncode == 0:
             return ("sandbox-exec", [sb, "-p", prof])
@@ -356,6 +492,8 @@ def build_opencode_config(
 ) -> dict[str, Any]:
     if not is_strict_loopback_host(host):
         raise ServeSecurityError(f"OpenCode local provider baseURL must bind 127.0.0.1 or ::1, got {host!r}")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ServeSecurityError(f"invalid port={port!r}")
     base_host = f"[{host}]" if ":" in host else host
     return {
         "$schema": "https://opencode.ai/config.json",
@@ -380,12 +518,14 @@ def build_serve_plan(
     write_opencode_config: Path | None = None, validate_artifacts: bool = True,
 ) -> dict[str, Any]:
     """Validate strict loopback, hardcoded template SHA-256 pin, token-via-env, and mandatory OS egress isolation."""
-    if not (1 <= int(port) <= 65535):
-        raise ServeSecurityError(f"invalid port={port}")
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ServeSecurityError(f"invalid port={port!r}")
     if not is_strict_loopback_host(host):
         raise ServeSecurityError(f"non-loopback or non-canonical bind host {host!r} rejected (only '127.0.0.1' or '::1' permitted)")
     if ctx_size not in VALID_QWEN3_CONTEXTS or slots < 1 or flash_attn not in {"on", "off"} or reasoning not in {"off", "auto", "on"}:
         raise ServeSecurityError(f"invalid ctx_size={ctx_size}, slots={slots}, flash_attn={flash_attn!r}, or reasoning={reasoning!r}")
+    if not isinstance(llama_server_bin, str) or not llama_server_bin or llama_server_bin.startswith("-"):
+        raise ServeSecurityError(f"invalid llama_server_bin={llama_server_bin!r}")
 
     try:
         if validate_artifacts:
@@ -440,9 +580,9 @@ def build_serve_plan(
         "--api-key-file", str(token_path), "--chat-template-file", str(tpl_path), "--no-webui", "--metrics",
     ]
     if reasoning == "off":
-        server_argv.extend(["--reasoning-budget", "0"])
+        server_argv.extend(["--reasoning", "off", "--reasoning-budget", "0"])
     else:
-        server_argv.extend(["--reasoning-format", reasoning_format])
+        server_argv.extend(["--reasoning", reasoning, "--reasoning-format", reasoning_format])
         if reasoning_budget is not None:
             server_argv.extend(["--reasoning-budget", str(int(reasoning_budget))])
     for lp in lora_paths:
@@ -511,27 +651,118 @@ def _safe_unlink_socket(sock_p: Path) -> None:
 
 def launch_serve(plan: dict[str, Any]) -> int:
     kind = plan.get("egress_isolation_kind")
-    exec_argv = list(plan.get("_exec_argv") or [])
-    if plan.get("egress_isolated") is not True or kind not in _VALID_EGRESS_KINDS or not exec_argv or Path(str(exec_argv[0])).name != kind:
+    raw_argv = plan.get("_exec_argv")
+    if plan.get("egress_isolated") is not True or kind not in _VALID_EGRESS_KINDS or not isinstance(raw_argv, (list, tuple)) or not raw_argv or not all(isinstance(a, str) and bool(a) for a in raw_argv):
         raise ServeSecurityError("OS zero-egress wrapper (bwrap/unshare/sandbox-exec) is required to launch serve")
-    if (kind == "bwrap" and any(exec_argv[i : i + 3] == ["--ro-bind", "/", "/"] for i in range(len(exec_argv)))) or (kind == "unshare" and "--mount-proc" not in exec_argv) or (kind == "sandbox-exec" and (len(exec_argv) < 3 or "(deny network-outbound)" not in str(exec_argv[2]))):
+    exec_argv = list(raw_argv)
+    if Path(exec_argv[0]).name != kind:
+        raise ServeSecurityError("OS zero-egress wrapper (bwrap/unshare/sandbox-exec) is required to launch serve")
+    target_bin = plan.get("_llama_bin", "llama-server")
+    if not isinstance(target_bin, str) or not target_bin or target_bin.startswith("-"):
         raise ServeSecurityError(f"weak or unhardened {kind} sandbox argv rejected")
-    if not is_strict_loopback_host(str(plan.get("host", ""))):
-        raise ServeSecurityError(f"launch_serve requires strict loopback host, got {plan.get('host')!r}")
-    target_bin = str(plan.get("_llama_bin", "llama-server"))
+    host = plan.get("host")
+    if not isinstance(host, str) or not is_strict_loopback_host(host):
+        raise ServeSecurityError(f"launch_serve requires strict loopback host, got {host!r}")
+    if not _is_trusted_wrapper_bin(exec_argv[0], kind):
+        raise ServeSecurityError(f"weak or unhardened {kind} sandbox argv rejected")
+
+    if kind == "sandbox-exec":
+        if len(exec_argv) < 4 or exec_argv[1] != "-p" or exec_argv[2] != MACOS_SANDBOX_PROFILE:
+            raise ServeSecurityError("weak or unhardened sandbox-exec sandbox argv rejected")
+        cmd_idx = 4 if exec_argv[3] == "--" else 3
+        if len(exec_argv) <= cmd_idx or exec_argv[cmd_idx] != target_bin or exec_argv[cmd_idx].startswith("-"):
+            raise ServeSecurityError("weak or unhardened sandbox-exec sandbox argv rejected")
+    elif kind == "bwrap":
+        if "--" not in exec_argv:
+            raise ServeSecurityError("weak or unhardened bwrap sandbox argv rejected")
+        first_dd = exec_argv.index("--")
+        wrapper_opts = exec_argv[1:first_dd]
+        if not _validate_bwrap_opts(wrapper_opts) or len(exec_argv) <= first_dd + 1 or exec_argv[first_dd + 1] != target_bin:
+            raise ServeSecurityError("weak or unhardened bwrap sandbox argv rejected")
+        cmd_idx = first_dd + 1
+    else:
+        if "--" not in exec_argv:
+            raise ServeSecurityError("weak or unhardened unshare sandbox argv rejected")
+        first_dd = exec_argv.index("--")
+        wrapper_opts = exec_argv[1:first_dd]
+        if not _validate_unshare_opts(wrapper_opts) or len(exec_argv) <= first_dd + 1:
+            raise ServeSecurityError("weak or unhardened unshare sandbox argv rejected")
+        next_tok = exec_argv[first_dd + 1]
+        if next_tok == "/bin/sh" or Path(next_tok).name == "sh":
+            if (
+                len(exec_argv) <= first_dd + 5
+                or exec_argv[first_dd + 1 : first_dd + 3] != ["/bin/sh", "-c"]
+                or exec_argv[first_dd + 3] not in _UNSHARE_MOUNT_CMDS
+                or exec_argv[first_dd + 4] != "--"
+                or exec_argv[first_dd + 5] != target_bin
+            ):
+                raise ServeSecurityError("weak or unhardened unshare sandbox argv rejected")
+            cmd_idx = first_dd + 5
+        else:
+            if next_tok != target_bin:
+                raise ServeSecurityError("weak or unhardened unshare sandbox argv rejected")
+            cmd_idx = first_dd + 1
+
+    plan_port = plan.get("port")
+    if isinstance(plan_port, bool) or not isinstance(plan_port, int) or not (1 <= plan_port <= 65535):
+        raise ServeSecurityError(f"launch_serve requires valid port, got {plan_port!r}")
+
+    allow_unix_host = plan.get("bridge_mode") == "af_unix_netns" and isinstance(plan.get("unix_socket_path"), str)
+    unix_host = str(plan["unix_socket_path"]) if allow_unix_host else None
+    child_args = exec_argv[cmd_idx + 1 :]
+    idx = 0
+    while idx < len(child_args):
+        arg = child_args[idx]
+        if arg == "--host" or arg.startswith("--host="):
+            if arg == "--host":
+                if idx + 1 >= len(child_args):
+                    raise ServeSecurityError("missing --host value in serve argv")
+                hval = child_args[idx + 1]; idx += 2
+            else:
+                hval = arg.split("=", 1)[1]; idx += 1
+            if not ((allow_unix_host and hval == unix_host) or (is_strict_loopback_host(hval) and hval == host)):
+                raise ServeSecurityError(f"disallowed --host value in serve argv: {hval!r}")
+            continue
+        if arg == "--port" or arg.startswith("--port="):
+            if arg == "--port":
+                if idx + 1 >= len(child_args):
+                    raise ServeSecurityError("missing --port value in serve argv")
+                pval = child_args[idx + 1]; idx += 2
+            else:
+                pval = arg.split("=", 1)[1]; idx += 1
+            if not (pval.isascii() and pval.isdigit()) or not (1 <= int(pval) <= 65535) or int(pval) != plan_port:
+                raise ServeSecurityError(f"disallowed --port value in serve argv: {pval!r}")
+            continue
+        if arg == "--api-key" or arg.startswith("--api-key="):
+            raise ServeSecurityError("cleartext --api-key on argv rejected; use --api-key-file")
+        idx += 1
+
+    raw_env = plan.get("_exec_env")
+    if not isinstance(raw_env, dict):
+        raise ServeSecurityError("launch_serve requires dict _exec_env")
+    exec_env = {str(k): str(v) for k, v in raw_env.items() if str(k) not in _STRIPPED_ENV_KEYS}
+    if "LLAMA_ARG_HOST" in exec_env:
+        eh = exec_env["LLAMA_ARG_HOST"]
+        if not ((allow_unix_host and eh == unix_host) or (is_strict_loopback_host(eh) and eh == host)):
+            raise ServeSecurityError(f"non-loopback LLAMA_ARG_HOST rejected: {eh!r}")
+    if "LLAMA_ARG_PORT" in exec_env:
+        ep = exec_env["LLAMA_ARG_PORT"]
+        if not (ep.isascii() and ep.isdigit()) or not (1 <= int(ep) <= 65535) or int(ep) != plan_port:
+            raise ServeSecurityError(f"invalid LLAMA_ARG_PORT rejected: {ep!r}")
+
     if shutil.which(target_bin) is None and not Path(target_bin).is_file():
         raise FileNotFoundError(f"llama-server binary not found: {target_bin!r}")
     bridge: LoopbackUnixBridge | None = None
     sock_p: Path | None = None
     temp_dir: Path | None = Path(plan["_temp_sock_dir"]) if plan.get("_temp_sock_dir") else None
-    if plan.get("bridge_mode") == "af_unix_netns" and isinstance(plan.get("unix_socket_path"), str):
-        sock_p = Path(plan["unix_socket_path"])
+    if allow_unix_host and unix_host is not None:
+        sock_p = Path(unix_host)
         _ensure_owner_only_dir(sock_p.parent)
         _safe_unlink_socket(sock_p)
-        bridge = LoopbackUnixBridge(str(plan["host"]), int(plan["port"]), sock_p)
+        bridge = LoopbackUnixBridge(host, plan_port, sock_p)
         bridge.start()
     try:
-        return int(subprocess.run(list(plan["_exec_argv"]), shell=False, env=plan["_exec_env"], umask=0o177, check=False).returncode)
+        return int(subprocess.run(exec_argv, shell=False, env=exec_env, umask=0o177, check=False).returncode)
     finally:
         if bridge is not None:
             bridge.close()

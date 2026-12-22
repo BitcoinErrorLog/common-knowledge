@@ -3,10 +3,10 @@
 
 from __future__ import annotations
 
-import json, math, os, re, struct
+import json, math, os, re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Sequence
 
 for _blas_env in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ[_blas_env] = "1"
@@ -18,10 +18,10 @@ from ck_core.jcs import loads_strict_ijson
 from ck_core.spdx import validate_spdx_expression
 from ck_core.validators import ArtifactValidationError, GGUF_FILE_TYPE_ALLOWED_TENSORS, reject_banned_magic_and_polyglots, validate_gguf_bytes, validate_safetensors_bytes
 from ck_runtime.lora import LoraGateError, export_lora_to_gguf, parse_strict_adapter_config
-from ck_runtime.tensor_io import (GGUF_TYPE_ARRAY, GGUF_TYPE_FLOAT32, GGUF_TYPE_STRING, GGUF_TYPE_UINT32, RawGgufBytes, TensorData, _GGML_TO_ST, _ST_TO_GGML, assert_no_symlink_components, atomic_write_bytes, canonical_adapter_sha256, canonical_layer_base_from_lora_name, dequant_q4_0_bytes, file_digests, gguf_to_peft_lora_name, hf_to_gguf_base_weight_name, matrix_to_tensor, parse_gguf_header, parse_safetensors_header_prefix, read_gguf_tensor_slice, read_regular_nofollow, read_safetensors_tensor_slice, stream_file_digests, stream_raw_slice, stream_write_gguf_v3, stream_write_safetensors, tensor_from_floats, tensor_to_f64_list, tensor_to_f64_matrix, write_safetensors)
+from ck_runtime.tensor_io import (GGUF_TYPE_ARRAY, GGUF_TYPE_FLOAT32, GGUF_TYPE_STRING, GGUF_TYPE_UINT32, RawGgufBytes, TensorData, _GGML_TO_ST, _ST_TO_GGML, assert_no_symlink_components, atomic_write_bytes, canonical_adapter_sha256, canonical_layer_base_from_lora_name, dequant_q4_0_bytes, file_digests, gguf_to_peft_lora_name, hf_to_gguf_base_weight_name, parse_gguf_header, parse_safetensors_header_prefix, read_gguf_tensor_slice, read_regular_nofollow, read_safetensors_tensor_slice, stream_file_digests, stream_raw_slice, stream_write_gguf_v3, stream_write_safetensors, write_safetensors)
 
 EXIT_CLI_PARSE, EXIT_ENERGY_FLOOR, MIN_ENERGY_FLOOR = 2, 25, 0.95
-_HEX64_RE, _INV_2_52 = re.compile(r"\A[0-9a-f]{64}\Z"), 2.0 ** -52
+_HEX64_RE, _INV_2_52, _ROW_BLOCK = re.compile(r"\A[0-9a-f]{64}\Z"), 2.0 ** -52, 512
 
 MERGE_MANIFEST_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "additionalProperties": False,
@@ -70,78 +70,234 @@ def hmt_u_from_u64(word: int) -> float:
     return ((word >> 12) + 0.5) * _INV_2_52
 
 
-def generate_hmt_omega(d_in: int, l_cols: int, merge_seed_hex: str, layer_name: str) -> list[list[float]]:
+def _as_f64_2d(mat: Sequence[Sequence[float]] | np.ndarray) -> np.ndarray:
+    if isinstance(mat, np.ndarray):
+        if mat.ndim != 2:
+            raise MergeConfigError(f"expected 2D matrix, got ndim={mat.ndim}")
+        return np.ascontiguousarray(mat, dtype=np.float64)
+    if not mat:
+        return np.empty((0, 0), dtype=np.float64)
+    cols = len(mat[0])
+    if any(len(row) != cols for row in mat):
+        raise MergeConfigError("ragged 2D matrix")
+    return np.array(mat, dtype=np.float64, order="C")
+
+
+def _tensor_to_f64_array(tensor: TensorData) -> np.ndarray:
+    if tensor.dtype not in {"F32", "F64", "F16", "BF16"}:
+        raise ArtifactValidationError(f"tensor dtype {tensor.dtype!r} is not float")
+    if tensor.numel == 0:
+        return np.empty(tensor.shape, dtype=np.float64)
+    if tensor.dtype == "BF16":
+        u32 = np.frombuffer(tensor.data, dtype="<u2").astype(np.uint32) << np.uint32(16)
+        arr = u32.view("<f4").reshape(tensor.shape).astype(np.float64)
+    else:
+        dt_map = {"F32": "<f4", "F64": "<f8", "F16": "<f2"}
+        arr = np.frombuffer(tensor.data, dtype=dt_map[tensor.dtype]).reshape(tensor.shape).astype(np.float64, copy=(tensor.dtype == "F64"))
+    if not np.all(np.isfinite(arr)):
+        raise ArtifactValidationError("non-finite float decoded from tensor")
+    return arr
+
+
+def _array_to_tensor(arr: np.ndarray, dtype: str = "F32") -> TensorData:
+    f64 = np.ascontiguousarray(arr, dtype=np.float64)
+    if dtype not in {"F32", "F64", "F16", "BF16"} or not np.all(np.isfinite(f64)):
+        raise ArtifactValidationError(f"invalid float tensor shape={f64.shape!r} dtype={dtype!r}")
+    if f64.size == 0:
+        return TensorData(dtype, tuple(int(d) for d in f64.shape), b"")
+    if dtype == "BF16":
+        f32 = f64.astype("<f4")
+        if not np.all(np.isfinite(f32)):
+            raise ArtifactValidationError("non-finite BF16 value")
+        bits = f32.view("<u4")
+        u16 = ((bits + np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
+        if np.any((u16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+            raise ArtifactValidationError("non-finite BF16 value after rounding")
+        return TensorData("BF16", tuple(int(d) for d in f64.shape), u16.tobytes())
+    dt_map = {"F32": "<f4", "F64": "<f8", "F16": "<f2"}
+    out = f64.astype(dt_map[dtype])
+    if not np.all(np.isfinite(out)):
+        raise ArtifactValidationError(f"non-finite {dtype} value after cast")
+    return TensorData(dtype, tuple(int(d) for d in f64.shape), out.tobytes())
+
+
+def _kbn_step_np(total: np.ndarray, comp: np.ndarray, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    t = total + x
+    ge = np.abs(total) >= np.abs(x)
+    comp += np.where(ge, (total - t) + x, (x - t) + total)
+    return t, comp
+
+
+def _generate_hmt_omega_np(d_in: int, l_cols: int, merge_seed_hex: str, layer_name: str) -> np.ndarray:
     if not _HEX64_RE.match(merge_seed_hex) or d_in < 1 or l_cols < 1:
         raise MergeConfigError(f"invalid HMT Omega parameters: d_in={d_in}, l_cols={l_cols}")
-    stream = blake3.blake3(b"common-knowledge-svd-v1\x00" + merge_seed_hex.encode() + b"\x00" + layer_name.encode()).digest(length=d_in * ((l_cols + 1) // 2) * 16)
-    omega, pos, two_pi = [], 0, 2.0 * math.pi
-    for _ in range(d_in):
-        row = [0.0] * l_cols
-        for col in range(0, l_cols, 2):
-            w1, w2 = struct.unpack_from("<QQ", stream, pos); pos += 16
-            r, ang = math.sqrt(-2.0 * math.log(hmt_u_from_u64(w1))), two_pi * hmt_u_from_u64(w2)
-            row[col] = r * math.cos(ang)
-            if col + 1 < l_cols:
-                row[col + 1] = r * math.sin(ang)
-        omega.append(row)
+    pairs = (l_cols + 1) // 2
+    stream = blake3.blake3(b"common-knowledge-svd-v1\x00" + merge_seed_hex.encode() + b"\x00" + layer_name.encode()).digest(length=d_in * pairs * 16)
+    words = np.frombuffer(stream, dtype="<u8").reshape((d_in, pairs, 2))
+    u1 = ((words[:, :, 0] >> np.uint64(12)).astype(np.float64) + 0.5) * _INV_2_52
+    u2 = ((words[:, :, 1] >> np.uint64(12)).astype(np.float64) + 0.5) * _INV_2_52
+    r = np.sqrt(-2.0 * np.log(u1))
+    ang = (2.0 * math.pi) * u2
+    omega = np.empty((d_in, l_cols), dtype=np.float64)
+    omega[:, 0::2] = r * np.cos(ang)
+    if l_cols > 1:
+        omega[:, 1::2] = (r * np.sin(ang))[:, : l_cols // 2]
     return omega
 
 
-def dare_mask_and_rescale_f64(delta: Sequence[Sequence[float]], drop_rate: float, merge_seed_hex: str, adapter_sha256: str, layer_name: str) -> list[list[float]]:
+def generate_hmt_omega(d_in: int, l_cols: int, merge_seed_hex: str, layer_name: str) -> list[list[float]]:
+    return _generate_hmt_omega_np(d_in, l_cols, merge_seed_hex, layer_name).tolist()
+
+
+def _dare_mask_and_rescale_np(delta: np.ndarray, drop_rate: float, merge_seed_hex: str, adapter_sha256: str, layer_name: str) -> np.ndarray:
     if not (math.isfinite(drop_rate) and 0.0 <= drop_rate < 1.0) or not _HEX64_RE.match(merge_seed_hex) or not _HEX64_RE.match(adapter_sha256):
         raise MergeConfigError(f"invalid DARE parameters: drop_rate={drop_rate!r}")
-    d_out, d_in = len(delta), (len(delta[0]) if delta else 0)
-    if d_out * d_in == 0 or drop_rate == 0.0:
-        return [[float(x) for x in row] for row in delta]
-    raw = blake3.blake3(b"common-knowledge-dare-v1\x00" + merge_seed_hex.encode() + b"\x00" + adapter_sha256.encode() + b"\x00" + layer_name.encode()).digest(length=4 * d_out * d_in)
-    thresh, inv_k = math.ceil(drop_rate * 4_294_967_296), 1.0 / (1.0 - drop_rate)
-    return [[float(delta[r][c]) * inv_k if struct.unpack_from("<I", raw, (r * d_in + c) * 4)[0] >= thresh else 0.0 for c in range(d_in)] for r in range(d_out)]
+    if delta.size == 0 or drop_rate == 0.0:
+        return delta.copy()
+    thresh = math.ceil(drop_rate * 4_294_967_296)
+    if thresh >= 4_294_967_296:
+        return np.zeros_like(delta)
+    raw = blake3.blake3(b"common-knowledge-dare-v1\x00" + merge_seed_hex.encode() + b"\x00" + adapter_sha256.encode() + b"\x00" + layer_name.encode()).digest(length=4 * delta.size)
+    words = np.frombuffer(raw, dtype="<u4").reshape(delta.shape)
+    u_thresh, inv_k = np.uint32(thresh), 1.0 / (1.0 - drop_rate)
+    out = np.empty_like(delta)
+    for r0 in range(0, delta.shape[0], _ROW_BLOCK):
+        r1 = min(delta.shape[0], r0 + _ROW_BLOCK)
+        out[r0:r1] = np.where(words[r0:r1] >= u_thresh, delta[r0:r1] * inv_k, 0.0)
+    return out
 
 
-def ties_trim_f64(delta: Sequence[Sequence[float]], density: float) -> list[list[float]]:
+def dare_mask_and_rescale_f64(delta: Sequence[Sequence[float]] | np.ndarray, drop_rate: float, merge_seed_hex: str, adapter_sha256: str, layer_name: str) -> list[list[float]]:
+    return _dare_mask_and_rescale_np(_as_f64_2d(delta), drop_rate, merge_seed_hex, adapter_sha256, layer_name).tolist()
+
+
+def _ties_trim_np(delta: np.ndarray, density: float) -> np.ndarray:
     if not (math.isfinite(density) and 0.0 < density <= 1.0):
         raise MergeConfigError(f"density must be in (0.0, 1.0], got {density!r}")
-    d_out, d_in = len(delta), (len(delta[0]) if delta else 0)
-    if d_out * d_in == 0 or density == 1.0:
-        return [[float(x) for x in row] for row in delta]
-    flat = [(-abs(float(delta[r][c])), r * d_in + c, float(delta[r][c])) for r in range(d_out) for c in range(d_in)]
-    if not any(v != 0.0 for _, _, v in flat):
-        return [[0.0] * d_in for _ in range(d_out)]
-    flat.sort(key=lambda item: (item[0], item[1]))
-    out = [[0.0] * d_in for _ in range(d_out)]
-    for _, idx, fv in flat[: max(1, math.floor(density * d_out * d_in))]:
-        out[idx // d_in][idx % d_in] = fv
+    if delta.size == 0 or density == 1.0:
+        return delta.copy()
+    flat = delta.reshape(-1)
+    if not np.any(flat != 0.0):
+        return np.zeros_like(delta)
+    k = max(1, math.floor(density * flat.size))
+    if k >= flat.size:
+        return delta.copy()
+    abs_flat = np.abs(flat)
+    cutoff = float(-np.partition(-abs_flat, k - 1)[k - 1])
+    gt = abs_flat > cutoff
+    rem = k - int(np.count_nonzero(gt))
+    out_flat = np.zeros(flat.size, dtype=np.float64)
+    out_flat[gt] = flat[gt]
+    if rem > 0:
+        tie_idx = np.flatnonzero(abs_flat == cutoff)[:rem]
+        out_flat[tie_idx] = flat[tie_idx]
+    return out_flat.reshape(delta.shape)
+
+
+def ties_trim_f64(delta: Sequence[Sequence[float]] | np.ndarray, density: float) -> list[list[float]]:
+    return _ties_trim_np(_as_f64_2d(delta), density).tolist()
+
+
+def _kbn_accum_scalar_chunks(total: float, comp: float, arr: np.ndarray) -> tuple[float, float]:
+    flat = np.ascontiguousarray(arr, dtype=np.float64).reshape(-1)
+    for off in range(0, flat.size, 65_536):
+        for x in flat[off : off + 65_536].tolist():
+            t = total + x
+            comp += ((total - t) + x) if abs(total) >= abs(x) else ((x - t) + total)
+            total = t
+    return total, comp
+
+
+def _kbn_sum_1d_f64(arr: np.ndarray) -> float:
+    tot, comp = _kbn_accum_scalar_chunks(0.0, 0.0, arr)
+    return tot + comp
+
+
+def _kbn_sum_axis0(mat: np.ndarray) -> np.ndarray:
+    rows, cols = mat.shape
+    total = np.zeros(cols, dtype=np.float64)
+    comp = np.zeros(cols, dtype=np.float64)
+    for i in range(rows):
+        total, comp = _kbn_step_np(total, comp, mat[i])
+    return total + comp
+
+
+def _kbn_matmul_f64(lhs: np.ndarray, rhs: np.ndarray) -> np.ndarray:
+    m, k_dim = lhs.shape
+    if rhs.shape[0] != k_dim:
+        raise MergeConfigError(f"matmul shape mismatch: {k_dim} != {rhs.shape[0]}")
+    n = rhs.shape[1]
+    out = np.empty((m, n), dtype=np.float64)
+    if m == 0 or n == 0:
+        return out
+    blk = max(1, min(m, (512 * 1024) // max(1, n)))
+    for r0 in range(0, m, blk):
+        r1 = min(m, r0 + blk)
+        total = np.zeros((r1 - r0, n), dtype=np.float64)
+        comp = np.zeros((r1 - r0, n), dtype=np.float64)
+        for k in range(k_dim):
+            total, comp = _kbn_step_np(total, comp, lhs[r0:r1, k : k + 1] * rhs[k : k + 1, :])
+        out[r0:r1] = total + comp
     return out
 
 
-def contract_lora_delta_f64(mat_b: Sequence[Sequence[float]], mat_a: Sequence[Sequence[float]], scale: float) -> list[list[float]]:
-    d_out, rank = len(mat_b), (len(mat_b[0]) if mat_b else 0)
-    if len(mat_a) != rank:
-        raise MergeConfigError(f"LoRA rank mismatch: B has {rank}, A has {len(mat_a)}")
-    d_in = len(mat_a[0]) if rank else 0
-    return [[scale * kbn_sum(mat_b[r][k] * mat_a[k][c] for k in range(rank)) for c in range(d_in)] for r in range(d_out)]
+def _contract_lora_delta_np(mat_b: np.ndarray, mat_a: np.ndarray, scale: float) -> np.ndarray:
+    if mat_a.shape[0] != mat_b.shape[1]:
+        raise MergeConfigError(f"LoRA rank mismatch: B has {mat_b.shape[1]}, A has {mat_a.shape[0]}")
+    out = _kbn_matmul_f64(mat_b, mat_a)
+    if scale != 1.0:
+        out *= float(scale)
+    return out
 
 
-def reduce_deltas_f64(deltas: Sequence[Sequence[Sequence[float]]], weights: Sequence[float], *, method: str, density: float = 1.0, merge_lambda: float = 1.0) -> list[list[float]]:
+def contract_lora_delta_f64(mat_b: Sequence[Sequence[float]] | np.ndarray, mat_a: Sequence[Sequence[float]] | np.ndarray, scale: float) -> list[list[float]]:
+    return _contract_lora_delta_np(_as_f64_2d(mat_b), _as_f64_2d(mat_a), scale).tolist()
+
+
+def _reduce_deltas_np(deltas: Sequence[np.ndarray], weights: Sequence[float], *, method: str, density: float = 1.0, merge_lambda: float = 1.0, pre_trimmed: bool = False) -> np.ndarray:
     if method not in {"linear", "ties"} or not deltas or len(weights) != len(deltas):
         raise MergeConfigError(f"invalid reduction method={method!r} or mismatched weights")
-    m, d_out, d_in = len(deltas), len(deltas[0]), (len(deltas[0][0]) if deltas[0] else 0)
+    d_out, d_in = deltas[0].shape
+    if any(d.shape != (d_out, d_in) for d in deltas[1:]):
+        raise MergeConfigError("delta shape mismatch during reduction")
+    out = np.empty((d_out, d_in), dtype=np.float64)
+    if d_out == 0 or d_in == 0:
+        return out
+    wf = [float(w) for w in weights]
     if method == "linear":
-        return [[kbn_sum(weights[i] * deltas[i][r][c] for i in range(m)) for c in range(d_in)] for r in range(d_out)]
-    tr = [ties_trim_f64(d, density) for d in deltas]
-    out: list[list[float]] = []
-    for r in range(d_out):
-        row = [0.0] * d_in
-        for c in range(d_in):
-            mass = kbn_sum(weights[i] * tr[i][r][c] for i in range(m))
-            if mass == 0.0:
-                continue
-            sgn = 1 if mass > 0.0 else -1
-            act = [i for i in range(m) if tr[i][r][c] != 0.0 and ((1 if tr[i][r][c] > 0.0 else -1) == sgn)]
-            den = kbn_sum(weights[i] for i in act)
-            row[c] = 0.0 if den == 0.0 else merge_lambda * (kbn_sum(weights[i] * tr[i][r][c] for i in act) / den)
-        out.append(row)
+        for r0 in range(0, d_out, _ROW_BLOCK):
+            r1 = min(d_out, r0 + _ROW_BLOCK)
+            total = np.zeros((r1 - r0, d_in), dtype=np.float64)
+            comp = np.zeros((r1 - r0, d_in), dtype=np.float64)
+            for w, d in zip(wf, deltas):
+                total, comp = _kbn_step_np(total, comp, w * d[r0:r1])
+            out[r0:r1] = total + comp
+        return out
+    tr = deltas if pre_trimmed else [_ties_trim_np(d, density) for d in deltas]
+    lam = float(merge_lambda)
+    for r0 in range(0, d_out, _ROW_BLOCK):
+        r1 = min(d_out, r0 + _ROW_BLOCK)
+        blk_shp = (r1 - r0, d_in)
+        m_tot, m_comp = np.zeros(blk_shp, dtype=np.float64), np.zeros(blk_shp, dtype=np.float64)
+        for w, d in zip(wf, tr):
+            m_tot, m_comp = _kbn_step_np(m_tot, m_comp, w * d[r0:r1])
+        mass = m_tot + m_comp
+        sgn = np.where(mass > 0.0, 1.0, np.where(mass < 0.0, -1.0, 0.0))
+        n_tot, n_comp = np.zeros(blk_shp, dtype=np.float64), np.zeros(blk_shp, dtype=np.float64)
+        d_tot, d_comp = np.zeros(blk_shp, dtype=np.float64), np.zeros(blk_shp, dtype=np.float64)
+        for w, d in zip(wf, tr):
+            sl = d[r0:r1]
+            act = (mass != 0.0) & (sl != 0.0) & (np.where(sl > 0.0, 1.0, -1.0) == sgn)
+            n_tot, n_comp = _kbn_step_np(n_tot, n_comp, np.where(act, w * sl, 0.0))
+            d_tot, d_comp = _kbn_step_np(d_tot, d_comp, np.where(act, w, 0.0))
+        den = d_tot + d_comp
+        num = n_tot + n_comp
+        out[r0:r1] = np.where(den != 0.0, lam * (num / np.where(den != 0.0, den, 1.0)), 0.0)
     return out
+
+
+def reduce_deltas_f64(deltas: Sequence[Sequence[Sequence[float]]] | Sequence[np.ndarray], weights: Sequence[float], *, method: str, density: float = 1.0, merge_lambda: float = 1.0) -> list[list[float]]:
+    return _reduce_deltas_np([_as_f64_2d(d) for d in deltas], weights, method=method, density=density, merge_lambda=merge_lambda).tolist()
 
 
 def _transpose(mat: Sequence[Sequence[float]]) -> list[list[float]]:
@@ -149,51 +305,71 @@ def _transpose(mat: Sequence[Sequence[float]]) -> list[list[float]]:
 
 
 def kbn_matmul(a: Sequence[Sequence[float]], b: Sequence[Sequence[float]]) -> list[list[float]]:
-    k_dim = len(a[0]) if a else 0
-    if len(b) != k_dim:
-        raise MergeConfigError(f"matmul shape mismatch: {k_dim} != {len(b)}")
-    bt = _transpose(b)
-    return [[kbn_sum(ar[k] * bc[k] for k in range(k_dim)) for bc in bt] for ar in a]
+    return _kbn_matmul_f64(_as_f64_2d(a), _as_f64_2d(b)).tolist()
 
 
-def householder_qr_q(mat: Sequence[Sequence[float]]) -> list[list[float]]:
-    m, n = len(mat), (len(mat[0]) if mat else 0)
-    k_dim, r_mat, vs = min(m, n), [[float(x) for x in row] for row in mat], []
+def _householder_qr_q_np(mat: np.ndarray) -> np.ndarray:
+    m, n = mat.shape
+    k_dim = min(m, n)
+    if k_dim == 0:
+        return np.empty((m, 0), dtype=np.float64)
+    r_mat = mat.astype(np.float64, copy=True)
+    vs: list[tuple[int, np.ndarray | None, float]] = []
     for k in range(k_dim):
-        norm = math.sqrt(kbn_sum(r_mat[i][k] * r_mat[i][k] for i in range(k, m)))
+        col = r_mat[k:, k]
+        norm = math.sqrt(_kbn_sum_1d_f64(col * col))
         if norm == 0.0:
-            vs.append((k, [], 0.0)); continue
-        v = [r_mat[i][k] for i in range(k, m)]; v[0] -= (-norm if r_mat[k][k] >= 0.0 else norm)
-        v_sq = kbn_sum(vi * vi for vi in v)
+            vs.append((k, None, 0.0)); continue
+        v = col.copy()
+        v[0] -= (-norm if r_mat[k, k] >= 0.0 else norm)
+        v_sq = _kbn_sum_1d_f64(v * v)
         beta = (2.0 / v_sq) if v_sq != 0.0 else 0.0
         vs.append((k, v, beta))
         if beta:
-            for j in range(k, n):
-                sc = beta * kbn_sum(v[i - k] * r_mat[i][j] for i in range(k, m))
-                for i in range(k, m):
-                    r_mat[i][j] -= sc * v[i - k]
-    q_mat = [[1.0 if r == c else 0.0 for c in range(k_dim)] for r in range(m)]
+            sc = beta * _kbn_sum_axis0(v[:, np.newaxis] * r_mat[k:, k:])
+            r_mat[k:, k:] -= v[:, np.newaxis] * sc[np.newaxis, :]
+    q_mat = np.eye(m, k_dim, dtype=np.float64)
     for k, v, beta in reversed(vs):
-        if beta:
-            for j in range(k, k_dim):
-                sc = beta * kbn_sum(v[i - k] * q_mat[i][j] for i in range(k, m))
-                for i in range(k, m):
-                    q_mat[i][j] -= sc * v[i - k]
+        if beta and v is not None:
+            sc = beta * _kbn_sum_axis0(v[:, np.newaxis] * q_mat[k:, k:])
+            q_mat[k:, k:] -= v[:, np.newaxis] * sc[np.newaxis, :]
     return q_mat
 
 
-def exact_svd_lapack_f64(mat: Sequence[Sequence[float]]) -> tuple[list[list[float]], list[float], list[list[float]]]:
-    u_np, s_np, vh_np = np.linalg.svd(np.array(mat, dtype=np.float64, order="C"), full_matrices=False)
+def householder_qr_q(mat: Sequence[Sequence[float]]) -> list[list[float]]:
+    arr = _as_f64_2d(mat)
+    return [] if arr.size == 0 else _householder_qr_q_np(arr).tolist()
+
+
+def _exact_svd_lapack_np(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return np.linalg.svd(np.ascontiguousarray(mat, dtype=np.float64), full_matrices=False)
+
+
+def exact_svd_lapack_f64(mat: Sequence[Sequence[float]] | np.ndarray) -> tuple[list[list[float]], list[float], list[list[float]]]:
+    u_np, s_np, vh_np = _exact_svd_lapack_np(_as_f64_2d(mat))
     return u_np.tolist(), [float(x) for x in s_np.tolist()], vh_np.tolist()
 
 
-def hmt_randomized_svd_f64(mat: Sequence[Sequence[float]], r_out: int, merge_seed_hex: str, layer_name: str, *, q: int = 2, p: int = 16) -> tuple[list[list[float]], list[float], list[list[float]]]:
-    omega, mat_t = generate_hmt_omega(len(mat[0]) if mat else 0, r_out + p, merge_seed_hex, layer_name), _transpose(mat)
-    q_mat = householder_qr_q(kbn_matmul(mat, omega))
+def _hmt_randomized_svd_np(mat: np.ndarray, r_out: int, merge_seed_hex: str, layer_name: str, *, q: int = 2, p: int = 16) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    omega = _generate_hmt_omega_np(mat.shape[1], r_out + p, merge_seed_hex, layer_name)
+    mat_t = np.ascontiguousarray(mat.T)
+    q_mat = _householder_qr_q_np(_kbn_matmul_f64(mat, omega))
     for _ in range(q):
-        q_mat = householder_qr_q(kbn_matmul(mat, householder_qr_q(kbn_matmul(mat_t, q_mat))))
-    u_b, s_vals, vh = exact_svd_lapack_f64(kbn_matmul(_transpose(q_mat), mat))
-    return kbn_matmul(q_mat, u_b), s_vals, vh
+        q_mat = _householder_qr_q_np(_kbn_matmul_f64(mat, _householder_qr_q_np(_kbn_matmul_f64(mat_t, q_mat))))
+    u_b, s_vals, vh = _exact_svd_lapack_np(_kbn_matmul_f64(np.ascontiguousarray(q_mat.T), mat))
+    return _kbn_matmul_f64(q_mat, u_b), s_vals, vh
+
+
+def hmt_randomized_svd_f64(mat: Sequence[Sequence[float]] | np.ndarray, r_out: int, merge_seed_hex: str, layer_name: str, *, q: int = 2, p: int = 16) -> tuple[list[list[float]], list[float], list[list[float]]]:
+    u_np, s_np, vh_np = _hmt_randomized_svd_np(_as_f64_2d(mat), r_out, merge_seed_hex, layer_name, q=q, p=p)
+    return u_np.tolist(), [float(x) for x in s_np.tolist()], vh_np.tolist()
+
+
+def _canonicalize_svd_signs_np(u_mat: np.ndarray, vh_mat: np.ndarray, k: int) -> None:
+    for j in range(min(k, vh_mat.shape[0])):
+        if u_mat[int(np.argmax(np.abs(u_mat[:, j]))), j] < 0.0:
+            u_mat[:, j] = -u_mat[:, j]
+            vh_mat[j, :] = -vh_mat[j, :]
 
 
 def canonicalize_svd_signs(u_mat: list[list[float]], vh_mat: list[list[float]], k: int) -> None:
@@ -206,42 +382,61 @@ def canonicalize_svd_signs(u_mat: list[list[float]], vh_mat: list[list[float]], 
                 vh_mat[j][c] = -vh_mat[j][c]
 
 
-def refactor_delta_to_lora_f64(delta: Sequence[Sequence[float]], *, out_rank: int, min_energy: float, merge_seed_hex: str, layer_name: str, svd_mode: str = "auto") -> tuple[TensorData, TensorData, dict[str, Any]]:
+def _kbn_frobenius_sq_f64(arr: np.ndarray, *, divisor: float | None = None) -> float:
+    tot, comp = 0.0, 0.0
+    for r0 in range(0, arr.shape[0], _ROW_BLOCK):
+        blk = arr[r0 : min(arr.shape[0], r0 + _ROW_BLOCK)]
+        if divisor is not None:
+            blk = blk / divisor
+        tot, comp = _kbn_accum_scalar_chunks(tot, comp, blk * blk)
+    return tot + comp
+
+
+def refactor_delta_to_lora_f64(delta: Sequence[Sequence[float]] | np.ndarray, *, out_rank: int, min_energy: float, merge_seed_hex: str, layer_name: str, svd_mode: str = "auto") -> tuple[TensorData, TensorData, dict[str, Any]]:
     min_energy = parse_min_energy(min_energy)
     if out_rank < 1:
         raise MergeConfigError(f"out_rank must be >= 1, got {out_rank}")
-    d_out, d_in = len(delta), (len(delta[0]) if delta else 0)
-    max_abs = max((abs(v) for row in delta for v in row), default=0.0)
-    if not math.isfinite(max_abs):
+    delta_arr = _as_f64_2d(delta)
+    d_out, d_in = delta_arr.shape
+    if not np.all(np.isfinite(delta_arr)):
         raise MergeConfigError(f"non-finite value in merged delta for {layer_name!r}")
+    max_abs = float(np.max(np.abs(delta_arr))) if delta_arr.size else 0.0
     if max_abs == 0.0:
-        return matrix_to_tensor([[0.0] * out_rank for _ in range(d_out)], "F32"), matrix_to_tensor([[0.0] * d_in for _ in range(out_rank)], "F32"), {"layer_name": layer_name, "shape": [d_out, d_in], "svd_algorithm": "zero_norm_skip", "retained_frobenius_energy_sq": 1.0, "zero_norm": True}
+        return TensorData("F32", (d_out, out_rank), bytes(d_out * out_rank * 4)), TensorData("F32", (out_rank, d_in), bytes(out_rank * d_in * 4)), {"layer_name": layer_name, "shape": [d_out, d_in], "svd_algorithm": "zero_norm_skip", "retained_frobenius_energy_sq": 1.0, "zero_norm": True}
     inv_s = 1.0 / max_abs
-    scaled = [[v * inv_s for v in row] for row in delta]
-    s_tot = kbn_sum(v * v for row in scaled for v in row)
+    use_mul = math.isfinite(inv_s)
+    scaled = (delta_arr * inv_s) if use_mul else (delta_arr / max_abs)
+    s_tot = _kbn_frobenius_sq_f64(scaled)
     if not math.isfinite(s_tot) or s_tot <= 0.0:
         raise EnergyFloorError(f"invalid scaled norm on {layer_name!r}")
     if svd_mode == "hmt" or (svd_mode == "auto" and min(d_out, d_in) > 4096):
-        u_m, s_sc, vh_m, alg = *hmt_randomized_svd_f64(scaled, out_rank, merge_seed_hex, layer_name, q=2, p=16), "hmt_randomized_f64_q2_p16"
+        u_m, s_sc, vh_m = _hmt_randomized_svd_np(scaled, out_rank, merge_seed_hex, layer_name, q=2, p=16)
+        alg = "hmt_randomized_f64_q2_p16"
     elif svd_mode in {"auto", "lapack", "exact"}:
-        u_m, s_sc, vh_m, alg = *exact_svd_lapack_f64(scaled), "lapack_dgesdd_f64"
+        u_m, s_sc, vh_m = _exact_svd_lapack_np(scaled)
+        alg = "lapack_dgesdd_f64"
     else:
         raise MergeConfigError(f"unsupported svd_mode {svd_mode!r}")
-    eff_k = min(out_rank, len(s_sc))
-    canonicalize_svd_signs(u_m, vh_m, eff_k)
-    f64_ratio = kbn_sum(s_sc[j] * s_sc[j] for j in range(eff_k)) / s_tot
+    del scaled
+    eff_k = min(out_rank, int(s_sc.shape[0]))
+    _canonicalize_svd_signs_np(u_m, vh_m, eff_k)
+    f64_ratio = kbn_sum((s_sc[:eff_k] * s_sc[:eff_k]).tolist()) / s_tot
     if not math.isfinite(f64_ratio) or f64_ratio < min_energy:
         raise EnergyFloorError(f"layer {layer_name!r} f64 retained={f64_ratio:.6f} < {min_energy:.6f}")
-    b_out, a_out = [[0.0] * out_rank for _ in range(d_out)], [[0.0] * d_in for _ in range(out_rank)]
-    for j in range(eff_k):
-        rs = math.sqrt(max(0.0, s_sc[j] * max_abs))
-        for r in range(d_out):
-            b_out[r][j] = u_m[r][j] * rs
-        for c in range(d_in):
-            a_out[j][c] = rs * vh_m[j][c]
-    b_t, a_t = matrix_to_tensor(b_out, "F32"), matrix_to_tensor(a_out, "F32")
-    bf, af = tensor_to_f64_matrix(b_t), tensor_to_f64_matrix(a_t)
-    f32_ratio = 1.0 - (kbn_sum(((kbn_sum(bf[r][k] * af[k][c] for k in range(out_rank)) - delta[r][c]) * inv_s) ** 2 for r in range(d_out) for c in range(d_in)) / s_tot)
+    b_out = np.zeros((d_out, out_rank), dtype=np.float64)
+    a_out = np.zeros((out_rank, d_in), dtype=np.float64)
+    rs = np.sqrt(np.maximum(0.0, s_sc[:eff_k] * max_abs))
+    b_out[:, :eff_k] = u_m[:, :eff_k] * rs[np.newaxis, :]
+    a_out[:eff_k, :] = rs[:, np.newaxis] * vh_m[:eff_k, :]
+    b_t, a_t = _array_to_tensor(b_out, "F32"), _array_to_tensor(a_out, "F32")
+    bf, af = _tensor_to_f64_array(b_t), _tensor_to_f64_array(a_t)
+    err_tot, err_comp = 0.0, 0.0
+    for r0 in range(0, d_out, _ROW_BLOCK):
+        r1 = min(d_out, r0 + _ROW_BLOCK)
+        diff = _kbn_matmul_f64(bf[r0:r1], af) - delta_arr[r0:r1]
+        diff = (diff * inv_s) if use_mul else (diff / max_abs)
+        err_tot, err_comp = _kbn_accum_scalar_chunks(err_tot, err_comp, diff * diff)
+    f32_ratio = 1.0 - ((err_tot + err_comp) / s_tot)
     if not math.isfinite(f32_ratio) or f32_ratio < min_energy:
         raise EnergyFloorError(f"layer {layer_name!r} post-F32 retained={f32_ratio:.6f} < {min_energy:.6f}")
     return b_t, a_t, {"layer_name": layer_name, "shape": [d_out, d_in], "svd_algorithm": alg, "retained_frobenius_energy_sq": min(1.0, max(0.0, f32_ratio)), "zero_norm": False}
@@ -261,10 +456,14 @@ class AdapterIndex:
             raise MergeConfigError(f"invalid per-layer rank={r} or alpha={a} on {layer_name!r}")
         return (a / math.sqrt(r)) if self.use_rslora else (a / float(r))
 
-    def read_layer(self, layer_name: str) -> tuple[list[list[float]], list[list[float]]]:
+    def read_layer_np(self, layer_name: str) -> tuple[np.ndarray, np.ndarray]:
         da, db = self.layer_descs[layer_name]
         fn = read_safetensors_tensor_slice if self.kind == "safetensors" else read_gguf_tensor_slice
-        return tensor_to_f64_matrix(fn(self.tensor_file, da, self.data_start)), tensor_to_f64_matrix(fn(self.tensor_file, db, self.data_start))
+        return _tensor_to_f64_array(fn(self.tensor_file, da, self.data_start)), _tensor_to_f64_array(fn(self.tensor_file, db, self.data_start))
+
+    def read_layer(self, layer_name: str) -> tuple[list[list[float]], list[list[float]]]:
+        ma, mb = self.read_layer_np(layer_name)
+        return ma.tolist(), mb.tolist()
 
 
 def _index_adapter_header(path: Path, weight: float) -> AdapterIndex:
@@ -326,18 +525,36 @@ def _index_adapter_header(path: Path, weight: float) -> AdapterIndex:
     return AdapterIndex(canonical_adapter_sha256(kind, tfile, ds, ld), bsha, weight, rank, alpha, rsl, r_pat, a_pat, kind, tfile, ds, ld)
 
 
-def _compute_layer_delta(indexed: Sequence[AdapterIndex], sorted_w: Sequence[float], lname: str, d_out: int, d_in: int, *, method: str, density: float, drop_rate: float, merge_lambda: float, merge_seed_hex: str) -> list[list[float]]:
+def _compute_layer_delta_np(indexed: Sequence[AdapterIndex], sorted_w: Sequence[float], lname: str, d_out: int, d_in: int, *, method: str, density: float, drop_rate: float, merge_lambda: float, merge_seed_hex: str) -> np.ndarray:
+    if method == "linear":
+        total = np.zeros((d_out, d_in), dtype=np.float64)
+        comp = np.zeros((d_out, d_in), dtype=np.float64)
+        for ad, w in zip(indexed, sorted_w):
+            if lname not in ad.layer_descs:
+                continue
+            ma, mb = ad.read_layer_np(lname)
+            if mb.shape[0] != d_out or ma.shape[1] != d_in:
+                raise MergeConfigError(f"shape mismatch on {lname!r}")
+            di = _contract_lora_delta_np(mb, ma, ad.scale_for_layer(lname))
+            wf = float(w)
+            for r0 in range(0, d_out, _ROW_BLOCK):
+                r1 = min(d_out, r0 + _ROW_BLOCK)
+                total[r0:r1], comp[r0:r1] = _kbn_step_np(total[r0:r1], comp[r0:r1], wf * di[r0:r1])
+            del di
+        return total + comp
     deltas = []
     for ad in indexed:
         if lname not in ad.layer_descs:
-            di = [[0.0] * d_in for _ in range(d_out)]
+            di = np.zeros((d_out, d_in), dtype=np.float64)
         else:
-            ma, mb = ad.read_layer(lname)
-            if len(mb) != d_out or len(ma[0]) != d_in:
+            ma, mb = ad.read_layer_np(lname)
+            if mb.shape[0] != d_out or ma.shape[1] != d_in:
                 raise MergeConfigError(f"shape mismatch on {lname!r}")
-            di = contract_lora_delta_f64(mb, ma, ad.scale_for_layer(lname))
-        deltas.append(dare_mask_and_rescale_f64(di, drop_rate, merge_seed_hex, ad.adapter_sha256, lname) if method == "dare_ties" else di)
-    return reduce_deltas_f64(deltas, sorted_w, method=("ties" if method != "linear" else "linear"), density=density, merge_lambda=merge_lambda)
+            di = _contract_lora_delta_np(mb, ma, ad.scale_for_layer(lname))
+        if method == "dare_ties":
+            di = _dare_mask_and_rescale_np(di, drop_rate, merge_seed_hex, ad.adapter_sha256, lname)
+        deltas.append(_ties_trim_np(di, density))
+    return _reduce_deltas_np(deltas, sorted_w, method="ties", density=density, merge_lambda=merge_lambda, pre_trimmed=True)
 
 
 def _safetensors_base_gguf_kv(base_path: Path, hdr: dict[str, Any]) -> tuple[str, dict[str, tuple[int, Any]]]:
@@ -419,10 +636,10 @@ def _stream_merged_model(indexed: Sequence[AdapterIndex], sorted_w: Sequence[flo
         else:
             td = read_gguf_tensor_slice(base_path, d, ds)
         if cname not in adapted_set:
-            return td.data if td.dtype == target_dt else tensor_from_floats(tensor_to_f64_list(td), td.shape, target_dt).data
-        d_out, d_in = layer_dims[cname]; bm = tensor_to_f64_matrix(td)
-        dm = _compute_layer_delta(indexed, sorted_w, cname, d_out, d_in, method=method, density=density, drop_rate=drop_rate, merge_lambda=merge_lambda, merge_seed_hex=merge_seed_hex)
-        return matrix_to_tensor([[kbn_sum((bm[r][c], dm[r][c])) for c in range(d_in)] for r in range(d_out)], target_dt).data
+            return td.data if td.dtype == target_dt else _array_to_tensor(_tensor_to_f64_array(td), target_dt).data
+        d_out, d_in = layer_dims[cname]; bm = _tensor_to_f64_array(td)
+        dm = _compute_layer_delta_np(indexed, sorted_w, cname, d_out, d_in, method=method, density=density, drop_rate=drop_rate, merge_lambda=merge_lambda, merge_seed_hex=merge_seed_hex)
+        return _array_to_tensor(bm + dm, target_dt).data
     gg_specs, gg_items = [], []
     for d in sorted(base_descs, key=lambda x: hf_to_gguf_base_weight_name(str(x["name"])) if is_st else str(x["name"])):
         cn = hf_to_gguf_base_weight_name(str(d["name"])) if is_st else str(d["name"])
@@ -470,9 +687,9 @@ def merge_adapters(adapter_paths: Sequence[Path], out_dir: Path, *, weights: Seq
         for lname in all_layers:
             fa = next(a for a in indexed if lname in a.layer_descs); da0, db0 = fa.layer_descs[lname]
             d_out, d_in = (int(db0["shape"][0]), int(da0["shape"][1])) if fa.kind == "safetensors" else (int(db0["dims"][1]), int(da0["dims"][0]))
-            merged = _compute_layer_delta(indexed, sorted_w, lname, d_out, d_in, method=method, density=density, drop_rate=drop_rate, merge_lambda=merge_lambda, merge_seed_hex=merge_seed_hex)
-            m_abs = max((abs(x) for row in merged for x in row), default=0.0)
-            le = (m_abs * m_abs) * kbn_sum((x / m_abs) ** 2 for row in merged for x in row) if m_abs > 0.0 else 0.0
+            merged = _compute_layer_delta_np(indexed, sorted_w, lname, d_out, d_in, method=method, density=density, drop_rate=drop_rate, merge_lambda=merge_lambda, merge_seed_hex=merge_seed_hex)
+            m_abs = float(np.max(np.abs(merged))) if merged.size else 0.0
+            le = (m_abs * m_abs) * _kbn_frobenius_sq_f64(merged, divisor=m_abs) if m_abs > 0.0 else 0.0
             b_t, a_t, rep = refactor_delta_to_lora_f64(merged, out_rank=target_rank, min_energy=min_energy, merge_seed_hex=merge_seed_hex, layer_name=lname, svd_mode=svd_mode); del merged
             lreps.append(rep); le_list.append(le); ret_list.append(le * float(rep["retained_frobenius_energy_sq"]))
             if rep["svd_algorithm"] != "zero_norm_skip":
