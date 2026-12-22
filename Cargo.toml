@@ -6,6 +6,7 @@ members = [
     "crates/ck-core",
     "crates/ck-dht",
     "crates/ck-p2p",
+    "crates/ck-fsm",
 ]
 default-members = ["crates/ck-core"]
 

@@ -48,6 +48,9 @@ Common Knowledge (`BitcoinErrorLog/common-knowledge`) enforces the three-ring pe
 
 All Rust dependencies resolved in `Cargo.lock` are audited automatically by `ci/check_purity.py` against `third_party_code_spdx` and emitted into the build's deterministic CycloneDX 1.6 SBOM.
 
+- **`aead` `0.5.2`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/traits): Copyright (c) RustCrypto Developers
+- **`aes` `0.8.4`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/block-ciphers): Copyright (c) RustCrypto Developers
+- **`aes-gcm` `0.10.3`** (`Apache-2.0 OR MIT`; https://github.com/RustCrypto/AEADs): Copyright (c) RustCrypto Developers
 - **`arrayref` `0.3.9`** (`BSD-2-Clause`; https://github.com/droundy/arrayref): Copyright (c) David Roundy
 - **`arrayvec` `0.7.9`** (`MIT OR Apache-2.0`; https://github.com/bluss/arrayvec): Copyright (c) bluss
 - **`base64` `0.22.1`** (`MIT OR Apache-2.0`; https://github.com/marshallpierce/rust-base64): Copyright (c) Marshall Pierce
@@ -56,10 +59,12 @@ All Rust dependencies resolved in `Cargo.lock` are audited automatically by `ci/
 - **`block-buffer` `0.10.4`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/utils): Copyright (c) RustCrypto Developers
 - **`cc` `1.15.0`** (`MIT OR Apache-2.0`; https://github.com/rust-lang/cc-rs): Copyright (c) cc contributors
 - **`cfg-if` `1.0.5`** (`MIT OR Apache-2.0`; https://github.com/rust-lang/cfg-if): Copyright (c) Alex Crichton
+- **`cipher` `0.4.4`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/traits): Copyright (c) RustCrypto Developers
 - **`const-oid` `0.9.6`** (`Apache-2.0 OR MIT`; https://github.com/RustCrypto/formats/tree/master/const-oid): Copyright (c) RustCrypto Developers
 - **`constant_time_eq` `0.3.1`** (`CC0-1.0 OR MIT-0 OR Apache-2.0`; https://github.com/cesarb/constant_time_eq): Copyright (c) Cesar Eduardo Barros
 - **`cpufeatures` `0.2.17`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/utils): Copyright (c) RustCrypto Developers
 - **`crypto-common` `0.1.7`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/traits): Copyright (c) RustCrypto Developers
+- **`ctr` `0.9.2`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/block-modes): Copyright (c) RustCrypto Developers
 - **`curve25519-dalek` `4.1.3`** (`BSD-3-Clause`; https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek): Copyright (c) Isis Lovecruft, Henry de Valence
 - **`curve25519-dalek-derive` `0.1.1`** (`MIT OR Apache-2.0`; https://github.com/dalek-cryptography/curve25519-dalek): Copyright (c) curve25519-dalek-derive contributors
 - **`der` `0.7.10`** (`Apache-2.0 OR MIT`; https://github.com/RustCrypto/formats/tree/master/der): Copyright (c) RustCrypto Developers
@@ -70,11 +75,17 @@ All Rust dependencies resolved in `Cargo.lock` are audited automatically by `ci/
 - **`find-msvc-tools` `0.1.18`** (`MIT OR Apache-2.0`; https://github.com/rust-lang/cc-rs): Copyright (c) find-msvc-tools contributors
 - **`generic-array` `0.14.7`** (`MIT`; https://github.com/fizyk20/generic-array.git): Copyright (c) Bartłomiej Kamiński, Aaron Trent
 - **`getrandom` `0.2.17`** (`MIT OR Apache-2.0`; https://github.com/rust-random/getrandom): Copyright (c) The Rand Project Developers
+- **`ghash` `0.5.1`** (`Apache-2.0 OR MIT`; https://github.com/RustCrypto/universal-hashes): Copyright (c) RustCrypto Developers
 - **`hex` `0.4.3`** (`MIT OR Apache-2.0`; https://github.com/KokaKiwi/rust-hex): Copyright (c) KokaKiwi
+- **`hkdf` `0.12.4`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/KDFs/): Copyright (c) RustCrypto Developers
+- **`hmac` `0.12.1`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/MACs): Copyright (c) RustCrypto Developers
+- **`inout` `0.1.4`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/utils): Copyright (c) RustCrypto Developers
 - **`itoa` `1.0.19`** (`MIT OR Apache-2.0`; https://github.com/dtolnay/itoa): Copyright (c) David Tolnay
 - **`libc` `0.2.192`** (`MIT OR Apache-2.0`; https://github.com/rust-lang/libc): Copyright (c) libc contributors
 - **`memchr` `2.8.4`** (`Unlicense OR MIT`; https://github.com/BurntSushi/memchr): Copyright (c) Andrew Gallant, bluss
+- **`opaque-debug` `0.3.1`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/utils): Copyright (c) RustCrypto Developers
 - **`pkcs8` `0.10.2`** (`Apache-2.0 OR MIT`; https://github.com/RustCrypto/formats/tree/master/pkcs8): Copyright (c) RustCrypto Developers
+- **`polyval` `0.6.2`** (`Apache-2.0 OR MIT`; https://github.com/RustCrypto/universal-hashes): Copyright (c) RustCrypto Developers
 - **`proc-macro2` `1.0.107`** (`MIT OR Apache-2.0`; https://github.com/dtolnay/proc-macro2): Copyright (c) David Tolnay, Alex Crichton
 - **`quote` `1.0.47`** (`MIT OR Apache-2.0`; https://github.com/dtolnay/quote): Copyright (c) David Tolnay
 - **`rand_core` `0.6.4`** (`MIT OR Apache-2.0`; https://github.com/rust-random/rand): Copyright (c) The Rand Project Developers, The Rust Project Developers
@@ -95,6 +106,7 @@ All Rust dependencies resolved in `Cargo.lock` are audited automatically by `ci/
 - **`typenum` `1.20.1`** (`MIT OR Apache-2.0`; https://github.com/paholg/typenum): Copyright (c) typenum contributors
 - **`unicode-ident` `1.0.27`** (`(MIT OR Apache-2.0) AND Unicode-3.0`; https://github.com/dtolnay/unicode-ident): Copyright (c) David Tolnay
 - **`unicode-normalization` `0.1.25`** (`MIT OR Apache-2.0`; https://github.com/unicode-rs/unicode-normalization): Copyright (c) kwantam, Manish Goregaokar
+- **`universal-hash` `0.5.1`** (`MIT OR Apache-2.0`; https://github.com/RustCrypto/traits): Copyright (c) RustCrypto Developers
 - **`version_check` `0.9.5`** (`MIT OR Apache-2.0`; https://github.com/SergioBenitez/version_check): Copyright (c) Sergio Benitez
 - **`wasi` `0.11.1+wasi-snapshot-preview1`** (`Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`; https://github.com/bytecodealliance/wasi): Copyright (c) The Cranelift Project Developers
 - **`zeroize` `1.8.1`** (`Apache-2.0 OR MIT`; https://github.com/RustCrypto/utils/tree/master/zeroize): Copyright (c) The RustCrypto Project Developers
