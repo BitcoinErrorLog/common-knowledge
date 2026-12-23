@@ -311,6 +311,34 @@ Seeding exposes a node's IP address on the public Mainline DHT and accepts inbou
 | Network isolation flags | `enable_dht: false`, `enable_upnp: false`, `enable_natpmp: false`, `enable_lsd: false`, `anonymous_mode: true`, `socks5_proxy: null`, `bind_interface: null` | All port-mapping and multicast-discovery protocols stay off by default; UPnP/NAT-PMP may only be enabled explicitly alongside `seed_enabled: true` via `--allow-port-mapping`. |
 | Instant revocation (`ck seed remove <id> --purge`) | Immediate | Drops the `libtorrent` handle and resume data, stops `ck-dht` re-announces for `btih_v2[0..20]`, removes `seeding.json` entry, and optionally deletes the verified bundle directory. |
 
+#### 3.7.1 Network Metadata, Peer IP Visibility, and `/priv/` Homeserver Boundaries
+
+Common Knowledge distinguishes clearly between cryptographic payload integrity/confidentiality and network-layer traffic metadata so operators in sensitive environments can choose an appropriate threat-model profile:
+
+1. **BitTorrent v2 and Mainline DHT Peer IP Visibility:**
+   - **Opt-in seeding (`seed_enabled: true`) and P2P leeching (`--p2p-leech`):** Calling `announce_peer`, accepting inbound BitTorrent connections, or connecting outbound to swarm peers exposes the node's routable IP address (and BitTorrent listen port when seeding) to swarm participants and DHT routing neighbors.
+   - **Mainline DHT and PKARR resolution:** Direct UDP `BEP 5` / `BEP 44` lookups and publishes reveal the client's source IP address and queried/published key hashes to contacted DHT nodes; HTTP PKARR relay queries expose the same metadata to the relay operator.
+   - **Recommended operator profiles for high-risk or censored jurisdictions:**
+     - **HTTPS WebSeed-only consumer mode (default `seed_enabled: false`, `--transport https`):** Retrieves verified bundles exclusively over TLS `BEP 19` HTTPS mirrors with `BEP 52` piece-hash verification on disk and zero BitTorrent swarm connections or UDP port `6881` announcements.
+     - **VPN, WireGuard, or SOCKS5 / Tor proxy routing:** Route HTTPS WebSeed fetches, homeserver requests, PKARR relay calls, and `libtorrent` sessions (`socks5_proxy`, `anonymous_mode: true`, `bind_interface` pinned to the tunnel interface, `enable_upnp: false`, `enable_natpmp: false`, `enable_lsd: false`) strictly through a trusted VPN/WireGuard egress or Tor SOCKS5 proxy. Because Tor carries TCP streams rather than raw UDP Mainline DHT packets, Tor-only operators MUST run in HTTPS WebSeed + HTTPS PKARR relay (or pinned-mirror) mode with UDP DHT disabled.
+   - **Distributed training transport confidentiality:** Multi-host `ck diloco` deployments operating outside an already-encrypted private overlay MUST wrap worker-to-coordinator traffic in TLS or PubkyTLS (or WireGuard/SSH tunnels) so training cadence and outer pseudo-gradients are not exposed in plaintext HTTP.
+2. **`/priv/common-knowledge/v1/` Homeserver Metadata Boundaries:**
+   - Client-side `:rwe` `AES-256-GCM` encryption (`common-knowledge-priv-aes256gcm/v1` and `createIndexSealer`, see [common-knowledge-v1.md](common-knowledge-v1.md) Section 2.4) prevents a homeserver operator from reading, modifying, or cross-path swapping private policy, allowance, or FSM state payloads.
+   - Encryption does **not** hide transport and storage metadata from the homeserver operator: the homeserver still observes `/priv/` storage path prefixes, object counts, ciphertext byte lengths, read/write timing and sync cadence, client source IP addresses (unless tunneled over VPN or Tor), and public social graph edges (`/pub/social/v1/follows/`, `/pub/social/v1/tags/`). Operators requiring strict metadata separation should self-host a Pubky homeserver or route client traffic through a VPN/Tor tunnel.
+
+#### 3.7.2 Root `z-base-32` Key Compromise Blast Radius and `v1.1` Key Lifecycle Roadmap
+
+1. **v1 Root Key Model and Blast Radius:**
+   - Every Pubky identity is a self-certifying 52-character `z-base-32` Ed25519 public key with no central registry or certificate authority. Consequently, compromising a root `z-base-32` private key grants full authority to sign new public records under that key, issue or replace `PublisherDelegation` certificates, and publish new `_pubky.<z32>` PKARR records.
+   - **v1 Mitigations:**
+     - Keep root project and coordinator keys offline/cold and issue short-lived, role-scoped `PublisherDelegation` certificates (`checkpoint` or `release` roles bounded by `not_before` and `expires_at`) to hot training or CI signers so hot-key compromise is strictly time-bounded and locally revocable via `revokedDelegationIds`.
+     - Historical records and checkpoints remain tamper-evident through immutable `*_record_blake3` and `bundle_merkle_blake3` pins.
+     - Malicious authorized manifests or equivocation under a compromised coordinator key trigger `P_hard_violation`, halting volunteer compute and sponsor allowances immediately and allowing the community to continue cleanly via a `ForkRecord` under a fresh coordinator `z-base-32` key.
+   - **Known v1 Gap:** Common Knowledge v1 does not yet define a signed, discoverable voluntary key-rotation chain or on-protocol key-revocation tombstone for non-adversarial key loss or planned rotation of contributor, verifier, or project identities.
+2. **`v1.1` Additive Key Lifecycle Roadmap (Post-Phase-0 Track C Launch Gate):**
+   - **Signed `KeyRotationRecord` and Revocation Tombstones (`v1.1`):** Introduce a signed supersession record linking an existing `z-base-32` identity (or pre-committed recovery key) to a successor key alongside a signed discoverable revocation list for compromised `PublisherDelegation` IDs and compromised root keys.
+   - **Scoped Sub-Key Delegations for Attestations and Contributions (`v1.1`):** Extend the time-bounded, revocable delegation envelope (`allowed_roles`) beyond `checkpoint` and `release` to include `attestation` and `contribution`, enabling human operators to delegate automated verification, mirroring, or AI-agent publishing to disposable sub-keys without exposing root PKARR keys.
+
 ### 3.8 Cross-Platform Parity Contract (Linux, macOS, Windows)
 
 1. **Strict Path, Case, and Unicode Normalization Validation:** Bundle creation and verification both reject empty FileSets, exact duplicate `relative_path` values, backslashes, absolute paths, `"."` or `".."` segments, empty segments (`//`), control characters, Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1` through `COM9`, `LPT1` through `LPT9`), trailing dots/spaces, ASCII/Unicode case-fold collisions (`Model.gguf` and `model.gguf`), and Unicode NFC/NFD collisions (preventing silent file overwrites on macOS APFS).
