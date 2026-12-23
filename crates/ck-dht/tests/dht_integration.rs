@@ -20,8 +20,8 @@ use ck_dht::{
     decode_compact_nodes_v6, decode_compact_nodes_v6_with_policy, encode_compact_nodes,
     generate_bep42_node_id, is_routable_dht_addr, is_routable_dht_addr_with_policy,
     is_valid_bep42_node_id, project_dht_topic_id, CkDhtNode, CompactNodeInfo, DhtError,
-    DhtPrivacyConfig, InsertOutcome, LibtorrentDhtBridgeConfig, RoutingTable,
-    DEFAULT_BOOTSTRAP_NODES, KADEMLIA_K,
+    DhtPrivacyConfig, DhtRateLimits, InsertOutcome, LibtorrentDhtBridgeConfig, RoutingTable,
+    DEFAULT_BOOTSTRAP_NODES, KADEMLIA_K, MAX_UDP_RESPONSE_BYTES,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
 
@@ -1190,6 +1190,565 @@ fn persisted_routing_and_highest_seen_survives_restart() {
     let pub_node = CkDhtNode::bind(lo(), DhtPrivacyConfig::default()).unwrap();
     assert_eq!(pub_node.import_persisted_state(&ps).unwrap(), 0);
     assert_eq!(pub_node.routing_table_len(), 0);
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn bep42_and_cand_id_enforced_in_iterative_lookups_and_writes() {
+    let to = Duration::from_millis(200);
+    let mut strict_cfg = cfg(false, true, true);
+    strict_cfg.strict_bep42_on_private = true;
+    let cli = CkDhtNode::bind_with_limits(lo(), strict_cfg, 16, 16, to).unwrap();
+
+    // 1. Responder with BEP-42-invalid node ID offering a write token MUST be dropped before any write.
+    let mut bad_id = generate_bep42_node_id(IpAddr::V4(Ipv4Addr::LOCALHOST), [0x11; 20]);
+    bad_id[0] ^= 0xFF;
+    assert!(!is_valid_bep42_node_id(
+        &bad_id,
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    ));
+    let write_received = Arc::new(AtomicBool::new(false));
+    let wr_flag = Arc::clone(&write_received);
+    let bad_sock = UdpSocket::bind(lo()).unwrap();
+    bad_sock
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let bad_addr = bad_sock.local_addr().unwrap();
+    let bad_th = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        for _ in 0..3 {
+            let Ok((n, src)) = bad_sock.recv_from(&mut buf) else {
+                break;
+            };
+            let Ok(req) = decode(&buf[..n]) else {
+                continue;
+            };
+            if matches!(req.get_str(b"q"), Some("announce_peer" | "put")) {
+                wr_flag.store(true, Ordering::SeqCst);
+            }
+            let tx = req.get_bytes(b"t").unwrap().to_vec();
+            let m = dict([
+                ("t", BVal::bytes(tx)),
+                ("y", BVal::str("r")),
+                (
+                    "r",
+                    dict([
+                        ("id", BVal::bytes(bad_id)),
+                        ("token", BVal::bytes(b"badtok12")),
+                    ]),
+                ),
+            ]);
+            let _ = bad_sock.send_to(&encode(&m), src);
+        }
+    });
+    assert!(matches!(
+        cli.announce_peer(BTIH, 51413, &[bad_addr]),
+        Err(DhtError::PolicyDenied(_))
+    ));
+    let sk = SigningKey::from_bytes(&[0x91; 32]);
+    let item = MutableItem::sign(&sk, 1, b"x".to_vec()).unwrap();
+    assert!(matches!(
+        cli.put_mutable_item(&item, None, &[bad_addr]),
+        Err(DhtError::PolicyDenied(_))
+    ));
+    bad_th.join().unwrap();
+    assert!(!write_received.load(Ordering::SeqCst));
+    assert_eq!(cli.routing_table_len(), 0);
+
+    // 2. Responder queried under advertised cand_id X that replies with different valid ID Y != X is rejected.
+    let adv_x = generate_bep42_node_id(IpAddr::V4(Ipv4Addr::LOCALHOST), [0x22; 20]);
+    let reply_y = generate_bep42_node_id(IpAddr::V4(Ipv4Addr::LOCALHOST), [0x33; 20]);
+    assert_ne!(adv_x, reply_y);
+    let (spoof_addr, spoof_th) = spawn_mock(dict([("id", BVal::bytes(reply_y))]), 0, false);
+    let mut seed_cfg = cfg(true, false, false);
+    seed_cfg.strict_bep42_on_private = true;
+    let seed_id = generate_bep42_node_id(IpAddr::V4(Ipv4Addr::LOCALHOST), [0x44; 20]);
+    let seed = CkDhtNode::bind_with_node_id(lo(), seed_cfg, seed_id, 16, 16, to).unwrap();
+    assert!(seed.insert_routing_node(CompactNodeInfo {
+        id: adv_x,
+        addr: spoof_addr,
+    }));
+    let found = cli.find_node(adv_x, &[seed.local_addr()]).unwrap();
+    spoof_th.join().unwrap();
+    assert!(found.iter().any(|n| n.addr == seed.local_addr()));
+    assert!(!found.iter().any(|n| n.addr == spoof_addr));
+}
+
+#[test]
+fn bep44_equal_seq_conflict_without_302_put_readback_confirm_and_combined_301_302_quorum() {
+    let to = Duration::from_millis(200);
+    let h1 = CkDhtNode::bind_with_limits(lo(), cfg(true, false, false), 16, 16, to).unwrap();
+    let pub_n = CkDhtNode::bind_with_limits(lo(), cfg(false, false, true), 16, 16, to).unwrap();
+    let sk = SigningKey::from_bytes(&[0x92; 32]);
+    let uz = z32_encode(&sk.verifying_key().to_bytes());
+    let z32_s = |s| z32_encode(&SigningKey::from_bytes(&[s; 32]).verifying_key().to_bytes());
+    let (hs1, hs2) = (z32_s(0x93), z32_s(0x94));
+    let mk_p = |seq, hs: &str| {
+        SignedPacket::sign_dns(
+            &sk,
+            seq,
+            build_pubky_homeserver_dns(&uz, hs, 3600, false).unwrap(),
+        )
+        .unwrap()
+    };
+    let (pa, pb) = (mk_p(100, &hs1), mk_p(100, &hs2));
+
+    // 1. Peer returns valid conflicting equal-seq item on `get` and would ACK `put`: client MUST fail closed.
+    let sock_eq = UdpSocket::bind(lo()).unwrap();
+    sock_eq
+        .set_read_timeout(Some(Duration::from_millis(600)))
+        .unwrap();
+    let addr_eq = sock_eq.local_addr().unwrap();
+    let pa_it = pa.to_mutable_item();
+    let eq_th = thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        for _ in 0..3 {
+            let Ok((n, src)) = sock_eq.recv_from(&mut buf) else {
+                break;
+            };
+            let Ok(req) = decode(&buf[..n]) else {
+                continue;
+            };
+            let tx = req.get_bytes(b"t").unwrap().to_vec();
+            let r = match req.get_str(b"q") {
+                Some("get") => dict([
+                    ("id", BVal::bytes([0xC1; 20])),
+                    ("token", BVal::bytes(b"eqtok123")),
+                    ("k", BVal::bytes(pa_it.public_key)),
+                    ("seq", BVal::Int(pa_it.seq as i64)),
+                    ("sig", BVal::bytes(pa_it.signature)),
+                    ("v", BVal::bytes(pa_it.value.clone())),
+                ]),
+                Some("put") => dict([("id", BVal::bytes([0xC1; 20]))]),
+                _ => continue,
+            };
+            let _ = sock_eq.send_to(
+                &encode(&dict([
+                    ("t", BVal::bytes(tx)),
+                    ("y", BVal::str("r")),
+                    ("r", r),
+                ])),
+                src,
+            );
+        }
+    });
+    assert_eq!(
+        pub_n.put_pkarr(&pb, None, &[addr_eq]),
+        Err(DhtError::SequenceRollback {
+            current: 100,
+            offered: 100,
+        })
+    );
+    eq_th.join().unwrap();
+
+    // 2. Sybil peer ACKs `put` but omits item on follow-up confirmation `get`: never counted as stored!
+    let spawn_blackhole = || {
+        let sock = UdpSocket::bind(lo()).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(800)))
+            .unwrap();
+        let addr = sock.local_addr().unwrap();
+        let th = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            for _ in 0..3 {
+                let Ok((n, src)) = sock.recv_from(&mut buf) else {
+                    break;
+                };
+                let Ok(req) = decode(&buf[..n]) else {
+                    continue;
+                };
+                let tx = req.get_bytes(b"t").unwrap().to_vec();
+                let r = dict([
+                    ("id", BVal::bytes([0xC2; 20])),
+                    ("token", BVal::bytes(b"bhtok123")),
+                ]);
+                let _ = sock.send_to(
+                    &encode(&dict([
+                        ("t", BVal::bytes(tx)),
+                        ("y", BVal::str("r")),
+                        ("r", r),
+                    ])),
+                    src,
+                );
+            }
+        });
+        (addr, th)
+    };
+    let (bh1, bt1) = spawn_blackhole();
+    assert!(matches!(
+        pub_n.put_pkarr(&pa, None, &[bh1]),
+        Err(DhtError::KrpcError { code: 201, .. })
+    ));
+    bt1.join().unwrap();
+    let (bh2, bt2) = spawn_blackhole();
+    assert_eq!(
+        pub_n.put_pkarr(&pa, None, &[h1.local_addr(), bh2]).unwrap(),
+        1
+    );
+    bt2.join().unwrap();
+
+    // 3. Combined 301 + 302 conflict majority (1 confirmed store vs 1 unverified 301 + 1 unverified 302) fails closed.
+    let spawn_err = |code: i64, id_b: u8| {
+        let sock = UdpSocket::bind(lo()).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(800)))
+            .unwrap();
+        let addr = sock.local_addr().unwrap();
+        let th = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            for _ in 0..3 {
+                let Ok((n, src)) = sock.recv_from(&mut buf) else {
+                    break;
+                };
+                let Ok(req) = decode(&buf[..n]) else {
+                    continue;
+                };
+                let tx = req.get_bytes(b"t").unwrap().to_vec();
+                let wire = match req.get_str(b"q") {
+                    Some("get") => encode(&dict([
+                        ("t", BVal::bytes(tx)),
+                        ("y", BVal::str("r")),
+                        (
+                            "r",
+                            dict([
+                                ("id", BVal::bytes([id_b; 20])),
+                                ("token", BVal::bytes(b"errtok12")),
+                            ]),
+                        ),
+                    ])),
+                    Some("put") => encode(&dict([
+                        ("t", BVal::bytes(tx)),
+                        ("y", BVal::str("e")),
+                        (
+                            "e",
+                            BVal::List(vec![BVal::Int(code), BVal::str("conflict")]),
+                        ),
+                    ])),
+                    _ => continue,
+                };
+                let _ = sock.send_to(&wire, src);
+            }
+        });
+        (addr, th)
+    };
+    let (e301, te1) = spawn_err(301, 0xD1);
+    let (e302, te2) = spawn_err(302, 0xD2);
+    let p_next = mk_p(105, &hs2);
+    assert!(matches!(
+        pub_n.put_pkarr(&p_next, Some(100), &[h1.local_addr(), e301, e302]),
+        Err(DhtError::KrpcError {
+            code: 301 | 302,
+            ..
+        })
+    ));
+    te1.join().unwrap();
+    te2.join().unwrap();
+}
+
+#[test]
+fn bep32_family_separation_want_and_udp_amplification_rate_budgets() {
+    let to = Duration::from_millis(200);
+    let srv = CkDhtNode::bind_with_limits(lo(), cfg(true, false, false), 16, 16, to).unwrap();
+    assert!(srv.insert_routing_node(CompactNodeInfo {
+        id: [0x11; 20],
+        addr: "127.0.0.1:41001".parse().unwrap(),
+    }));
+    assert!(srv.insert_routing_node(CompactNodeInfo {
+        id: [0x22; 20],
+        addr: "[::1]:41002".parse().unwrap(),
+    }));
+
+    // 1. BEP 32 want handling: IPv4 without want returns nodes only; want=["n6"] returns nodes6 only; want=["n4","n6"] returns both.
+    let raw = UdpSocket::bind(lo()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let r_default = send_raw(
+        &raw,
+        srv.local_addr(),
+        "find_node",
+        dict([
+            ("id", BVal::bytes([1; 20])),
+            ("target", BVal::bytes([2; 20])),
+        ]),
+    );
+    let rd = r_default.dict_get(b"r").unwrap();
+    assert!(rd.get_bytes(b"nodes").is_some() && rd.get_bytes(b"nodes6").is_none());
+
+    let r_n6 = send_raw(
+        &raw,
+        srv.local_addr(),
+        "find_node",
+        dict([
+            ("id", BVal::bytes([1; 20])),
+            ("target", BVal::bytes([2; 20])),
+            ("want", BVal::List(vec![BVal::str("n6")])),
+        ]),
+    );
+    let r6 = r_n6.dict_get(b"r").unwrap();
+    assert!(r6.get_bytes(b"nodes").is_none() && r6.get_bytes(b"nodes6").is_some());
+
+    let r_both = send_raw(
+        &raw,
+        srv.local_addr(),
+        "find_node",
+        dict([
+            ("id", BVal::bytes([1; 20])),
+            ("target", BVal::bytes([2; 20])),
+            ("want", BVal::List(vec![BVal::str("n4"), BVal::str("n6")])),
+        ]),
+    );
+    let rb = r_both.dict_get(b"r").unwrap();
+    assert!(rb.get_bytes(b"nodes").is_some() && rb.get_bytes(b"nodes6").is_some());
+
+    // 2. UDP amplification ceiling <= MAX_UDP_RESPONSE_BYTES even with 60 announced IPv6 peers + 20 IPv6 nodes!
+    let srv6 = CkDhtNode::bind_with_limits(lo6(), cfg(true, false, false), 16, 16, to).unwrap();
+    srv6.set_rate_limits(DhtRateLimits {
+        global_query_rps: 5_000,
+        global_query_burst: 5_000,
+        per_ip_query_rps: 5_000,
+        per_ip_query_burst: 5_000,
+        ..DhtRateLimits::default()
+    });
+    for i in 1u16..=20 {
+        let mut id = [0x80u8; 20];
+        id[19] = i as u8;
+        assert!(srv6.insert_routing_node(CompactNodeInfo {
+            id,
+            addr: SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 43_000 + i, 0, 0)),
+        }));
+    }
+    let raw6 = UdpSocket::bind(lo6()).unwrap();
+    raw6.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let ih = btih_v2_to_dht_id(BTIH).unwrap();
+    let gp_tok = send_raw(
+        &raw6,
+        srv6.local_addr(),
+        "get_peers",
+        dict([("id", BVal::bytes([3; 20])), ("info_hash", BVal::bytes(ih))]),
+    )
+    .dict_get(b"r")
+    .unwrap()
+    .get_bytes(b"token")
+    .unwrap()
+    .to_vec();
+    for p in 50_000u16..50_060 {
+        let ann = send_raw(
+            &raw6,
+            srv6.local_addr(),
+            "announce_peer",
+            dict([
+                ("id", BVal::bytes([3; 20])),
+                ("info_hash", BVal::bytes(ih)),
+                ("implied_port", BVal::Int(0)),
+                ("port", BVal::Int(i64::from(p))),
+                ("token", BVal::bytes(gp_tok.clone())),
+            ]),
+        );
+        assert_eq!(ann.get_str(b"y"), Some("r"));
+    }
+    let q_wire = encode(&dict([
+        ("t", BVal::bytes(b"amp1")),
+        ("y", BVal::str("q")),
+        ("ro", BVal::Int(1)),
+        ("q", BVal::str("get_peers")),
+        (
+            "a",
+            dict([("id", BVal::bytes([3; 20])), ("info_hash", BVal::bytes(ih))]),
+        ),
+    ]));
+    raw6.send_to(&q_wire, srv6.local_addr()).unwrap();
+    let mut amp_buf = [0u8; 4096];
+    let (amp_len, _) = raw6.recv_from(&mut amp_buf).unwrap();
+    assert!(amp_len <= MAX_UDP_RESPONSE_BYTES);
+    let amp_resp = decode(&amp_buf[..amp_len]).unwrap();
+    let amp_r = amp_resp.dict_get(b"r").unwrap();
+    assert!(amp_r.get_bytes(b"nodes").is_none());
+    assert!(amp_r
+        .dict_get(b"values")
+        .and_then(BVal::as_list)
+        .is_some_and(|l| !l.is_empty()));
+
+    // 3. Per-IP query rate limiter and separate Ed25519 signature verification budget enforce caps.
+    let rl_srv = CkDhtNode::bind_with_limits(lo(), cfg(true, false, false), 16, 16, to).unwrap();
+    rl_srv.set_rate_limits(DhtRateLimits {
+        global_query_rps: 100,
+        global_query_burst: 100,
+        per_ip_query_rps: 1,
+        per_ip_query_burst: 3,
+        global_sig_rps: 100,
+        global_sig_burst: 100,
+        per_ip_sig_rps: 1,
+        per_ip_sig_burst: 2,
+    });
+    let rl_sock = UdpSocket::bind(lo()).unwrap();
+    rl_sock
+        .set_read_timeout(Some(Duration::from_millis(80)))
+        .unwrap();
+    let ping_w = encode(&dict([
+        ("t", BVal::bytes(b"r1")),
+        ("y", BVal::str("q")),
+        ("q", BVal::str("ping")),
+        ("a", dict([("id", BVal::bytes([5; 20]))])),
+    ]));
+    for _ in 0..8 {
+        rl_sock.send_to(&ping_w, rl_srv.local_addr()).unwrap();
+    }
+    thread::sleep(Duration::from_millis(60));
+    assert!(rl_srv.rate_limited_queries_dropped() >= 1);
+
+    let sig_srv = CkDhtNode::bind_with_limits(lo(), cfg(true, false, false), 16, 16, to).unwrap();
+    sig_srv.set_rate_limits(DhtRateLimits {
+        global_query_rps: 1_000,
+        global_query_burst: 1_000,
+        per_ip_query_rps: 1_000,
+        per_ip_query_burst: 1_000,
+        global_sig_rps: 1,
+        global_sig_burst: 1,
+        per_ip_sig_rps: 1,
+        per_ip_sig_burst: 1,
+    });
+    let s_sock = UdpSocket::bind(lo()).unwrap();
+    s_sock
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let tok = send_raw(
+        &s_sock,
+        sig_srv.local_addr(),
+        "get",
+        dict([
+            ("id", BVal::bytes([6; 20])),
+            ("target", BVal::bytes([7; 20])),
+        ]),
+    )
+    .dict_get(b"r")
+    .unwrap()
+    .get_bytes(b"token")
+    .unwrap()
+    .to_vec();
+    let put_bad = dict([
+        ("id", BVal::bytes([6; 20])),
+        ("k", BVal::bytes([8; 32])),
+        ("seq", BVal::Int(1)),
+        ("sig", BVal::bytes([9; 64])),
+        ("v", BVal::bytes(b"abc")),
+        ("token", BVal::bytes(tok)),
+    ]);
+    for _ in 0..4 {
+        let _ = send_raw(&s_sock, sig_srv.local_addr(), "put", put_bad.clone());
+    }
+    assert!(sig_srv.sig_budget_dropped() >= 1);
+}
+
+#[test]
+fn crash_durable_high_water_bep42_ip_revalidation_fallible_shutdown_and_symlink_load() {
+    let td = std::env::temp_dir().join(format!("ck-dht-durable-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&td);
+    fs::create_dir_all(&td).unwrap();
+    let state_path = td.join("durable_state.json");
+    let to = Duration::from_millis(200);
+
+    let srv_hi = CkDhtNode::bind_with_limits(lo(), cfg(true, false, false), 16, 16, to).unwrap();
+    let srv_lo = CkDhtNode::bind_with_limits(lo(), cfg(true, false, false), 16, 16, to).unwrap();
+    let pub_n = CkDhtNode::bind_with_limits(lo(), cfg(false, false, true), 16, 16, to).unwrap();
+    let sk = SigningKey::from_bytes(&[0xA5; 32]);
+    let uz = z32_encode(&sk.verifying_key().to_bytes());
+    let hs1 = z32_encode(
+        &SigningKey::from_bytes(&[0xA6; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let hs2 = z32_encode(
+        &SigningKey::from_bytes(&[0xA7; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let pkt_lo = SignedPacket::sign_dns(
+        &sk,
+        100,
+        build_pubky_homeserver_dns(&uz, &hs1, 3600, false).unwrap(),
+    )
+    .unwrap();
+    let pkt_hi = SignedPacket::sign_dns(
+        &sk,
+        200,
+        build_pubky_homeserver_dns(&uz, &hs2, 3600, false).unwrap(),
+    )
+    .unwrap();
+    pub_n
+        .put_pkarr(&pkt_hi, None, &[srv_hi.local_addr()])
+        .unwrap();
+    pub_n
+        .put_pkarr(&pkt_lo, None, &[srv_lo.local_addr()])
+        .unwrap();
+
+    // 1. Crash-durable high-water mark: persisted synchronously BEFORE shutdown/Drop!
+    let n1 = CkDhtNode::bind_with_persisted_state(lo(), cfg(false, false, false), &state_path, to)
+        .unwrap();
+    assert_eq!(
+        n1.get_pkarr(&uz, &[srv_hi.local_addr()]).unwrap(),
+        Some(pkt_hi)
+    );
+    // While n1 is STILL ALIVE (simulating SIGKILL before Drop), n2 loads state_path and blocks seq=100 rollback!
+    let n2 = CkDhtNode::bind_with_persisted_state(lo(), cfg(false, false, false), &state_path, to)
+        .unwrap();
+    assert_eq!(
+        n2.get_pkarr(&uz, &[srv_lo.local_addr()]),
+        Err(DhtError::RollbackDetected {
+            expected_min_seq: 200,
+            got_seq: 100,
+        })
+    );
+    drop(n1);
+    drop(n2);
+
+    // 2. Public external IP change regenerates a BEP-42-valid node ID on reload.
+    let bad_id_path = td.join("bad_id_state.json");
+    fs::write(
+        &bad_id_path,
+        format!(
+            r#"{{"version":1,"node_id_hex":"{}","routing_nodes":[],"highest_seen":[]}}"#,
+            "00".repeat(20)
+        ),
+    )
+    .unwrap();
+    let pub_ip: IpAddr = "1.1.1.1".parse().unwrap();
+    let n_reval = CkDhtNode::bind_with_external_ip(
+        lo(),
+        Some(pub_ip),
+        cfg(false, false, false),
+        Some(&bad_id_path),
+        to,
+    )
+    .unwrap();
+    assert!(is_valid_bep42_node_id(&n_reval.node_id(), pub_ip));
+    assert_ne!(n_reval.node_id(), [0u8; 20]);
+
+    // 3. Fallible explicit shutdown surfaces persistence errors (e.g. target path is a directory).
+    let dir_target = td.join("dir_as_file");
+    let mut n_fail =
+        CkDhtNode::bind_with_persisted_state(lo(), cfg(false, false, false), &dir_target, to)
+            .unwrap();
+    fs::create_dir_all(&dir_target).unwrap();
+    assert!(matches!(n_fail.shutdown(), Err(DhtError::Io(_))));
+
+    // 4. Symlink final component and symlink parent directory rejected on load_persisted_state.
+    #[cfg(unix)]
+    {
+        let sym_file = td.join("sym_state.json");
+        std::os::unix::fs::symlink(&state_path, &sym_file).unwrap();
+        assert!(matches!(
+            CkDhtNode::load_persisted_state(&sym_file),
+            Err(DhtError::PolicyDenied(_))
+        ));
+        let real_d = td.join("real_d");
+        let sym_d = td.join("sym_d");
+        fs::create_dir_all(&real_d).unwrap();
+        std::os::unix::fs::symlink(&real_d, &sym_d).unwrap();
+        assert!(matches!(
+            CkDhtNode::load_persisted_state(&sym_d.join("s.json")),
+            Err(DhtError::PolicyDenied(_))
+        ));
+    }
 
     let _ = fs::remove_dir_all(&td);
 }

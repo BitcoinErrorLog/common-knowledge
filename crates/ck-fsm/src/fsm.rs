@@ -4,7 +4,7 @@
 //! 3-axis mirrors, authenticated WoT quorum & fork verification, locked WAL, and CRDT merge.
 
 use std::collections::{HashMap, HashSet};
-use std::{cmp::Reverse, fs, net::IpAddr, path::PathBuf};
+use std::{cmp::Reverse, net::IpAddr, path::PathBuf};
 
 use ck_core::crypto::{
     record_canonical_blake3 as rec_b3, verify_mirror_challenge_proof,
@@ -16,7 +16,10 @@ use ck_core::paths::parse_common_knowledge_uri as puri;
 use ck_core::spdx::{evaluate_spdx, LicenseCategory as LC};
 use serde::{Deserialize, Serialize};
 
-use crate::rwe::{acquire_file_lock, atomic_write_synced, PrivateFsmState};
+use crate::rwe::{
+    acquire_file_lock, atomic_write_synced, read_file_bounded_nofollow, PrivateFsmState,
+    MAX_STATE_FILE_BYTES,
+};
 use crate::FsmError::{self, *};
 use crate::{ga, gb, hex_s, jf_val, js as gs, ju as gu, validate_schema_v1};
 
@@ -658,6 +661,190 @@ pub fn evaluate_attestation_quorum(
     (pass, hf)
 }
 
+fn is_valid_homeserver_domain(dom: &str) -> bool {
+    let d = dom.trim();
+    !d.is_empty()
+        && d.len() <= 253
+        && d.contains('.')
+        && !d.starts_with('.')
+        && !d.ends_with('.')
+        && d.split('.').all(|l| {
+            (1..=63).contains(&l.len())
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn locators_match_retrieval(locs: &[Jv], infohash_v2: &str, https_url: &str) -> bool {
+    let bt_ok = locs
+        .iter()
+        .any(|l| gs(l, "scheme") == Some("btih-v2") && gs(l, "infohash_v2") == Some(infohash_v2));
+    let hs_ok = locs.iter().any(|l| {
+        gs(l, "scheme") == Some("https")
+            && gb(l, "supports_range") == Some(true)
+            && gb(l, "bep19_webseed") == Some(true)
+            && gs(l, "url") == Some(https_url)
+            && is_non_synonym_https_host(https_url)
+    });
+    bt_ok && hs_ok
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedLocatorRetrieval {
+    target_checkpoint_uri: String,
+    target_checkpoint_blake3: String,
+    target_bundle_merkle_blake3: String,
+    bep52_infohash_v2: String,
+    bep52_bytes_verified: u64,
+    https_url: String,
+    https_bytes_verified: u64,
+}
+impl VerifiedLocatorRetrieval {
+    pub fn verify(
+        checkpoint: &Jv,
+        locators_override: Option<&[Jv]>,
+        (bep52_infohash_v2, bep52_bytes_verified): (&str, u64),
+        (https_url, https_bytes_verified): (&str, u64),
+        observed_bundle_merkle_blake3: &str,
+        now: Option<u64>,
+    ) -> Res<Self> {
+        chk!(
+            gs(checkpoint, "schema_version") == Some("common-knowledge.checkpoint.v1"),
+            Schema("locator checkpoint schema".into())
+        );
+        let ck_b3 = vsig(checkpoint, None, now).map_err(|e| Crypto(e.0))?;
+        let ck_uri = ruri(checkpoint).ok_or(Schema("locator checkpoint uri".into()))?;
+        let expected_bmk = gs(checkpoint, "bundle_merkle_blake3")
+            .ok_or(Schema("locator bundle_merkle_blake3".into()))?;
+        chk!(
+            observed_bundle_merkle_blake3 == expected_bmk
+                && hex_s(bep52_infohash_v2, 64, 64)
+                && bep52_bytes_verified >= 1
+                && https_bytes_verified >= 1
+                && is_non_synonym_https_host(https_url),
+            Schema("locator retrieval evidence".into())
+        );
+        let locs = match locators_override {
+            Some(ls) => ls,
+            None => ga(checkpoint, "bundle_locators").ok_or(Schema("bundle_locators".into()))?,
+        };
+        chk!(
+            locators_match_retrieval(locs, bep52_infohash_v2, https_url),
+            Schema("locator retrieval mismatch".into())
+        );
+        Ok(Self {
+            target_checkpoint_uri: ck_uri,
+            target_checkpoint_blake3: ck_b3,
+            target_bundle_merkle_blake3: expected_bmk.to_owned(),
+            bep52_infohash_v2: bep52_infohash_v2.to_owned(),
+            bep52_bytes_verified,
+            https_url: https_url.to_owned(),
+            https_bytes_verified,
+        })
+    }
+    pub fn target_checkpoint_uri(&self) -> &str {
+        &self.target_checkpoint_uri
+    }
+    pub fn target_checkpoint_blake3(&self) -> &str {
+        &self.target_checkpoint_blake3
+    }
+    pub fn target_bundle_merkle_blake3(&self) -> &str {
+        &self.target_bundle_merkle_blake3
+    }
+    pub fn bep52_bytes_verified(&self) -> u64 {
+        self.bep52_bytes_verified
+    }
+    pub fn https_bytes_verified(&self) -> u64 {
+        self.https_bytes_verified
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedAutoForkEndorsement {
+    attestation_blake3: String,
+    author_pubkey: String,
+    target_project_uri: String,
+    target_checkpoint_uri: String,
+    target_checkpoint_blake3: String,
+    target_bundle_merkle_blake3: String,
+    homeserver_domain: String,
+    wot_hop: u8,
+    verdict_is_hard_fail: bool,
+}
+impl VerifiedAutoForkEndorsement {
+    pub fn verify(
+        record: &Jv,
+        fetched_uri: Option<&str>,
+        wot_hop: u8,
+        resolved_homeserver_domain: &str,
+        loss_series: Option<(&[f64], &[f64])>,
+        now: Option<u64>,
+    ) -> Res<Self> {
+        chk!(
+            (1..=2).contains(&wot_hop) && is_valid_homeserver_domain(resolved_homeserver_domain),
+            Schema("endorsement wot/domain".into())
+        );
+        chk!(
+            gs(record, "schema_version") == Some("common-knowledge.attestation.v1"),
+            Schema("endorsement schema".into())
+        );
+        let attestation_blake3 = vsig(record, fetched_uri, now).map_err(|e| Crypto(e.0))?;
+        stage2_validate_authorized_content(record, None).map_err(Schema)?;
+        let author_pubkey = gs(record, "author_pubkey")
+            .ok_or(Schema("endorsement author".into()))?
+            .to_owned();
+        let target_project_uri = gs(record, "project_uri")
+            .ok_or(Schema("endorsement project_uri".into()))?
+            .to_owned();
+        let target_checkpoint_uri = gs(record, "target_uri")
+            .ok_or(Schema("endorsement target_uri".into()))?
+            .to_owned();
+        let target_checkpoint_blake3 = gs(record, "target_record_blake3")
+            .ok_or(Schema("endorsement target_record_blake3".into()))?
+            .to_owned();
+        let target_bundle_merkle_blake3 = gs(record, "target_bundle_merkle_blake3")
+            .ok_or(Schema("endorsement target_bundle_merkle_blake3".into()))?
+            .to_owned();
+        let verdict = gs(record, "verdict").ok_or(Schema("endorsement verdict".into()))?;
+        let verdict_is_hard_fail = match verdict {
+            "hard_fail" => true,
+            "pass" => {
+                let Some((lr, lp)) = loss_series else {
+                    return Err(Schema("endorsement missing loss series".into()));
+                };
+                chk!(
+                    has_reachable_verified_locators(record)
+                        && attestation_parity_ok(record, Some(lr), Some(lp)),
+                    Schema("endorsement parity/locators".into())
+                );
+                false
+            }
+            _ => return Err(Schema("endorsement unsupported verdict".into())),
+        };
+        Ok(Self {
+            attestation_blake3,
+            author_pubkey,
+            target_project_uri,
+            target_checkpoint_uri,
+            target_checkpoint_blake3,
+            target_bundle_merkle_blake3,
+            homeserver_domain: resolved_homeserver_domain.trim().to_ascii_lowercase(),
+            wot_hop,
+            verdict_is_hard_fail,
+        })
+    }
+    pub fn attestation_blake3(&self) -> &str {
+        &self.attestation_blake3
+    }
+    pub fn author_pubkey(&self) -> &str {
+        &self.author_pubkey
+    }
+    pub fn is_hard_fail(&self) -> bool {
+        self.verdict_is_hard_fail
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedForkTarget {
     fork_uri: String,
@@ -687,14 +874,16 @@ impl VerifiedForkTarget {
         &self.new_checkpoint_bundle_merkle_blake3
     }
 }
-pub type ForkEndorsement<'a> = AttestationInput<'a>;
+pub type ForkEndorsement = VerifiedAutoForkEndorsement;
 #[derive(Debug, Clone)]
 pub struct ForkCandidate<'a> {
     pub fork_record: &'a Jv,
     pub fork_fetched_uri: Option<&'a str>,
     pub parent: (&'a Jv, &'a Jv, &'a Jv),
     pub next: (&'a Jv, &'a Jv, &'a Jv),
-    pub endorsements: Vec<ForkEndorsement<'a>>,
+    pub inherited_retrieval: VerifiedLocatorRetrieval,
+    pub new_checkpoint_retrieval: VerifiedLocatorRetrieval,
+    pub endorsements: Vec<VerifiedAutoForkEndorsement>,
 }
 
 pub fn verify_fork_target(
@@ -738,10 +927,22 @@ pub fn verify_fork_target(
         (None, None) => lin.is_empty(),
         _ => false,
     };
-    let l1 = has_independent_bep52_bep19(ga(fr, "inherited_checkpoint_locators").unwrap());
-    let l2 = has_independent_bep52_bep19(ga(nc, "bundle_locators").unwrap());
+    let inh_locs = ga(fr, "inherited_checkpoint_locators").unwrap();
+    let nc_locs = ga(nc, "bundle_locators").unwrap();
+    let l1 = has_independent_bep52_bep19(inh_locs);
+    let l2 = has_independent_bep52_bep19(nc_locs);
+    let ir = &c.inherited_retrieval;
+    let nr = &c.new_checkpoint_retrieval;
+    let r1 = ir.target_checkpoint_uri == *cu
+        && ir.target_checkpoint_blake3 == pcb
+        && ir.target_bundle_merkle_blake3 == *bm
+        && locators_match_retrieval(inh_locs, &ir.bep52_infohash_v2, &ir.https_url);
+    let r2 = nr.target_checkpoint_uri == new_checkpoint_uri
+        && nr.target_checkpoint_blake3 == ncb
+        && nr.target_bundle_merkle_blake3 == new_checkpoint_bundle_merkle_blake3
+        && locators_match_retrieval(nc_locs, &nr.bep52_infohash_v2, &nr.https_url);
     let cyc = lin.iter().all(|&(u, b)| u != furi && b != fb3);
-    let ok = p1 && p2 && p3 && p4 && n1 && n2 && n3 && cont && l1 && l2 && cyc;
+    let ok = p1 && p2 && p3 && p4 && n1 && n2 && n3 && cont && l1 && l2 && r1 && r2 && cyc;
     chk!(ok, Schema("fork".into()));
     let pctx = ParentAuthContext {
         project: Some(pp),
@@ -779,35 +980,23 @@ pub fn select_auto_fork_candidate(
             if !(1..=2).contains(&e.wot_hop) {
                 continue;
             }
-            let r = e.record;
-            let b1 = vsig(r, e.fetched_uri, now).is_ok()
-                && gs(r, "schema_version") == Some("common-knowledge.attestation.v1");
-            // Bind ReproductionAttestation strictly to fork.new_checkpoint_uri, digest, bundle merkle, and new_project_uri.
-            let b2 = gs(r, "project_uri") == Some(vt.new_project_uri())
-                && gs(r, "target_uri") == Some(vt.new_checkpoint_uri())
-                && gs(r, "target_record_blake3") == Some(vt.new_checkpoint_blake3())
-                && gs(r, "target_bundle_merkle_blake3")
-                    == Some(vt.new_checkpoint_bundle_merkle_blake3());
-            let Some(epk) = (b1 && b2).then(|| gs(r, "author_pubkey")).flatten() else {
-                continue;
-            };
-            if muted.contains(epk) || stage2_validate_authorized_content(r, None).is_err() {
+            let bound = e.target_project_uri == vt.new_project_uri()
+                && e.target_checkpoint_uri == vt.new_checkpoint_uri()
+                && e.target_checkpoint_blake3 == vt.new_checkpoint_blake3()
+                && e.target_bundle_merkle_blake3 == vt.new_checkpoint_bundle_merkle_blake3();
+            if !bound || muted.contains(e.author_pubkey.as_str()) {
                 continue;
             }
-            if gs(r, "verdict") == Some("hard_fail") {
+            if e.verdict_is_hard_fail {
                 hard_failed = true;
                 break;
             }
-            let (lr, lp) = (e.loss_ref.as_deref(), e.loss_repro.as_deref());
-            let pass_ok = gs(r, "verdict") == Some("pass")
-                && has_reachable_verified_locators(r)
-                && attestation_parity_ok(r, lr, lp);
-            if !pass_ok || !ids.insert(epk) {
+            if !ids.insert(e.author_pubkey.as_str()) {
                 continue;
             }
             match e.wot_hop {
                 1 => (sc, h1) = (sc + 2, true),
-                2 if h2.insert(e.homeserver_domain.to_ascii_lowercase()) => sc += 1,
+                2 if h2.insert(e.homeserver_domain.as_str()) => sc += 1,
                 _ => {}
             }
         }
@@ -816,7 +1005,14 @@ pub fn select_auto_fork_candidate(
             elig.push((sc, cr, gs(c.fork_record, "timestamp_id").unwrap_or(""), vt));
         }
     }
-    elig.sort_by_key(|(s, cr, tid, _)| (Reverse(*s), *cr, *tid));
+    elig.sort_by(|(s1, cr1, tid1, vt1), (s2, cr2, tid2, vt2)| {
+        (Reverse(*s1), *cr1, *tid1, vt1.fork_uri()).cmp(&(
+            Reverse(*s2),
+            *cr2,
+            *tid2,
+            vt2.fork_uri(),
+        ))
+    });
     elig.into_iter().next().map(|(_, _, _, vt)| vt)
 }
 
@@ -845,32 +1041,158 @@ impl Default for FsmConfig {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCheckpointProgress {
-    pub checkpoint_seq: u64,
-    pub global_step: u64,
-    pub checkpoint_uri: String,
-    pub checkpoint_blake3: String,
-    pub bundle_merkle_blake3: String,
+    project_uri: String,
+    experiment_uri: String,
+    parent_checkpoint_uri: Option<String>,
+    parent_checkpoint_blake3: Option<String>,
+    checkpoint_seq: u64,
+    global_step: u64,
+    checkpoint_uri: String,
+    checkpoint_blake3: String,
+    bundle_merkle_blake3: String,
 }
 impl VerifiedCheckpointProgress {
-    pub fn from_record(rec: &Jv) -> Res<Self> {
+    pub fn verify_next(
+        raw: &[u8],
+        uri: Option<&str>,
+        state: &PrivateFsmState,
+        (proj, exp, parent_ckpt): (&Jv, &Jv, &Jv),
+        history: &CheckpointHistoryIndex,
+        now: Option<u64>,
+        sbom: Option<&[&str]>,
+    ) -> Res<Self> {
+        state.validate()?;
+        let ce = |e: ck_core::crypto::CryptoError| Crypto(e.0);
+        let _ = vsig(proj, None, now).map_err(ce)?;
+        let _ = vsig(exp, None, now).map_err(ce)?;
         chk!(
-            gs(rec, "schema_version") == Some("common-knowledge.checkpoint.v1"),
-            Schema("checkpoint schema".into())
+            bound_p(exp, proj, now).is_some(),
+            Schema("exp lineage".into())
         );
-        let checkpoint_uri = ruri(rec).ok_or(Schema("checkpoint uri".into()))?;
-        let checkpoint_blake3 = rec_b3(rec).map_err(|e| Crypto(e.0))?;
-        let checkpoint_seq = gu(rec, "checkpoint_seq").ok_or(Schema("checkpoint_seq".into()))?;
-        let global_step = gu(rec, "global_step").ok_or(Schema("global_step".into()))?;
-        let bundle_merkle_blake3 = gs(rec, "bundle_merkle_blake3")
+        let parent_b3 = vsig(parent_ckpt, None, now).map_err(ce)?;
+        let p_ok = ruri(proj).as_deref() == Some(state.project_uri.as_str())
+            && ruri(exp).as_deref() == Some(state.experiment_uri.as_str())
+            && ruri(parent_ckpt).as_deref() == Some(state.last_verified_checkpoint_uri.as_str())
+            && parent_b3 == state.last_verified_checkpoint_blake3
+            && gs(parent_ckpt, "bundle_merkle_blake3")
+                == Some(state.last_verified_bundle_merkle_blake3.as_str())
+            && gu(parent_ckpt, "checkpoint_seq") == Some(state.local_checkpoint_seq)
+            && gu(parent_ckpt, "global_step") == Some(state.local_step);
+        chk!(p_ok, Schema("parent anchor mismatch".into()));
+        let outcome = ingest_authorized_record(
+            raw,
+            uri,
+            (proj, Some(exp), Some(parent_ckpt)),
+            history,
+            (state.local_checkpoint_seq, state.local_step, now),
+            sbom,
+        );
+        let (checkpoint_blake3, checkpoint_seq, global_step) = match outcome {
+            IngestOutcome::AcceptedAuthorized {
+                record_blake3,
+                checkpoint_seq: Some(q),
+                global_step: Some(t),
+            } => (record_blake3, q, t),
+            IngestOutcome::AuthorizedHardViolation { reason, .. } => {
+                return Err(RollbackDetected(format!("checkpoint violation: {reason}")));
+            }
+            IngestOutcome::DroppedUnauthorized(reason) => {
+                return Err(Crypto(format!("unauthorized checkpoint: {reason}")));
+            }
+            _ => return Err(Schema("not a checkpoint".into())),
+        };
+        let rec = parse_strict_ijson(raw).map_err(|e| Schema(e.0))?;
+        let checkpoint_uri = ruri(&rec).ok_or(Schema("checkpoint uri".into()))?;
+        let bundle_merkle_blake3 = gs(&rec, "bundle_merkle_blake3")
             .ok_or(Schema("bundle_merkle_blake3".into()))?
             .to_owned();
+        let next_seq = state
+            .local_checkpoint_seq
+            .checked_add(1)
+            .ok_or(RollbackDetected("checkpoint_seq overflow".into()))?;
+        let par_u = gs(&rec, "parent_checkpoint_uri");
+        let par_b = gs(&rec, "parent_checkpoint_blake3");
+        let contiguous = checkpoint_seq == next_seq
+            && global_step > state.local_step
+            && gs(&rec, "project_uri") == Some(state.project_uri.as_str())
+            && gs(&rec, "experiment_uri") == Some(state.experiment_uri.as_str())
+            && par_u == Some(state.last_verified_checkpoint_uri.as_str())
+            && par_b == Some(state.last_verified_checkpoint_blake3.as_str());
+        chk!(
+            contiguous,
+            RollbackDetected("non-contiguous or cross-lineage checkpoint".into())
+        );
         Ok(Self {
+            project_uri: state.project_uri.clone(),
+            experiment_uri: state.experiment_uri.clone(),
+            parent_checkpoint_uri: Some(state.last_verified_checkpoint_uri.clone()),
+            parent_checkpoint_blake3: Some(state.last_verified_checkpoint_blake3.clone()),
             checkpoint_seq,
             global_step,
             checkpoint_uri,
             checkpoint_blake3,
             bundle_merkle_blake3,
         })
+    }
+    pub fn verify_current(
+        raw: &[u8],
+        uri: Option<&str>,
+        state: &PrivateFsmState,
+        (proj, exp): (&Jv, &Jv),
+        now: Option<u64>,
+        sbom: Option<&[&str]>,
+    ) -> Res<Self> {
+        state.validate()?;
+        let ce = |e: ck_core::crypto::CryptoError| Crypto(e.0);
+        let _ = vsig(proj, None, now).map_err(ce)?;
+        let _ = vsig(exp, None, now).map_err(ce)?;
+        chk!(
+            bound_p(exp, proj, now).is_some(),
+            Schema("exp lineage".into())
+        );
+        let rec = parse_strict_ijson(raw).map_err(|e| Schema(e.0))?;
+        let b3 = vsig(&rec, uri, now).map_err(ce)?;
+        chk!(
+            gs(&rec, "schema_version") == Some("common-knowledge.checkpoint.v1")
+                && auth_ckpt(&rec, proj, Some(exp), now).is_some(),
+            Crypto("unauthorized current checkpoint".into())
+        );
+        stage2_validate_authorized_content(&rec, sbom).map_err(Schema)?;
+        let ok = ruri(proj).as_deref() == Some(state.project_uri.as_str())
+            && ruri(exp).as_deref() == Some(state.experiment_uri.as_str())
+            && ruri(&rec).as_deref() == Some(state.last_verified_checkpoint_uri.as_str())
+            && b3 == state.last_verified_checkpoint_blake3
+            && gs(&rec, "bundle_merkle_blake3")
+                == Some(state.last_verified_bundle_merkle_blake3.as_str())
+            && gu(&rec, "checkpoint_seq") == Some(state.local_checkpoint_seq)
+            && gu(&rec, "global_step") == Some(state.local_step);
+        chk!(ok, RollbackDetected("current checkpoint mismatch".into()));
+        Ok(Self {
+            project_uri: state.project_uri.clone(),
+            experiment_uri: state.experiment_uri.clone(),
+            parent_checkpoint_uri: gs(&rec, "parent_checkpoint_uri").map(str::to_owned),
+            parent_checkpoint_blake3: gs(&rec, "parent_checkpoint_blake3").map(str::to_owned),
+            checkpoint_seq: state.local_checkpoint_seq,
+            global_step: state.local_step,
+            checkpoint_uri: state.last_verified_checkpoint_uri.clone(),
+            checkpoint_blake3: b3,
+            bundle_merkle_blake3: state.last_verified_bundle_merkle_blake3.clone(),
+        })
+    }
+    pub fn checkpoint_seq(&self) -> u64 {
+        self.checkpoint_seq
+    }
+    pub fn global_step(&self) -> u64 {
+        self.global_step
+    }
+    pub fn checkpoint_uri(&self) -> &str {
+        &self.checkpoint_uri
+    }
+    pub fn checkpoint_blake3(&self) -> &str {
+        &self.checkpoint_blake3
+    }
+    pub fn bundle_merkle_blake3(&self) -> &str {
+        &self.bundle_merkle_blake3
     }
 }
 
@@ -881,7 +1203,11 @@ fn validate_checkpoint_progress(
     let uri_ok = puri(&cp.checkpoint_uri)
         .is_ok_and(|(_, p)| p.schema_version == "common-knowledge.checkpoint.v1");
     chk!(
-        uri_ok && hex_s(&cp.checkpoint_blake3, 64, 64) && hex_s(&cp.bundle_merkle_blake3, 64, 64),
+        uri_ok
+            && hex_s(&cp.checkpoint_blake3, 64, 64)
+            && hex_s(&cp.bundle_merkle_blake3, 64, 64)
+            && cp.project_uri == cur.project_uri
+            && cp.experiment_uri == cur.experiment_uri,
         Schema("verified_checkpoint".into())
     );
     if cp.checkpoint_seq == cur.local_checkpoint_seq
@@ -892,11 +1218,20 @@ fn validate_checkpoint_progress(
     {
         return Ok(false);
     }
-    if cp.checkpoint_seq > cur.local_checkpoint_seq && cp.global_step > cur.local_step {
+    let next_seq = cur
+        .local_checkpoint_seq
+        .checked_add(1)
+        .ok_or(RollbackDetected("checkpoint_seq overflow".into()))?;
+    if cp.checkpoint_seq == next_seq
+        && cp.global_step > cur.local_step
+        && cp.parent_checkpoint_uri.as_deref() == Some(cur.last_verified_checkpoint_uri.as_str())
+        && cp.parent_checkpoint_blake3.as_deref()
+            == Some(cur.last_verified_checkpoint_blake3.as_str())
+    {
         return Ok(true);
     }
     Err(RollbackDetected(
-        "checkpoint progression rollback or equivocation".into(),
+        "checkpoint progression rollback, gap, or parent mismatch".into(),
     ))
 }
 
@@ -929,6 +1264,7 @@ pub struct CredibleExitFsm {
     pub state: PrivateFsmState,
     pub cfg: FsmConfig,
     allowance_ended: bool,
+    wal_backed: bool,
 }
 impl CredibleExitFsm {
     pub fn new(state: PrivateFsmState, cfg: FsmConfig) -> Res<Self> {
@@ -938,16 +1274,18 @@ impl CredibleExitFsm {
             state,
             cfg,
             allowance_ended,
+            wal_backed: false,
         })
     }
     pub fn from_anchor(anchor: WalAnchor, cfg: FsmConfig) -> Res<Self> {
-        anchor.state.validate()?;
+        LocalStateWal::verify_anchor(&anchor)?;
         let allowance_ended =
             anchor.allowance_ended || state_implies_allowance_ended(&anchor.state);
         Ok(Self {
             state: anchor.state,
             cfg,
             allowance_ended,
+            wal_backed: true,
         })
     }
     pub fn from_wal(wal: &LocalStateWal, cfg: FsmConfig) -> Res<Option<Self>> {
@@ -956,8 +1294,15 @@ impl CredibleExitFsm {
     pub fn allowance_ended(&self) -> bool {
         self.allowance_ended
     }
-    pub fn commit_to_wal(&self, wal: &LocalStateWal) -> Res<WalAnchor> {
-        wal.commit_with_allowance(&self.state, self.allowance_ended)
+    pub fn is_wal_backed(&self) -> bool {
+        self.wal_backed
+    }
+    pub fn commit_to_wal(&mut self, wal: &LocalStateWal) -> Res<WalAnchor> {
+        let anc = wal.commit_with_allowance(&self.state, self.allowance_ended)?;
+        self.state = anc.state.clone();
+        self.allowance_ended = anc.allowance_ended || state_implies_allowance_ended(&anc.state);
+        self.wal_backed = true;
+        Ok(anc)
     }
     pub fn tick_and_commit(
         &mut self,
@@ -969,6 +1314,7 @@ impl CredibleExitFsm {
         let anc = wal.commit_with_allowance(&next.state, next.allowance_ended)?;
         self.state = anc.state.clone();
         self.allowance_ended = anc.allowance_ended || state_implies_allowance_ended(&anc.state);
+        self.wal_backed = true;
         Ok((act, anc))
     }
     pub fn reauthorize_allowance(
@@ -977,6 +1323,10 @@ impl CredibleExitFsm {
         wal: Option<&LocalStateWal>,
     ) -> Res<Option<WalAnchor>> {
         self.state.validate()?;
+        chk!(
+            !self.wal_backed || wal.is_some(),
+            RollbackDetected("wal-backed FSM requires WAL for reauthorization".into())
+        );
         chk!(
             self.state.fsm_state == "HEALTHY" && !self.state.hard_violation_locked,
             RollbackDetected("cannot reauthorize allowance".into())
@@ -989,7 +1339,11 @@ impl CredibleExitFsm {
         next.updated_at = now_ms.saturating_mul(1_000);
         next.validate()?;
         let anc = match wal {
-            Some(w) => Some(w.reauthorize_allowance(&next)?),
+            Some(w) => {
+                let a = w.reauthorize_allowance(&next)?;
+                self.wal_backed = true;
+                Some(a)
+            }
             None => None,
         };
         self.state = next;
@@ -1187,12 +1541,7 @@ impl LocalStateWal {
         chk!(ok, RollbackDetected("WAL rollback".into()));
         Ok(())
     }
-    pub fn load(&self) -> Res<Option<WalAnchor>> {
-        if !self.0.exists() {
-            return Ok(None);
-        }
-        let s = fs::read_to_string(&self.0).map_err(|e| Io(e.to_string()))?;
-        let a: WalAnchor = serde_json::from_str(&s).map_err(|e| RollbackDetected(e.to_string()))?;
+    pub fn verify_anchor(a: &WalAnchor) -> Res<()> {
         a.state.validate()?;
         chk!(
             Self::state_hash(&a.state)? == a.state_blake3,
@@ -1202,6 +1551,16 @@ impl LocalStateWal {
             Self::anchor_hash(&a.state_blake3, a.allowance_ended) == a.anchor_blake3,
             RollbackDetected("WAL anchor digest mismatch".into())
         );
+        Ok(())
+    }
+    pub fn load(&self) -> Res<Option<WalAnchor>> {
+        if !self.0.exists() {
+            return Ok(None);
+        }
+        let raw = read_file_bounded_nofollow(&self.0, MAX_STATE_FILE_BYTES)?;
+        let a: WalAnchor =
+            serde_json::from_slice(&raw).map_err(|e| RollbackDetected(e.to_string()))?;
+        Self::verify_anchor(&a)?;
         Ok(Some(a))
     }
     pub fn verify_no_rollback(&self, c: &PrivateFsmState) -> Res<String> {

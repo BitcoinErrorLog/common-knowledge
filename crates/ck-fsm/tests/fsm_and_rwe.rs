@@ -35,10 +35,9 @@ fn ma(v: &JV, k: &str, i: usize, f: impl FnOnce(&JV) -> JV) -> JV {
     a[i] = f(&a[i]);
     JV::Array(a)
 }
-fn rj(rec: &JV, seed: u8, mods: &[(&str, JV)]) -> JV {
+fn rj_path(rec: &JV, seed: u8, path: &str, mods: &[(&str, JV)]) -> JV {
     let skey = SigningKey::from_bytes(&[seed; 32]);
     let pk = z32_encode(&skey.verifying_key().to_bytes());
-    let path = jg(rec.get("signature").unwrap(), "canonical_storage_path");
     let mut b = sk(
         &rec.without_key("signature").unwrap(),
         "author_pubkey",
@@ -53,6 +52,28 @@ fn rj(rec: &JV, seed: u8, mods: &[(&str, JV)]) -> JV {
     let sg = B64.encode(skey.sign(&pre).to_bytes());
     let sj = serde_json::json!({"alg":"Ed25519","signer":pk,"canonicalization":"JCS-RFC8785","canonical_storage_path":path,"payload_blake3":b3,"sig":sg});
     sk(&b, "signature", pijson(sj.to_string().as_bytes()).unwrap())
+}
+fn rj(rec: &JV, seed: u8, mods: &[(&str, JV)]) -> JV {
+    let path = jg(rec.get("signature").unwrap(), "canonical_storage_path");
+    rj_path(rec, seed, path, mods)
+}
+fn verify_loc_ret(ckpt: &JV, locs_override: Option<&[JV]>) -> VerifiedLocatorRetrieval {
+    let locs =
+        locs_override.unwrap_or_else(|| ckpt.get("bundle_locators").unwrap().as_array().unwrap());
+    let bt = locs.iter().find(|l| jg(l, "scheme") == "btih-v2").unwrap();
+    let hs = locs.iter().find(|l| jg(l, "scheme") == "https").unwrap();
+    VerifiedLocatorRetrieval::verify(
+        ckpt,
+        locs_override,
+        (jg(bt, "infohash_v2"), 1024),
+        (jg(hs, "url"), 1024),
+        jg(ckpt, "bundle_merkle_blake3"),
+        None,
+    )
+    .unwrap()
+}
+fn verify_end(r: &JV, dom: &str, hop: u8, lr: &[f64], lp: &[f64]) -> VerifiedAutoForkEndorsement {
+    VerifiedAutoForkEndorsement::verify(r, None, hop, dom, Some((lr, lp)), None).unwrap()
 }
 fn rs(r: &JV, s: u8, ps: &[(&str, &str)]) -> (JV, String) {
     let m: Vec<_> = ps.iter().map(|&(k, v)| (k, js(v))).collect();
@@ -324,31 +345,40 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
     let (glr, glp) = golden_loss_series();
     let [e1, e2, e3] = [0x71, 0x72, 0x73].map(|s| rs(att, s, &tp).0);
     let ends = vec![
-        ai_loss(&e1, "h1.org", 1, &glr, &glp),
-        ai_loss(&e2, "h2.org", 2, &glr, &glp),
-        ai_loss(&e3, "h3.org", 2, &glr, &glp),
+        verify_end(&e1, "h1.org", 1, &glr, &glp),
+        verify_end(&e2, "h2.org", 2, &glr, &glp),
+        verify_end(&e3, "h3.org", 2, &glr, &glp),
     ];
+    let inh_locs = fr
+        .get("inherited_checkpoint_locators")
+        .unwrap()
+        .as_array()
+        .unwrap();
     let mut fc = ForkCandidate {
         fork_record: fr,
         fork_fetched_uri: None,
         parent: (proj, exp, ck1),
         next: (fp, fe_r, fc_r),
+        inherited_retrieval: verify_loc_ret(ck1, Some(inh_locs)),
+        new_checkpoint_retrieval: verify_loc_ret(fc_r, None),
         endorsements: ends,
     };
     let (es, afm) = (HashSet::new(), ("auto_follow_quorum", 4, None));
     let vt = select_auto_fork_candidate(&pst, afm, std::slice::from_ref(&fc), &es).unwrap();
     assert!(vt.fork_uri() == furi);
-    // Missing external loss series (None, None) must fail closed for auto-fork.
-    let mut fc_none = fc.clone();
-    (
-        fc_none.endorsements[0].loss_ref,
-        fc_none.endorsements[0].loss_repro,
-    ) = (None, None);
-    assert!(select_auto_fork_candidate(&pst, afm, std::slice::from_ref(&fc_none), &es).is_none());
-    // Mid-series spike at step 15 with honest step-1 must fail closed for auto-fork.
-    let mut fc_spike = fc.clone();
-    fc_spike.endorsements[0].loss_repro.as_mut().unwrap()[14] += 0.5;
-    assert!(select_auto_fork_candidate(&pst, afm, std::slice::from_ref(&fc_spike), &es).is_none());
+    // Missing external loss series (None) and mid-series spike must fail closed at endorsement verification.
+    assert!(VerifiedAutoForkEndorsement::verify(&e1, None, 1, "h1.org", None, None).is_err());
+    let mut glp_spike = glp.clone();
+    glp_spike[14] += 0.5;
+    assert!(VerifiedAutoForkEndorsement::verify(
+        &e1,
+        None,
+        1,
+        "h1.org",
+        Some((&glr, &glp_spike)),
+        None
+    )
+    .is_err());
     let cke = e1.get("checks").unwrap();
     let lvu = ma(cke, "locators_verified", 1, |l| {
         sk(l, "reachable", JV::Bool(false))
@@ -361,13 +391,25 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
         rj(&e1, 0x71, &[("checks", c_ur)]),
     ];
     for er in &bad_es {
-        let mut bfc = fc.clone();
-        bfc.endorsements[0].record = er;
-        assert!(select_auto_fork_candidate(&pst, afm, std::slice::from_ref(&bfc), &es).is_none());
+        assert!(VerifiedAutoForkEndorsement::verify(
+            er,
+            None,
+            1,
+            "h1.org",
+            Some((&glr, &glp)),
+            None
+        )
+        .is_err());
     }
-    (fc.endorsements[0].loss_ref, fc.endorsements[0].loss_repro) =
-        (Some(vec![3.4105; 20]), Some(vec![3.9; 20]));
-    assert!(select_auto_fork_candidate(&pst, afm, std::slice::from_ref(&fc), &es).is_none());
+    assert!(VerifiedAutoForkEndorsement::verify(
+        &e1,
+        None,
+        1,
+        "h1.org",
+        Some((&[3.4105; 20], &[3.9; 20])),
+        None
+    )
+    .is_err());
     fc.endorsements.clear();
     let lin_v = |u: &str, b: &str| {
         pijson(
@@ -486,10 +528,17 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
         pst_f.last_verified_checkpoint_uri,
         pst_f.last_verified_checkpoint_blake3,
     ) = (cu, cb);
+    let fr_ok_inh = fr_ok
+        .get("inherited_checkpoint_locators")
+        .unwrap()
+        .as_array()
+        .unwrap();
     let mut c_ok = ForkCandidate {
         fork_record: &fr_ok,
         parent: (&pp_f, &pe_f, &pc_f),
         next: (fp, fe_r, &nc_f),
+        inherited_retrieval: verify_loc_ret(&pc_f, Some(fr_ok_inh)),
+        new_checkpoint_retrieval: verify_loc_ret(&nc_f, None),
         ..fc
     };
     assert!(verify_fork_target(&pst_f, &c_ok, None).is_ok());
@@ -1077,18 +1126,170 @@ fn tick_checkpoint_progression_emergency_grace_and_zero_delay_pause() {
     let pr = g.get("public_records").unwrap().as_array().unwrap();
     let bms = 1_797_773_400_000u64;
 
-    // 1. Verified checkpoint progression via CredibleExitFsm::tick.
-    let mut fsm = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
-    let next_cp = VerifiedCheckpointProgress {
-        checkpoint_seq: st0.local_checkpoint_seq + 1,
-        global_step: st0.local_step + 500,
-        checkpoint_uri: u_of(&pr[14]),
-        checkpoint_blake3: "1".repeat(64),
-        bundle_merkle_blake3: "2".repeat(64),
+    // 1. Authenticated, contiguous, lineage-bound checkpoint progression via CredibleExitFsm::tick.
+    let (proj, exp, ck1, fc_r) = (&pr[0], &pr[2], &pr[5], &pr[14]);
+    let ck1d = ck1.without_key("publisher_delegation").unwrap();
+    let (ck1_uri, ck1_b3) = (u_of(ck1), rb3(ck1).unwrap());
+    let ck1_bmk = jg(ck1, "bundle_merkle_blake3");
+    let mk_ck = |seed: u8,
+                 id: &str,
+                 cat: u64,
+                 seq: u64,
+                 step: u64,
+                 bkt: &str,
+                 pu: &str,
+                 pb: &str,
+                 bm: &str| {
+        let p = format!(
+            "/pub/common-knowledge/v1/checkpoints/olmicro-150m-diloco/003663WYSAB00/{bkt}/{id}.json"
+        );
+        rj_path(
+            &ck1d,
+            seed,
+            &p,
+            &[
+                ("checkpoint_id", js(id)),
+                ("created_at", JV::Uint(cat)),
+                ("checkpoint_seq", JV::Uint(seq)),
+                ("global_step", JV::Uint(step)),
+                ("step_bucket", js(bkt)),
+                ("outer_round", JV::Uint(seq)),
+                ("parent_checkpoint_uri", js(pu)),
+                ("parent_checkpoint_blake3", js(pb)),
+                ("parent_bundle_merkle_blake3", js(bm)),
+            ],
+        )
     };
+    let ck2 = mk_ck(
+        0x11,
+        "0036645WWK300",
+        1_797_773_400_000_000,
+        2,
+        1_000,
+        "s000000001000",
+        &ck1_uri,
+        &ck1_b3,
+        ck1_bmk,
+    );
+    let (ck2_raw, ck2_uri, ck2_b3) = (jcs(&ck2).unwrap(), u_of(&ck2), rb3(&ck2).unwrap());
+    let ck2_bmk = jg(&ck2, "bundle_merkle_blake3");
+    let ck3 = mk_ck(
+        0x11,
+        "003664FYR8Y00",
+        1_797_778_800_000_000,
+        3,
+        1_500,
+        "s000000001500",
+        &ck2_uri,
+        &ck2_b3,
+        ck2_bmk,
+    );
+    let ck3_raw = jcs(&ck3).unwrap();
+    let mut hist = CheckpointHistoryIndex::default();
+    hist.insert_record(ck1).unwrap();
+
+    // Negative seams: unsigned/tampered, unauthorized signer, cross-lineage (fork), seq gap, wrong parent.
+    let mut bad_sig_raw = ck2_raw.clone();
+    bad_sig_raw[10] ^= 0x20;
+    assert!(VerifiedCheckpointProgress::verify_next(
+        &bad_sig_raw,
+        None,
+        &st0,
+        (proj, exp, ck1),
+        &hist,
+        None,
+        None
+    )
+    .is_err());
+    let ck2_unauth = mk_ck(
+        0x55,
+        "0036645WWK300",
+        1_797_773_400_000_000,
+        2,
+        1_000,
+        "s000000001000",
+        &ck1_uri,
+        &ck1_b3,
+        ck1_bmk,
+    );
+    assert!(VerifiedCheckpointProgress::verify_next(
+        &jcs(&ck2_unauth).unwrap(),
+        None,
+        &st0,
+        (proj, exp, ck1),
+        &hist,
+        None,
+        None
+    )
+    .is_err());
+    assert!(VerifiedCheckpointProgress::verify_next(
+        &jcs(fc_r).unwrap(),
+        None,
+        &st0,
+        (proj, exp, ck1),
+        &hist,
+        None,
+        None
+    )
+    .is_err());
+    let ck_gap = mk_ck(
+        0x11,
+        "003664FYR8Y00",
+        1_797_778_800_000_000,
+        3,
+        1_500,
+        "s000000001500",
+        &ck1_uri,
+        &ck1_b3,
+        ck1_bmk,
+    );
+    assert!(VerifiedCheckpointProgress::verify_next(
+        &jcs(&ck_gap).unwrap(),
+        None,
+        &st0,
+        (proj, exp, ck1),
+        &hist,
+        None,
+        None
+    )
+    .is_err());
+    let ck_bad_par = mk_ck(
+        0x11,
+        "0036645WWK300",
+        1_797_773_400_000_000,
+        2,
+        1_000,
+        "s000000001000",
+        &ck1_uri,
+        &"9".repeat(64),
+        ck1_bmk,
+    );
+    assert!(VerifiedCheckpointProgress::verify_next(
+        &jcs(&ck_bad_par).unwrap(),
+        None,
+        &st0,
+        (proj, exp, ck1),
+        &hist,
+        None,
+        None
+    )
+    .is_err());
+
+    // Valid contiguous ck2 advances FSM state; idempotent repeat succeeds; stale ck2 on advanced state fails.
+    let mut fsm = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
+    let next_cp = VerifiedCheckpointProgress::verify_next(
+        &ck2_raw,
+        None,
+        &fsm.state,
+        (proj, exp, ck1),
+        &hist,
+        None,
+        None,
+    )
+    .unwrap();
     let mut t1 = hi_tick(bms + 10_000);
     (t1.latest_checkpoint_step, t1.verified_checkpoint) =
-        (next_cp.global_step, Some(next_cp.clone()));
+        (next_cp.global_step(), Some(next_cp.clone()));
     assert_eq!(fsm.tick(&t1).unwrap().0, Continue);
     assert_eq!(
         (
@@ -1098,45 +1299,70 @@ fn tick_checkpoint_progression_emergency_grace_and_zero_delay_pause() {
             fsm.state.last_verified_checkpoint_blake3.as_str(),
             fsm.state.last_verified_bundle_merkle_blake3.as_str(),
         ),
-        (
-            next_cp.checkpoint_seq,
-            next_cp.global_step,
-            next_cp.checkpoint_uri.as_str(),
-            next_cp.checkpoint_blake3.as_str(),
-            next_cp.bundle_merkle_blake3.as_str(),
-        )
+        (2, 1_000, ck2_uri.as_str(), ck2_b3.as_str(), ck2_bmk)
     );
     let mut t2 = hi_tick(bms + 20_000);
-    (t2.latest_checkpoint_step, t2.verified_checkpoint) =
-        (next_cp.global_step, Some(next_cp.clone()));
+    (t2.latest_checkpoint_step, t2.verified_checkpoint) = (next_cp.global_step(), Some(next_cp));
     assert_eq!(fsm.tick(&t2).unwrap().0, Continue);
+    // Feeding ck1 (verified for seq 1) into seq 2 state fails closed with RollbackDetected without mutating state.
     let snap = fsm.state.clone();
-    let mut bad_rb = next_cp.clone();
-    bad_rb.checkpoint_seq = st0.local_checkpoint_seq;
-    let mut bad_inv = next_cp.clone();
-    bad_inv.checkpoint_seq += 1;
-    let mut bad_eq = next_cp.clone();
-    bad_eq.checkpoint_blake3 = "9".repeat(64);
-    for bad in [bad_rb, bad_inv, bad_eq] {
-        let mut tb = hi_tick(bms + 30_000);
-        (tb.latest_checkpoint_step, tb.verified_checkpoint) = (next_cp.global_step, Some(bad));
-        assert!(matches!(fsm.tick(&tb), Err(FsmError::RollbackDetected(_))) && fsm.state == snap);
-    }
+    let cur_ck1 = VerifiedCheckpointProgress::verify_current(
+        &jcs(ck1).unwrap(),
+        None,
+        &st0,
+        (proj, exp),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut tb = hi_tick(bms + 30_000);
+    (tb.latest_checkpoint_step, tb.verified_checkpoint) = (1_000, Some(cur_ck1));
+    assert!(matches!(fsm.tick(&tb), Err(FsmError::RollbackDetected(_))) && fsm.state == snap);
+    // Unclean tick must not advance even with an authenticated ck3.
+    hist.insert_record(&ck2).unwrap();
+    let cp3 = VerifiedCheckpointProgress::verify_next(
+        &ck3_raw,
+        None,
+        &fsm.state,
+        (proj, exp, &ck2),
+        &hist,
+        None,
+        None,
+    )
+    .unwrap();
     let mut t_unclean = hi_tick(bms + 40_000);
-    t_unclean.license_clean = false;
-    t_unclean.verified_checkpoint = Some(VerifiedCheckpointProgress {
-        checkpoint_seq: next_cp.checkpoint_seq + 1,
-        global_step: next_cp.global_step + 500,
-        checkpoint_uri: u_of(&pr[14]),
-        checkpoint_blake3: "3".repeat(64),
-        bundle_merkle_blake3: "4".repeat(64),
-    });
+    (
+        t_unclean.license_clean,
+        t_unclean.latest_checkpoint_step,
+        t_unclean.verified_checkpoint,
+    ) = (false, 1_500, Some(cp3));
     assert!(
         fsm.tick(&t_unclean).unwrap().0 == FinishStepHaltPublish
-            && fsm.state.local_checkpoint_seq == next_cp.checkpoint_seq
+            && fsm.state.local_checkpoint_seq == 2
     );
-    let parsed_cp = VerifiedCheckpointProgress::from_record(&pr[5]).unwrap();
-    assert_eq!((parsed_cp.checkpoint_seq, parsed_cp.global_step), (1, 500));
+
+    // 1b. WAL-backed FSM coherence: commit_to_wal adopts merged state/allowance, reauthorize(None) forbidden, from_anchor verifies digests.
+    let wal_coh = LocalStateWal(td.join("wal_coherence"));
+    let mut fsm_a = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
+    let anc_init = fsm_a.commit_to_wal(&wal_coh).unwrap();
+    assert!(fsm_a.is_wal_backed());
+    // WAL-backed FSM MUST reject WAL-free reauthorize_allowance(..., None).
+    assert!(matches!(
+        fsm_a.reauthorize_allowance(bms + 5_000, None),
+        Err(FsmError::RollbackDetected(_))
+    ));
+    // Tampered WalAnchor passed directly to from_anchor fails closed.
+    let mut bad_anc = anc_init.clone();
+    bad_anc.allowance_ended = true;
+    assert!(matches!(
+        CredibleExitFsm::from_anchor(bad_anc, FsmConfig::default()),
+        Err(FsmError::RollbackDetected(_))
+    ));
+    // If WAL already latched allowance_ended=true at the same state_seq, commit_to_wal adopts it into live memory.
+    let mut fsm_stale = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
+    wal_coh.commit_with_allowance(&st0, true).unwrap();
+    let adopted = fsm_stale.commit_to_wal(&wal_coh).unwrap();
+    assert!(adopted.allowance_ended && fsm_stale.allowance_ended() && fsm_stale.is_wal_backed());
 
     // 2. EMERGENCY_ALLOWANCE_END_MS 5-minute grace window across WAL commit and restart.
     let wal_hv = LocalStateWal(td.join("wal_hv_grace"));
@@ -1225,21 +1451,54 @@ fn auto_follow_quorum_binds_new_checkpoint_and_honors_case_c() {
         jg(fc_r, "bundle_merkle_blake3"),
     );
     let (es, afm) = (HashSet::new(), ("auto_follow_quorum", 4, None));
+    let inh_locs = fr
+        .get("inherited_checkpoint_locators")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let inh_ret = verify_loc_ret(ck1, Some(inh_locs));
+    let nc_ret = verify_loc_ret(fc_r, None);
+    // Zero-byte or mismatched-merkle locator retrieval fails closed at verification.
+    let bt_ih = jg(&inh_locs[0], "infohash_v2");
+    let hs_url = jg(&inh_locs[1], "url");
+    assert!(VerifiedLocatorRetrieval::verify(
+        ck1,
+        Some(inh_locs),
+        (bt_ih, 0),
+        (hs_url, 1024),
+        jg(ck1, "bundle_merkle_blake3"),
+        None
+    )
+    .is_err());
+    assert!(VerifiedLocatorRetrieval::verify(
+        ck1,
+        Some(inh_locs),
+        (bt_ih, 1024),
+        (hs_url, 1024),
+        &"0".repeat(64),
+        None
+    )
+    .is_err());
+
     let mk_cand = |tp: &[(&str, &str)]| [0x71, 0x72, 0x73].map(|s| rs(att, s, tp).0);
     let run_cand = |recs: &[JV; 3], extra: Option<&JV>| {
         let mut ends = vec![
-            ai_loss(&recs[0], "h1.org", 1, &glr, &glp),
-            ai_loss(&recs[1], "h2.org", 2, &glr, &glp),
-            ai_loss(&recs[2], "h3.org", 2, &glr, &glp),
+            verify_end(&recs[0], "h1.org", 1, &glr, &glp),
+            verify_end(&recs[1], "h2.org", 2, &glr, &glp),
+            verify_end(&recs[2], "h3.org", 2, &glr, &glp),
         ];
         if let Some(ex) = extra {
-            ends.push(ai(ex, "h4.org", 2));
+            ends.push(
+                VerifiedAutoForkEndorsement::verify(ex, None, 2, "h4.org", None, None).unwrap(),
+            );
         }
         let fc = ForkCandidate {
             fork_record: fr,
             fork_fetched_uri: None,
             parent: (proj, exp, ck1),
             next: (fp, fe_r, fc_r),
+            inherited_retrieval: inh_ret.clone(),
+            new_checkpoint_retrieval: nc_ret.clone(),
             endorsements: ends,
         };
         select_auto_fork_candidate(&pst, afm, &[fc], &es)
@@ -1294,6 +1553,47 @@ fn auto_follow_quorum_binds_new_checkpoint_and_honors_case_c() {
         ],
     );
     assert!(run_cand(&ok_recs, Some(&hf_att)).is_none());
+
+    // Exact auto-fork tie (same score, created_at, timestamp_id) breaks deterministically by fork_uri regardless of input order.
+    let fr_alt = rj(fr, 0x66, &[]);
+    let alt_uri = u_of(&fr_alt);
+    assert_ne!(furi, alt_uri);
+    let ok_ends = vec![
+        verify_end(&ok_recs[0], "h1.org", 1, &glr, &glp),
+        verify_end(&ok_recs[1], "h2.org", 2, &glr, &glp),
+        verify_end(&ok_recs[2], "h3.org", 2, &glr, &glp),
+    ];
+    let cand_a = ForkCandidate {
+        fork_record: fr,
+        fork_fetched_uri: None,
+        parent: (proj, exp, ck1),
+        next: (fp, fe_r, fc_r),
+        inherited_retrieval: inh_ret.clone(),
+        new_checkpoint_retrieval: nc_ret.clone(),
+        endorsements: ok_ends.clone(),
+    };
+    let cand_b = ForkCandidate {
+        fork_record: &fr_alt,
+        fork_fetched_uri: None,
+        parent: (proj, exp, ck1),
+        next: (fp, fe_r, fc_r),
+        inherited_retrieval: inh_ret,
+        new_checkpoint_retrieval: nc_ret,
+        endorsements: ok_ends,
+    };
+    let want_uri = furi.as_str().min(alt_uri.as_str());
+    assert_eq!(
+        select_auto_fork_candidate(&pst, afm, &[cand_a.clone(), cand_b.clone()], &es)
+            .unwrap()
+            .fork_uri(),
+        want_uri
+    );
+    assert_eq!(
+        select_auto_fork_candidate(&pst, afm, &[cand_b, cand_a], &es)
+            .unwrap()
+            .fork_uri(),
+        want_uri
+    );
 }
 
 #[test]
@@ -1464,6 +1764,13 @@ fn audited_hpke_ikm_kat_and_os_flock_crash_recovery() {
         let sym_lock = PathBuf::from(format!("{}.lock", sym_target.display()));
         std::os::unix::fs::symlink(&lock_path, &sym_lock).unwrap();
         assert!(acquire_file_lock(&sym_target).is_err());
+        let real_sub = td.join("real_sub");
+        let sym_sub = td.join("sym_sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        std::os::unix::fs::symlink(&real_sub, &sym_sub).unwrap();
+        let sym_parent_target = sym_sub.join("state.json");
+        assert!(acquire_file_lock(&sym_parent_target).is_err());
+        assert!(atomic_write_synced(&sym_parent_target, b"x").is_err());
     }
 
     // Concurrent threads contending on acquire_file_lock maintain strict mutual exclusion.
