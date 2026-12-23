@@ -13,19 +13,16 @@ pub mod pkarr;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket,
 };
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use ck_dirfd::{append_cstr_suffix, VerifiedDir};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
@@ -56,9 +53,11 @@ pub const MAX_PEER_INFO_HASHES: usize = 1_024;
 pub const MAX_PEERS_PER_INFO_HASH: usize = 256;
 pub const MAX_RESPONSE_PEERS: usize = 32;
 pub const MAX_UDP_RESPONSE_BYTES: usize = 1_200;
+pub const MAX_KRPC_TX_BYTES: usize = 32;
 pub const MAX_MUTABLE_ITEMS: usize = 1_024;
 const MAX_HIGHEST_SEEN_KEYS: usize = 4_096;
-const MAX_PERSISTED_NODES: usize = 160 * KADEMLIA_K;
+pub const MAX_PERSISTED_NODES_PER_FAMILY: usize = 160 * KADEMLIA_K;
+const MAX_PERSISTED_NODES: usize = 2 * MAX_PERSISTED_NODES_PER_FAMILY;
 const MAX_PERSISTED_STATE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TRACKED_RATE_IPS: usize = 4_096;
 pub const PERSISTED_STATE_VERSION: u32 = 1;
@@ -641,13 +640,6 @@ impl InboundRateLimiter {
     }
     fn allow_query(&mut self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        if !self.global_query.take(
-            self.limits.global_query_rps,
-            self.limits.global_query_burst,
-            now,
-        ) {
-            return false;
-        }
         ActorState::cap_evict(
             &mut self.per_ip_query,
             &mut self.per_ip_query_order,
@@ -660,17 +652,17 @@ impl InboundRateLimiter {
             self.per_ip_query_order.push_back(ip);
             TokenBucket::new(burst, now)
         });
-        b.take(rps, burst, now)
+        if !b.take(rps, burst, now) {
+            return false;
+        }
+        self.global_query.take(
+            self.limits.global_query_rps,
+            self.limits.global_query_burst,
+            now,
+        )
     }
     fn allow_sig_verify(&mut self, ip: IpAddr) -> bool {
         let now = Instant::now();
-        if !self.global_sig.take(
-            self.limits.global_sig_rps,
-            self.limits.global_sig_burst,
-            now,
-        ) {
-            return false;
-        }
         ActorState::cap_evict(
             &mut self.per_ip_sig,
             &mut self.per_ip_sig_order,
@@ -683,7 +675,14 @@ impl InboundRateLimiter {
             self.per_ip_sig_order.push_back(ip);
             TokenBucket::new(burst, now)
         });
-        b.take(rps, burst, now)
+        if !b.take(rps, burst, now) {
+            return false;
+        }
+        self.global_sig.take(
+            self.limits.global_sig_rps,
+            self.limits.global_sig_burst,
+            now,
+        )
     }
 }
 
@@ -841,6 +840,8 @@ struct ActorState {
     pkarr_cache: PkarrLruCache,
     highest_seen: HashMap<[u8; 32], HighWater>,
     highest_seen_order: VecDeque<[u8; 32]>,
+    hw_gen: u64,
+    hw_persisted_gen: u64,
     ro_seen: u64,
     dropped: u64,
     spoofed_responses_dropped: u64,
@@ -979,6 +980,7 @@ impl ActorState {
         });
         if should_update {
             self.highest_seen.insert(pk, HighWater { seq, encoded_dns });
+            self.hw_gen = self.hw_gen.saturating_add(1);
         }
         lru_touch(&mut self.highest_seen_order, pk);
         should_update
@@ -1002,6 +1004,7 @@ impl ActorState {
                     encoded_dns: None,
                 },
             );
+            self.hw_gen = self.hw_gen.saturating_add(1);
         }
         lru_touch(&mut self.highest_seen_order, pk);
         changed
@@ -1110,102 +1113,18 @@ fn schedule_or_insert_node(
     }
 }
 
-fn append_os_suffix(target: &Path, suffix: &str) -> PathBuf {
-    let mut os = target.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-fn reject_symlink_ancestors(target: &Path) -> Result<(), DhtError> {
-    let mut cur = PathBuf::new();
-    let parent = target.parent().unwrap_or(Path::new(""));
-    for comp in parent.components() {
-        cur.push(comp);
-        if matches!(
-            comp,
-            std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-                | std::path::Component::CurDir
-        ) {
-            continue;
-        }
-        if let Ok(md) = fs::symlink_metadata(&cur) {
-            if md.file_type().is_symlink() {
-                return Err(DhtError::PolicyDenied(
-                    "parent directory symlink disallowed".into(),
-                ));
-            }
-        }
+fn map_dirfd_err(e: std::io::Error) -> DhtError {
+    if ck_dirfd::is_policy_error(&e) {
+        return DhtError::PolicyDenied(e.to_string());
     }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn open_verified_dir(dir: &Path) -> Result<(File, (u64, u64)), DhtError> {
-    let mut oo = OpenOptions::new();
-    oo.read(true).custom_flags(libc::O_NOFOLLOW);
-    let f = oo.open(dir).map_err(ioe)?;
-    let md = f.metadata().map_err(ioe)?;
-    if !md.is_dir() {
-        return Err(DhtError::PolicyDenied("parent is not a directory".into()));
-    }
-    Ok((f, (md.dev(), md.ino())))
-}
-
-#[cfg(unix)]
-fn verify_dir_anchor(dir: &Path, anchor: (u64, u64)) -> Result<(), DhtError> {
-    let md = fs::symlink_metadata(dir).map_err(ioe)?;
-    if md.file_type().is_symlink() || !md.is_dir() || (md.dev(), md.ino()) != anchor {
-        return Err(DhtError::PolicyDenied(
-            "parent directory changed during operation".into(),
-        ));
-    }
-    Ok(())
+    DhtError::Io(e.to_string())
 }
 
 fn atomic_write_state_file(path: &Path, bytes: &[u8]) -> Result<(), DhtError> {
-    reject_symlink_ancestors(path)?;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    if dir != Path::new(".") {
-        fs::create_dir_all(dir).map_err(ioe)?;
-    }
-    reject_symlink_ancestors(path)?;
-    #[cfg(unix)]
-    let (dir_f, anchor) = open_verified_dir(dir)?;
+    let (dir, name) = VerifiedDir::open_parent_and_name(path, true).map_err(map_dirfd_err)?;
     let tag = hex::encode(csprng_bytes::<16>()?);
-    let tmp = append_os_suffix(path, &format!(".{tag}.tmp"));
-    let res = (|| -> Result<(), DhtError> {
-        let mut oo = OpenOptions::new();
-        oo.create_new(true).write(true);
-        #[cfg(unix)]
-        oo.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let mut f = oo.open(&tmp).map_err(ioe)?;
-        #[cfg(unix)]
-        f.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(ioe)?;
-        f.write_all(bytes).map_err(ioe)?;
-        f.sync_all().map_err(ioe)?;
-        reject_symlink_ancestors(path)?;
-        #[cfg(unix)]
-        verify_dir_anchor(dir, anchor)?;
-        fs::rename(&tmp, path).map_err(ioe)?;
-        #[cfg(unix)]
-        {
-            verify_dir_anchor(dir, anchor)?;
-            dir_f.sync_all().map_err(ioe)
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(())
-        }
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
+    let tmp = append_cstr_suffix(&name, &format!(".{tag}.tmp")).map_err(map_dirfd_err)?;
+    dir.atomic_write_synced(&name, &tmp, bytes).map_err(ioe)
 }
 
 struct LookupSlotGuard(Arc<AtomicUsize>);
@@ -1249,6 +1168,7 @@ struct LookupResult {
 pub struct CkDhtNode {
     socket: UdpSocket,
     local_addr: SocketAddr,
+    persist_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<ActorState>>,
     running: Arc<AtomicBool>,
     active_lookups: Arc<AtomicUsize>,
@@ -1342,6 +1262,8 @@ impl CkDhtNode {
         )?;
         if let Some(ps) = loaded {
             node.import_persisted_state(&ps)?;
+            let mut g = node.state.lock().unwrap();
+            g.hw_persisted_gen = g.hw_gen;
         }
         Ok(node)
     }
@@ -1383,6 +1305,8 @@ impl CkDhtNode {
             pkarr_cache: PkarrLruCache::new(DEFAULT_CACHE_SIZE),
             highest_seen: HashMap::new(),
             highest_seen_order: VecDeque::new(),
+            hw_gen: 0,
+            hw_persisted_gen: 0,
             ro_seen: 0,
             dropped: 0,
             spoofed_responses_dropped: 0,
@@ -1402,6 +1326,7 @@ impl CkDhtNode {
         Ok(Self {
             socket,
             local_addr,
+            persist_lock: Arc::new(Mutex::new(())),
             state,
             running,
             active_lookups: Arc::new(AtomicUsize::new(0)),
@@ -1522,18 +1447,25 @@ impl CkDhtNode {
         Ok(g.pkarr_cache.peek_last_known_good(&pk).cloned())
     }
 
-    pub fn export_persisted_state(&self) -> PersistedDhtState {
-        let g = self.state.lock().unwrap();
-        let mut nodes = g.routing_v4.all_nodes();
-        nodes.extend(g.routing_v6.all_nodes());
-        let routing_nodes = nodes
+    fn snapshot_persisted_state(g: &ActorState) -> (PersistedDhtState, u64) {
+        let mut routing_nodes = Vec::new();
+        for n in g
+            .routing_v4
+            .all_nodes()
             .into_iter()
-            .take(MAX_PERSISTED_NODES)
-            .map(|n| PersistedNodeEntry {
+            .take(MAX_PERSISTED_NODES_PER_FAMILY)
+            .chain(
+                g.routing_v6
+                    .all_nodes()
+                    .into_iter()
+                    .take(MAX_PERSISTED_NODES_PER_FAMILY),
+            )
+        {
+            routing_nodes.push(PersistedNodeEntry {
                 id_hex: hex::encode(n.id),
                 addr: n.addr,
-            })
-            .collect();
+            });
+        }
         let mut highest_seen: Vec<PersistedHighWater> = g
             .highest_seen
             .iter()
@@ -1545,17 +1477,31 @@ impl CkDhtNode {
             })
             .collect();
         highest_seen.sort_by(|a, b| a.pubkey_hex.cmp(&b.pubkey_hex));
-        PersistedDhtState {
-            version: PERSISTED_STATE_VERSION,
-            node_id_hex: hex::encode(g.node_id),
-            routing_nodes,
-            highest_seen,
-        }
+        (
+            PersistedDhtState {
+                version: PERSISTED_STATE_VERSION,
+                node_id_hex: hex::encode(g.node_id),
+                routing_nodes,
+                highest_seen,
+            },
+            g.hw_gen,
+        )
+    }
+    pub fn export_persisted_state(&self) -> PersistedDhtState {
+        let g = self.state.lock().unwrap();
+        Self::snapshot_persisted_state(&g).0
     }
     pub fn save_state(&self, path: &Path) -> Result<(), DhtError> {
-        let snap = self.export_persisted_state();
+        let _plk = self.persist_lock.lock().unwrap();
+        let (snap, snap_gen) = {
+            let g = self.state.lock().unwrap();
+            Self::snapshot_persisted_state(&g)
+        };
         let bytes = serde_json::to_vec(&snap).map_err(ioe)?;
-        atomic_write_state_file(path, &bytes)
+        atomic_write_state_file(path, &bytes)?;
+        let mut g = self.state.lock().unwrap();
+        g.hw_persisted_gen = g.hw_persisted_gen.max(snap_gen);
+        Ok(())
     }
     fn validate_persisted_state(ps: &PersistedDhtState) -> Result<(), DhtError> {
         if ps.version != PERSISTED_STATE_VERSION {
@@ -1569,8 +1515,19 @@ impl CkDhtNode {
             ));
         }
         let _ = decode_hex_fixed::<20>(&ps.node_id_hex)?;
+        let (mut v4_count, mut v6_count) = (0usize, 0usize);
         for n in &ps.routing_nodes {
             let _ = decode_hex_fixed::<20>(&n.id_hex)?;
+            if normalize_socket_addr(n.addr).is_ipv4() {
+                v4_count += 1;
+            } else {
+                v6_count += 1;
+            }
+        }
+        if v4_count > MAX_PERSISTED_NODES_PER_FAMILY || v6_count > MAX_PERSISTED_NODES_PER_FAMILY {
+            return Err(DhtError::PolicyDenied(
+                "persisted per-family node cap exceeded".into(),
+            ));
         }
         for hw in &ps.highest_seen {
             let _ = decode_hex_fixed::<32>(&hw.pubkey_hex)?;
@@ -1584,34 +1541,17 @@ impl CkDhtNode {
         Ok(())
     }
     pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedDhtState>, DhtError> {
-        reject_symlink_ancestors(path)?;
-        let mut oo = OpenOptions::new();
-        oo.read(true);
-        #[cfg(unix)]
-        oo.custom_flags(libc::O_NOFOLLOW);
-        let file = match oo.open(path) {
-            Ok(f) => f,
+        let (dir, name) = match VerifiedDir::open_parent_and_name(path, false) {
+            Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            #[cfg(unix)]
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-                return Err(DhtError::PolicyDenied("state symlink disallowed".into()));
-            }
-            Err(e) => return Err(ioe(e)),
+            Err(e) => return Err(map_dirfd_err(e)),
         };
-        let md = file.metadata().map_err(ioe)?;
-        if !md.is_file() {
-            return Err(DhtError::PolicyDenied("state must be regular file".into()));
-        }
-        if md.len() > MAX_PERSISTED_STATE_BYTES {
-            return Err(DhtError::PolicyDenied("state exceeds byte cap".into()));
-        }
-        let mut raw = Vec::with_capacity((md.len() as usize).min(65_536));
-        file.take(MAX_PERSISTED_STATE_BYTES.saturating_add(1))
-            .read_to_end(&mut raw)
-            .map_err(ioe)?;
-        if raw.len() as u64 > MAX_PERSISTED_STATE_BYTES {
-            return Err(DhtError::PolicyDenied("state exceeds byte cap".into()));
-        }
+        let Some(raw) = dir
+            .read_file_bounded_nofollow_optional(&name, MAX_PERSISTED_STATE_BYTES)
+            .map_err(map_dirfd_err)?
+        else {
+            return Ok(None);
+        };
         let ps: PersistedDhtState =
             serde_json::from_slice(&raw).map_err(|e| DhtError::InvalidArg(e.to_string()))?;
         Self::validate_persisted_state(&ps)?;
@@ -2302,27 +2242,42 @@ impl CkDhtNode {
     ) -> Result<Option<SignedPacket>, DhtError> {
         let pk = decode_z32_pubkey(z32)?;
         if !network_only {
-            let mut g = self.state.lock().unwrap();
-            let hw = effective_hw(
-                g.highest_seen.get(&pk),
-                g.pkarr_cache.peek_last_known_good(&pk),
-            );
-            let eligible = g
-                .pkarr_cache
-                .peek_last_known_good(&pk)
-                .is_some_and(|p| !is_older_than_hw(p, hw));
-            if eligible {
-                if let Some(hit) = g.pkarr_cache.get_fresh(&pk, now_ms) {
-                    return Ok(Some(hit));
+            let (cached_hit, dirty) = {
+                let mut g = self.state.lock().unwrap();
+                let hw = effective_hw(
+                    g.highest_seen.get(&pk),
+                    g.pkarr_cache.peek_last_known_good(&pk),
+                );
+                let eligible = g
+                    .pkarr_cache
+                    .peek_last_known_good(&pk)
+                    .is_some_and(|p| !is_older_than_hw(p, hw));
+                let hit = if eligible {
+                    g.pkarr_cache.get_fresh(&pk, now_ms)
+                } else {
+                    None
+                };
+                (hit, g.hw_persisted_gen < g.hw_gen)
+            };
+            if let Some(hit) = cached_hit {
+                if dirty {
+                    if let Some(ref p) = self.state_path {
+                        self.save_state(p)?;
+                    }
                 }
+                return Ok(Some(hit));
             }
         }
         let lr = self.iterative_lookup(bep44_target_id(&pk), nodes, LookupKind::GetMutable)?;
         let res = match resolve_most_recent_items(&pk, &lr.items) {
             Ok(v) => v,
             Err(DhtError::InvalidSignedPacket { seq }) => {
-                let advanced = self.state.lock().unwrap().record_highest_invalid(pk, seq);
-                if advanced {
+                let need_save = {
+                    let mut g = self.state.lock().unwrap();
+                    let adv = g.record_highest_invalid(pk, seq);
+                    adv || g.hw_persisted_gen < g.hw_gen
+                };
+                if need_save {
                     if let Some(ref p) = self.state_path {
                         self.save_state(p)?;
                     }
@@ -2331,7 +2286,7 @@ impl CkDhtNode {
             }
             Err(e) => return Err(e),
         };
-        let (pkt, advanced) = {
+        let (pkt, need_save) = {
             let mut g = self.state.lock().unwrap();
             let lkg = g.pkarr_cache.peek_last_known_good(&pk).cloned();
             let hw = effective_hw(g.highest_seen.get(&pk), lkg.as_ref());
@@ -2339,6 +2294,13 @@ impl CkDhtNode {
             if is_older_than_hw(&pkt, hw) {
                 if !network_only {
                     if let Some(c) = lkg.as_ref().filter(|p| !is_older_than_hw(p, hw)) {
+                        let dirty = g.hw_persisted_gen < g.hw_gen;
+                        drop(g);
+                        if dirty {
+                            if let Some(ref p) = self.state_path {
+                                self.save_state(p)?;
+                            }
+                        }
                         return Ok(Some(c.clone()));
                     }
                 }
@@ -2349,9 +2311,9 @@ impl CkDhtNode {
             }
             let adv = g.record_highest_valid(pk, &pkt);
             g.pkarr_cache.put(pkt.clone(), now_ms);
-            (pkt, adv)
+            (pkt, adv || g.hw_persisted_gen < g.hw_gen)
         };
-        if advanced {
+        if need_save {
             if let Some(ref p) = self.state_path {
                 self.save_state(p)?;
             }
@@ -2371,11 +2333,12 @@ impl CkDhtNode {
 
     pub fn shutdown(&mut self) -> Result<(), DhtError> {
         self.running.store(false, Ordering::SeqCst);
-        if let Some(h) = self.actor.take() {
-            let _ = h.join();
-        }
+        let panicked = self.actor.take().is_some_and(|h| h.join().is_err());
         if let Some(ref p) = self.state_path {
             self.save_state(p)?;
+        }
+        if panicked {
+            return Err(DhtError::Io("DHT actor thread panicked".into()));
         }
         Ok(())
     }
@@ -2450,7 +2413,20 @@ fn attach_nodes_bounded(
         }
     }
 }
-fn reply_bounded(tx: Vec<u8>, nid: [u8; 20], mut r: BTreeMap<Vec<u8>, BVal>) -> Vec<u8> {
+fn kerr_bounded(tx: Vec<u8>, code: i64, m: &str) -> Option<Vec<u8>> {
+    let mut end = m.len().min(128);
+    while end > 0 && !m.is_char_boundary(end) {
+        end -= 1;
+    }
+    let e = BVal::List(vec![BVal::Int(code), BVal::str(&m[..end])]);
+    let w = encode(&dict([
+        ("t", BVal::bytes(tx)),
+        ("y", BVal::str("e")),
+        ("e", e),
+    ]));
+    (w.len() <= MAX_UDP_RESPONSE_BYTES).then_some(w)
+}
+fn reply_bounded(tx: Vec<u8>, nid: [u8; 20], mut r: BTreeMap<Vec<u8>, BVal>) -> Option<Vec<u8>> {
     r.insert(b"id".to_vec(), BVal::bytes(nid));
     let build = |rm: &BTreeMap<Vec<u8>, BVal>| {
         encode(&dict([
@@ -2461,12 +2437,12 @@ fn reply_bounded(tx: Vec<u8>, nid: [u8; 20], mut r: BTreeMap<Vec<u8>, BVal>) -> 
     };
     let mut wire = build(&r);
     if wire.len() <= MAX_UDP_RESPONSE_BYTES {
-        return wire;
+        return Some(wire);
     }
     // Enforce hard <= MAX_UDP_RESPONSE_BYTES amplification ceiling by shrinking nodes/values cleanly.
     for key in [b"nodes6".as_slice(), b"nodes".as_slice()] {
         if wire.len() <= MAX_UDP_RESPONSE_BYTES {
-            return wire;
+            return Some(wire);
         }
         let stride = if key == b"nodes6" { 38 } else { 26 };
         while wire.len() > MAX_UDP_RESPONSE_BYTES {
@@ -2495,15 +2471,11 @@ fn reply_bounded(tx: Vec<u8>, nid: [u8; 20], mut r: BTreeMap<Vec<u8>, BVal>) -> 
         }
         wire = build(&r);
     }
-    wire
-}
-fn kerr(tx: Vec<u8>, code: i64, m: &str) -> Vec<u8> {
-    let e = BVal::List(vec![BVal::Int(code), BVal::str(m)]);
-    encode(&dict([
-        ("t", BVal::bytes(tx)),
-        ("y", BVal::str("e")),
-        ("e", e),
-    ]))
+    if wire.len() <= MAX_UDP_RESPONSE_BYTES {
+        Some(wire)
+    } else {
+        kerr_bounded(tx, 205, "response exceeds UDP cap")
+    }
 }
 
 fn run_actor(sock: UdpSocket, st: Arc<Mutex<ActorState>>, run: Arc<AtomicBool>) {
@@ -2546,10 +2518,14 @@ fn run_actor(sock: UdpSocket, st: Arc<Mutex<ActorState>>, run: Arc<AtomicBool>) 
         } else if y == "q" {
             let (resp_wire, eviction_ping) = handle_query(&st, tx, src, &msg);
             if let Some(w) = resp_wire {
-                let _ = sock.send_to(&w, src);
+                if w.len() <= MAX_UDP_RESPONSE_BYTES {
+                    let _ = sock.send_to(&w, src);
+                }
             }
             if let Some((inc_addr, ping_wire)) = eviction_ping {
-                let _ = sock.send_to(&ping_wire, inc_addr);
+                if ping_wire.len() <= MAX_UDP_RESPONSE_BYTES {
+                    let _ = sock.send_to(&ping_wire, inc_addr);
+                }
             }
         }
     }
@@ -2562,6 +2538,10 @@ fn handle_query(
     msg: &BVal,
 ) -> (Option<Vec<u8>>, Option<EvictionPing>) {
     let mut st = state.lock().unwrap();
+    if tx.is_empty() || tx.len() > MAX_KRPC_TX_BYTES {
+        st.dropped += 1;
+        return (None, None);
+    }
     let is_ro = msg.get_int(b"ro") == Some(1);
     if is_ro {
         st.ro_seen += 1;
@@ -2590,8 +2570,8 @@ fn handle_query(
         }
     }
     let resp = match dispatch_query(&mut st, src, q, a) {
-        Ok(r) => Some(reply_bounded(tx, nid, r)),
-        Err((code, m)) => Some(kerr(tx, code, &m)),
+        Ok(r) => reply_bounded(tx, nid, r),
+        Err((code, m)) => kerr_bounded(tx, code, &m),
     };
     (resp, eviction_ping)
 }
@@ -2624,30 +2604,22 @@ fn dispatch_query(
             let want = parse_bep32_want(a, src);
             let tok = st.token_for(src);
             let mut r = BTreeMap::from([(b"token".to_vec(), BVal::bytes(tok))]);
+            // BEP 32: `values` strictly follows query source address family; `want` controls nodes/nodes6 only.
             let mut vals = Vec::new();
-            let (cap4, cap6) = match want {
-                (true, false) => (MAX_RESPONSE_PEERS, 0),
-                (false, true) => (0, MAX_RESPONSE_PEERS),
-                (true, true) => (MAX_RESPONSE_PEERS / 2, MAX_RESPONSE_PEERS / 2),
-                (false, false) => (0, 0),
-            };
-            if cap4 > 0 {
+            if src.is_ipv4() {
                 if let Some(ps) = st.peers_v4.get(&ih) {
                     vals.extend(
                         ps.iter()
-                            .take(cap4)
+                            .take(MAX_RESPONSE_PEERS)
                             .map(|&p| BVal::bytes(encode_compact_peer_v4(p))),
                     );
                 }
-            }
-            if cap6 > 0 {
-                if let Some(ps) = st.peers_v6.get(&ih) {
-                    vals.extend(
-                        ps.iter()
-                            .take(cap6)
-                            .map(|&p| BVal::bytes(encode_compact_peer_v6(p))),
-                    );
-                }
+            } else if let Some(ps) = st.peers_v6.get(&ih) {
+                vals.extend(
+                    ps.iter()
+                        .take(MAX_RESPONSE_PEERS)
+                        .map(|&p| BVal::bytes(encode_compact_peer_v6(p))),
+                );
             }
             let node_lim = if vals.is_empty() { KADEMLIA_K } else { 8 };
             if !vals.is_empty() {
@@ -2731,5 +2703,45 @@ fn dispatch_query(
             Ok(BTreeMap::new())
         }
         _ => Err(ke(204, "unknown method")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_ip_rate_limit_runs_before_global_bucket() {
+        let mut rl = InboundRateLimiter::new(DhtRateLimits {
+            global_query_rps: 1,
+            global_query_burst: 10,
+            per_ip_query_rps: 1,
+            per_ip_query_burst: 2,
+            global_sig_rps: 1,
+            global_sig_burst: 10,
+            per_ip_sig_rps: 1,
+            per_ip_sig_burst: 2,
+        });
+        let attacker: IpAddr = "1.1.1.1".parse().unwrap();
+        let victim: IpAddr = "8.8.8.8".parse().unwrap();
+        let mut att_q_ok = 0usize;
+        for _ in 0..50 {
+            if rl.allow_query(attacker) {
+                att_q_ok += 1;
+            }
+        }
+        assert_eq!(att_q_ok, 2);
+        assert!(rl.allow_query(victim));
+        assert!(rl.allow_query(victim));
+
+        let mut att_s_ok = 0usize;
+        for _ in 0..50 {
+            if rl.allow_sig_verify(attacker) {
+                att_s_ok += 1;
+            }
+        }
+        assert_eq!(att_s_ok, 2);
+        assert!(rl.allow_sig_verify(victim));
+        assert!(rl.allow_sig_verify(victim));
     }
 }

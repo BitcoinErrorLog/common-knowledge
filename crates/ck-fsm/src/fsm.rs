@@ -3,23 +3,26 @@
 //! Credible-Exit 4-state FSM, Stage-1/2 authority & Draft 2020-12 schema checks,
 //! 3-axis mirrors, authenticated WoT quorum & fork verification, locked WAL, and CRDT merge.
 
-use std::collections::{HashMap, HashSet};
-use std::{cmp::Reverse, net::IpAddr, path::PathBuf};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::CStr;
+use std::{cmp::Reverse, net::IpAddr, path::Path, path::PathBuf};
 
 use ck_core::crypto::{
+    decode_canonical_ed25519_sig as dec_sig, ed25519_verify_strict,
     record_canonical_blake3 as rec_b3, verify_mirror_challenge_proof,
     verify_public_record_signature as vsig, verify_publisher_authorization as vauth,
-    verify_publisher_delegation as vdel, ParentAuthContext,
+    verify_publisher_delegation as vdel, z32_decode, ParentAuthContext,
 };
 use ck_core::jcs::{parse_strict_ijson, JsonValue as Jv};
-use ck_core::paths::parse_common_knowledge_uri as puri;
-use ck_core::spdx::{evaluate_spdx, LicenseCategory as LC};
-use serde::{Deserialize, Serialize};
-
-use crate::rwe::{
-    acquire_file_lock, atomic_write_synced, read_file_bounded_nofollow, PrivateFsmState,
-    MAX_STATE_FILE_BYTES,
+use ck_core::paths::{
+    compute_bundle_merkle_blake3, is_valid_pubky_id as is_pk, parse_common_knowledge_uri as puri,
 };
+use ck_core::spdx::{evaluate_spdx, LicenseCategory as LC};
+use ck_dirfd::VerifiedDir;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::rwe::{acquire_dir_lock, atomic_write_in_dir, PrivateFsmState, MAX_STATE_FILE_BYTES};
 use crate::FsmError::{self, *};
 use crate::{ga, gb, hex_s, jf_val, js as gs, ju as gu, validate_schema_v1};
 
@@ -690,6 +693,251 @@ fn locators_match_retrieval(locs: &[Jv], infohash_v2: &str, https_url: &str) -> 
     bt_ok && hs_ok
 }
 
+pub const WOT_FOLLOW_SIG_DOMAIN: &[u8] = b"common-knowledge-wot-follow-v1\0";
+const MAX_PKARR_DNS_BYTES: usize = 1_000;
+
+pub fn wot_follow_preimage(follower_pubkey: &str, followee_pubkey: &str) -> Vec<u8> {
+    [
+        WOT_FOLLOW_SIG_DOMAIN,
+        follower_pubkey.as_bytes(),
+        b"\0",
+        followee_pubkey.as_bytes(),
+    ]
+    .concat()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedFollowEdge {
+    pub follower_pubkey: String,
+    pub followee_pubkey: String,
+    pub sig_b64url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedWotGraph {
+    local_pubkey: String,
+    hop1: HashSet<String>,
+    hop2: HashSet<String>,
+    muted: HashSet<String>,
+}
+impl VerifiedWotGraph {
+    pub fn new(
+        local_pubkey: &str,
+        hop1_follows: HashSet<String>,
+        hop2_edges: &[SignedFollowEdge],
+        muted: HashSet<String>,
+    ) -> Res<Self> {
+        chk!(is_pk(local_pubkey), Schema("wot local_pubkey".into()));
+        for pk in &hop1_follows {
+            chk!(is_pk(pk), Schema("wot hop1 pubkey".into()));
+        }
+        for pk in &muted {
+            chk!(is_pk(pk), Schema("wot muted pubkey".into()));
+        }
+        let hop1: HashSet<String> = hop1_follows
+            .into_iter()
+            .filter(|pk| pk != local_pubkey && !muted.contains(pk))
+            .collect();
+        let mut hop2 = HashSet::new();
+        for edge in hop2_edges {
+            chk!(
+                is_pk(&edge.follower_pubkey) && is_pk(&edge.followee_pubkey),
+                Schema("wot edge pubkey".into())
+            );
+            let pk_bytes: [u8; 32] = z32_decode(&edge.follower_pubkey, 32)
+                .map_err(|e| Crypto(e.0))?
+                .try_into()
+                .map_err(|_| Crypto("wot pk len".into()))?;
+            let sig = dec_sig(&edge.sig_b64url).map_err(|e| Crypto(e.0))?;
+            let pre = wot_follow_preimage(&edge.follower_pubkey, &edge.followee_pubkey);
+            ed25519_verify_strict(&pk_bytes, &sig, &pre).map_err(|e| Crypto(e.0))?;
+            if hop1.contains(&edge.follower_pubkey)
+                && edge.followee_pubkey != local_pubkey
+                && !muted.contains(&edge.followee_pubkey)
+                && !hop1.contains(&edge.followee_pubkey)
+            {
+                hop2.insert(edge.followee_pubkey.clone());
+            }
+        }
+        Ok(Self {
+            local_pubkey: local_pubkey.to_owned(),
+            hop1,
+            hop2,
+            muted,
+        })
+    }
+    pub fn hop_of(&self, pubkey: &str) -> Option<u8> {
+        if pubkey == self.local_pubkey || self.muted.contains(pubkey) {
+            None
+        } else if self.hop1.contains(pubkey) {
+            Some(1)
+        } else if self.hop2.contains(pubkey) {
+            Some(2)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedPkarrHomeserverProof {
+    pub seq_us: u64,
+    pub dns_packet: Vec<u8>,
+    pub sig: [u8; 64],
+}
+
+fn read_dns_name(p: &[u8], pos: &mut usize) -> Res<String> {
+    let (mut ls, mut cur, mut jmp, mut seen, mut tot) =
+        (Vec::new(), *pos, false, HashSet::new(), 0usize);
+    loop {
+        let &b = p.get(cur).ok_or_else(|| Schema("dns eof".into()))?;
+        if b == 0 {
+            if !jmp {
+                *pos = cur + 1;
+            }
+            break;
+        }
+        if (b & 0xC0) == 0xC0 {
+            let &b2 = p.get(cur + 1).ok_or_else(|| Schema("dns ptr eof".into()))?;
+            let ptr = (((b & 0x3F) as usize) << 8) | (b2 as usize);
+            chk!(ptr < p.len() && seen.insert(ptr), Schema("dns ptr".into()));
+            if !jmp {
+                *pos = cur + 2;
+                jmp = true;
+            }
+            cur = ptr;
+            continue;
+        }
+        chk!((b & 0xC0) == 0, Schema("dns label".into()));
+        let end = cur + 1 + b as usize;
+        let lbl = p
+            .get(cur + 1..end)
+            .ok_or_else(|| Schema("dns lbl eof".into()))?;
+        let s = std::str::from_utf8(lbl).map_err(|_| Schema("dns utf8".into()))?;
+        tot += b as usize + 1;
+        chk!(tot <= 255, Schema("dns name len".into()));
+        ls.push(s.to_ascii_lowercase());
+        cur = end;
+    }
+    Ok(ls.join("."))
+}
+
+fn verify_pkarr_homeserver_domain(
+    author_pubkey: &str,
+    proof: &SignedPkarrHomeserverProof,
+) -> Res<String> {
+    chk!(
+        is_pk(author_pubkey) && (12..=MAX_PKARR_DNS_BYTES).contains(&proof.dns_packet.len()),
+        Schema("pkarr proof bounds".into())
+    );
+    let pk_bytes: [u8; 32] = z32_decode(author_pubkey, 32)
+        .map_err(|e| Crypto(e.0))?
+        .try_into()
+        .map_err(|_| Crypto("pkarr pk len".into()))?;
+    let pre = [
+        format!("3:seqi{}e1:v{}:", proof.seq_us, proof.dns_packet.len()).as_bytes(),
+        proof.dns_packet.as_slice(),
+    ]
+    .concat();
+    ed25519_verify_strict(&pk_bytes, &proof.sig, &pre).map_err(|e| Crypto(e.0))?;
+    let b = proof.dns_packet.as_slice();
+    chk!((b[2] & 0x80) != 0, Schema("dns not reply".into()));
+    let u16be = |i: usize| u16::from_be_bytes([b[i], b[i + 1]]) as usize;
+    let (qd, an, ns, ar, mut pos) = (u16be(4), u16be(6), u16be(8), u16be(10), 12usize);
+    for _ in 0..qd {
+        let _ = read_dns_name(b, &mut pos)?;
+        pos = pos.checked_add(4).ok_or(Schema("dns qd".into()))?;
+        chk!(pos <= b.len(), Schema("dns qd eof".into()));
+    }
+    let expected_owner = format!("_pubky.{author_pubkey}");
+    let mut found: Option<String> = None;
+    for idx in 0..(an + ns + ar) {
+        let name = read_dns_name(b, &mut pos)?;
+        chk!(pos + 10 <= b.len(), Schema("dns rr eof".into()));
+        let (rtype, rclass, rdlen) = (u16be(pos) as u16, u16be(pos + 2) as u16, u16be(pos + 8));
+        pos += 10;
+        let rdata_off = pos;
+        let rdata_end = pos.checked_add(rdlen).ok_or(Schema("dns rdlen".into()))?;
+        chk!(rdata_end <= b.len(), Schema("dns rdata eof".into()));
+        pos = rdata_end;
+        if idx < an
+            && found.is_none()
+            && name == expected_owner
+            && rclass == 1
+            && matches!(rtype, 64 | 65)
+            && rdlen >= 3
+        {
+            let mut tpos = rdata_off + 2;
+            let tgt = read_dns_name(b, &mut tpos)?;
+            if tpos <= rdata_end && is_valid_homeserver_domain(&tgt) {
+                found = Some(tgt);
+            }
+        }
+    }
+    chk!(pos == b.len(), Schema("dns trailing".into()));
+    found.ok_or_else(|| Schema("pkarr missing verified _pubky homeserver".into()))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RetrievedBundleSource<'a> {
+    StagedDir(&'a Path),
+    FileMap(&'a BTreeMap<String, Vec<u8>>),
+}
+
+fn verify_retrieved_bundle_source(checkpoint: &Jv, src: RetrievedBundleSource<'_>) -> Res<u64> {
+    let files = ga(checkpoint, "files").ok_or(Schema("checkpoint files".into()))?;
+    chk!(!files.is_empty(), Schema("empty checkpoint files".into()));
+    let expected_merkle = gs(checkpoint, "bundle_merkle_blake3")
+        .ok_or(Schema("checkpoint bundle_merkle_blake3".into()))?;
+    let staged_dir = match src {
+        RetrievedBundleSource::StagedDir(p) => {
+            Some(VerifiedDir::open_ancestors_nofollow(p, false).map_err(|e| Io(e.to_string()))?)
+        }
+        RetrievedBundleSource::FileMap(_) => None,
+    };
+    let mut owned_entries: Vec<(String, u64, String, String)> = Vec::with_capacity(files.len());
+    let mut total_bytes = 0u64;
+    for entry in files {
+        let rel = gs(entry, "relative_path").ok_or(Schema("file relative_path".into()))?;
+        let exp_len = gu(entry, "byte_length").ok_or(Schema("file byte_length".into()))?;
+        let exp_sha = gs(entry, "sha256").ok_or(Schema("file sha256".into()))?;
+        let exp_b3 = gs(entry, "blake3").ok_or(Schema("file blake3".into()))?;
+        let bytes = match (&staged_dir, src) {
+            (Some(vdir), _) => vdir
+                .read_relative_file_bounded(Path::new(rel), exp_len)
+                .map_err(|e| Io(e.to_string()))?,
+            (None, RetrievedBundleSource::FileMap(map)) => map
+                .get(rel)
+                .ok_or_else(|| Schema(format!("missing retrieved file: {rel}")))?
+                .clone(),
+            _ => unreachable!(),
+        };
+        let got_len = bytes.len() as u64;
+        chk!(
+            got_len == exp_len,
+            Schema("retrieved length mismatch".into())
+        );
+        let got_sha = hex::encode(Sha256::digest(&bytes));
+        let got_b3 = blake3::hash(&bytes).to_hex().to_string();
+        chk!(
+            got_sha == exp_sha && got_b3 == exp_b3,
+            Schema("retrieved digest mismatch".into())
+        );
+        total_bytes = total_bytes.saturating_add(got_len);
+        owned_entries.push((rel.to_owned(), got_len, got_sha, got_b3));
+    }
+    let refs: Vec<(&str, u64, &str, &str)> = owned_entries
+        .iter()
+        .map(|(r, l, s, b)| (r.as_str(), *l, s.as_str(), b.as_str()))
+        .collect();
+    let computed_merkle = compute_bundle_merkle_blake3(&refs).map_err(|e| Schema(e.0))?;
+    chk!(
+        computed_merkle == expected_merkle && total_bytes >= 1,
+        Schema("retrieved bundle merkle mismatch".into())
+    );
+    Ok(total_bytes)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedLocatorRetrieval {
     target_checkpoint_uri: String,
@@ -701,12 +949,11 @@ pub struct VerifiedLocatorRetrieval {
     https_bytes_verified: u64,
 }
 impl VerifiedLocatorRetrieval {
-    pub fn verify(
+    pub fn verify_from_retrieved_bundles(
         checkpoint: &Jv,
         locators_override: Option<&[Jv]>,
-        (bep52_infohash_v2, bep52_bytes_verified): (&str, u64),
-        (https_url, https_bytes_verified): (&str, u64),
-        observed_bundle_merkle_blake3: &str,
+        (bep52_infohash_v2, bep52_src): (&str, RetrievedBundleSource<'_>),
+        (https_url, https_src): (&str, RetrievedBundleSource<'_>),
         now: Option<u64>,
     ) -> Res<Self> {
         chk!(
@@ -718,11 +965,7 @@ impl VerifiedLocatorRetrieval {
         let expected_bmk = gs(checkpoint, "bundle_merkle_blake3")
             .ok_or(Schema("locator bundle_merkle_blake3".into()))?;
         chk!(
-            observed_bundle_merkle_blake3 == expected_bmk
-                && hex_s(bep52_infohash_v2, 64, 64)
-                && bep52_bytes_verified >= 1
-                && https_bytes_verified >= 1
-                && is_non_synonym_https_host(https_url),
+            hex_s(bep52_infohash_v2, 64, 64) && is_non_synonym_https_host(https_url),
             Schema("locator retrieval evidence".into())
         );
         let locs = match locators_override {
@@ -733,6 +976,8 @@ impl VerifiedLocatorRetrieval {
             locators_match_retrieval(locs, bep52_infohash_v2, https_url),
             Schema("locator retrieval mismatch".into())
         );
+        let bep52_bytes_verified = verify_retrieved_bundle_source(checkpoint, bep52_src)?;
+        let https_bytes_verified = verify_retrieved_bundle_source(checkpoint, https_src)?;
         Ok(Self {
             target_checkpoint_uri: ck_uri,
             target_checkpoint_blake3: ck_b3,
@@ -776,15 +1021,11 @@ impl VerifiedAutoForkEndorsement {
     pub fn verify(
         record: &Jv,
         fetched_uri: Option<&str>,
-        wot_hop: u8,
-        resolved_homeserver_domain: &str,
+        wot: &VerifiedWotGraph,
+        homeserver_proof: &SignedPkarrHomeserverProof,
         loss_series: Option<(&[f64], &[f64])>,
         now: Option<u64>,
     ) -> Res<Self> {
-        chk!(
-            (1..=2).contains(&wot_hop) && is_valid_homeserver_domain(resolved_homeserver_domain),
-            Schema("endorsement wot/domain".into())
-        );
         chk!(
             gs(record, "schema_version") == Some("common-knowledge.attestation.v1"),
             Schema("endorsement schema".into())
@@ -794,6 +1035,10 @@ impl VerifiedAutoForkEndorsement {
         let author_pubkey = gs(record, "author_pubkey")
             .ok_or(Schema("endorsement author".into()))?
             .to_owned();
+        let wot_hop = wot
+            .hop_of(&author_pubkey)
+            .ok_or(Schema("endorsement outside verified WoT".into()))?;
+        let homeserver_domain = verify_pkarr_homeserver_domain(&author_pubkey, homeserver_proof)?;
         let target_project_uri = gs(record, "project_uri")
             .ok_or(Schema("endorsement project_uri".into()))?
             .to_owned();
@@ -829,7 +1074,7 @@ impl VerifiedAutoForkEndorsement {
             target_checkpoint_uri,
             target_checkpoint_blake3,
             target_bundle_merkle_blake3,
-            homeserver_domain: resolved_homeserver_domain.trim().to_ascii_lowercase(),
+            homeserver_domain,
             wot_hop,
             verdict_is_hard_fail,
         })
@@ -974,6 +1219,20 @@ pub fn select_auto_fork_candidate(
         let Ok(vt) = verify_fork_target(st, c, now) else {
             continue;
         };
+        let (np, ne, nc) = c.next;
+        let mut self_pks: HashSet<&str> = HashSet::new();
+        for pk in [
+            gs(c.fork_record, "author_pubkey"),
+            gs(np, "author_pubkey"),
+            gs(ne, "author_pubkey"),
+            gs(ne, "coordinator_pubkey"),
+            gs(nc, "author_pubkey"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self_pks.insert(pk);
+        }
         let (mut sc, mut ids, mut h2, mut h1, mut hard_failed) =
             (0u32, HashSet::new(), HashSet::new(), false, false);
         for e in &c.endorsements {
@@ -984,7 +1243,10 @@ pub fn select_auto_fork_candidate(
                 && e.target_checkpoint_uri == vt.new_checkpoint_uri()
                 && e.target_checkpoint_blake3 == vt.new_checkpoint_blake3()
                 && e.target_bundle_merkle_blake3 == vt.new_checkpoint_bundle_merkle_blake3();
-            if !bound || muted.contains(e.author_pubkey.as_str()) {
+            if !bound
+                || muted.contains(e.author_pubkey.as_str())
+                || self_pks.contains(e.author_pubkey.as_str())
+            {
                 continue;
             }
             if e.verdict_is_hard_fail {
@@ -1039,8 +1301,15 @@ impl Default for FsmConfig {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifiedCheckpointKind {
+    CurrentOnly,
+    NextFromParent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedCheckpointProgress {
+    kind: VerifiedCheckpointKind,
     project_uri: String,
     experiment_uri: String,
     parent_checkpoint_uri: Option<String>,
@@ -1093,8 +1362,14 @@ impl VerifiedCheckpointProgress {
                 checkpoint_seq: Some(q),
                 global_step: Some(t),
             } => (record_blake3, q, t),
-            IngestOutcome::AuthorizedHardViolation { reason, .. } => {
-                return Err(RollbackDetected(format!("checkpoint violation: {reason}")));
+            IngestOutcome::AuthorizedHardViolation {
+                evidence_blake3,
+                reason,
+            } => {
+                return Err(AuthorizedHardViolation {
+                    evidence_blake3,
+                    reason,
+                });
             }
             IngestOutcome::DroppedUnauthorized(reason) => {
                 return Err(Crypto(format!("unauthorized checkpoint: {reason}")));
@@ -1123,6 +1398,7 @@ impl VerifiedCheckpointProgress {
             RollbackDetected("non-contiguous or cross-lineage checkpoint".into())
         );
         Ok(Self {
+            kind: VerifiedCheckpointKind::NextFromParent,
             project_uri: state.project_uri.clone(),
             experiment_uri: state.experiment_uri.clone(),
             parent_checkpoint_uri: Some(state.last_verified_checkpoint_uri.clone()),
@@ -1168,10 +1444,11 @@ impl VerifiedCheckpointProgress {
             && gu(&rec, "global_step") == Some(state.local_step);
         chk!(ok, RollbackDetected("current checkpoint mismatch".into()));
         Ok(Self {
+            kind: VerifiedCheckpointKind::CurrentOnly,
             project_uri: state.project_uri.clone(),
             experiment_uri: state.experiment_uri.clone(),
-            parent_checkpoint_uri: gs(&rec, "parent_checkpoint_uri").map(str::to_owned),
-            parent_checkpoint_blake3: gs(&rec, "parent_checkpoint_blake3").map(str::to_owned),
+            parent_checkpoint_uri: None,
+            parent_checkpoint_blake3: None,
             checkpoint_seq: state.local_checkpoint_seq,
             global_step: state.local_step,
             checkpoint_uri: state.last_verified_checkpoint_uri.clone(),
@@ -1218,6 +1495,10 @@ fn validate_checkpoint_progress(
     {
         return Ok(false);
     }
+    chk!(
+        cp.kind == VerifiedCheckpointKind::NextFromParent,
+        RollbackDetected("current-only checkpoint proof cannot advance FSM state".into())
+    );
     let next_seq = cur
         .local_checkpoint_seq
         .checked_add(1)
@@ -1259,12 +1540,46 @@ fn state_implies_allowance_ended(s: &PrivateFsmState) -> bool {
             .is_some_and(|dl| s.fsm_state != "PAUSED" || (s.updated_at / 1_000) >= dl)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WalIdentity {
+    dir_dev_ino: (u64, u64),
+    file_name: Vec<u8>,
+}
+
+fn sanitize_actions_for_state(act: FsmActions, st: &PrivateFsmState, eff_ae: bool) -> FsmActions {
+    use ComputeAction::*;
+    use PaykitAction::*;
+    use SeedingAction::*;
+    match st.fsm_state.as_str() {
+        "FORKED" => (SwitchToFork, EmitAllowanceEnd, SeedExitAndFork),
+        "PAUSED" => (
+            Halt,
+            if eff_ae { EmitAllowanceEnd } else { Suspend },
+            SeedVerified,
+        ),
+        "WARNING" => (
+            if act.0 == Halt {
+                Halt
+            } else {
+                FinishStepHaltPublish
+            },
+            if eff_ae { EmitAllowanceEnd } else { Defer },
+            SeedVerified,
+        ),
+        _ => (
+            act.0,
+            if eff_ae { EmitAllowanceEnd } else { act.1 },
+            SeedVerified,
+        ),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CredibleExitFsm {
     pub state: PrivateFsmState,
     pub cfg: FsmConfig,
     allowance_ended: bool,
-    wal_backed: bool,
+    wal_id: Option<WalIdentity>,
 }
 impl CredibleExitFsm {
     pub fn new(state: PrivateFsmState, cfg: FsmConfig) -> Res<Self> {
@@ -1274,34 +1589,77 @@ impl CredibleExitFsm {
             state,
             cfg,
             allowance_ended,
-            wal_backed: false,
+            wal_id: None,
         })
     }
-    pub fn from_anchor(anchor: WalAnchor, cfg: FsmConfig) -> Res<Self> {
+    fn check_wal_binding(&self, wal: &LocalStateWal) -> Res<WalIdentity> {
+        let id = wal.identity()?;
+        if let Some(ref bound) = self.wal_id {
+            chk!(
+                *bound == id,
+                RollbackDetected("FSM bound to a different WAL".into())
+            );
+        }
+        Ok(id)
+    }
+    pub fn from_anchor(anchor: WalAnchor, wal: &LocalStateWal, cfg: FsmConfig) -> Res<Self> {
         LocalStateWal::verify_anchor(&anchor)?;
+        let (dir, name) =
+            VerifiedDir::open_parent_and_name(&wal.0, false).map_err(|e| Io(e.to_string()))?;
+        let _lk = acquire_dir_lock(&dir, &name)?;
+        let tip = LocalStateWal::load_in_dir(&dir, &name)?;
+        chk!(
+            tip.as_ref() == Some(&anchor),
+            RollbackDetected("anchor does not match live WAL tip".into())
+        );
+        let wid = WalIdentity {
+            dir_dev_ino: dir.dev_ino().map_err(|e| Io(e.to_string()))?,
+            file_name: name.as_bytes().to_vec(),
+        };
         let allowance_ended =
             anchor.allowance_ended || state_implies_allowance_ended(&anchor.state);
         Ok(Self {
             state: anchor.state,
             cfg,
             allowance_ended,
-            wal_backed: true,
+            wal_id: Some(wid),
         })
     }
     pub fn from_wal(wal: &LocalStateWal, cfg: FsmConfig) -> Res<Option<Self>> {
-        wal.load()?.map(|a| Self::from_anchor(a, cfg)).transpose()
+        let (dir, name) = match VerifiedDir::open_parent_and_name(&wal.0, false) {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Io(e.to_string())),
+        };
+        let _lk = acquire_dir_lock(&dir, &name)?;
+        let Some(anchor) = LocalStateWal::load_in_dir(&dir, &name)? else {
+            return Ok(None);
+        };
+        let wid = WalIdentity {
+            dir_dev_ino: dir.dev_ino().map_err(|e| Io(e.to_string()))?,
+            file_name: name.as_bytes().to_vec(),
+        };
+        let allowance_ended =
+            anchor.allowance_ended || state_implies_allowance_ended(&anchor.state);
+        Ok(Some(Self {
+            state: anchor.state,
+            cfg,
+            allowance_ended,
+            wal_id: Some(wid),
+        }))
     }
     pub fn allowance_ended(&self) -> bool {
         self.allowance_ended
     }
     pub fn is_wal_backed(&self) -> bool {
-        self.wal_backed
+        self.wal_id.is_some()
     }
     pub fn commit_to_wal(&mut self, wal: &LocalStateWal) -> Res<WalAnchor> {
+        let wid = self.check_wal_binding(wal)?;
         let anc = wal.commit_with_allowance(&self.state, self.allowance_ended)?;
         self.state = anc.state.clone();
         self.allowance_ended = anc.allowance_ended || state_implies_allowance_ended(&anc.state);
-        self.wal_backed = true;
+        self.wal_id = Some(wid);
         Ok(anc)
     }
     pub fn tick_and_commit(
@@ -1309,13 +1667,16 @@ impl CredibleExitFsm {
         inp: &TickInputs,
         wal: &LocalStateWal,
     ) -> Res<(FsmActions, WalAnchor)> {
+        let wid = self.check_wal_binding(wal)?;
         let mut next = self.clone();
         let act = next.tick(inp)?;
         let anc = wal.commit_with_allowance(&next.state, next.allowance_ended)?;
+        let eff_ae = anc.allowance_ended || state_implies_allowance_ended(&anc.state);
+        let safe_act = sanitize_actions_for_state(act, &anc.state, eff_ae);
         self.state = anc.state.clone();
-        self.allowance_ended = anc.allowance_ended || state_implies_allowance_ended(&anc.state);
-        self.wal_backed = true;
-        Ok((act, anc))
+        self.allowance_ended = eff_ae;
+        self.wal_id = Some(wid);
+        Ok((safe_act, anc))
     }
     pub fn reauthorize_allowance(
         &mut self,
@@ -1324,9 +1685,13 @@ impl CredibleExitFsm {
     ) -> Res<Option<WalAnchor>> {
         self.state.validate()?;
         chk!(
-            !self.wal_backed || wal.is_some(),
+            self.wal_id.is_none() || wal.is_some(),
             RollbackDetected("wal-backed FSM requires WAL for reauthorization".into())
         );
+        let checked_wid = match wal {
+            Some(w) => Some(self.check_wal_binding(w)?),
+            None => None,
+        };
         chk!(
             self.state.fsm_state == "HEALTHY" && !self.state.hard_violation_locked,
             RollbackDetected("cannot reauthorize allowance".into())
@@ -1341,7 +1706,7 @@ impl CredibleExitFsm {
         let anc = match wal {
             Some(w) => {
                 let a = w.reauthorize_allowance(&next)?;
-                self.wal_backed = true;
+                self.wal_id = checked_wid;
                 Some(a)
             }
             None => None,
@@ -1510,13 +1875,35 @@ impl CredibleExitFsm {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalAnchor {
-    pub state: PrivateFsmState,
-    pub state_blake3: String,
-    pub allowance_ended: bool,
-    pub anchor_blake3: String,
+    state: PrivateFsmState,
+    state_blake3: String,
+    allowance_ended: bool,
+    anchor_blake3: String,
+}
+impl WalAnchor {
+    pub fn state(&self) -> &PrivateFsmState {
+        &self.state
+    }
+    pub fn state_blake3(&self) -> &str {
+        &self.state_blake3
+    }
+    pub fn allowance_ended(&self) -> bool {
+        self.allowance_ended
+    }
+    pub fn anchor_blake3(&self) -> &str {
+        &self.anchor_blake3
+    }
 }
 pub struct LocalStateWal(pub PathBuf);
 impl LocalStateWal {
+    fn identity(&self) -> Res<WalIdentity> {
+        let (dir, name) =
+            VerifiedDir::open_parent_and_name(&self.0, true).map_err(|e| Io(e.to_string()))?;
+        Ok(WalIdentity {
+            dir_dev_ino: dir.dev_ino().map_err(|e| Io(e.to_string()))?,
+            file_name: name.as_bytes().to_vec(),
+        })
+    }
     fn state_hash(c: &PrivateFsmState) -> Res<String> {
         let jv = parse_strict_ijson(&serde_json::to_vec(c).unwrap()).map_err(|e| Schema(e.0))?;
         rec_b3(&jv).map_err(|e| Schema(e.0))
@@ -1553,15 +1940,25 @@ impl LocalStateWal {
         );
         Ok(())
     }
-    pub fn load(&self) -> Res<Option<WalAnchor>> {
-        if !self.0.exists() {
+    fn load_in_dir(dir: &VerifiedDir, name: &CStr) -> Res<Option<WalAnchor>> {
+        let Some(raw) = dir
+            .read_file_bounded_nofollow_optional(name, MAX_STATE_FILE_BYTES)
+            .map_err(|e| Io(e.to_string()))?
+        else {
             return Ok(None);
-        }
-        let raw = read_file_bounded_nofollow(&self.0, MAX_STATE_FILE_BYTES)?;
+        };
         let a: WalAnchor =
             serde_json::from_slice(&raw).map_err(|e| RollbackDetected(e.to_string()))?;
         Self::verify_anchor(&a)?;
         Ok(Some(a))
+    }
+    pub fn load(&self) -> Res<Option<WalAnchor>> {
+        let (dir, name) = match VerifiedDir::open_parent_and_name(&self.0, false) {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Io(e.to_string())),
+        };
+        Self::load_in_dir(&dir, &name)
     }
     pub fn verify_no_rollback(&self, c: &PrivateFsmState) -> Res<String> {
         c.validate()?;
@@ -1579,9 +1976,11 @@ impl LocalStateWal {
         st: &PrivateFsmState,
         allowance_ended: bool,
     ) -> Res<WalAnchor> {
-        let _lk = acquire_file_lock(&self.0)?;
+        let (dir, name) =
+            VerifiedDir::open_parent_and_name(&self.0, true).map_err(|e| Io(e.to_string()))?;
+        let _lk = acquire_dir_lock(&dir, &name)?;
         st.validate()?;
-        let (st_b3, cur) = (Self::state_hash(st)?, self.load()?);
+        let (st_b3, cur) = (Self::state_hash(st)?, Self::load_in_dir(&dir, &name)?);
         let prev_ae = cur.as_ref().is_some_and(|a| a.allowance_ended);
         let mut eff = st.clone();
         if let Some(ref an) = cur {
@@ -1604,7 +2003,7 @@ impl LocalStateWal {
                     anchor_blake3: Self::anchor_hash(&an.state_blake3, merged_ae),
                 };
                 let bytes = serde_json::to_vec(&anc).map_err(|e| Io(e.to_string()))?;
-                atomic_write_synced(&self.0, &bytes)?;
+                atomic_write_in_dir(&dir, &name, &bytes)?;
                 return Ok(anc);
             }
             let same = st.state_seq == a.state_seq && st.prev_state_blake3 == a.prev_state_blake3;
@@ -1642,11 +2041,13 @@ impl LocalStateWal {
             anchor_blake3,
         };
         let bytes = serde_json::to_vec(&anc).map_err(|e| Io(e.to_string()))?;
-        atomic_write_synced(&self.0, &bytes)?;
+        atomic_write_in_dir(&dir, &name, &bytes)?;
         Ok(anc)
     }
     pub fn reauthorize_allowance(&self, st: &PrivateFsmState) -> Res<WalAnchor> {
-        let _lk = acquire_file_lock(&self.0)?;
+        let (dir, name) =
+            VerifiedDir::open_parent_and_name(&self.0, true).map_err(|e| Io(e.to_string()))?;
+        let _lk = acquire_dir_lock(&dir, &name)?;
         st.validate()?;
         chk!(
             st.fsm_state == "HEALTHY"
@@ -1654,7 +2055,7 @@ impl LocalStateWal {
                 && st.allowance_end_deadline_unix_ms.is_none(),
             RollbackDetected("cannot reauthorize allowance".into())
         );
-        let (state_blake3, cur) = (Self::state_hash(st)?, self.load()?);
+        let (state_blake3, cur) = (Self::state_hash(st)?, Self::load_in_dir(&dir, &name)?);
         if let Some(ref an) = cur {
             Self::check_tip(an, st, &state_blake3)?;
         }
@@ -1666,7 +2067,7 @@ impl LocalStateWal {
             anchor_blake3,
         };
         let bytes = serde_json::to_vec(&anc).map_err(|e| Io(e.to_string()))?;
-        atomic_write_synced(&self.0, &bytes)?;
+        atomic_write_in_dir(&dir, &name, &bytes)?;
         Ok(anc)
     }
 }

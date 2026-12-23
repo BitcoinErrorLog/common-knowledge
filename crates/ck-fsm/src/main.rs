@@ -79,13 +79,18 @@ fn run(a: &[String]) -> Result<(), String> {
             let (out, ow, path) = (rf(r, "--out")?, rf(r, "--owner")?, rf(r, "--path")?);
             let st_c = NonceCounterStore(PathBuf::from(rf(r, "--counter-file")?));
             let (key, out_p) = (load_key(r, path)?, Path::new(out));
-            let _lk = acquire_file_lock(out_p).map_err(es)?;
-            let old = if out_p.exists() {
-                let raw = fs::read(out_p).map_err(es)?;
-                let pt = open_private_binary(&key, ow, path, &raw).map_err(es)?;
-                serde_json::from_slice::<PrivateFsmState>(&pt).ok()
-            } else {
-                None
+            let (dir, name) =
+                ck_dirfd::VerifiedDir::open_parent_and_name(out_p, true).map_err(es)?;
+            let _lk = acquire_dir_lock(&dir, &name).map_err(es)?;
+            let old = match dir
+                .read_file_bounded_nofollow_optional(&name, MAX_STATE_FILE_BYTES)
+                .map_err(es)?
+            {
+                Some(raw) => {
+                    let pt = open_private_binary(&key, ow, path, &raw).map_err(es)?;
+                    serde_json::from_slice::<PrivateFsmState>(&pt).ok()
+                }
+                None => None,
             };
             let is_st = old.is_some() || path.starts_with("/priv/common-knowledge/v1/state/");
             let parsed = serde_json::from_slice::<PrivateFsmState>(&inp);
@@ -112,7 +117,7 @@ fn run(a: &[String]) -> Result<(), String> {
                 let (w, _) = seal_private_binary(&key, ow, path, &inp, n - 1).map_err(es)?;
                 (w, n)
             };
-            atomic_write_synced(out_p, &wire).map_err(es)?;
+            atomic_write_in_dir(&dir, &name, &wire).map_err(es)?;
             println!("SEALED: {} next={next}", wire.len());
         }
         (Some("fsm"), Some("open")) => {
@@ -138,10 +143,7 @@ fn run(a: &[String]) -> Result<(), String> {
             if jti.is_empty() {
                 return Err("empty jti".into());
             }
-            let rv = |rt: &mut GrantAuthRuntime| {
-                rt.revoke_grant(jti);
-                Ok(())
-            };
+            let rv = |rt: &mut GrantAuthRuntime| rt.revoke_grant(jti);
             GrantAuthRuntime::with_state_file(sf()?, true, rv).map_err(es)?;
             println!("REVOKED: {jti}");
         }

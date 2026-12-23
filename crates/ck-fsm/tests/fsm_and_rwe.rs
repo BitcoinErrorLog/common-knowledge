@@ -5,15 +5,23 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::{
-    collections::HashSet, fs, net::IpAddr, path::Path, path::PathBuf, process::Command, sync::Arc,
+    collections::{BTreeMap, HashSet},
+    fs,
+    net::IpAddr,
+    path::Path,
+    path::PathBuf,
+    process::Command,
+    sync::Arc,
     thread,
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
 use ck_core::crypto::{record_canonical_blake3 as rb3, z32_encode};
 use ck_core::jcs::{canonicalize_jcs as jcs, parse_strict_ijson as pijson, JsonValue as JV};
+use ck_core::paths::compute_bundle_merkle_blake3;
 use ck_fsm::{fsm::*, rwe::*, FsmError};
 use ed25519_dalek::{Signer as _, SigningKey};
+use sha2::{Digest as _, Sha256};
 
 fn jg<'a>(v: &'a JV, k: &str) -> &'a str {
     v.get(k).unwrap().as_str().unwrap()
@@ -57,23 +65,144 @@ fn rj(rec: &JV, seed: u8, mods: &[(&str, JV)]) -> JV {
     let path = jg(rec.get("signature").unwrap(), "canonical_storage_path");
     rj_path(rec, seed, path, mods)
 }
-fn verify_loc_ret(ckpt: &JV, locs_override: Option<&[JV]>) -> VerifiedLocatorRetrieval {
+fn z32_seed(seed: u8) -> String {
+    z32_encode(
+        &SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .to_bytes(),
+    )
+}
+fn materialize_real_bundle(
+    ckpt: &JV,
+    seed: u8,
+    extra_mods: &[(&str, JV)],
+) -> (JV, BTreeMap<String, Vec<u8>>) {
+    let orig_files = ckpt.get("files").unwrap().as_array().unwrap();
+    let mut file_map = BTreeMap::new();
+    let mut new_files = Vec::with_capacity(orig_files.len());
+    let mut entries = Vec::with_capacity(orig_files.len());
+    for f in orig_files {
+        let rel = jg(f, "relative_path").to_owned();
+        let data = format!("ck-bundle-bytes:{rel}:{seed}").into_bytes();
+        let len = data.len() as u64;
+        let sha = hex::encode(Sha256::digest(&data));
+        let b3 = blake3::hash(&data).to_hex().to_string();
+        let mut nf = sk(f, "byte_length", JV::Uint(len));
+        nf = sk(&nf, "sha256", js(&sha));
+        nf = sk(&nf, "blake3", js(&b3));
+        if nf.get("pieces_root").is_some() {
+            nf = sk(&nf, "pieces_root", js(&sha));
+        }
+        new_files.push(nf);
+        entries.push((rel.clone(), len, sha, b3));
+        file_map.insert(rel, data);
+    }
+    let refs: Vec<(&str, u64, &str, &str)> = entries
+        .iter()
+        .map(|(r, l, s, b)| (r.as_str(), *l, s.as_str(), b.as_str()))
+        .collect();
+    let bmk = compute_bundle_merkle_blake3(&refs).unwrap();
+    let base = ckpt
+        .without_key("publisher_delegation")
+        .unwrap_or_else(|| ckpt.clone());
+    let mut mods: Vec<(&str, JV)> = vec![
+        ("files", JV::Array(new_files)),
+        ("bundle_merkle_blake3", js(&bmk)),
+    ];
+    mods.extend_from_slice(extra_mods);
+    let signed = rj(&base, seed, &mods);
+    (signed, file_map)
+}
+fn verify_loc_ret(
+    ckpt: &JV,
+    locs_override: Option<&[JV]>,
+    bep52_map: &BTreeMap<String, Vec<u8>>,
+    https_map: &BTreeMap<String, Vec<u8>>,
+) -> VerifiedLocatorRetrieval {
     let locs =
         locs_override.unwrap_or_else(|| ckpt.get("bundle_locators").unwrap().as_array().unwrap());
     let bt = locs.iter().find(|l| jg(l, "scheme") == "btih-v2").unwrap();
     let hs = locs.iter().find(|l| jg(l, "scheme") == "https").unwrap();
-    VerifiedLocatorRetrieval::verify(
+    VerifiedLocatorRetrieval::verify_from_retrieved_bundles(
         ckpt,
         locs_override,
-        (jg(bt, "infohash_v2"), 1024),
-        (jg(hs, "url"), 1024),
-        jg(ckpt, "bundle_merkle_blake3"),
+        (
+            jg(bt, "infohash_v2"),
+            RetrievedBundleSource::FileMap(bep52_map),
+        ),
+        (jg(hs, "url"), RetrievedBundleSource::FileMap(https_map)),
         None,
     )
     .unwrap()
 }
-fn verify_end(r: &JV, dom: &str, hop: u8, lr: &[f64], lp: &[f64]) -> VerifiedAutoForkEndorsement {
-    VerifiedAutoForkEndorsement::verify(r, None, hop, dom, Some((lr, lp)), None).unwrap()
+fn mk_pkarr_proof(seed: u8, target_domain: &str) -> SignedPkarrHomeserverProof {
+    let skey = SigningKey::from_bytes(&[seed; 32]);
+    let owner = z32_encode(&skey.verifying_key().to_bytes());
+    let push_dns_name = |name: &str, out: &mut Vec<u8>| {
+        for lbl in name.trim_end_matches('.').split('.') {
+            out.push(lbl.len() as u8);
+            out.extend_from_slice(lbl.as_bytes());
+        }
+        out.push(0);
+    };
+    let mut dns = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    push_dns_name(&format!("_pubky.{owner}"), &mut dns);
+    dns.extend_from_slice(&65u16.to_be_bytes());
+    dns.extend_from_slice(&1u16.to_be_bytes());
+    dns.extend_from_slice(&3600u32.to_be_bytes());
+    let mut rdata = vec![0, 0];
+    push_dns_name(target_domain, &mut rdata);
+    dns.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    dns.extend_from_slice(&rdata);
+    let seq_us = 1_797_773_400_000_000u64;
+    let pre = [
+        format!("3:seqi{seq_us}e1:v{}:", dns.len()).as_bytes(),
+        dns.as_slice(),
+    ]
+    .concat();
+    let sig = skey.sign(&pre).to_bytes();
+    SignedPkarrHomeserverProof {
+        seq_us,
+        dns_packet: dns,
+        sig,
+    }
+}
+fn mk_wot(
+    local_seed: u8,
+    hop1_seeds: &[u8],
+    hop2_edges: &[(u8, u8)],
+    muted_seeds: &[u8],
+) -> VerifiedWotGraph {
+    let local = z32_seed(local_seed);
+    let hop1: HashSet<String> = hop1_seeds.iter().map(|&s| z32_seed(s)).collect();
+    let muted: HashSet<String> = muted_seeds.iter().map(|&s| z32_seed(s)).collect();
+    let edges: Vec<SignedFollowEdge> = hop2_edges
+        .iter()
+        .map(|&(follower_s, followee_s)| {
+            let fsk = SigningKey::from_bytes(&[follower_s; 32]);
+            let follower_pubkey = z32_encode(&fsk.verifying_key().to_bytes());
+            let followee_pubkey = z32_seed(followee_s);
+            let pre = wot_follow_preimage(&follower_pubkey, &followee_pubkey);
+            let sig_b64url = B64.encode(fsk.sign(&pre).to_bytes());
+            SignedFollowEdge {
+                follower_pubkey,
+                followee_pubkey,
+                sig_b64url,
+            }
+        })
+        .collect();
+    VerifiedWotGraph::new(&local, hop1, &edges, muted).unwrap()
+}
+fn verify_end(
+    r: &JV,
+    seed: u8,
+    dom: &str,
+    wot: &VerifiedWotGraph,
+    lr: &[f64],
+    lp: &[f64],
+) -> VerifiedAutoForkEndorsement {
+    let proof = mk_pkarr_proof(seed, dom);
+    VerifiedAutoForkEndorsement::verify(r, None, wot, &proof, Some((lr, lp)), None).unwrap()
 }
 fn rs(r: &JV, s: u8, ps: &[(&str, &str)]) -> (JV, String) {
     let m: Vec<_> = ps.iter().map(|&(k, v)| (k, js(v))).collect();
@@ -253,7 +382,7 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
     for (m, p, t, ok) in reqs {
         assert!(rt.authorize_request(br, m, &uz, p, t).is_ok() == ok);
     }
-    rt.revoke_grant(&vga.jti);
+    rt.revoke_grant(&vga.jti).unwrap();
     assert!(!format!("{sess:?}").contains(br) && ex(&mut rt).is_err());
     assert!(rt
         .authorize_request(br, "PUT", &uz, &p_fs, t0 + 150)
@@ -303,7 +432,7 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
     }
     fs::write(td.join("g.json"), b"{tampered").unwrap();
     assert!(!okc(None, &au3) && parent_sync_dir(Path::new("bare.json")) == Path::new("."));
-    let root_g = serde_json::json!({"seen_approvals":[],"revoked":[],"pop_jtis":[],"sessions":{"t":{"bearer_token":"t","owner_z32":uz,"grant_jti":"j1","scopes":[["/","rwe"]],"expires_at_sec":t0 + 600}}});
+    let root_g = serde_json::json!({"seen_approvals":{},"revoked":[],"pop_jtis":{},"sessions":{"t":{"bearer_token":"t","owner_z32":uz,"grant_jti":"j1","scopes":[["/","rwe"]],"expires_at_sec":t0 + 600}}});
     fs::write(td.join("g_root.json"), root_g.to_string()).unwrap();
     assert!(GrantAuthRuntime::with_state_file(&td.join("g_root.json"), false, |_| Ok(())).is_err());
     assert!(parent_sync_dir(Path::new("/a/b.json")) == Path::new("/a"));
@@ -332,10 +461,37 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
     let ck1d = ck1.without_key("publisher_delegation").unwrap();
     assert!(pr.iter().all(s2) && !s2(&sk(proj, "extra", JV::Int(1))));
     let q0 = (st0.state_seq, st0.local_checkpoint_seq, false);
-    let pst = mk_s(&st0, q0, "PAUSED", None);
-    let (furi, fb3) = (u_of(fr), rb3(fr).unwrap());
-    let (np_uri, nc_uri, nc_b3) = (u_of(fp), u_of(fc_r), rb3(fc_r).unwrap());
-    let nc_bmk = jg(fc_r, "bundle_merkle_blake3");
+    let mut pst = mk_s(&st0, q0, "PAUSED", None);
+    let (ck1_real, ck1_files) = materialize_real_bundle(ck1, 0x11, &[]);
+    let (ck1_ru, ck1_rb3) = (u_of(&ck1_real), rb3(&ck1_real).unwrap());
+    let ck1_rbmk = jg(&ck1_real, "bundle_merkle_blake3");
+    pst.last_verified_checkpoint_uri = ck1_ru.clone();
+    pst.last_verified_checkpoint_blake3 = ck1_rb3.clone();
+    pst.last_verified_bundle_merkle_blake3 = ck1_rbmk.to_owned();
+    let (fc_real, fc_files) = materialize_real_bundle(
+        fc_r,
+        0x55,
+        &[
+            ("parent_checkpoint_uri", js(&ck1_ru)),
+            ("parent_checkpoint_blake3", js(&ck1_rb3)),
+            ("parent_bundle_merkle_blake3", js(ck1_rbmk)),
+        ],
+    );
+    let (nc_uri, nc_b3) = (u_of(&fc_real), rb3(&fc_real).unwrap());
+    let nc_bmk = jg(&fc_real, "bundle_merkle_blake3");
+    let (fr_real, fb3) = rs(
+        fr,
+        0x55,
+        &[
+            ("parent_checkpoint_uri", ck1_ru.as_str()),
+            ("parent_checkpoint_blake3", ck1_rb3.as_str()),
+            ("parent_bundle_merkle_blake3", ck1_rbmk),
+            ("new_checkpoint_uri", nc_uri.as_str()),
+            ("new_checkpoint_blake3", nc_b3.as_str()),
+        ],
+    );
+    let furi = u_of(&fr_real);
+    let np_uri = u_of(fp);
     let tp = [
         ("project_uri", np_uri.as_str()),
         ("target_uri", nc_uri.as_str()),
@@ -343,38 +499,40 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
         ("target_bundle_merkle_blake3", nc_bmk),
     ];
     let (glr, glp) = golden_loss_series();
+    let wot = mk_wot(0x09, &[0x71], &[(0x71, 0x72), (0x71, 0x73)], &[]);
     let [e1, e2, e3] = [0x71, 0x72, 0x73].map(|s| rs(att, s, &tp).0);
     let ends = vec![
-        verify_end(&e1, "h1.org", 1, &glr, &glp),
-        verify_end(&e2, "h2.org", 2, &glr, &glp),
-        verify_end(&e3, "h3.org", 2, &glr, &glp),
+        verify_end(&e1, 0x71, "h1.org", &wot, &glr, &glp),
+        verify_end(&e2, 0x72, "h2.org", &wot, &glr, &glp),
+        verify_end(&e3, 0x73, "h3.org", &wot, &glr, &glp),
     ];
-    let inh_locs = fr
+    let inh_locs = fr_real
         .get("inherited_checkpoint_locators")
         .unwrap()
         .as_array()
         .unwrap();
     let mut fc = ForkCandidate {
-        fork_record: fr,
+        fork_record: &fr_real,
         fork_fetched_uri: None,
-        parent: (proj, exp, ck1),
-        next: (fp, fe_r, fc_r),
-        inherited_retrieval: verify_loc_ret(ck1, Some(inh_locs)),
-        new_checkpoint_retrieval: verify_loc_ret(fc_r, None),
+        parent: (proj, exp, &ck1_real),
+        next: (fp, fe_r, &fc_real),
+        inherited_retrieval: verify_loc_ret(&ck1_real, Some(inh_locs), &ck1_files, &ck1_files),
+        new_checkpoint_retrieval: verify_loc_ret(&fc_real, None, &fc_files, &fc_files),
         endorsements: ends,
     };
     let (es, afm) = (HashSet::new(), ("auto_follow_quorum", 4, None));
     let vt = select_auto_fork_candidate(&pst, afm, std::slice::from_ref(&fc), &es).unwrap();
     assert!(vt.fork_uri() == furi);
+    let p71 = mk_pkarr_proof(0x71, "h1.org");
     // Missing external loss series (None) and mid-series spike must fail closed at endorsement verification.
-    assert!(VerifiedAutoForkEndorsement::verify(&e1, None, 1, "h1.org", None, None).is_err());
+    assert!(VerifiedAutoForkEndorsement::verify(&e1, None, &wot, &p71, None, None).is_err());
     let mut glp_spike = glp.clone();
     glp_spike[14] += 0.5;
     assert!(VerifiedAutoForkEndorsement::verify(
         &e1,
         None,
-        1,
-        "h1.org",
+        &wot,
+        &p71,
         Some((&glr, &glp_spike)),
         None
     )
@@ -394,8 +552,8 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
         assert!(VerifiedAutoForkEndorsement::verify(
             er,
             None,
-            1,
-            "h1.org",
+            &wot,
+            &p71,
             Some((&glr, &glp)),
             None
         )
@@ -404,8 +562,8 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
     assert!(VerifiedAutoForkEndorsement::verify(
         &e1,
         None,
-        1,
-        "h1.org",
+        &wot,
+        &p71,
         Some((&[3.4105; 20], &[3.9; 20])),
         None
     )
@@ -493,28 +651,35 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
         &[("parent_fork_uri", au), ("parent_fork_blake3", &ab)],
     );
     let (pe_f, eb) = rs(exp, 0x11, &[("project_record_blake3", &pb)]);
-    let (pc_f, cb) = rs(
+    let (pc_f, pc_f_files) = materialize_real_bundle(
         &ck1d,
         0x11,
         &[
-            ("project_record_blake3", &pb),
-            ("experiment_record_blake3", &eb),
+            ("project_record_blake3", js(&pb)),
+            ("experiment_record_blake3", js(&eb)),
         ],
     );
-    let cu = u_of(&pc_f);
-    let (nc_f, nb) = rs(
+    let (cu, cb, c_bmk) = (
+        u_of(&pc_f),
+        rb3(&pc_f).unwrap(),
+        jg(&pc_f, "bundle_merkle_blake3"),
+    );
+    let (nc_f, nc_f_files) = materialize_real_bundle(
         fc_r,
         0x55,
         &[
-            ("parent_checkpoint_uri", &cu),
-            ("parent_checkpoint_blake3", &cb),
+            ("parent_checkpoint_uri", js(&cu)),
+            ("parent_checkpoint_blake3", js(&cb)),
+            ("parent_bundle_merkle_blake3", js(c_bmk)),
         ],
     );
+    let nb = rb3(&nc_f).unwrap();
     let fr_p = [
         ("parent_project_blake3", pb.as_str()),
         ("parent_experiment_blake3", &eb),
         ("parent_checkpoint_uri", &cu),
         ("parent_checkpoint_blake3", &cb),
+        ("parent_bundle_merkle_blake3", c_bmk),
         ("new_checkpoint_blake3", &nb),
     ];
     let fr_ok = rj(
@@ -527,7 +692,8 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
     (
         pst_f.last_verified_checkpoint_uri,
         pst_f.last_verified_checkpoint_blake3,
-    ) = (cu, cb);
+        pst_f.last_verified_bundle_merkle_blake3,
+    ) = (cu, cb, c_bmk.to_owned());
     let fr_ok_inh = fr_ok
         .get("inherited_checkpoint_locators")
         .unwrap()
@@ -537,8 +703,8 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
         fork_record: &fr_ok,
         parent: (&pp_f, &pe_f, &pc_f),
         next: (fp, fe_r, &nc_f),
-        inherited_retrieval: verify_loc_ret(&pc_f, Some(fr_ok_inh)),
-        new_checkpoint_retrieval: verify_loc_ret(&nc_f, None),
+        inherited_retrieval: verify_loc_ret(&pc_f, Some(fr_ok_inh), &pc_f_files, &pc_f_files),
+        new_checkpoint_retrieval: verify_loc_ret(&nc_f, None, &nc_f_files, &nc_f_files),
         ..fc
     };
     assert!(verify_fork_target(&pst_f, &c_ok, None).is_ok());
@@ -589,7 +755,7 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
         ap.0 == Continue
             && ap.1 == EmitAllowanceEnd
             && fsm_p.state.fsm_state == "HEALTHY"
-            && anc_ae.allowance_ended
+            && anc_ae.allowance_ended()
     );
     // Restart from WAL: allowance_ended MUST persist across restart without ExecuteWithinBounds.
     let recovered_state = fsm_p.state.clone();
@@ -599,7 +765,7 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
         .unwrap();
     assert!(fsm_re.allowance_ended());
     let (ap_re, anc_re) = fsm_re.tick_and_commit(&hi(exp_p + 320_000), &w_ae).unwrap();
-    assert!(ap_re.0 == Continue && ap_re.1 == EmitAllowanceEnd && anc_re.allowance_ended);
+    assert!(ap_re.0 == Continue && ap_re.1 == EmitAllowanceEnd && anc_re.allowance_ended());
     // Restart directly from recovered PrivateFsmState (without WAL) also preserves allowance_ended.
     let mut fsm_st_re = CredibleExitFsm::new(recovered_state, FsmConfig::default()).unwrap();
     assert!(fsm_st_re.allowance_ended());
@@ -621,7 +787,7 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
         .reauthorize_allowance(exp_p + 330_000, Some(&w_ae))
         .unwrap()
         .unwrap();
-    assert!(!anc_reauth.allowance_ended && !fsm_re.allowance_ended());
+    assert!(!anc_reauth.allowance_ended() && !fsm_re.allowance_ended());
     let mut fsm_re2 = CredibleExitFsm::from_wal(&w_ae, FsmConfig::default())
         .unwrap()
         .unwrap();
@@ -910,16 +1076,18 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
     let a5 = wal.commit(&s5).unwrap();
     let mut s6l = mk_s(&s5, (6, 1, true), "PAUSED", None);
     let mut s6u = mk_s(&s5, (6, 1, false), "HEALTHY", None);
-    (s6l.prev_state_blake3, s6u.prev_state_blake3) =
-        (Some(a5.state_blake3.clone()), Some(a5.state_blake3));
+    (s6l.prev_state_blake3, s6u.prev_state_blake3) = (
+        Some(a5.state_blake3().to_owned()),
+        Some(a5.state_blake3().to_owned()),
+    );
     let w_ab = LocalStateWal(td.join("wal_ab"));
     w_ab.commit(&s5).unwrap();
-    assert!(w_ab.commit(&s6u).unwrap().state.state_seq == 6);
+    assert!(w_ab.commit(&s6u).unwrap().state().state_seq == 6);
     let m_ab = w_ab.commit(&s6l).unwrap();
     assert!(
-        m_ab.state.state_seq == 7
-            && m_ab.state.hard_violation_locked
-            && m_ab.state.fsm_state == "PAUSED"
+        m_ab.state().state_seq == 7
+            && m_ab.state().hard_violation_locked
+            && m_ab.state().fsm_state == "PAUSED"
     );
     let (w1, w2, c1, c2) = (wal.clone(), wal.clone(), s6l.clone(), s6u.clone());
     let t1 = thread::spawn(move || w1.commit(&c1));
@@ -936,23 +1104,23 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
     let ta2 = thread::spawn(move || wa2.commit_with_allowance(&ca2, false));
     let _ = (ta1.join().unwrap().unwrap(), ta2.join().unwrap().unwrap());
     let fin_ae = w_ae_race.load().unwrap().unwrap();
-    assert!(fin_ae.state.state_seq == 7 && fin_ae.allowance_ended);
+    assert!(fin_ae.state().state_seq == 7 && fin_ae.allowance_ended());
     let mut s8u = mk_s(&s5, (8, 1, false), "HEALTHY", None);
-    s8u.prev_state_blake3 = Some(fin.state_blake3.clone());
+    s8u.prev_state_blake3 = Some(fin.state_blake3().to_owned());
     let is_rb = |r: Result<WalAnchor, FsmError>| matches!(r, Err(FsmError::RollbackDetected(_)));
     assert!(
-        a5.state.warning_deadline_unix_ms == Some(bms + 600_000)
-            && r1.state.state_seq != r2.state.state_seq
+        a5.state().warning_deadline_unix_ms == Some(bms + 600_000)
+            && r1.state().state_seq != r2.state().state_seq
     );
     assert!(
-        fin.state.state_seq == 7
-            && fin.state.hard_violation_locked
-            && fin.state.fsm_state == "PAUSED"
+        fin.state().state_seq == 7
+            && fin.state().hard_violation_locked
+            && fin.state().fsm_state == "PAUSED"
     );
     assert!(is_rb(wal.commit(&s5)) && is_rb(wal.commit(&s8u)));
     let w_bad = LocalStateWal(td.join("wal_bad"));
     let w_raw = fs::read_to_string(&wal.0).unwrap();
-    let w_dig = w_raw.replace(&fin.state_blake3, &"f".repeat(64));
+    let w_dig = w_raw.replace(fin.state_blake3(), &"f".repeat(64));
     fs::write(&w_bad.0, &w_dig).unwrap();
     assert!(matches!(w_bad.load(), Err(FsmError::RollbackDetected(_))));
     let w_ext = w_raw.replacen('{', "{\"extra\":1,", 1);
@@ -1094,16 +1262,18 @@ fn sticky_forked_multi_device_merge_and_wal_truth_table() {
     let wal = LocalStateWal(td.join("wal_sticky"));
     let a1 = wal.commit(&s_healthy_hi).unwrap();
     let mut h_next = s_healthy_hi.clone();
-    (h_next.state_seq, h_next.prev_state_blake3) = (a1.state.state_seq + 1, Some(a1.state_blake3));
-    assert_eq!(wal.commit(&h_next).unwrap().state.fsm_state, "HEALTHY");
+    (h_next.state_seq, h_next.prev_state_blake3) =
+        (a1.state().state_seq + 1, Some(a1.state_blake3().to_owned()));
+    assert_eq!(wal.commit(&h_next).unwrap().state().fsm_state, "HEALTHY");
     let a3 = wal.commit(&s_fork_lo).unwrap();
     assert!(
-        a3.state.fsm_state == "FORKED"
-            && a3.state.fork_target_uri.as_deref() == Some(furi1.as_str())
-            && a3.allowance_ended
+        a3.state().fsm_state == "FORKED"
+            && a3.state().fork_target_uri.as_deref() == Some(furi1.as_str())
+            && a3.allowance_ended()
     );
     let mut revert = s_healthy_hi;
-    (revert.state_seq, revert.prev_state_blake3) = (a3.state.state_seq + 1, Some(a3.state_blake3));
+    (revert.state_seq, revert.prev_state_blake3) =
+        (a3.state().state_seq + 1, Some(a3.state_blake3().to_owned()));
     assert!(matches!(
         wal.commit(&revert),
         Err(FsmError::RollbackDetected(_))
@@ -1341,28 +1511,121 @@ fn tick_checkpoint_progression_emergency_grace_and_zero_delay_pause() {
             && fsm.state.local_checkpoint_seq == 2
     );
 
-    // 1b. WAL-backed FSM coherence: commit_to_wal adopts merged state/allowance, reauthorize(None) forbidden, from_anchor verifies digests.
+    // 1a. A2: CurrentOnly proof minted via verify_current MUST NOT advance an older state, and
+    // verify_next on an authorized coordinator violation preserves AuthorizedHardViolation { evidence_blake3, reason }.
+    let mut synth_st2 = st0.clone();
+    synth_st2.local_checkpoint_seq = 2;
+    synth_st2.local_step = 1_000;
+    synth_st2.last_verified_checkpoint_uri = ck2_uri.clone();
+    synth_st2.last_verified_checkpoint_blake3 = ck2_b3.clone();
+    synth_st2.last_verified_bundle_merkle_blake3 = ck2_bmk.to_owned();
+    let cur_only_ck2 = VerifiedCheckpointProgress::verify_current(
+        &ck2_raw,
+        None,
+        &synth_st2,
+        (proj, exp),
+        None,
+        None,
+    )
+    .unwrap();
+    let mut fsm_old = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
+    let mut t_cur_bypass = hi_tick(bms + 15_000);
+    (
+        t_cur_bypass.latest_checkpoint_step,
+        t_cur_bypass.verified_checkpoint,
+    ) = (1_000, Some(cur_only_ck2));
+    assert!(matches!(
+        fsm_old.tick(&t_cur_bypass),
+        Err(FsmError::RollbackDetected(_))
+    ));
+    let ck2_bad_ext = rj_path(
+        &ck2,
+        0x11,
+        jg(ck2.get("signature").unwrap(), "canonical_storage_path"),
+        &[(
+            "files",
+            ma(&ck2, "files", 0, |f| sk(f, "relative_path", js("evil.pkl"))),
+        )],
+    );
+    let ck2_bad_raw = jcs(&ck2_bad_ext).unwrap();
+    let ck2_bad_b3 = rb3(&ck2_bad_ext).unwrap();
+    let mut hist_hv = CheckpointHistoryIndex::default();
+    hist_hv.insert_record(ck1).unwrap();
+    assert!(matches!(
+        VerifiedCheckpointProgress::verify_next(
+            &ck2_bad_raw,
+            None,
+            &st0,
+            (proj, exp, ck1),
+            &hist_hv,
+            None,
+            None,
+        ),
+        Err(FsmError::AuthorizedHardViolation { evidence_blake3, .. }) if evidence_blake3 == ck2_bad_b3
+    ));
+
+    // 1b. A3: WAL identity binding, live-tip from_anchor, commit_to_wal adoption, and post-merge action sanitization.
     let wal_coh = LocalStateWal(td.join("wal_coherence"));
+    let wal_other = LocalStateWal(td.join("wal_other"));
     let mut fsm_a = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
     let anc_init = fsm_a.commit_to_wal(&wal_coh).unwrap();
     assert!(fsm_a.is_wal_backed());
-    // WAL-backed FSM MUST reject WAL-free reauthorize_allowance(..., None).
+    assert!(CredibleExitFsm::from_anchor(anc_init.clone(), &wal_coh, FsmConfig::default()).is_ok());
+    // WAL-backed FSM MUST reject WAL-free reauthorize and any call against a different WAL!
     assert!(matches!(
         fsm_a.reauthorize_allowance(bms + 5_000, None),
         Err(FsmError::RollbackDetected(_))
     ));
-    // Tampered WalAnchor passed directly to from_anchor fails closed.
-    let mut bad_anc = anc_init.clone();
-    bad_anc.allowance_ended = true;
     assert!(matches!(
-        CredibleExitFsm::from_anchor(bad_anc, FsmConfig::default()),
+        fsm_a.commit_to_wal(&wal_other),
         Err(FsmError::RollbackDetected(_))
     ));
-    // If WAL already latched allowance_ended=true at the same state_seq, commit_to_wal adopts it into live memory.
+    assert!(matches!(
+        fsm_a.tick_and_commit(&hi_tick(bms + 5_000), &wal_other),
+        Err(FsmError::RollbackDetected(_))
+    ));
+    assert!(matches!(
+        fsm_a.reauthorize_allowance(bms + 5_000, Some(&wal_other)),
+        Err(FsmError::RollbackDetected(_))
+    ));
+    // Stale anchor fails from_anchor once WAL advances past it.
     let mut fsm_stale = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
     wal_coh.commit_with_allowance(&st0, true).unwrap();
+    assert!(matches!(
+        CredibleExitFsm::from_anchor(anc_init, &wal_coh, FsmConfig::default()),
+        Err(FsmError::RollbackDetected(_))
+    ));
     let adopted = fsm_stale.commit_to_wal(&wal_coh).unwrap();
-    assert!(adopted.allowance_ended && fsm_stale.allowance_ended() && fsm_stale.is_wal_backed());
+    assert!(adopted.allowance_ended() && fsm_stale.allowance_ended() && fsm_stale.is_wal_backed());
+    // Post-merge action sanitization: when another device commits FORKED at the same state_seq,
+    // tick_and_commit MUST return SwitchToFork + EmitAllowanceEnd + SeedExitAndFork (never Continue).
+    let wal_san = LocalStateWal(td.join("wal_sanitize"));
+    let mut fsm_san = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
+    let base_anc = fsm_san.commit_to_wal(&wal_san).unwrap();
+    let mut peer_fork = mk_s(
+        &st0,
+        (
+            base_anc.state().state_seq + 1,
+            st0.local_checkpoint_seq,
+            false,
+        ),
+        "FORKED",
+        Some(&u_of(&pr[15])),
+    );
+    peer_fork.prev_state_blake3 = Some(base_anc.state_blake3().to_owned());
+    wal_san.commit(&peer_fork).unwrap();
+    let (san_act, san_anc) = fsm_san
+        .tick_and_commit(&hi_tick(bms + 10_000), &wal_san)
+        .unwrap();
+    assert_eq!(san_anc.state().fsm_state, "FORKED");
+    assert_eq!(
+        san_act,
+        (
+            SwitchToFork,
+            EmitAllowanceEnd,
+            SeedingAction::SeedExitAndFork
+        )
+    );
 
     // 2. EMERGENCY_ALLOWANCE_END_MS 5-minute grace window across WAL commit and restart.
     let wal_hv = LocalStateWal(td.join("wal_hv_grace"));
@@ -1372,7 +1635,7 @@ fn tick_checkpoint_progression_emergency_grace_and_zero_delay_pause() {
     hv_in.authorized_hard_violation_blake3 = Some("a".repeat(64));
     let (act0, anc0) = fsm_hv.tick_and_commit(&hv_in, &wal_hv).unwrap();
     assert!(
-        act0.0 == Halt && act0.1 == Suspend && !fsm_hv.allowance_ended() && !anc0.allowance_ended
+        act0.0 == Halt && act0.1 == Suspend && !fsm_hv.allowance_ended() && !anc0.allowance_ended()
     );
     assert_eq!(
         fsm_hv.state.allowance_end_deadline_unix_ms,
@@ -1390,11 +1653,11 @@ fn tick_checkpoint_progression_emergency_grace_and_zero_delay_pause() {
     let (act1, anc1) = fsm_hv_re
         .tick_and_commit(&hi_tick(tv + EMERGENCY_ALLOWANCE_END_MS - 1), &wal_hv)
         .unwrap();
-    assert!(act1.1 == Suspend && !anc1.allowance_ended);
+    assert!(act1.1 == Suspend && !anc1.allowance_ended());
     let (act2, anc2) = fsm_hv_re
         .tick_and_commit(&hi_tick(tv + EMERGENCY_ALLOWANCE_END_MS), &wal_hv)
         .unwrap();
-    assert!(act2.1 == EmitAllowanceEnd && anc2.allowance_ended);
+    assert!(act2.1 == EmitAllowanceEnd && anc2.allowance_ended());
     assert!(CredibleExitFsm::from_wal(&wal_hv, FsmConfig::default())
         .unwrap()
         .unwrap()
@@ -1435,75 +1698,126 @@ fn auto_follow_quorum_binds_new_checkpoint_and_honors_case_c() {
     let pr = g.get("public_records").unwrap().as_array().unwrap();
     let (proj, exp, ck1, att) = (&pr[0], &pr[2], &pr[5], &pr[8]);
     let (fp, fe_r, fc_r, fr) = (&pr[12], &pr[13], &pr[14], &pr[15]);
-    let pst = mk_s(
+    let (ck1_real, ck1_files) = materialize_real_bundle(ck1, 0x11, &[]);
+    let (ck1_ru, ck1_rb3) = (u_of(&ck1_real), rb3(&ck1_real).unwrap());
+    let ck1_rbmk = jg(&ck1_real, "bundle_merkle_blake3");
+    let mut pst = mk_s(
         &st0,
         (st0.state_seq, st0.local_checkpoint_seq, false),
         "PAUSED",
         None,
     );
-    let (glr, glp) = golden_loss_series();
-    let (furi, fb3, np_uri, nc_uri, nc_b3, nc_bmk) = (
-        u_of(fr),
-        rb3(fr).unwrap(),
-        u_of(fp),
-        u_of(fc_r),
-        rb3(fc_r).unwrap(),
-        jg(fc_r, "bundle_merkle_blake3"),
+    pst.last_verified_checkpoint_uri = ck1_ru.clone();
+    pst.last_verified_checkpoint_blake3 = ck1_rb3.clone();
+    pst.last_verified_bundle_merkle_blake3 = ck1_rbmk.to_owned();
+    let (fc_real, fc_files) = materialize_real_bundle(
+        fc_r,
+        0x55,
+        &[
+            ("parent_checkpoint_uri", js(&ck1_ru)),
+            ("parent_checkpoint_blake3", js(&ck1_rb3)),
+            ("parent_bundle_merkle_blake3", js(ck1_rbmk)),
+        ],
     );
+    let (nc_uri, nc_b3) = (u_of(&fc_real), rb3(&fc_real).unwrap());
+    let nc_bmk = jg(&fc_real, "bundle_merkle_blake3");
+    let (fr_real, fb3) = rs(
+        fr,
+        0x55,
+        &[
+            ("parent_checkpoint_uri", ck1_ru.as_str()),
+            ("parent_checkpoint_blake3", ck1_rb3.as_str()),
+            ("parent_bundle_merkle_blake3", ck1_rbmk),
+            ("new_checkpoint_uri", nc_uri.as_str()),
+            ("new_checkpoint_blake3", nc_b3.as_str()),
+        ],
+    );
+    let (glr, glp) = golden_loss_series();
+    let (furi, np_uri) = (u_of(&fr_real), u_of(fp));
     let (es, afm) = (HashSet::new(), ("auto_follow_quorum", 4, None));
-    let inh_locs = fr
+    let inh_locs = fr_real
         .get("inherited_checkpoint_locators")
         .unwrap()
         .as_array()
         .unwrap();
-    let inh_ret = verify_loc_ret(ck1, Some(inh_locs));
-    let nc_ret = verify_loc_ret(fc_r, None);
-    // Zero-byte or mismatched-merkle locator retrieval fails closed at verification.
-    let bt_ih = jg(&inh_locs[0], "infohash_v2");
-    let hs_url = jg(&inh_locs[1], "url");
-    assert!(VerifiedLocatorRetrieval::verify(
-        ck1,
-        Some(inh_locs),
-        (bt_ih, 0),
-        (hs_url, 1024),
-        jg(ck1, "bundle_merkle_blake3"),
+    let inh_ret = verify_loc_ret(&ck1_real, Some(inh_locs), &ck1_files, &ck1_files);
+    let nc_ret = verify_loc_ret(&fc_real, None, &fc_files, &fc_files);
+
+    // Real staged-dir verification via ck_dirfd + negative tampered-byte / missing-file checks!
+    let td = std::env::temp_dir().join(format!("ck-fsm-autofork-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&td);
+    for (rel, bytes) in &fc_files {
+        let p = td.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, bytes).unwrap();
+    }
+    let nc_locs = fc_real.get("bundle_locators").unwrap().as_array().unwrap();
+    let nc_bt_ih = jg(&nc_locs[0], "infohash_v2");
+    let nc_hs_url = jg(&nc_locs[1], "url");
+    assert!(VerifiedLocatorRetrieval::verify_from_retrieved_bundles(
+        &fc_real,
+        None,
+        (nc_bt_ih, RetrievedBundleSource::StagedDir(&td)),
+        (nc_hs_url, RetrievedBundleSource::FileMap(&fc_files)),
+        None
+    )
+    .is_ok());
+    let mut bad_files = fc_files.clone();
+    bad_files.values_mut().next().unwrap()[0] ^= 0xFF;
+    assert!(VerifiedLocatorRetrieval::verify_from_retrieved_bundles(
+        &fc_real,
+        None,
+        (nc_bt_ih, RetrievedBundleSource::FileMap(&bad_files)),
+        (nc_hs_url, RetrievedBundleSource::FileMap(&fc_files)),
         None
     )
     .is_err());
-    assert!(VerifiedLocatorRetrieval::verify(
-        ck1,
-        Some(inh_locs),
-        (bt_ih, 1024),
-        (hs_url, 1024),
-        &"0".repeat(64),
-        None
+    let _ = fs::remove_dir_all(&td);
+
+    // Real VerifiedWotGraph + SignedPkarrHomeserverProof negative checks (forged edge, unfollowed attester, forged PKARR).
+    let wot = mk_wot(
+        0x09,
+        &[0x71, 0x55],
+        &[(0x71, 0x72), (0x71, 0x73), (0x71, 0x74)],
+        &[],
+    );
+    let bad_edge = SignedFollowEdge {
+        follower_pubkey: z32_seed(0x71),
+        followee_pubkey: z32_seed(0x79),
+        sig_b64url: B64.encode([0x11u8; 64]),
+    };
+    assert!(VerifiedWotGraph::new(
+        &z32_seed(0x09),
+        HashSet::from([z32_seed(0x71)]),
+        &[bad_edge],
+        HashSet::new()
     )
     .is_err());
 
     let mk_cand = |tp: &[(&str, &str)]| [0x71, 0x72, 0x73].map(|s| rs(att, s, tp).0);
-    let run_cand = |recs: &[JV; 3], extra: Option<&JV>| {
+    let run_cand = |recs: &[JV; 3], extra: Option<(&JV, u8, &str)>| {
         let mut ends = vec![
-            verify_end(&recs[0], "h1.org", 1, &glr, &glp),
-            verify_end(&recs[1], "h2.org", 2, &glr, &glp),
-            verify_end(&recs[2], "h3.org", 2, &glr, &glp),
+            verify_end(&recs[0], 0x71, "h1.org", &wot, &glr, &glp),
+            verify_end(&recs[1], 0x72, "h2.org", &wot, &glr, &glp),
+            verify_end(&recs[2], 0x73, "h3.org", &wot, &glr, &glp),
         ];
-        if let Some(ex) = extra {
+        if let Some((ex, ex_seed, ex_dom)) = extra {
+            let ex_proof = mk_pkarr_proof(ex_seed, ex_dom);
             ends.push(
-                VerifiedAutoForkEndorsement::verify(ex, None, 2, "h4.org", None, None).unwrap(),
+                VerifiedAutoForkEndorsement::verify(ex, None, &wot, &ex_proof, None, None).unwrap(),
             );
         }
         let fc = ForkCandidate {
-            fork_record: fr,
+            fork_record: &fr_real,
             fork_fetched_uri: None,
-            parent: (proj, exp, ck1),
-            next: (fp, fe_r, fc_r),
+            parent: (proj, exp, &ck1_real),
+            next: (fp, fe_r, &fc_real),
             inherited_retrieval: inh_ret.clone(),
             new_checkpoint_retrieval: nc_ret.clone(),
             endorsements: ends,
         };
         select_auto_fork_candidate(&pst, afm, &[fc], &es)
     };
-    // Old buggy target (fork_uri / fork_blake3) and wrong target_bundle_merkle_blake3 are rejected.
     let bad_bmk = "f".repeat(64);
     assert!(run_cand(
         &mk_cand(&[
@@ -1526,7 +1840,6 @@ fn auto_follow_quorum_binds_new_checkpoint_and_honors_case_c() {
     )
     .is_none());
 
-    // Valid new_checkpoint binding succeeds; Case C hard_fail attestation disqualifies it.
     let tp_ok = [
         ("project_uri", np_uri.as_str()),
         ("target_uri", nc_uri.as_str()),
@@ -1534,6 +1847,46 @@ fn auto_follow_quorum_binds_new_checkpoint_and_honors_case_c() {
         ("target_bundle_merkle_blake3", nc_bmk),
     ];
     let ok_recs = mk_cand(&tp_ok);
+    // Forged PKARR proof and unfollowed attester fail closed!
+    let mut bad_pkarr = mk_pkarr_proof(0x71, "h1.org");
+    bad_pkarr.sig[0] ^= 0xFF;
+    assert!(VerifiedAutoForkEndorsement::verify(
+        &ok_recs[0],
+        None,
+        &wot,
+        &bad_pkarr,
+        Some((&glr, &glp)),
+        None
+    )
+    .is_err());
+    let unfollowed_att = rs(att, 0x7A, &tp_ok).0;
+    assert!(VerifiedAutoForkEndorsement::verify(
+        &unfollowed_att,
+        None,
+        &wot,
+        &mk_pkarr_proof(0x7A, "h9.org"),
+        Some((&glr, &glp)),
+        None
+    )
+    .is_err());
+
+    // Self-attestation by fork/checkpoint author (0x55) is excluded even when in hop-1 WoT!
+    let self_att = rs(att, 0x55, &tp_ok).0;
+    let self_fc = ForkCandidate {
+        fork_record: &fr_real,
+        fork_fetched_uri: None,
+        parent: (proj, exp, &ck1_real),
+        next: (fp, fe_r, &fc_real),
+        inherited_retrieval: inh_ret.clone(),
+        new_checkpoint_retrieval: nc_ret.clone(),
+        endorsements: vec![
+            verify_end(&self_att, 0x55, "self.org", &wot, &glr, &glp),
+            verify_end(&ok_recs[1], 0x72, "h2.org", &wot, &glr, &glp),
+            verify_end(&ok_recs[2], 0x73, "h3.org", &wot, &glr, &glp),
+        ],
+    };
+    assert!(select_auto_fork_candidate(&pst, afm, &[self_fc], &es).is_none());
+
     let vt = run_cand(&ok_recs, None).unwrap();
     assert_eq!(
         (
@@ -1552,22 +1905,22 @@ fn auto_follow_quorum_binds_new_checkpoint_and_honors_case_c() {
             ("failure_reasons", JV::Array(vec![js("loss_divergence")])),
         ],
     );
-    assert!(run_cand(&ok_recs, Some(&hf_att)).is_none());
+    assert!(run_cand(&ok_recs, Some((&hf_att, 0x74, "h4.org"))).is_none());
 
-    // Exact auto-fork tie (same score, created_at, timestamp_id) breaks deterministically by fork_uri regardless of input order.
-    let fr_alt = rj(fr, 0x66, &[]);
+    // Exact auto-fork tie (same score, created_at, timestamp_id) breaks deterministically by fork_uri.
+    let fr_alt = rj(&fr_real, 0x66, &[]);
     let alt_uri = u_of(&fr_alt);
     assert_ne!(furi, alt_uri);
     let ok_ends = vec![
-        verify_end(&ok_recs[0], "h1.org", 1, &glr, &glp),
-        verify_end(&ok_recs[1], "h2.org", 2, &glr, &glp),
-        verify_end(&ok_recs[2], "h3.org", 2, &glr, &glp),
+        verify_end(&ok_recs[0], 0x71, "h1.org", &wot, &glr, &glp),
+        verify_end(&ok_recs[1], 0x72, "h2.org", &wot, &glr, &glp),
+        verify_end(&ok_recs[2], 0x73, "h3.org", &wot, &glr, &glp),
     ];
     let cand_a = ForkCandidate {
-        fork_record: fr,
+        fork_record: &fr_real,
         fork_fetched_uri: None,
-        parent: (proj, exp, ck1),
-        next: (fp, fe_r, fc_r),
+        parent: (proj, exp, &ck1_real),
+        next: (fp, fe_r, &fc_real),
         inherited_retrieval: inh_ret.clone(),
         new_checkpoint_retrieval: nc_ret.clone(),
         endorsements: ok_ends.clone(),
@@ -1575,8 +1928,8 @@ fn auto_follow_quorum_binds_new_checkpoint_and_honors_case_c() {
     let cand_b = ForkCandidate {
         fork_record: &fr_alt,
         fork_fetched_uri: None,
-        parent: (proj, exp, ck1),
-        next: (fp, fe_r, fc_r),
+        parent: (proj, exp, &ck1_real),
+        next: (fp, fe_r, &fc_real),
         inherited_retrieval: inh_ret,
         new_checkpoint_retrieval: nc_ret,
         endorsements: ok_ends,
@@ -1594,6 +1947,84 @@ fn auto_follow_quorum_binds_new_checkpoint_and_honors_case_c() {
             .fork_uri(),
         want_uri
     );
+}
+
+#[test]
+fn grant_revocation_fail_closed_and_replay_cache_expiry_pruning() {
+    let td = std::env::temp_dir().join(format!("ck-fsm-revcap-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&td);
+    fs::create_dir_all(&td).unwrap();
+
+    // 1. Fill revoked to MAX_GRANT_TRACKED: idempotent re-revoke succeeds, 4097th fails closed!
+    let mut rt = GrantAuthRuntime::default();
+    assert!(rt.revoke_grant("").is_err());
+    for i in 0..MAX_GRANT_TRACKED {
+        rt.revoke_grant(&format!("rev-{i:05}")).unwrap();
+    }
+    assert!(rt.revoke_grant("rev-00000").is_ok());
+    assert!(matches!(
+        rt.revoke_grant("rev-overflow"),
+        Err(FsmError::GrantPreflight(_))
+    ));
+    // CLI `revoke-grant` against a saturated grant state file exits non-zero and never prints REVOKED!
+    let gpath = td.join("saturated_grants.json");
+    let revoked_list: Vec<String> = (0..MAX_GRANT_TRACKED)
+        .map(|i| format!("rev-{i:05}"))
+        .collect();
+    let sat_json = serde_json::json!({
+        "seen_approvals": {},
+        "revoked": revoked_list,
+        "pop_jtis": {},
+        "sessions": {}
+    });
+    fs::write(&gpath, sat_json.to_string()).unwrap();
+    let out = cli(
+        None,
+        &format!(
+            "fsm revoke-grant --state-file {} --jti rev-overflow",
+            gpath.display()
+        ),
+    );
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("REVOKED"));
+
+    // 2. seen_approvals and pop_jtis prune expired entries past exp / iat+300 while rejecting in-window replays.
+    let mut rt2 = GrantAuthRuntime::default();
+    let usk = SigningKey::from_bytes(&[0x31; 32]);
+    let csk = SigningKey::from_bytes(&[0x32; 32]);
+    let uz = z32_encode(&usk.verifying_key().to_bytes());
+    let cz = z32_encode(&csk.verifying_key().to_bytes());
+    let (rx_sk, rx_pk) = hpke_derive_keypair(&[0x44; 32]);
+    let cid = "common-knowledge.app";
+    let g5 = STANDARD_5_SCOPE_GRANT;
+    let t0 = 1_797_768_000u64;
+    let w1 = seal_grant_approval_v1(&usk, &cz, &rx_pk, (g5, cid), (t0, 600, true)).unwrap();
+    let vga1 = rt2
+        .open_approval(&w1, &rx_sk, (&uz, cid, &cz), (t0 + 10, true))
+        .unwrap();
+    // Replay inside validity window rejected.
+    assert!(rt2
+        .open_approval(&w1, &rx_sk, (&uz, cid, &cz), (t0 + 20, true))
+        .is_err());
+    let aud = "https://hs.example/auth/grant/session";
+    let pop1 = sign_grant_pop(&csk, &vga1.grant_jws, aud, t0 + 10).unwrap();
+    let _s1 = rt2
+        .exchange_session(&vga1.grant_jws, &pop1, aud, t0 + 10)
+        .unwrap();
+    assert!(rt2
+        .exchange_session(&vga1.grant_jws, &pop1, aud, t0 + 20)
+        .is_err());
+    // After expiry (t0 + 1000), expired seen_approvals & pop_jtis prune cleanly allowing new grants/PoPs.
+    let w2 = seal_grant_approval_v1(&usk, &cz, &rx_pk, (g5, cid), (t0 + 1_000, 600, true)).unwrap();
+    let vga2 = rt2
+        .open_approval(&w2, &rx_sk, (&uz, cid, &cz), (t0 + 1_010, true))
+        .unwrap();
+    let pop2 = sign_grant_pop(&csk, &vga2.grant_jws, aud, t0 + 1_010).unwrap();
+    assert!(rt2
+        .exchange_session(&vga2.grant_jws, &pop2, aud, t0 + 1_010)
+        .is_ok());
+
+    let _ = fs::remove_dir_all(&td);
 }
 
 #[test]

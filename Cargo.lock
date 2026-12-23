@@ -155,16 +155,23 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ck-core",
+ "ck-dirfd",
  "ed25519-dalek",
  "getrandom",
  "hex",
- "libc",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "ck-dirfd"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -176,13 +183,13 @@ dependencies = [
  "blake3",
  "chacha20poly1305",
  "ck-core",
+ "ck-dirfd",
  "ed25519-dalek",
  "fs2",
  "getrandom",
  "hex",
  "hkdf",
  "hpke",
- "libc",
  "rand_core 0.9.5",
  "serde",
  "serde_json",

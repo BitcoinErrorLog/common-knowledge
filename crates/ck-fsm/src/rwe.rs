@@ -4,11 +4,9 @@
 //! RFC 9180 HPKE Base `signedApprovalV1`, and durable Bearer grant sessions.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::CStr;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -18,6 +16,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
 use ck_core::crypto::{ed25519_verify_strict, z32_decode, z32_encode};
 use ck_core::jcs::{parse_strict_ijson, JsonValue as Jv};
 use ck_core::paths::{is_valid_pubky_id as is_pk, is_valid_slug_id as is_slug};
+use ck_dirfd::{append_cstr_suffix, VerifiedDir};
 use ed25519_dalek::{Signer as _, SigningKey};
 use fs2::FileExt;
 use hkdf::Hkdf;
@@ -64,86 +63,17 @@ fn ge(m: &str) -> FsmError {
 fn b64d(s: &str) -> Res<Vec<u8>> {
     B64.decode(s).map_err(|_| ge("b64"))
 }
-fn priv_oo() -> OpenOptions {
-    let mut oo = OpenOptions::new();
-    oo.create_new(true).write(true);
-    #[cfg(unix)]
-    oo.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    oo
+pub fn acquire_dir_lock(dir: &VerifiedDir, base_name: &CStr) -> Res<FileLockGuard> {
+    let lock_name = append_cstr_suffix(base_name, ".lock").map_err(ioe)?;
+    let file = dir.open_lock_nofollow(&lock_name).map_err(ioe)?;
+    FileExt::lock_exclusive(&file).map_err(ioe)?;
+    Ok(FileLockGuard(file))
 }
-fn append_os_suffix(target: &Path, suffix: &str) -> PathBuf {
-    let mut os = target.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-pub(crate) fn reject_symlink_ancestors(target: &Path) -> Res<()> {
-    let mut cur = PathBuf::new();
-    let parent = target.parent().unwrap_or(Path::new(""));
-    for comp in parent.components() {
-        cur.push(comp);
-        if matches!(
-            comp,
-            std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-                | std::path::Component::CurDir
-        ) {
-            continue;
-        }
-        if let Ok(md) = fs::symlink_metadata(&cur) {
-            chk!(
-                !md.file_type().is_symlink(),
-                ioe("parent directory symlink disallowed")
-            );
-        }
-    }
-    Ok(())
-}
-#[cfg(unix)]
-fn open_verified_dir(dir: &Path) -> Res<(File, (u64, u64))> {
-    let mut oo = OpenOptions::new();
-    oo.read(true).custom_flags(libc::O_NOFOLLOW);
-    let f = oo.open(dir).map_err(ioe)?;
-    let md = f.metadata().map_err(ioe)?;
-    chk!(md.is_dir(), ioe("parent is not a directory"));
-    Ok((f, (md.dev(), md.ino())))
-}
-#[cfg(unix)]
-fn verify_dir_anchor(dir: &Path, anchor: (u64, u64)) -> Res<()> {
-    let md = fs::symlink_metadata(dir).map_err(ioe)?;
-    chk!(
-        !md.file_type().is_symlink() && md.is_dir() && (md.dev(), md.ino()) == anchor,
-        ioe("parent directory changed during operation")
-    );
-    Ok(())
-}
-fn prep_dir(target: &Path) -> Res<&Path> {
-    reject_symlink_ancestors(target)?;
-    let dir = parent_sync_dir(target);
-    if dir != Path::new(".") {
-        fs::create_dir_all(dir).map_err(ioe)?;
-    }
-    reject_symlink_ancestors(target)?;
-    Ok(dir)
-}
-pub(crate) fn read_file_bounded_nofollow(path: &Path, max_bytes: u64) -> Res<Vec<u8>> {
-    reject_symlink_ancestors(path)?;
-    let mut oo = OpenOptions::new();
-    oo.read(true);
-    #[cfg(unix)]
-    oo.custom_flags(libc::O_NOFOLLOW);
-    let file = oo.open(path).map_err(ioe)?;
-    let md = file.metadata().map_err(ioe)?;
-    chk!(md.is_file(), ioe("state path must be a regular file"));
-    chk!(md.len() <= max_bytes, ioe("state file exceeds byte cap"));
-    let mut buf = Vec::with_capacity((md.len() as usize).min(65_536));
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(ioe)?;
-    chk!(
-        buf.len() as u64 <= max_bytes,
-        ioe("state file exceeds byte cap")
-    );
-    Ok(buf)
+pub fn atomic_write_in_dir(dir: &VerifiedDir, target_name: &CStr, bytes: &[u8]) -> Res<()> {
+    let tag = hex::encode(rnd::<16>()?);
+    let tmp_name = append_cstr_suffix(target_name, &format!(".{tag}.tmp")).map_err(ioe)?;
+    dir.atomic_write_synced(target_name, &tmp_name, bytes)
+        .map_err(ioe)
 }
 
 pub fn validate_storage_path(p: &str, dir: bool) -> Res<Vec<&str>> {
@@ -193,18 +123,25 @@ impl ScopedEncryptionKeyBundle {
         for &sc in es {
             let sg = validate_storage_path(sc, true)?;
             let derived = sg.into_iter().fold(root.clone(), |a, s| hkdf32(&a, dp, s));
-            scopes.insert(sc.into(), *derived);
+            scopes.insert(sc.into(), derived);
         }
-        Self::from_scope_seeds(scopes)
+        Self::from_zeroizing_scope_seeds(scopes)
+    }
+    pub fn from_zeroizing_scope_seeds(scopes: BTreeMap<String, Zeroizing<K32>>) -> Res<Self> {
+        for sc in scopes.keys() {
+            chk!(sc.ends_with('/') && sc != "/", ScopeDenied(sc.clone()));
+            validate_storage_path(sc, true)?;
+        }
+        Ok(Self { scopes })
     }
     pub fn from_scope_seeds(scopes: BTreeMap<String, K32>) -> Res<Self> {
         let mut wrapped = BTreeMap::new();
-        for (sc, raw) in scopes {
-            chk!(sc.ends_with('/') && sc != "/", ScopeDenied(sc));
-            validate_storage_path(&sc, true)?;
-            wrapped.insert(sc, Zeroizing::new(raw));
+        for (sc, mut raw) in scopes {
+            let z = Zeroizing::new(raw);
+            raw.zeroize();
+            wrapped.insert(sc, z);
         }
-        Ok(Self { scopes: wrapped })
+        Self::from_zeroizing_scope_seeds(wrapped)
     }
     pub fn derive_for_path(&self, p: &str) -> Res<K32> {
         let segs = validate_storage_path(p, false)?;
@@ -242,72 +179,25 @@ impl Drop for FileLockGuard {
     }
 }
 pub fn acquire_file_lock(target: &Path) -> Res<FileLockGuard> {
-    let dir = prep_dir(target)?;
-    #[cfg(unix)]
-    let (_dir_f, anchor) = open_verified_dir(dir)?;
-    let lp = append_os_suffix(target, ".lock");
-    if let Ok(md) = fs::symlink_metadata(&lp) {
-        chk!(
-            !md.file_type().is_symlink(),
-            ioe("lockfile symlink disallowed")
-        );
-    }
-    let mut oo = OpenOptions::new();
-    oo.create(true).read(true).write(true);
-    #[cfg(unix)]
-    oo.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let file = oo.open(&lp).map_err(ioe)?;
-    let fmd = file.metadata().map_err(ioe)?;
-    chk!(fmd.is_file(), ioe("lockfile must be a regular file"));
-    #[cfg(unix)]
-    verify_dir_anchor(dir, anchor)?;
-    FileExt::lock_exclusive(&file).map_err(ioe)?;
-    #[cfg(unix)]
-    verify_dir_anchor(dir, anchor)?;
-    Ok(FileLockGuard(file))
+    let (dir, name) = VerifiedDir::open_parent_and_name(target, true).map_err(ioe)?;
+    acquire_dir_lock(&dir, &name)
 }
 pub fn atomic_write_synced(target: &Path, bytes: &[u8]) -> Res<()> {
-    let (dir, tag) = (prep_dir(target)?, hex::encode(rnd::<16>()?));
-    #[cfg(unix)]
-    let (dir_f, anchor) = open_verified_dir(dir)?;
-    let tmp = append_os_suffix(target, &format!(".{tag}.tmp"));
-    let r = (|| -> Res<()> {
-        let mut f = priv_oo().open(&tmp).map_err(ioe)?;
-        #[cfg(unix)]
-        f.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(ioe)?;
-        f.write_all(bytes).map_err(ioe)?;
-        f.sync_all().map_err(ioe)?;
-        reject_symlink_ancestors(target)?;
-        #[cfg(unix)]
-        verify_dir_anchor(dir, anchor)?;
-        fs::rename(&tmp, target).map_err(ioe)?;
-        #[cfg(unix)]
-        {
-            verify_dir_anchor(dir, anchor)?;
-            dir_f.sync_all().map_err(ioe)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = dir;
-            Ok(())
-        }
-    })();
-    if r.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    r
+    let (dir, name) = VerifiedDir::open_parent_and_name(target, true).map_err(ioe)?;
+    atomic_write_in_dir(&dir, &name, bytes)
 }
 
 pub struct NonceCounterStore(pub PathBuf);
 impl NonceCounterStore {
     pub fn advance(&self, ow: &str, p: &str, min_p: u32) -> Res<u32> {
-        let _lk = acquire_file_lock(&self.0)?;
-        let mut m: BTreeMap<String, u32> = if self.0.exists() {
-            let raw = read_file_bounded_nofollow(&self.0, MAX_STATE_FILE_BYTES)?;
-            serde_json::from_slice(&raw).map_err(ioe)?
-        } else {
-            BTreeMap::new()
+        let (dir, name) = VerifiedDir::open_parent_and_name(&self.0, true).map_err(ioe)?;
+        let _lk = acquire_dir_lock(&dir, &name)?;
+        let mut m: BTreeMap<String, u32> = match dir
+            .read_file_bounded_nofollow_optional(&name, MAX_STATE_FILE_BYTES)
+            .map_err(ioe)?
+        {
+            Some(raw) => serde_json::from_slice(&raw).map_err(ioe)?,
+            None => BTreeMap::new(),
         };
         let k = format!("{ow}|{p}");
         let cur = m.get(&k).copied().unwrap_or(0).max(min_p);
@@ -315,7 +205,7 @@ impl NonceCounterStore {
             .checked_add(1)
             .ok_or(NonceCeilingExceeded("max".into()))?;
         m.insert(k, nx);
-        atomic_write_synced(&self.0, &serde_json::to_vec(&m).map_err(ioe)?)?;
+        atomic_write_in_dir(&dir, &name, &serde_json::to_vec(&m).map_err(ioe)?)?;
         Ok(nx)
     }
 }
@@ -610,10 +500,23 @@ impl fmt::Debug for GrantSession {
     }
 }
 
-fn sign_jws(sk: &SigningKey, typ: &str, pay: &[u8]) -> String {
+fn sign_jws_zeroizing(sk: &SigningKey, typ: &str, pay: &[u8]) -> Zeroizing<String> {
     let hdr = format!(r#"{{"alg":"EdDSA","typ":"{typ}"}}"#);
-    let si = format!("{}.{}", B64.encode(hdr.as_bytes()), B64.encode(pay));
-    format!("{si}.{}", B64.encode(sk.sign(si.as_bytes()).to_bytes()))
+    let hdr_b64 = B64.encode(hdr.as_bytes());
+    let pay_b64 = Zeroizing::new(B64.encode(pay));
+    let mut si = Zeroizing::new(String::with_capacity(hdr_b64.len() + 1 + pay_b64.len()));
+    si.push_str(&hdr_b64);
+    si.push('.');
+    si.push_str(&pay_b64);
+    let sig_b64 = B64.encode(sk.sign(si.as_bytes()).to_bytes());
+    let mut out = Zeroizing::new(String::with_capacity(si.len() + 1 + sig_b64.len()));
+    out.push_str(&si);
+    out.push('.');
+    out.push_str(&sig_b64);
+    out
+}
+fn sign_jws(sk: &SigningKey, typ: &str, pay: &[u8]) -> String {
+    sign_jws_zeroizing(sk, typ, pay).as_str().to_owned()
 }
 fn verify_jws(jws: &str, typ: &str, spk: &str) -> Res<Jv> {
     let p: Vec<&str> = jws.split('.').collect();
@@ -624,9 +527,13 @@ fn verify_jws(jws: &str, typ: &str, spk: &str) -> Res<Jv> {
     let dpk = z32_decode(spk, 32).map_err(|_| ge("pk"))?;
     let pk: K32 = dpk.try_into().map_err(|_| ge("pk"))?;
     let sig: [u8; 64] = b64d(p[2])?.try_into().map_err(|_| ge("sig"))?;
-    let si = format!("{}.{}", p[0], p[1]);
+    let mut si = Zeroizing::new(String::with_capacity(p[0].len() + 1 + p[1].len()));
+    si.push_str(p[0]);
+    si.push('.');
+    si.push_str(p[1]);
     ed25519_verify_strict(&pk, &sig, si.as_bytes()).map_err(|_| ge("sig"))?;
-    parse_strict_ijson(&b64d(p[1])?).map_err(|_| ge("pay"))
+    let pay = Zeroizing::new(b64d(p[1])?);
+    parse_strict_ijson(&pay).map_err(|_| ge("pay"))
 }
 fn parse_caps(csv: &str, s5: bool) -> Res<CapsOut> {
     chk!(!csv.is_empty() && csv.len() <= 4096, ge("caps"));
@@ -720,24 +627,40 @@ pub fn seal_grant_approval_v1(
     let er: Vec<&str> = es.iter().map(String::as_str).collect();
     let usk_bytes = Zeroizing::new(usk.to_bytes());
     let bun = ScopedEncryptionKeyBundle::from_identity_secret(&usk_bytes, &er)?;
-    let mut env_str = Zeroizing::new(String::from(r#"{"encryption_keys":{"keys":["#));
-    for (i, s) in es.iter().enumerate() {
+    let g_json = serde_json::to_string(&gjws).map_err(|_| ge("grant"))?;
+    let sc_jsons: Vec<String> = es
+        .iter()
+        .map(|s| serde_json::to_string(s).map_err(|_| ge("scope")))
+        .collect::<Res<Vec<_>>>()?;
+    let prefix = r#"{"encryption_keys":{"keys":["#;
+    let mid = r#"],"version":"v1"},"grant":"#;
+    let suffix = r#","version":"v1"}"#;
+    let mut exact_cap = prefix.len() + mid.len() + g_json.len() + suffix.len();
+    for (i, sc_j) in sc_jsons.iter().enumerate() {
+        if i > 0 {
+            exact_cap += 1;
+        }
+        exact_cap +=
+            r#"{"scope":"#.len() + sc_j.len() + r#","secret":""#.len() + 43 + r#""}"#.len();
+    }
+    let mut env_str = Zeroizing::new(String::with_capacity(exact_cap));
+    env_str.push_str(prefix);
+    for (i, (s, sc_json)) in es.iter().zip(&sc_jsons).enumerate() {
         if i > 0 {
             env_str.push(',');
         }
-        let sc_json = serde_json::to_string(s).map_err(|_| ge("scope"))?;
         let sec_b64 = Zeroizing::new(B64.encode(*bun.scopes[s]));
         env_str.push_str(r#"{"scope":"#);
-        env_str.push_str(&sc_json);
+        env_str.push_str(sc_json);
         env_str.push_str(r#","secret":""#);
         env_str.push_str(&sec_b64);
         env_str.push_str(r#""}"#);
     }
-    let g_json = serde_json::to_string(&gjws).map_err(|_| ge("grant"))?;
-    env_str.push_str(r#"],"version":"v1"},"grant":"#);
+    env_str.push_str(mid);
     env_str.push_str(&g_json);
-    env_str.push_str(r#","version":"v1"}"#);
-    let out = Zeroizing::new(sign_jws(usk, "pubky-grant-approval", env_str.as_bytes()));
+    env_str.push_str(suffix);
+    debug_assert_eq!(env_str.len(), exact_cap);
+    let out = sign_jws_zeroizing(usk, "pubky-grant-approval", env_str.as_bytes());
     let (enc, ct) = hpke_seal_base(rx_pk, HPKE_GRANT_INFO, b"", out.as_bytes())?;
     let w = [HPKE_WIRE_PREFIX, &enc[..], &ct].concat();
     chk!(w.len() <= HPKE_RELAY_MAX_BYTES, ge("hpke>2048"));
@@ -754,9 +677,9 @@ pub fn sign_grant_pop(csk: &SigningKey, gjws: &str, aud: &str, now: u64) -> Res<
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantAuthRuntime {
-    seen_approvals: HashSet<String>,
+    seen_approvals: HashMap<String, u64>,
     revoked: HashSet<String>,
-    pop_jtis: HashSet<String>,
+    pop_jtis: HashMap<String, u64>,
     sessions: HashMap<String, GrantSession>,
 }
 impl Drop for GrantAuthRuntime {
@@ -805,19 +728,26 @@ impl GrantAuthRuntime {
         create: bool,
         f: impl FnOnce(&mut Self) -> Res<T>,
     ) -> Res<T> {
-        let _lk = acquire_file_lock(path)?;
-        let mut rt = if path.exists() {
-            let raw = Zeroizing::new(read_file_bounded_nofollow(path, MAX_STATE_FILE_BYTES)?);
-            let r: Self = serde_json::from_slice(&raw).map_err(ioe)?;
-            r.validate_state()?;
-            r
-        } else {
-            chk!(create, ioe("missing grant state"));
-            Self::default()
+        let (dir, name) = VerifiedDir::open_parent_and_name(path, create).map_err(ioe)?;
+        let _lk = acquire_dir_lock(&dir, &name)?;
+        let mut rt = match dir
+            .read_file_bounded_nofollow_optional(&name, MAX_STATE_FILE_BYTES)
+            .map_err(ioe)?
+        {
+            Some(raw_vec) => {
+                let raw = Zeroizing::new(raw_vec);
+                let r: Self = serde_json::from_slice(&raw).map_err(ioe)?;
+                r.validate_state()?;
+                r
+            }
+            None => {
+                chk!(create, ioe("missing grant state"));
+                Self::default()
+            }
         };
         let out = f(&mut rt)?;
         let serialized = Zeroizing::new(serde_json::to_vec(&rt).map_err(ioe)?);
-        atomic_write_synced(path, &serialized)?;
+        atomic_write_in_dir(&dir, &name, &serialized)?;
         Ok(out)
     }
     pub fn open_approval(
@@ -831,6 +761,7 @@ impl GrantAuthRuntime {
             (62..=HPKE_RELAY_MAX_BYTES).contains(&w.len()) && w.starts_with(HPKE_WIRE_PREFIX),
             ge("hpke")
         );
+        self.seen_approvals.retain(|_, &mut exp| now < exp);
         chk!(self.seen_approvals.len() < MAX_GRANT_TRACKED, ge("cap"));
         let enc: K32 = w[14..46].try_into().unwrap();
         let ob = Zeroizing::new(hpke_open_base(&enc, rx_sk, HPKE_GRANT_INFO, b"", &w[46..])?);
@@ -845,22 +776,23 @@ impl GrantAuthRuntime {
             let gjws = js(&ev, "grant").ok_or(ge("grant"))?;
             let c = verify_grant_jws(gjws, Some(iss), now, &self.revoked)?;
             let jti = js(&c, "jti").unwrap().to_owned();
+            let exp = ju(&c, "exp").unwrap_or(0);
             let cok = js(&c, "client_id") == Some(cid) && js(&c, "cnf") == Some(cnf);
-            chk!(cok && !self.seen_approvals.contains(&jti), ge("claims"));
+            chk!(cok && !self.seen_approvals.contains_key(&jti), ge("claims"));
             let (_, _, es) = parse_caps(&caps_csv(&c)?, s5)?;
             let exp_e: HashSet<&str> = es.iter().map(String::as_str).collect();
-            let mut seeds = BTreeMap::new();
+            let mut seeds: BTreeMap<String, Zeroizing<K32>> = BTreeMap::new();
             for it in ga(ek, "keys").ok_or(ge("keys"))? {
                 let sc = js(it, "scope").ok_or(ge("sc"))?;
                 let sec = js(it, "secret").ok_or(ge("sec"))?;
                 let raw_vec = Zeroizing::new(b64d(sec)?);
                 let raw = Zeroizing::new(K32::try_from(raw_vec.as_slice()).map_err(|_| ge("len"))?);
                 let ok = closed(it, "scope secret") && exp_e.contains(sc);
-                chk!(ok && seeds.insert(sc.into(), *raw).is_none(), ge("ks"));
+                chk!(ok && seeds.insert(sc.into(), raw).is_none(), ge("ks"));
             }
             chk!(seeds.len() == exp_e.len(), ge("missing"));
-            let keys = ScopedEncryptionKeyBundle::from_scope_seeds(seeds)?;
-            self.seen_approvals.insert(jti.clone());
+            let keys = ScopedEncryptionKeyBundle::from_zeroizing_scope_seeds(seeds)?;
+            self.seen_approvals.insert(jti.clone(), exp);
             Ok(VerifiedGrantApproval {
                 grant_jws: gjws.into(),
                 jti,
@@ -878,6 +810,8 @@ impl GrantAuthRuntime {
         now: u64,
     ) -> Res<GrantSession> {
         self.prune_expired_sessions(now);
+        self.pop_jtis
+            .retain(|_, &mut iat| now <= iat.saturating_add(300));
         chk!(
             self.pop_jtis.len() < MAX_GRANT_TRACKED && self.sessions.len() < MAX_GRANT_TRACKED,
             ge("cap")
@@ -891,9 +825,10 @@ impl GrantAuthRuntime {
         let p2 = js(&pv, "aud") == Some(aud) && js(&pv, "grant_hash") == Some(&gh);
         let p3 = now.abs_diff(iat) <= 300 && !jti.is_empty();
         chk!(
-            p1 && p2 && p3 && self.pop_jtis.insert(jti.into()),
+            p1 && p2 && p3 && !self.pop_jtis.contains_key(jti),
             ge("pop")
         );
+        self.pop_jtis.insert(jti.into(), iat);
         let (_, scopes, _) = parse_caps(&caps_csv(&c)?, false)?;
         let tok = B64.encode(rnd::<32>()?);
         let exp = now
@@ -909,8 +844,10 @@ impl GrantAuthRuntime {
         self.sessions.insert(tok, s.clone());
         Ok(s)
     }
-    pub fn revoke_grant(&mut self, jti: &str) {
-        if self.revoked.len() < MAX_GRANT_TRACKED {
+    pub fn revoke_grant(&mut self, jti: &str) -> Res<()> {
+        chk!(!jti.is_empty(), ge("empty jti"));
+        if !self.revoked.contains(jti) {
+            chk!(self.revoked.len() < MAX_GRANT_TRACKED, ge("revocation cap"));
             self.revoked.insert(jti.into());
         }
         let matching: Vec<String> = self
@@ -925,6 +862,7 @@ impl GrantAuthRuntime {
             }
             k.zeroize();
         }
+        Ok(())
     }
     pub fn authorize_request(&self, br: &str, m: &str, ow: &str, p: &str, now: u64) -> Res<()> {
         let req = match m {

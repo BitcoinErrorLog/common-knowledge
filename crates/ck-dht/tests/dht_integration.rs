@@ -20,8 +20,9 @@ use ck_dht::{
     decode_compact_nodes_v6, decode_compact_nodes_v6_with_policy, encode_compact_nodes,
     generate_bep42_node_id, is_routable_dht_addr, is_routable_dht_addr_with_policy,
     is_valid_bep42_node_id, project_dht_topic_id, CkDhtNode, CompactNodeInfo, DhtError,
-    DhtPrivacyConfig, DhtRateLimits, InsertOutcome, LibtorrentDhtBridgeConfig, RoutingTable,
-    DEFAULT_BOOTSTRAP_NODES, KADEMLIA_K, MAX_UDP_RESPONSE_BYTES,
+    DhtPrivacyConfig, DhtRateLimits, InsertOutcome, LibtorrentDhtBridgeConfig, PersistedDhtState,
+    PersistedNodeEntry, RoutingTable, DEFAULT_BOOTSTRAP_NODES, KADEMLIA_K, MAX_KRPC_TX_BYTES,
+    MAX_PERSISTED_NODES_PER_FAMILY, MAX_UDP_RESPONSE_BYTES,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
 
@@ -1749,6 +1750,218 @@ fn crash_durable_high_water_bep42_ip_revalidation_fallible_shutdown_and_symlink_
             Err(DhtError::PolicyDenied(_))
         ));
     }
+
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn bep32_get_peers_source_family_tx_cap_max_pkarr_cap_dirty_cache_and_dual_family_persist() {
+    let to = Duration::from_millis(200);
+    let srv = CkDhtNode::bind_with_limits(lo(), cfg(true, false, false), 16, 16, to).unwrap();
+    let seeder = CkDhtNode::bind_with_limits(lo(), cfg(false, true, true), 16, 16, to).unwrap();
+    assert!(srv.insert_routing_node(CompactNodeInfo {
+        id: [0x11; 20],
+        addr: "127.0.0.1:41011".parse().unwrap(),
+    }));
+    assert!(srv.insert_routing_node(CompactNodeInfo {
+        id: [0x22; 20],
+        addr: "[::1]:41012".parse().unwrap(),
+    }));
+    assert_eq!(
+        seeder
+            .announce_peer(BTIH, 51413, &[srv.local_addr()])
+            .unwrap(),
+        1
+    );
+
+    // B1: IPv4 get_peers with want=["n6"] returns ONLY 6-byte IPv4 values while want controls nodes/nodes6.
+    let raw = UdpSocket::bind(lo()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let ih = btih_v2_to_dht_id(BTIH).unwrap();
+    let gp_n6 = send_raw(
+        &raw,
+        srv.local_addr(),
+        "get_peers",
+        dict([
+            ("id", BVal::bytes([1; 20])),
+            ("info_hash", BVal::bytes(ih)),
+            ("want", BVal::List(vec![BVal::str("n6")])),
+        ]),
+    );
+    let r_n6 = gp_n6.dict_get(b"r").unwrap();
+    assert!(r_n6.get_bytes(b"nodes").is_none() && r_n6.get_bytes(b"nodes6").is_some());
+    let vals_n6 = r_n6.dict_get(b"values").unwrap().as_list().unwrap();
+    assert!(!vals_n6.is_empty() && vals_n6.iter().all(|v| v.as_bytes().unwrap().len() == 6));
+
+    // B2a: Oversized KRPC tx (> MAX_KRPC_TX_BYTES) dropped at ingress for ping and unknown error paths.
+    let before_drop = srv.inbound_queries_dropped();
+    for (q, tx_len) in [("ping", MAX_KRPC_TX_BYTES + 1), ("bogus_method", 1_300)] {
+        let big_tx = vec![b'T'; tx_len];
+        let wire = encode(&dict([
+            ("t", BVal::bytes(big_tx)),
+            ("y", BVal::str("q")),
+            ("q", BVal::str(q)),
+            ("a", dict([("id", BVal::bytes([1; 20]))])),
+        ]));
+        raw.send_to(&wire, srv.local_addr()).unwrap();
+        let mut rbuf = [0u8; 2048];
+        assert!(raw.recv_from(&mut rbuf).is_err());
+    }
+    assert!(srv.inbound_queries_dropped() >= before_drop + 2);
+
+    // B2b: 1,000-byte BEP 44 mutable item stored via raw put returns a response strictly <= MAX_UDP_RESPONSE_BYTES on get.
+    let sk = SigningKey::from_bytes(&[0xB1; 32]);
+    let max_v = vec![b'A'; 1_000];
+    let max_it = MutableItem::sign(&sk, 1_797_773_400_000_000, max_v).unwrap();
+    let tok = send_raw(
+        &raw,
+        srv.local_addr(),
+        "get",
+        dict([
+            ("id", BVal::bytes([1; 20])),
+            ("target", BVal::bytes(max_it.target_id())),
+        ]),
+    )
+    .dict_get(b"r")
+    .unwrap()
+    .get_bytes(b"token")
+    .unwrap()
+    .to_vec();
+    let put_r = send_raw(
+        &raw,
+        srv.local_addr(),
+        "put",
+        dict([
+            ("id", BVal::bytes([1; 20])),
+            ("k", BVal::bytes(max_it.public_key)),
+            ("seq", BVal::Int(max_it.seq as i64)),
+            ("sig", BVal::bytes(max_it.signature)),
+            ("v", BVal::bytes(max_it.value.clone())),
+            ("token", BVal::bytes(tok)),
+        ]),
+    );
+    assert_eq!(put_r.get_str(b"y"), Some("r"));
+    let get_wire = encode(&dict([
+        ("t", BVal::bytes(b"12345678")),
+        ("y", BVal::str("q")),
+        ("q", BVal::str("get")),
+        (
+            "a",
+            dict([
+                ("id", BVal::bytes([1; 20])),
+                ("target", BVal::bytes(max_it.target_id())),
+            ]),
+        ),
+    ]));
+    raw.send_to(&get_wire, srv.local_addr()).unwrap();
+    let mut gbuf = [0u8; 4096];
+    let (gn, _) = raw.recv_from(&mut gbuf).unwrap();
+    assert!(gn <= MAX_UDP_RESPONSE_BYTES);
+
+    // B4: Failed-save dirty-high-water cache fail-closed & recovery, plus concurrent save_state serialization.
+    let td = std::env::temp_dir().join(format!("ck-dht-b4-b5-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&td);
+    fs::create_dir_all(&td).unwrap();
+    let state_path = td.join("dirty_state.json");
+    let srv_p = CkDhtNode::bind_with_limits(lo(), cfg(true, false, false), 16, 16, to).unwrap();
+    let uz = z32_encode(&sk.verifying_key().to_bytes());
+    let hs = z32_encode(
+        &SigningKey::from_bytes(&[0xB2; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let p100 = SignedPacket::sign_dns(
+        &sk,
+        100,
+        build_pubky_homeserver_dns(&uz, &hs, 3600, false).unwrap(),
+    )
+    .unwrap();
+    let p200 = SignedPacket::sign_dns(
+        &sk,
+        200,
+        build_pubky_homeserver_dns(&uz, &hs, 3600, false).unwrap(),
+    )
+    .unwrap();
+    seeder
+        .put_pkarr(&p100, None, &[srv_p.local_addr()])
+        .unwrap();
+    let node =
+        CkDhtNode::bind_with_persisted_state(lo(), cfg(false, false, false), &state_path, to)
+            .unwrap();
+    // Block persistence by placing a directory at state_path.
+    fs::create_dir_all(&state_path).unwrap();
+    assert!(matches!(
+        node.get_pkarr_cached(&uz, &[srv_p.local_addr()], 10_000, false),
+        Err(DhtError::Io(_))
+    ));
+    // Subsequent cached read MUST still fail closed while hw_persisted_gen < hw_gen!
+    assert!(matches!(
+        node.get_pkarr_cached(&uz, &[srv_p.local_addr()], 10_500, false),
+        Err(DhtError::Io(_))
+    ));
+    // Once storage recovers, cached read repairs durability and succeeds!
+    fs::remove_dir_all(&state_path).unwrap();
+    assert_eq!(
+        node.get_pkarr_cached(&uz, &[srv_p.local_addr()], 11_000, false)
+            .unwrap(),
+        Some(p100)
+    );
+    assert!(state_path.is_file());
+
+    // Concurrent save_state while advancing to seq=200 never regresses persisted seq below 200.
+    seeder
+        .put_pkarr(&p200, None, &[srv_p.local_addr()])
+        .unwrap();
+    let n_arc = Arc::new(node);
+    let mut hs_j = Vec::new();
+    for _ in 0..4 {
+        let nc = Arc::clone(&n_arc);
+        let sp = state_path.clone();
+        hs_j.push(thread::spawn(move || {
+            for _ in 0..5 {
+                let _ = nc.save_state(&sp);
+            }
+        }));
+    }
+    assert_eq!(
+        n_arc.get_pkarr(&uz, &[srv_p.local_addr()]).unwrap(),
+        Some(p200)
+    );
+    for j in hs_j {
+        j.join().unwrap();
+    }
+    let loaded = CkDhtNode::load_persisted_state(&state_path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.highest_seen[0].seq, 200);
+
+    // B5: Dual-family routing persistence retains both V4 and V6 nodes and rejects > MAX_PERSISTED_NODES_PER_FAMILY.
+    assert!(n_arc.insert_routing_node(CompactNodeInfo {
+        id: [0x33; 20],
+        addr: "[::1]:45001".parse().unwrap(),
+    }));
+    n_arc.save_state(&state_path).unwrap();
+    let dual = CkDhtNode::load_persisted_state(&state_path)
+        .unwrap()
+        .unwrap();
+    assert!(dual.routing_nodes.iter().any(|n| n.addr.is_ipv4()));
+    assert!(dual.routing_nodes.iter().any(|n| n.addr.is_ipv6()));
+    let over_v4 = PersistedDhtState {
+        version: 1,
+        node_id_hex: "11".repeat(20),
+        routing_nodes: (0..=MAX_PERSISTED_NODES_PER_FAMILY)
+            .map(|i| PersistedNodeEntry {
+                id_hex: format!("{:040x}", i + 1),
+                addr: "127.0.0.1:6881".parse().unwrap(),
+            })
+            .collect(),
+        highest_seen: Vec::new(),
+    };
+    assert!(matches!(
+        n_arc.import_persisted_state(&over_v4),
+        Err(DhtError::PolicyDenied(_))
+    ));
 
     let _ = fs::remove_dir_all(&td);
 }

@@ -61,6 +61,10 @@ pub enum FsmError {
     Schema(String),
     GrantPreflight(String),
     RollbackDetected(String),
+    AuthorizedHardViolation {
+        evidence_blake3: String,
+        reason: String,
+    },
     Io(String),
 }
 impl fmt::Display for FsmError {
