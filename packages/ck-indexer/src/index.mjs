@@ -22,7 +22,7 @@ export {
 } from "./domain.mjs";
 export { loadSchemaRegistry, SchemaValidationError, validateRecordSchema, validateSchema } from "./schema.mjs";
 export {
-  DATASET_AND_BASE_WEIGHTS_SPDX, evaluateCatalogLicense, evaluateSpdx, FIRST_PARTY_SPDX,
-  PUBLIC_DOMAIN_PROVENANCE, PUBLIC_DOMAIN_SPDX, SpdxError, THIRD_PARTY_CODE_SPDX,
+  DATASET_AND_BASE_WEIGHTS_SPDX, evaluateCatalogLicense, evaluateSpdx, evaluateSpdxWithLeaves,
+  FIRST_PARTY_SPDX, PUBLIC_DOMAIN_PROVENANCE, PUBLIC_DOMAIN_SPDX, SpdxError, THIRD_PARTY_CODE_SPDX,
   validateRecordSpdx,
 } from "./spdx.mjs";

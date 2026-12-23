@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+import numpy as np
+
 from ck_core.constants import SAFETENSORS_HEADER_HARD_CAP
 from ck_core.jcs import loads_strict_ijson
 from ck_core.validators import ArtifactValidationError, MAX_TENSOR_NUMEL, _max_json_depth, reject_banned_magic_and_polyglots, validate_safetensors_bytes
@@ -288,6 +290,45 @@ def _clamp_f16(v: float) -> float:
     return max(-65504.0, min(65504.0, float(v)))
 
 
+def quantize_selected_topk_f64(vals_2d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Single canonical float64 statistical 2-bit quantizer shared by codec.py and sparseloco.py.
+
+    Canonicalizes -0.0 -> +0.0 before reductions and F16 casts so pure-Python, NumPy, and Torch
+    paths produce 100% bit-exact codes and F16 LUT centroids on all inputs.
+    """
+    vals = np.ascontiguousarray(vals_2d, dtype=np.float64) + 0.0
+    num_blocks = int(vals.shape[0])
+    if num_blocks == 0:
+        return np.empty((0, vals.shape[1]), dtype=np.uint8), np.empty((0, 4), dtype="<f2")
+    k = int(vals.shape[1])
+    mu = (vals.sum(axis=1, keepdims=True) / float(k)) + 0.0
+    diff = vals - mu
+    sigma = np.sqrt(((diff * diff).sum(axis=1, keepdims=True) / float(k)) + 0.0)
+    is_const = sigma[:, 0] < 1e-12
+
+    lo = mu - 6.0 * sigma
+    hi = mu + 6.0 * sigma
+    width = (hi - lo) / 4.0
+    safe_width = np.where(is_const[:, None], 1.0, width)
+    clamped = np.clip(vals, lo, hi) + 0.0
+    codes = np.floor((clamped - lo) / safe_width).astype(np.int64)
+    codes = np.clip(codes, 0, 3)
+    codes[is_const] = 0
+
+    lut_f64 = np.empty((num_blocks, 4), dtype=np.float64)
+    mu_1d = mu[:, 0]
+    lo_1d = lo[:, 0]
+    w_1d = safe_width[:, 0]
+    for c in range(4):
+        mask = codes == c
+        cnt = mask.sum(axis=1)
+        sums = np.where(mask, clamped, 0.0).sum(axis=1)
+        emp = np.where(cnt > 0, (sums / np.maximum(cnt, 1)) + 0.0, (lo_1d + (c + 0.5) * w_1d) + 0.0)
+        lut_f64[:, c] = np.where(is_const, mu_1d, emp) + 0.0
+    lut_f16 = (np.clip(lut_f64, -65504.0, 65504.0) + 0.0).astype("<f2")
+    return codes.astype(np.uint8), lut_f16
+
+
 def encode_block_topk_q2(block_4096: Sequence[float], k: int) -> tuple[list[int], list[int], tuple[float, float, float, float]]:
     if len(block_4096) != BLOCK_SIZE or k < 1 or k > BLOCK_SIZE:
         raise CodecValidationError(f"invalid SparseLoCo block len={len(block_4096)} or k={k}")
@@ -300,22 +341,9 @@ def encode_block_topk_q2(block_4096: Sequence[float], k: int) -> tuple[list[int]
     top = heapq.nsmallest(k, ((-abs(v), idx, v) for idx, v in enumerate(clean)))
     top.sort(key=lambda item: item[1])
     indices, vals = [item[1] for item in top], [item[2] for item in top]
-    mu = sum(vals) / k
-    sigma = math.sqrt(sum((v - mu) * (v - mu) for v in vals) / k)
-    if sigma < 1e-12:
-        c = _clamp_f16(mu)
-        lut = struct.unpack("<4e", struct.pack("<4e", c, c, c, c))
-        return indices, [0] * k, (float(lut[0]), float(lut[1]), float(lut[2]), float(lut[3]))
-    lo, hi = mu - 6.0 * sigma, mu + 6.0 * sigma
-    width, bins, codes = (hi - lo) / 4.0, [[], [], [], []], []
-    for v in vals:
-        clamped = lo if v < lo else (hi if v > hi else v)
-        b_id = min(3, max(0, int((clamped - lo) / width)))
-        codes.append(b_id)
-        bins[b_id].append(clamped)
-    centroids = [_clamp_f16((sum(bins[c]) / len(bins[c])) if bins[c] else (lo + (c + 0.5) * width)) for c in range(4)]
-    lut = struct.unpack("<4e", struct.pack("<4e", *centroids))
-    return indices, codes, (float(lut[0]), float(lut[1]), float(lut[2]), float(lut[3]))
+    codes_arr, lut_f16 = quantize_selected_topk_f64(np.asarray(vals, dtype=np.float64).reshape(1, k))
+    lut = struct.unpack("<4e", lut_f16[0].tobytes())
+    return indices, [int(c) for c in codes_arr[0].tolist()], (float(lut[0]), float(lut[1]), float(lut[2]), float(lut[3]))
 
 
 def decode_block_topk_q2(indices: Sequence[int], codes: Sequence[int], lut: Sequence[float]) -> list[float]:

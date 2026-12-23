@@ -258,7 +258,9 @@ def test_p1_11_2_per_slot_torch_diloco_paired_transport_feistel_churn_and_hygien
     # Canonical 150M config carries CANONICAL_150M_ARCH; non-dry-run requires torch; real parameterized PyTorch DiLoCo executes per-slot AdamW + outer Nesterov sync!
     assert DiLoCoConfig.canonical_150m().arch_spec == CANONICAL_150M_ARCH and CANONICAL_150M_ARCH.summary()["total_params"] == 149_059_584
     s1_big, s2_big = _make_tok16_shard(tmp_path / "c1.tok16", vocab_size=32_768, n_tokens=4096, salt=1), _make_tok16_shard(tmp_path / "c2.tok16", vocab_size=32_768, n_tokens=4096, salt=7)
-    assert ck_cli_main(["diloco", "run", "--profile", "canonical", "--shard", str(s1_big), "--probe-shard", str(s2_big), "--steps", "1"]) == 2
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "torch", None)
+        assert ck_cli_main(["diloco", "run", "--profile", "canonical", "--shard", str(s1_big), "--probe-shard", str(s2_big), "--steps", "1"]) == 2
 
     mini_arch = ModelArchSpec("mini-64", vocab_size=64, d_model=64, n_layers=1, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
     m_codec = SparseLoCoCodec(mini_arch, fixed_header_json_bytes=2048)
@@ -269,6 +271,19 @@ def test_p1_11_2_per_slot_torch_diloco_paired_transport_feistel_churn_and_hygien
     w_seeds = {0: W0_SEED, 1: W1_SEED, 2: W2_SEED, 3: W3_SEED}
     fake_torch, mini_mod_cls = _make_real_mini_torch(mini_arch)
     with monkeypatch.context() as mp:
+        import importlib.metadata as _im_ft
+        _orig_dist_ft = _im_ft.distribution
+        ft_stub = tmp_path / "_fake_torch_stub.py"; ft_stub.write_text("# stub\n", encoding="utf-8")
+        class _FakeTorchDist:
+            version = "0.0.0-stub"; files = [Path("_fake_torch_stub.py")]; requires = []
+            metadata = {"Name": "torch", "License-Expression": "BSD-3-Clause"}
+            def locate_file(self, f): return ft_stub
+        def _dist_with_fake_torch(name: str):
+            try: return _orig_dist_ft(name)
+            except _im_ft.PackageNotFoundError:
+                if name.lower() == "torch": return _FakeTorchDist()
+                raise
+        mp.setattr(_im_ft, "distribution", _dist_with_fake_torch)
         mp.setitem(sys.modules, "torch", fake_torch); mp.setattr(ck_runner_mod, "_host_ram_bytes", lambda: 16 * (1024 ** 3))
         mp.setattr(ck_runner_mod, "_build_torch_canonical_model", lambda arch, seed=0: mini_mod_cls(mini_arch, seed))
         with SafetensorsHTTPTransport(codec=m_codec, slot_signers={k: pubkey_z32_from_seed(v) for k, v in w_seeds.items()}, coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED)) as tx_t:
@@ -344,7 +359,10 @@ def test_p1_11_3_4_5_mmap_resume_wal_fsync_dns_rebind_and_live_bep19_52_parity(t
     with open(big_p, "r+b") as fh: fh.seek(8 + len(big_hdr) + 300_000); fh.write(struct.pack("<f", float("nan")))
     with pytest.raises(ArtifactValidationError, match="non-finite F32"): _verify_safetensors_file_streaming(big_p)
     big_p.unlink()
-    assert {c["name"] for c in loads_strict_ijson(_default_cyclonedx_sbom())["components"]} == {"blake3", "jsonschema"}
+    sbom_names = {c["name"] for c in loads_strict_ijson(_default_cyclonedx_sbom())["components"]}
+    assert {"blake3", "jsonschema", "numpy", "attrs", "jsonschema-specifications", "referencing", "rpds-py"} <= sbom_names
+    if "torch" in sys.modules:
+        assert "torch" in sbom_names
 
     s1, s2 = _make_tok16_shard(tmp_path / "pool1.tok16", salt=1), _make_tok16_shard(tmp_path / "pool2.tok16", salt=9)
     ds_b3, (proj, exp), coord_pk = "d" * 64, _make_project_and_experiment(COORD_SEED), pubkey_z32_from_seed(COORD_SEED)
@@ -373,7 +391,7 @@ def test_p1_11_3_4_5_mmap_resume_wal_fsync_dns_rebind_and_live_bep19_52_parity(t
     ref_trace = runner.run_steps(20)
     file_paths = {f["relative_path"] for f in manifest["files"]}
     assert "outer_state.safetensors" in file_paths and all(f"sparseloco_ef_slot_{s}.safetensors" in file_paths for s in range(4))
-    assert all(f"src/ck_diloco/{m}" in file_paths for m in ("__init__.py", "checkpoint.py", "cli.py", "codec.py", "parity.py", "records.py", "runner.py", "spdx_gate.py", "transport.py"))
+    assert all(f"src/ck_diloco/{m}" in file_paths for m in ("__init__.py", "checkpoint.py", "cli.py", "codec.py", "parity.py", "records.py", "runner.py", "sparseloco.py", "spdx_gate.py", "transport.py"))
 
     # Closure 3: Local staging dirs and bare caller booleans MUST keep reachable=False, observed_peer_count=0, observed_mirror_count=0!
     bt_stage = tmp_path / "bt_stage"; shutil.copytree(ckpt_dir, bt_stage)
@@ -484,3 +502,352 @@ def test_p1_11_3_4_5_mmap_resume_wal_fsync_dns_rebind_and_live_bep19_52_parity(t
 
     with pytest.raises(ParityError, match=">= 20"): verify_checkpoint_parity(checkpoint_dir=ckpt_dir, checkpoint_manifest=manifest, dataset_shard_paths=[s1], probe_shard_paths=[s2], reference_trace=ref_trace, resumed_steps=19, test_profile="launch_gate")
     with pytest.raises(ParityError, match=">= 5"): verify_checkpoint_parity(checkpoint_dir=ckpt_dir, checkpoint_manifest=manifest, dataset_shard_paths=[s1], probe_shard_paths=[s2], reference_trace=ref_trace, resumed_steps=4, test_profile="smoke")
+
+
+def test_transport_pre_body_large_reject_wraps_as_transport_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-3 / P1-8 / P2-2 / P2-4: Pre-body reject, bounded PUT response cap/redirect/chunked, split limits, retained byte budget, & HTTPError close."""
+    import numpy as np
+    from ck_diloco.sparseloco import encode_wire_fast
+
+    big_arch = ModelArchSpec("mid-64", vocab_size=4096, d_model=256, n_layers=1, n_q_heads=4, n_kv_heads=2, head_dim=64, ffn_dim=256)
+    codec = SparseLoCoCodec(big_arch, fixed_header_json_bytes=4096)
+    zeros = {sp.name: np.zeros(sp.shape, dtype=np.float32) for sp in big_arch.tensor_specs()}
+    big_wire = encode_wire_fast(codec, zeros, k=128)
+    assert len(big_wire) > 100_000
+    coord_pk = pubkey_z32_from_seed(COORD_SEED)
+    slot_signers = {0: pubkey_z32_from_seed(W0_SEED), 1: pubkey_z32_from_seed(W1_SEED)}
+
+    # Separate default model (768 MiB) vs delta (64 MiB) limits.
+    tx_def = SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk)
+    assert tx_def.max_delta_content_length == 64 * 1024 * 1024 and tx_def.max_model_content_length == 768 * 1024 * 1024
+
+    with SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, max_content_length=16_777_216, expected_k=128) as tx:
+        with pytest.raises(TransportError, match="403"): tx.send_delta(1, 0, big_wire, step=501, tokens_processed=131_072, signer_seed_32b=W1_SEED, wire_mode="sparse")
+        big_model = encode_safetensors_dict({"w": ("F32", [3_145_728], b"\x00" * 12_582_912)}, metadata={"r": "1"})
+        with pytest.raises(TransportError, match="403"): tx.broadcast_global_model(1, big_model, coordinator_seed_32b=W1_SEED)
+        with pytest.raises(TransportError, match="404"): tx.fetch_global_model(99, requester_seed_32b=W0_SEED)
+
+    # Aggregate and per-round retained byte budgets + prompt eviction on collect_round_deltas.
+    with SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, max_delta_content_length=len(big_wire) + 1024, max_total_buffered_bytes=len(big_wire) + 1024, max_round_buffered_bytes=len(big_wire) + 1024, expected_k=128) as tx_b:
+        tx_b.send_delta(1, 0, big_wire, step=501, tokens_processed=131_072, signer_seed_32b=W0_SEED, wire_mode="sparse")
+        with pytest.raises(TransportError, match="413"): tx_b.send_delta(1, 1, big_wire, step=501, tokens_processed=131_072, signer_seed_32b=W1_SEED, wire_mode="sparse")
+        got = tx_b.collect_round_deltas(1, [0], min_workers=1, timeout_sec=1.0)
+        assert 0 in got and 1 not in tx_b._deltas
+
+    # Malicious PUT server responses (oversized > 64 KiB, chunked Transfer-Encoding, 302 redirect, slow-drip deadline) rejected before unbounded read!
+    mode_ref = ["oversize"]
+    class _EvilPut(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a): return
+        def do_PUT(self):
+            if cl := int(self.headers.get("Content-Length") or "0"): self.rfile.read(cl)
+            m = mode_ref[0]
+            if m == "oversize": self.send_response(200); self.send_header("Content-Length", str(2 * 1024 * 1024)); self.end_headers()
+            elif m == "chunked": self.send_response(200); self.send_header("Transfer-Encoding", "chunked"); self.end_headers(); self.wfile.write(b"2\r\nok\r\n0\r\n\r\n")
+            elif m == "redirect": self.send_response(302); self.send_header("Location", "http://169.254.169.254/"); self.send_header("Content-Length", str(2 * 1024 * 1024)); self.end_headers()
+            elif m == "slow": self.send_response(200); self.send_header("Content-Length", "10"); self.end_headers(); self.wfile.write(b"12345"); self.wfile.flush(); time.sleep(0.5)
+    evil_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EvilPut); threading.Thread(target=evil_srv.serve_forever, daemon=True).start()
+    try:
+        tx_evil = SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, socket_timeout_sec=0.2, max_put_response_bytes=1024)
+        with monkeypatch.context() as mp:
+            mp.setattr(type(tx_evil), "base_url", property(lambda self: f"http://127.0.0.1:{evil_srv.server_address[1]}"))
+            small_m = encode_safetensors_dict({"w": ("F32", [2], pack_f32_bytes([1.0, 2.0]))}, metadata={"r": "1"})
+            for m_name, err_pat in (("oversize", "exceeds cap"), ("chunked", "Transfer-Encoding"), ("redirect", "redirect"), ("slow", "deadline|timed out|transport error")):
+                mode_ref[0] = m_name
+                with pytest.raises(TransportError, match=err_pat): tx_evil.broadcast_global_model(1, small_m, coordinator_seed_32b=COORD_SEED)
+    finally: evil_srv.shutdown(); evil_srv.server_close()
+
+
+def test_canonical_fp32_packer_and_real_torch_microbatch_accum_amp_grad_ckpt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Crash-atomic safetensors, mmap iterator close, grad-accum, quarantine rollback, and eval guard."""
+    import numpy as np
+    from ck_diloco.checkpoint import _pack_f32_state_dict, save_canonical_fp32_safetensors
+    from ck_diloco.codec import CodecValidationError
+
+    arr_a = np.asarray([1.0, -2.5, 3.25, 0.0], dtype=np.float32)
+    raw1, tc1 = _pack_f32_state_dict({"z": ([2, 2], arr_a), "a": ([4], arr_a)}, {"step": "0", "arch": "test", "role": "model_weights"})
+    raw2, tc2 = _pack_f32_state_dict({"a": ([4], arr_a), "z": ([2, 2], arr_a)}, {"role": "model_weights", "step": "0", "arch": "test"})
+    assert tc1 == tc2 == 2 and raw1 == raw2
+    hl = struct.unpack_from("<Q", raw1, 0)[0]
+    assert raw1[8 : 8 + hl].decode("ascii").startswith('{"__metadata__":{"arch":"test","role":"model_weights","step":"0"},"a":')
+    dig, tc_s = save_canonical_fp32_safetensors(tmp_path, "streamed.safetensors", {"z": ([2, 2], arr_a), "a": ([4], arr_a)}, {"role": "model_weights", "step": "0", "arch": "test"})
+    assert tc_s == 2 and dig["sha256"] == hashlib.sha256(raw1).hexdigest()
+    orig_bytes = (tmp_path / "streamed.safetensors").read_bytes()
+    with monkeypatch.context() as mp:
+        mp.setattr(ck_checkpoint_mod, "_verify_safetensors_file_streaming", lambda *a, **kw: (_ for _ in ()).throw(ArtifactValidationError("simulated verify crash")))
+        with pytest.raises(ArtifactValidationError, match="simulated verify crash"):
+            save_canonical_fp32_safetensors(tmp_path, "streamed.safetensors", {"a": ([4], arr_a * 2.0)}, {"role": "model_weights"})
+    assert (tmp_path / "streamed.safetensors").read_bytes() == orig_bytes and not list(tmp_path.glob(".*.tmp"))
+    with MmapSafetensorsDict(tmp_path / "streamed.safetensors") as mm_d:
+        it = iter(mm_d["a"][1]); assert next(it) == 1.0
+    assert mm_d._mm.closed and next(it) == -2.5
+    with pytest.raises(CodecValidationError, match="non-finite"):
+        _pack_f32_state_dict({"bad": ([2], np.asarray([1.0, float("nan")], dtype=np.float32))}, {"role": "x"})
+
+    torch = pytest.importorskip("torch")
+    mini_arch = ModelArchSpec("mini-64", vocab_size=64, d_model=64, n_layers=2, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
+    s1, s2 = _make_tok16_shard(tmp_path / "mb1.tok16", vocab_size=64, n_tokens=2048, salt=3), _make_tok16_shard(tmp_path / "mb2.tok16", vocab_size=64, n_tokens=2048, salt=11)
+    st1 = DeterministicTokenStream([s1], vocab_size=64, seq_len=8, permutation_seed=34_521, dataset_manifest_blake3="d" * 64, pool_name="pool1", microbatches_per_step=4, seqs_per_microbatch=5)
+    st2 = DeterministicTokenStream([s2], vocab_size=64, seq_len=8, permutation_seed=34_521, dataset_manifest_blake3="d" * 64, pool_name="pool2", microbatches_per_step=4, seqs_per_microbatch=5)
+    with pytest.raises(ValueError, match="unsupported device"): DiLoCoRunner(DiLoCoConfig.for_arch(mini_arch, seq_len=8, microbatches_per_step=4, seqs_per_microbatch=5, device="tpu:0"), st1, probe_stream=st2, use_torch_backend=True)
+    with pytest.raises(ValueError, match="microbatch_size"): DiLoCoRunner(DiLoCoConfig.for_arch(mini_arch, seq_len=8, microbatches_per_step=4, seqs_per_microbatch=5, microbatch_size=0), st1, probe_stream=st2, use_torch_backend=True)
+
+    # Non-divisible batch_size % microbatch_size != 0 (5 seqs / mb=2) matches mb=5 AND isolated grad_checkpoint parity!
+    cfg_mb5 = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=1, microbatches_per_step=4, seqs_per_microbatch=5, microbatch_size=5, grad_checkpoint=False, use_bf16_amp=False, device="cpu")
+    cfg_mb2_nc = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=1, microbatches_per_step=4, seqs_per_microbatch=5, microbatch_size=2, grad_checkpoint=False, use_bf16_amp=False, device="cpu")
+    cfg_mb2_gc = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=1, microbatches_per_step=4, seqs_per_microbatch=5, microbatch_size=2, grad_checkpoint=True, use_bf16_amp=False, device="cpu")
+    assert cfg_mb2_nc.grad_accum_steps_for(5) == 3 and cfg_mb5.grad_accum_steps_for(5) == 1
+    r_mb5, r_mb2_nc, r_mb2_gc = (DiLoCoRunner(c, st1, probe_stream=st2, use_torch_backend=True) for c in (cfg_mb5, cfg_mb2_nc, cfg_mb2_gc))
+    t5, t2_nc, t2_gc = r_mb5.run_steps(2), r_mb2_nc.run_steps(2), r_mb2_gc.run_steps(2)
+    assert abs(t5[0]["loss"] - t2_nc[0]["loss"]) < 1e-5 and abs(t2_nc[1]["loss"] - t2_gc[1]["loss"]) < 1e-5
+    for name in r_mb5._torch_global:
+        assert float((r_mb5._torch_global[name] - r_mb2_nc._torch_global[name]).abs().max().item()) < 1e-5
+        assert float((r_mb2_nc._torch_global[name] - r_mb2_gc._torch_global[name]).abs().max().item()) < 1e-5
+    assert r_mb5.last_hygiene_result is not None and not r_mb5.last_hygiene_result.rolled_back and r_mb5.last_hygiene_result.aggregated_delta is not None and "torch_cpu_rng_hex" in r_mb5.rng_state
+
+    # Canary rollback restores FULL round-start snapshot AND enters quarantine halting run_steps + save_checkpoint!
+    r_q = DiLoCoRunner(cfg_mb2_gc, st1, probe_stream=st2, use_torch_backend=True); r_q.run_steps(2)
+    snap_step, snap_round, snap_opt_step = r_q.global_step, r_q.outer_round, r_q._torch_slot_opt[0]["step"]
+    snap_m0, snap_g = r_q._torch_slot_opt[0]["m"]["model.embed_tokens.weight"].clone(), r_q._torch_global["model.embed_tokens.weight"].clone()
+    r_q.run_steps(1); assert r_q._torch_slot_opt[0]["step"] == snap_opt_step + 1
+    for s in range(4):
+        for n in r_q._torch_slot_params[s]: r_q._torch_slot_params[s][n] = r_q._torch_slot_params[s][n] + 3.0
+    tr_halt = r_q.run_steps(3)
+    assert len(tr_halt) == 1 and tr_halt[0]["rolled_back"] is True and tr_halt[0]["quarantined"] is True and r_q.quarantined is True
+    assert r_q.global_step == snap_step and r_q.outer_round == snap_round and r_q._torch_slot_opt[0]["step"] == snap_opt_step
+    assert torch.equal(r_q._torch_slot_opt[0]["m"]["model.embed_tokens.weight"], snap_m0) and torch.equal(r_q._torch_global["model.embed_tokens.weight"], snap_g)
+    with pytest.raises(RuntimeError, match="quarantined"): r_q.run_steps(1)
+    proj, exp = _make_project_and_experiment(COORD_SEED)
+    with pytest.raises(RuntimeError, match="quarantined"): r_q.save_checkpoint(checkpoint_dir=tmp_path / "blocked_q", project_record=proj, experiment_record=exp, seed_32b=COORD_SEED, created_at_micros=1_797_769_999_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    r_q.clear_quarantine(); assert not r_q.quarantined and len(r_q.run_steps(1)) == 1
+
+    # _torch_eval_loss mid-load exception restores _torch_global onto _torch_model!
+    bad_cand = {n: t.clone() + 5.0 for n, t in r_q._torch_global.items()}; bad_cand["model.norm.weight"] = torch.zeros(3)
+    with pytest.raises(ValueError, match="shape mismatch"): r_q._torch_eval_loss(bad_cand, st2.probe_batch(0, n_seqs=2))
+    assert torch.equal(dict(r_q._torch_model.named_parameters())["model.embed_tokens.weight"].detach().cpu(), r_q._torch_global["model.embed_tokens.weight"])
+
+    # Transport broadcast failure mid-outer-sync leaves global/EF/outer_round rolled back cleanly!
+    m_codec, w_seeds = SparseLoCoCodec(mini_arch, fixed_header_json_bytes=4096), {0: W0_SEED, 1: W1_SEED, 2: W2_SEED, 3: W3_SEED}
+    cfg_amp = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=1, microbatches_per_step=4, seqs_per_microbatch=2, microbatch_size=1, grad_checkpoint=True, use_bf16_amp=True, device="cpu")
+    with SafetensorsHTTPTransport(codec=m_codec, slot_signers={k: pubkey_z32_from_seed(v) for k, v in w_seeds.items()}, coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED), expected_k=128) as tx_amp:
+        r_amp = DiLoCoRunner(cfg_amp, st1, probe_stream=st2, transport=tx_amp, worker_seeds=w_seeds, coordinator_seed=COORD_SEED, use_torch_backend=True)
+        g_init = r_amp._torch_global["model.embed_tokens.weight"].clone()
+        with monkeypatch.context() as mp:
+            mp.setattr(tx_amp, "broadcast_global_model", lambda *a, **kw: (_ for _ in ()).throw(TransportError("injected broadcast drop")))
+            with pytest.raises(TransportError, match="injected broadcast drop"): r_amp.run_steps(2)
+        assert r_amp.outer_round == 0 and r_amp.global_step == 0 and torch.equal(r_amp._torch_global["model.embed_tokens.weight"], g_init)
+    with SafetensorsHTTPTransport(codec=m_codec, slot_signers={k: pubkey_z32_from_seed(v) for k, v in w_seeds.items()}, coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED), expected_k=128) as tx_ok:
+        r_ok = DiLoCoRunner(cfg_amp, st1, probe_stream=st2, transport=tx_ok, worker_seeds=w_seeds, coordinator_seed=COORD_SEED, use_torch_backend=True)
+        tr_ok = r_ok.run_steps(2)
+        assert tr_ok[-1]["outer_synced"] and tr_ok[-1]["sparseloco_active"] and tx_ok.metrics_snapshot().rounds_completed == 1 and all(math.isfinite(x["loss"]) for x in tr_ok)
+
+
+def test_calibrated_transport_budgets_eviction_prethread_singleflight_sbom_and_tx_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Codec-derived 150M caps, non-destructive eviction, pre-thread 503, single-flight, GET framing, fail-closed SBOM, inner-slot rollback, and transport-backed retry."""
+    import importlib.metadata as _im
+    from ck_diloco.codec import DENSE_BF16_WIRE_BYTES, FP32_MASTER_BYTES
+
+    coord_pk = pubkey_z32_from_seed(COORD_SEED)
+    w_seeds = {0: W0_SEED, 1: W1_SEED, 2: W2_SEED, 3: W3_SEED}
+    slot_signers = {s: pubkey_z32_from_seed(sd) for s, sd in w_seeds.items()}
+
+    # 1. Codec-derived 150M defaults support 4-worker dense BF16 warmup + 2 FP32 models; inconsistent overrides fail fast!
+    c150 = SparseLoCoCodec(CANONICAL_150M_ARCH)
+    tx150 = SafetensorsHTTPTransport(codec=c150, slot_signers=slot_signers, coordinator_pubkey=coord_pk)
+    assert tx150.max_delta_content_length >= DENSE_BF16_WIRE_BYTES
+    assert tx150.max_round_buffered_bytes >= 4 * DENSE_BF16_WIRE_BYTES
+    assert tx150.max_total_buffered_bytes >= 4 * DENSE_BF16_WIRE_BYTES + 2 * FP32_MASTER_BYTES
+    with pytest.raises(TransportError, match="inconsistent"):
+        SafetensorsHTTPTransport(codec=c150, slot_signers=slot_signers, coordinator_pubkey=coord_pk, max_delta_content_length=200, max_round_buffered_bytes=100, max_total_buffered_bytes=500)
+    with pytest.raises(TransportError, match="inconsistent"):
+        SafetensorsHTTPTransport(codec=c150, slot_signers=slot_signers, coordinator_pubkey=coord_pk, max_model_content_length=600, max_total_buffered_bytes=500)
+
+    # 2. Non-destructive eviction + P2 #2 incomplete-round eviction prunes replay metadata for retransmission!
+    mini_arch = ModelArchSpec("mini-64", vocab_size=64, d_model=64, n_layers=1, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
+    m_codec = SparseLoCoCodec(mini_arch, fixed_header_json_bytes=2048)
+    m_small = encode_safetensors_dict({"w": ("F32", [16], pack_f32_bytes([0.5] * 16))}, metadata={"r": "1"})
+    m_over = encode_safetensors_dict({"w": ("F32", [512], pack_f32_bytes([0.5] * 512))}, metadata={"r": "2"})
+    budget = len(m_small) + 64
+    with SafetensorsHTTPTransport(codec=m_codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, max_delta_content_length=budget, max_model_content_length=budget, max_round_buffered_bytes=budget, max_total_buffered_bytes=budget) as tx_ev:
+        tx_ev.broadcast_global_model(1, m_small, coordinator_seed_32b=COORD_SEED)
+        with pytest.raises(TransportError): tx_ev.broadcast_global_model(2, m_over, coordinator_seed_32b=COORD_SEED)
+        assert tx_ev.fetch_global_model(1, requester_seed_32b=W0_SEED) == m_small
+        m_small2 = encode_safetensors_dict({"w": ("F32", [16], pack_f32_bytes([0.25] * 16))}, metadata={"r": "2"})
+        tx_ev.broadcast_global_model(2, m_small2, coordinator_seed_32b=COORD_SEED)  # evicts non-finalized round 1 + prunes seen_model_rounds
+        tx_ev.broadcast_global_model(1, m_small, coordinator_seed_32b=COORD_SEED)  # retransmission succeeds!
+
+    # 3. Pre-thread connection cap: 10 incomplete-header TCP sockets against cap=4 spawn <= 4 threads and excess get 503/close!
+    with SafetensorsHTTPTransport(codec=m_codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, max_concurrent_requests=4, socket_timeout_sec=1.5) as tx_cap:
+        host, port = tx_cap._server.server_address; t_before, socks, got_503 = threading.active_count(), [], 0
+        try:
+            for _ in range(10): sk = socket.create_connection((host, port), timeout=1.0); sk.settimeout(0.3); socks.append(sk)
+            time.sleep(0.15)
+            assert (threading.active_count() - t_before) <= 4
+            for sk in socks:
+                try: got_503 += int(b"503" in sk.recv(256))
+                except OSError: pass
+            assert got_503 >= 1
+        finally:
+            for sk in socks:
+                try: sk.close()
+                except OSError: pass
+
+    # 4. P3 #7 Real concurrent HTTP PUT single-flight (409) & in-flight byte cap (413) over actual sockets!
+    mini_tensors = {sp.name: [0.01] * sp.numel for sp in mini_arch.tensor_specs()}
+    sp_wire = m_codec.encode_wire(mini_tensors, k=128)
+    with SafetensorsHTTPTransport(codec=m_codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, max_delta_content_length=len(sp_wire) + 512, max_round_buffered_bytes=len(sp_wire) + 512, max_total_buffered_bytes=len(sp_wire) + 512, expected_k=128, socket_timeout_sec=2.0) as tx_sf:
+        h_sf, p_sf = tx_sf._server.server_address
+        slow_sk = socket.create_connection((h_sf, p_sf), timeout=1.0)
+        try:
+            sha_sf, b3_sf = hashlib.sha256(sp_wire).hexdigest(), blake3.blake3(sp_wire).hexdigest()
+            sig_sf = b64url_encode_nopad(ed25519_sign(W0_SEED, _delta_preimage(1, 0, 501, 100, "sparse", sha_sf, b3_sf)))
+            hdrs = f"PUT /delta/1/0 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(sp_wire)}\r\nX-CK-Step: 501\r\nX-CK-Tokens: 100\r\nX-CK-Wire-Mode: sparse\r\nX-CK-Signer: {slot_signers[0]}\r\nX-CK-Signature: {sig_sf}\r\nX-CK-SHA256: {sha_sf}\r\nX-CK-BLAKE3: {b3_sf}\r\n\r\n"
+            slow_sk.sendall(hdrs.encode("ascii") + sp_wire[:16])
+            for _ in range(50):
+                if ("delta", 1, 0) in tx_sf._inflight_keys: break
+                time.sleep(0.01)
+            assert ("delta", 1, 0) in tx_sf._inflight_keys
+            with pytest.raises(TransportError, match="409"):
+                tx_sf.send_delta(1, 0, sp_wire, step=501, tokens_processed=100, signer_seed_32b=W0_SEED, wire_mode="sparse")
+            with pytest.raises(TransportError, match="413"):
+                tx_sf.send_delta(1, 1, sp_wire, step=501, tokens_processed=100, signer_seed_32b=W1_SEED, wire_mode="sparse")
+        finally:
+            slow_sk.close()
+
+    # 5. fetch_global_model single monotonic deadline + Transfer-Encoding + 302 redirect rejection!
+    get_mode = ["redirect"]
+    class _EvilGet(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a): return
+        def do_GET(self):
+            gm = get_mode[0]
+            if gm == "redirect": self.send_response(302); self.send_header("Location", "http://169.254.169.254/"); self.send_header("Content-Length", "0"); self.end_headers()
+            elif gm == "chunked": self.send_response(200); self.send_header("Transfer-Encoding", "chunked"); self.end_headers(); self.wfile.write(b"2\r\nok\r\n0\r\n\r\n")
+            elif gm == "slow": self.send_response(200); self.send_header("Content-Length", "10"); self.end_headers(); self.wfile.write(b"123"); self.wfile.flush(); time.sleep(0.5)
+    g_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EvilGet); threading.Thread(target=g_srv.serve_forever, daemon=True).start()
+    try:
+        tx_eg = SafetensorsHTTPTransport(codec=m_codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, socket_timeout_sec=0.2)
+        with monkeypatch.context() as mp:
+            mp.setattr(type(tx_eg), "base_url", property(lambda self: f"http://127.0.0.1:{g_srv.server_address[1]}"))
+            for gm, pat in (("redirect", "redirect"), ("chunked", "Transfer-Encoding"), ("slow", "deadline|timed out|failed")):
+                get_mode[0] = gm
+                with pytest.raises(TransportError, match=pat): tx_eg.fetch_global_model(1, requester_seed_32b=W0_SEED)
+    finally: g_srv.shutdown(); g_srv.server_close()
+
+    # 6. Fail-closed SBOM (legacy License, classifiers, OR-denied, missing/symlink files, stdlib PEP 508 markers + banned wildcard certifi)!
+    from ck_diloco.checkpoint import _eval_sbom_dep_marker, _strict_dist_spdx
+    orig_dist = _im.distribution
+    def _mk_dist(meta: dict[str, Any], files: list[Path] | None = None, loc_fn: Any = None, reqs: list[str] | None = None) -> Any:
+        class _FD:
+            version = "1.0.0"
+            def __init__(self) -> None: self.metadata, self.files, self.requires = meta, (files if files is not None else []), (reqs or [])
+            def locate_file(self, f: Path) -> Path: return loc_fn(f) if loc_fn else Path(f)
+        return _FD()
+    for bad_meta in (
+        {"Name": "x", "License-Expression": "GPL-3.0-only"}, {"Name": "x", "License-Expression": "MIT OR GPL-3.0-only"},
+        {"Name": "x", "License": "GPL-3.0-only", "Classifier": ["License :: OSI Approved :: MIT License"]},
+        {"Name": "x", "License": "GNU General Public License\nVersion 3\nCopyleft text", "Classifier": ["License :: OSI Approved :: MIT License"]},
+        {"Name": "x", "License": "MIT", "Classifier": ["License :: OSI Approved :: GNU General Public License v3 (GPLv3)"]},
+        {"Name": "x", "License": "MIT", "Classifier": ["License :: OSI Approved :: Apache Software License"]},
+    ):
+        with pytest.raises(CheckpointError): _strict_dist_spdx(_mk_dist(bad_meta), "x")
+    with monkeypatch.context() as mp:
+        mp.setattr(_im, "distribution", lambda n: (_ for _ in ()).throw(_im.PackageNotFoundError(n)) if n.lower() == "blake3" else orig_dist(n))
+        with pytest.raises(CheckpointError, match="metadata missing"): _default_cyclonedx_sbom()
+    missing_d = _mk_dist({"Name": "blake3", "License-Expression": "Apache-2.0"}, files=[Path("missing.py")], loc_fn=lambda f: tmp_path / "does_not_exist.py")
+    with monkeypatch.context() as mp:
+        mp.setattr(_im, "distribution", lambda n: missing_d if n.lower() == "blake3" else orig_dist(n))
+        with pytest.raises(CheckpointError, match="missing or symlinked"): _default_cyclonedx_sbom()
+    stub_f = tmp_path / "b3_stub.py"; stub_f.write_text("# stub\n", encoding="utf-8")
+    certifi_d = _mk_dist({"Name": "blake3", "License-Expression": "Apache-2.0"}, files=[Path("b3_stub.py")], loc_fn=lambda f: stub_f, reqs=['certifi; python_full_version == "3.12.*"'])
+    with monkeypatch.context() as mp:
+        for mod in ("packaging", "packaging.requirements", "packaging.markers", "packaging.specifiers", "packaging.version"): mp.setitem(sys.modules, mod, None)
+        assert _eval_sbom_dep_marker('demo ; extra == "x" or python_version >= "3.11"', set()) == (True, "demo", set())
+        assert _eval_sbom_dep_marker('demo ; extra == "x"', set()) == (False, "demo", set())
+        for bad_dep in ('demo ; unknown_var == "1"', 'demo ; (broken', 'demo garbage'):
+            with pytest.raises(CheckpointError, match="PEP 508"): _eval_sbom_dep_marker(bad_dep, set())
+        mp.setattr(_im, "distribution", lambda n: certifi_d if n.lower() == "blake3" else orig_dist(n))
+        with pytest.raises(CheckpointError, match="banned"): _default_cyclonedx_sbom()
+
+    # 7. Inner-slot exception rollback, pre-commit staging, abort retry, and checkpoint integrity!
+    s1, s2 = _make_tok16_shard(tmp_path / "r3_1.tok16", vocab_size=64, n_tokens=2048, salt=5), _make_tok16_shard(tmp_path / "r3_2.tok16", vocab_size=64, n_tokens=2048, salt=13)
+    st1 = DeterministicTokenStream([s1], vocab_size=64, seq_len=6, permutation_seed=34_521, dataset_manifest_blake3="d" * 64, pool_name="pool1", microbatches_per_step=4, seqs_per_microbatch=1)
+    st2 = DeterministicTokenStream([s2], vocab_size=64, seq_len=6, permutation_seed=34_521, dataset_manifest_blake3="d" * 64, pool_name="pool2", microbatches_per_step=4, seqs_per_microbatch=1)
+    m_cfg = DiLoCoConfig.for_arch(mini_arch, seq_len=6, inner_steps_h=2, ef_warmup_steps=1, microbatches_per_step=4, seqs_per_microbatch=1)
+    r_inner = DiLoCoRunner(m_cfg, st1, probe_stream=st2)
+    orig_fg, calls_fg = r_inner._forward_and_grad, [0]
+    def _boom_slot1(*a, **kw):
+        calls_fg[0] += 1
+        if calls_fg[0] == 2: raise RuntimeError("slot 1 boom")
+        return orig_fg(*a, **kw)
+    with monkeypatch.context() as mp:
+        mp.setattr(r_inner, "_forward_and_grad", _boom_slot1)
+        with pytest.raises(RuntimeError, match="slot 1 boom"): r_inner.run_steps(1)
+    assert r_inner.quarantined is True and r_inner.global_step == 0 and r_inner._round_tokens[0] == 0 and r_inner.inner_optim_slots[0]["adamw.step"][1][0] == 0.0
+    with pytest.raises(RuntimeError, match="quarantined"): r_inner.rejoin_slot_from_checkpoint(0, tmp_path / "none", {})
+    r_inner.clear_quarantine(); assert not r_inner.quarantined
+    # Tampered trainer_state.outer_round & bad optimizer tensor shape fail load_and_verify_checkpoint; bad rejoin leaves slot intact & quarantines!
+    proj, exp = _make_project_and_experiment(COORD_SEED)
+    ck_ok_dir = tmp_path / "r4_ck_ok"
+    ck_ok_m, ck_ok_mp = r_inner.save_checkpoint(checkpoint_dir=ck_ok_dir, project_record=proj, experiment_record=exp, seed_32b=COORD_SEED, created_at_micros=1_797_769_500_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    assert len(r_inner.run_steps(1)) == 1
+    def _resign_ckpt(dst: Path, mut_fn: Any) -> dict[str, Any]:
+        from ck_core.paths import compute_bundle_merkle_blake3
+        shutil.copytree(ck_ok_dir, dst); mut_fn(dst)
+        m2 = copy.deepcopy(ck_ok_m)
+        for fe in m2["files"]:
+            d = file_digests((dst / fe["relative_path"]).read_bytes(), piece_length=262_144)
+            fe.update({k: d[k] for k in ("byte_length", "sha256", "blake3", "pieces_root")})
+        m2["bundle_merkle_blake3"] = compute_bundle_merkle_blake3(m2["files"])
+        return sign_public_record(m2, m2["signature"]["canonical_storage_path"], COORD_SEED)
+    bad_round_m = _resign_ckpt(tmp_path / "r4_ck_bad_round", lambda d: (d / "trainer_state.json").write_text(json.dumps({**loads_strict_ijson((d / "trainer_state.json").read_bytes()), "outer_round": 99}), encoding="utf-8"))
+    with pytest.raises(CheckpointError, match="outer_round"): load_and_verify_checkpoint(tmp_path / "r4_ck_bad_round", bad_round_m, expected_coordinator_pubkey=coord_pk)
+    bad_round_mp = tmp_path / "r4_bad_round_m.json"; bad_round_mp.write_bytes(canonicalize_jcs(bad_round_m))
+    assert ck_cli_main(["diloco", "run", "--profile", "smoke", "--shard", str(s1), "--probe-shard", str(s2), "--checkpoint-in", str(tmp_path / "r4_ck_bad_round"), "--manifest", str(bad_round_mp), "--expected-coordinator-pubkey", coord_pk, "--steps", "1"]) == 2
+    bad_shape_m = _resign_ckpt(tmp_path / "r4_ck_bad_shape", lambda d: (d / "inner_optim_slot_0.safetensors").write_bytes(encode_safetensors_dict({"adamw.step": ("F32", [1], pack_f32_bytes([1.0])), "m.model.embed_tokens.weight": ("F32", [2, 2], pack_f32_bytes([0.0]*4))}, metadata={"role": "inner_optim_slot"})))
+    with pytest.raises(CheckpointError, match="shape"): load_and_verify_checkpoint(tmp_path / "r4_ck_bad_shape", bad_shape_m, expected_coordinator_pubkey=coord_pk)
+    # Rejoin with a valid checkpoint of a DIFFERENT arch fails pre-validation, preserves live slot 0 weights, and quarantines!
+    other_arch = ModelArchSpec("mini-128", vocab_size=128, d_model=64, n_layers=1, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
+    so1, so2 = _make_tok16_shard(tmp_path / "ro1.tok16", vocab_size=128, n_tokens=2048, salt=3), _make_tok16_shard(tmp_path / "ro2.tok16", vocab_size=128, n_tokens=2048, salt=7)
+    r_other = DiLoCoRunner(DiLoCoConfig.for_arch(other_arch, seq_len=6, inner_steps_h=2, ef_warmup_steps=1, microbatches_per_step=4, seqs_per_microbatch=1), DeterministicTokenStream([so1], vocab_size=128, seq_len=6, permutation_seed=34_521, dataset_manifest_blake3="d"*64, pool_name="pool1", microbatches_per_step=4, seqs_per_microbatch=1), probe_stream=DeterministicTokenStream([so2], vocab_size=128, seq_len=6, permutation_seed=34_521, dataset_manifest_blake3="d"*64, pool_name="pool2", microbatches_per_step=4, seqs_per_microbatch=1))
+    ck_other_m, _ = r_other.save_checkpoint(checkpoint_dir=tmp_path / "r4_ck_other", project_record=proj, experiment_record=exp, seed_32b=COORD_SEED, created_at_micros=1_797_769_600_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    pre_slot0 = copy.deepcopy(r_inner.slot_weights[0])
+    with pytest.raises(ValueError, match="disagree|mismatch"): r_inner.rejoin_slot_from_checkpoint(0, tmp_path / "r4_ck_other", ck_other_m, expected_coordinator_pubkey=coord_pk)
+    assert r_inner.quarantined is True and r_inner.slot_weights[0] == pre_slot0
+    r_inner.clear_quarantine()
+
+    # Transport-backed rollback & retry on HTTP + Hivemind (broadcast drop, fetch drop, pre-commit snapshot failure, abort retry, canary rollback)!
+    for tx_kind in ("http", "hivemind"):
+        ctx_mgr = SafetensorsHTTPTransport(codec=m_codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, expected_k=128) if tx_kind == "http" else HivemindTransportAdapter(codec=m_codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, live_dht=False, expected_k=128)
+        with ctx_mgr as tx_r:
+            r_tx = DiLoCoRunner(m_cfg, st1, probe_stream=st2, transport=tx_r, worker_seeds=w_seeds, coordinator_seed=COORD_SEED)
+            for meth, msg in (("broadcast_global_model", "bcast drop"), ("fetch_global_model", "fetch drop")):
+                with monkeypatch.context() as mp:
+                    mp.setattr(tx_r, meth, lambda *a, _m=msg, **kw: (_ for _ in ()).throw(TransportError(_m)))
+                    with pytest.raises(TransportError, match=msg): r_tx.run_steps(2)
+                assert r_tx.quarantined is True and r_tx.outer_round == 0 and r_tx.global_step == 0 and r_tx.last_hygiene_result is None
+                r_tx.clear_quarantine()
+            # Snapshot failure BEFORE commit_round leaves transport unfinalized so retry succeeds on same transport!
+            with monkeypatch.context() as mp:
+                mp.setattr(r_tx, "_capture_round_snapshot", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("snap oom")))
+                with pytest.raises(RuntimeError, match="snap oom"): r_tx.run_steps(2)
+            assert r_tx.quarantined is True and r_tx.outer_round == 0 and 1 not in tx_r._win.finalized_rounds
+            r_tx.clear_quarantine()
+            # P2 #3: transient abort_round error retains _pending_transport_round so clear_quarantine retries abort!
+            with monkeypatch.context() as mp:
+                mp.setattr(tx_r, "broadcast_global_model", lambda *a, **kw: (_ for _ in ()).throw(TransportError("bcast2")))
+                mp.setattr(tx_r, "abort_round", lambda *a, **kw: (_ for _ in ()).throw(TransportError("abort down")))
+                with pytest.raises(TransportError, match="bcast2"): r_tx.run_steps(2)
+                assert r_tx._pending_transport_round == 1
+                with pytest.raises(TransportError, match="abort down"): r_tx.clear_quarantine()
+                assert r_tx.quarantined is True and r_tx._pending_transport_round == 1
+            r_tx.clear_quarantine(); assert r_tx._pending_transport_round is None and not r_tx.quarantined
+            # Canary rollback preserves rejected last_hygiene_result, then clear_quarantine + retry succeeds!
+            r_tx.run_steps(1)
+            for s in range(4):
+                for kn, (sh, vals) in r_tx.slot_weights[s].items(): r_tx.slot_weights[s][kn] = (sh, [v + 3.0 for v in vals])
+            tr_c = r_tx.run_steps(1)
+            assert tr_c[0]["rolled_back"] is True and r_tx.quarantined is True and r_tx.last_hygiene_result is not None and r_tx.last_hygiene_result.rolled_back is True
+            r_tx.clear_quarantine()
+            tr_ok2 = r_tx.run_steps(2)
+            assert tr_ok2[-1]["outer_synced"] is True and tr_ok2[-1]["rolled_back"] is False and tx_r.metrics_snapshot().rounds_completed == 1

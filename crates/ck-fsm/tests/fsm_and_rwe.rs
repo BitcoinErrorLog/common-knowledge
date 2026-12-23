@@ -704,6 +704,73 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
         None,
     );
     assert!(ok_ds && !s2(&v_z0) && s2(&v_zn) && ok_ck && is_hv(o_ds));
+    // Conjunctive shard provenance accepts canonical sorted AND; rejects OR/WITH/parens/unsorted/dup/missing PD!
+    let mk_conj = |lic: &str, expr: &str, leaves: &[&str], with_pd: bool| {
+        let mut p = sk(
+            ds.get("shards").unwrap().as_array().unwrap()[0]
+                .get("provenance")
+                .unwrap(),
+            "license_spdx",
+            js(lic),
+        );
+        p = sk(&p, "license_expression", js(expr));
+        p = sk(
+            &p,
+            "license_spdx_leaves",
+            JV::Array(leaves.iter().map(|s| js(s)).collect()),
+        );
+        p = sk(&p, "attribution_file_path", js("meta/ATTRIBUTIONS.jsonl"));
+        p = sk(&p, "copyright_notice", js("Copyright (c) Example"));
+        if with_pd {
+            p = sk(&p, "public_domain_provenance", js("cc0_dedication"));
+        } else {
+            let mut m = p.as_object().unwrap().to_vec();
+            m.retain(|(k, _)| k != "public_domain_provenance");
+            p = JV::Object(m);
+        }
+        rj(
+            ds,
+            0x11,
+            &[("shards", ma(ds, "shards", 0, |s| sk(s, "provenance", p)))],
+        )
+    };
+    assert!(s2(&mk_conj(
+        "CC-BY-4.0",
+        "CC-BY-4.0 AND CC0-1.0",
+        &["CC-BY-4.0", "CC0-1.0"],
+        true
+    )));
+    for (lic, ex, lvs, pd) in [
+        (
+            "CC-BY-4.0",
+            "CC-BY-4.0 AND CC0-1.0",
+            &["CC-BY-4.0"][..],
+            true,
+        ),
+        (
+            "CC-BY-4.0",
+            "CC-BY-4.0 AND CC0-1.0",
+            &["CC-BY-4.0", "CC0-1.0"][..],
+            false,
+        ),
+        ("MIT", "MIT OR GPL-3.0-only", &["MIT"][..], false),
+        (
+            "Apache-2.0",
+            "Apache-2.0 WITH LLVM-exception",
+            &["Apache-2.0"][..],
+            false,
+        ),
+        ("MIT", "((MIT))", &["MIT"][..], false),
+        (
+            "MIT",
+            "MIT AND Apache-2.0",
+            &["Apache-2.0", "MIT"][..],
+            false,
+        ),
+        ("MIT", "MIT AND MIT", &["MIT", "MIT"][..], false),
+    ] {
+        assert!(!s2(&mk_conj(lic, ex, lvs, pd)));
+    }
 
     let (tb3, mnow) = (jg(mr, "target_record_blake3"), 1_797_773_000u64);
     let ip1: IpAddr = "198.51.100.1".parse().unwrap();

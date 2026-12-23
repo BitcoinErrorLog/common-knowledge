@@ -14,7 +14,7 @@ import {
   crockfordDecodeTimestampId, dayBucket, decodeCanonicalEd25519Sig, ed25519VerifyStrict,
   evaluateSpdx, EventStreamCursorTracker, matchesBlake3Hash, paginateHomeserverList,
   parseCanonicalStoragePath, parseEventsStreamFrame, parseNumericCursor, parseStrictIJson,
-  recordCanonicalBlake3, stepBucket, validateRecordSpdx, validateSchema, validateSocialTagRecord,
+  recordCanonicalBlake3, stepBucket, validateRecordSchema, validateRecordSpdx, validateSchema, validateSocialTagRecord,
   verifyFetchedPublicRecord, verifyMirrorChallengeProof, z32Decode,
 } from "../src/index.mjs";
 
@@ -592,4 +592,22 @@ test("P1-IDX-R3-1..3: shared-URI rollback, viewer private mutes, and canonical P
   assert.throws(() => domain.reduce(stC, { type: "PUT", fetchedUri: postUri, path: postPath, rawBytes: `{"kind":"collection","content":{"__proto__":{"p":1},"items":[{"uri":"${projUri}"}]},"created_at":1797773400000000}`, nowUnixUs: GOLDEN_NOW_US }), /disallowed content property/);
   domain.reduce(stC, { type: "DEL", fetchedUri: postUri, path: postPath, cursor: 3n });
   assert.equal(stC.collections.has(postUri), false);
+
+  // Canonical conjunctive shard provenance passes schema+SPDX; OR/WITH/parens/unsorted/duplicates/missing PD fail!
+  const dsBase = GOLDEN.public_records[1];
+  const mkDs = (lic, expr, leaves, withPd) => {
+    const d = structuredClone(dsBase), p = d.shards[0].provenance;
+    p.license_spdx = lic; p.license_expression = expr; p.license_spdx_leaves = leaves;
+    p.attribution_file_path = "meta/ATTRIBUTIONS.jsonl"; p.copyright_notice = "Copyright (c) Example";
+    if (withPd) p.public_domain_provenance = "cc0_dedication"; else delete p.public_domain_provenance;
+    return d;
+  };
+  assert.equal(validateRecordSchema(mkDs("CC-BY-4.0", "CC-BY-4.0 AND CC0-1.0", ["CC-BY-4.0", "CC0-1.0"], true)), undefined);
+  assert.equal(validateRecordSpdx(mkDs("CC-BY-4.0", "CC-BY-4.0 AND CC0-1.0", ["CC-BY-4.0", "CC0-1.0"], true)), undefined);
+  assert.throws(() => validateRecordSchema(mkDs("CC-BY-4.0", "CC-BY-4.0 AND CC0-1.0", ["CC-BY-4.0", "CC0-1.0"], false)), /public_domain_provenance/);
+  for (const [lic, ex, lvs, pd] of [
+    ["CC-BY-4.0", "CC-BY-4.0 AND CC0-1.0", ["CC-BY-4.0"], true], ["CC-BY-4.0", "CC-BY-4.0 AND CC0-1.0", ["CC-BY-4.0", "CC0-1.0"], false],
+    ["MIT", "MIT OR GPL-3.0-only", ["MIT"], false], ["Apache-2.0", "Apache-2.0 WITH LLVM-exception", ["Apache-2.0"], false],
+    ["MIT", "((MIT))", ["MIT"], false], ["MIT", "MIT AND Apache-2.0", ["Apache-2.0", "MIT"], false], ["MIT", "MIT AND MIT", ["MIT", "MIT"], false],
+  ]) assert.throws(() => validateRecordSpdx(mkDs(lic, ex, lvs, pd)));
 });

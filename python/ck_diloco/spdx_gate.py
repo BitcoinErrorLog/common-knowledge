@@ -15,7 +15,7 @@ import blake3
 from ck_core.constants import PUBLIC_DOMAIN_SPDX
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import build_dataset_path, compute_bundle_merkle_blake3, compute_dataset_id, compute_dataset_urn
-from ck_core.spdx import SpdxError, evaluate_spdx, evaluate_spdx_with_leaves
+from ck_core.spdx import SpdxError, evaluate_spdx, evaluate_spdx_no_denied_leaves, evaluate_spdx_with_leaves
 from ck_core.validators import validate_tok16_bytes
 from ck_diloco.records import (
     assert_no_symlink_components, build_bep52_v2_info_dict, build_canonical_locators, file_digests,
@@ -55,6 +55,21 @@ _CC_URL_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\Ahttps?://(?:www\.)?creativecommons\.org/publicdomain/zero/1\.0(?:/(?:deed\.[a-z-]+|legalcode(?:\.[a-z-]+)?)?)?/?\Z", re.I), "CC0-1.0"),
     (re.compile(r"\Ahttps?://(?:www\.)?creativecommons\.org/publicdomain/mark/1\.0(?:/(?:deed\.[a-z-]+|legalcode(?:\.[a-z-]+)?)?)?/?\Z", re.I), "PDM-1.0"),
 )
+_EXACT_LOWER_SPDX_MAP: dict[str, str] = {
+    "apache-2.0": "Apache-2.0",
+    "mit": "MIT",
+    "bsd-2-clause": "BSD-2-Clause",
+    "bsd-3-clause": "BSD-3-Clause",
+    "0bsd": "0BSD",
+    "unlicense": "Unlicense",
+    "cc0-1.0": "CC0-1.0",
+    "pdm-1.0": "PDM-1.0",
+    "cc-by-3.0": "CC-BY-3.0",
+    "cc-by-4.0": "CC-BY-4.0",
+    "odc-by-1.0": "ODC-By-1.0",
+    "cdla-permissive-2.0": "CDLA-Permissive-2.0",
+}
+_EXPR_TOKEN_RE = re.compile(r"(\(|\)|\s+)")
 _LICENSE_PRIORITY: tuple[str, ...] = (
     "CC-BY-4.0", "CC-BY-3.0", "ODC-By-1.0", "Apache-2.0", "CDLA-Permissive-2.0",
     "MIT", "BSD-3-Clause", "BSD-2-Clause", "0BSD", "CC0-1.0", "PDM-1.0", "Unlicense",
@@ -79,14 +94,30 @@ class GateDecision:
     accepted: bool; doc_hash: str; pool: str; reason: str
     license_spdx: str | None = None; public_domain_provenance: str | None = None
     scrubbed_text: str | None = None; pii_hits: tuple[str, ...] = (); provenance_evidence_sha256: str | None = None
+    selected_spdx_leaves: tuple[str, ...] = (); normalized_expression: str | None = None
+
+
+def _normalize_single_token(tok: str) -> str:
+    for pat, spdx_id in _CC_URL_MAP:
+        if pat.match(tok):
+            return spdx_id
+    return _EXACT_LOWER_SPDX_MAP.get(tok, tok)
 
 
 def normalize_license_token(raw: str) -> str:
     s = raw.strip()
-    for pat, spdx_id in _CC_URL_MAP:
-        if pat.match(s):
-            return spdx_id
-    return s
+    if not s:
+        return s
+    single = _normalize_single_token(s)
+    if single != s:
+        return single
+    parts = _EXPR_TOKEN_RE.split(s)
+    if len(parts) == 1:
+        return s
+    return "".join(
+        p if (not p or p.isspace() or p in {"(", ")", "AND", "OR", "WITH"}) else _normalize_single_token(p)
+        for p in parts
+    )
 
 
 def assign_pool(source: str, doc_id: str) -> str:
@@ -132,7 +163,19 @@ def _is_us_gov_host(url: str) -> bool:
     return host == "gov" or host.endswith(".gov") or host == "mil" or host.endswith(".mil")
 
 
-_RESTRICTIVE_CC_RE = re.compile(r"(?:(?:cc[\s_/-]*)?by[\s_/-]*(?:nc|sa|nd)\b|non[\s_-]*commercial|share[\s_-]*alike|no[\s_-]*deriv(?:s|atives)?|standard\s+youtube\s+license|\b(?:a?gpl|lgpl|mpl|busl|sspl|odbl|gfdl|all\s+rights\s+reserved)\b)", re.I)
+_RESTRICTIVE_PROSE_RE = re.compile(
+    r"(?:(?:cc[\s_/-]*)?by[\s_/-]*(?:nc|sa|nd)\b"
+    r"|non[\s_-]*commercial|share[\s_-]*alike|no[\s_-]*deriv(?:s|atives)?"
+    r"|standard\s+youtube\s+license"
+    r"|gnu\s+(?:general|lesser|affero|free\s+documentation)\s+(?:public\s+)?license"
+    r"|mozilla\s+public\s+license|business\s+source\s+license"
+    r"|server\s+side\s+public\s+license|eclipse\s+public\s+license"
+    r"|common\s+development\s+and\s+distribution\s+license|open\s+database\s+license"
+    r"|\b(?:a?gpl|lgpl|mpl|busl|sspl|odbl|gfdl|epl|cddl|all\s+rights\s+reserved)\b)",
+    re.I,
+)
+_NESTED_LICENSE_KEYS = frozenset({"license", "license_url", "license_spdx", "license_expression", "spdx", "spdx_id"})
+_LICENSE_LIST_KEYS = frozenset({"detected_licenses", "license_spdx_leaves", "licenses"})
 _CANON_TEXT_LIC_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\Acc[\s_-]*by[\s_-]*4\.0\Z", re.I), "CC-BY-4.0"),
     (re.compile(r"\Acc[\s_-]*by[\s_-]*3\.0\Z", re.I), "CC-BY-3.0"),
@@ -143,16 +186,69 @@ _CANON_TEXT_LIC_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
 
 def _norm_ev_lic(raw: str) -> str:
     s = normalize_license_token(raw)
-    for pat, spdx_id in _CANON_TEXT_LIC_MAP:
-        if pat.match(s):
-            return spdx_id
-    return s
+    return next((spdx_id for pat, spdx_id in _CANON_TEXT_LIC_MAP if pat.match(s)), s)
+
+
+def _ev_license_leaves(raw_ev_lic: str, pd_prov: str | None) -> frozenset[str] | None:
+    norm = _norm_ev_lic(raw_ev_lic)
+    for prov in ((pd_prov, None) if pd_prov is not None else (None,)):
+        try: return evaluate_spdx_with_leaves(norm, category="dataset_and_base_weights", public_domain_provenance=prov)[1]
+        except SpdxError: continue
+    return None
+
+
+def _source_allowed_leaves(source: str, pd_prov: str | None) -> frozenset[str] | None:
+    if source in {"youtube", "foodista"}: return frozenset({"CC-BY-3.0", "CC-BY-4.0"})
+    if source == "arxiv_abstracts": return frozenset({"CC0-1.0"})
+    if source in _US_GOV_SOURCES: return PUBLIC_DOMAIN_SPDX if pd_prov == "us_gov_work" else frozenset({"CC-BY-4.0"})
+    if source in _EXPIRED_PD_SOURCES or source in {"ubuntu_irc", "python_enhancement_proposals"}: return PUBLIC_DOMAIN_SPDX
+    return None
+
+
+def _license_val_matches_expected(val: Any, *, source: str, exp_leaves: frozenset[str], pd_prov: str | None, allowed_source_leaves: frozenset[str] | None) -> bool:
+    if not isinstance(val, str) or not val.strip(): return False
+    s = val.strip()
+    if source == "youtube" and s == "creativeCommon" and exp_leaves == frozenset({"CC-BY-3.0"}): return True
+    ev_leaves = _ev_license_leaves(s, pd_prov)
+    return ev_leaves is not None and ev_leaves == exp_leaves and (allowed_source_leaves is None or ev_leaves <= allowed_source_leaves)
+
+
+def _validate_evidence_tree(ev_obj: Mapping[str, Any], *, source: str, exp_leaves: frozenset[str], pd_prov: str | None, allowed_source_leaves: frozenset[str] | None) -> bool:
+    """Recursively validate every license-bearing key and non-SPDX prose field in provenance_evidence (depth <= 16)."""
+    found_primary = False
+
+    def _walk(node: Any, path: tuple[str, ...], depth: int) -> bool:
+        nonlocal found_primary
+        if depth > 16: return False
+        if isinstance(node, Mapping):
+            for raw_k, v in node.items():
+                kl = str(raw_k).lower(); child_path = (*path, kl)
+                if child_path in {("license",), ("license_url",), ("status", "license")}:
+                    if not _license_val_matches_expected(v, source=source, exp_leaves=exp_leaves, pd_prov=pd_prov, allowed_source_leaves=allowed_source_leaves): return False
+                    found_primary = True
+                elif kl in _NESTED_LICENSE_KEYS:
+                    if not _license_val_matches_expected(v, source=source, exp_leaves=exp_leaves, pd_prov=pd_prov, allowed_source_leaves=allowed_source_leaves): return False
+                elif kl in _LICENSE_LIST_KEYS:
+                    if not isinstance(v, list) or not v: return False
+                    for item in v:
+                        if not isinstance(item, str) or not item.strip(): return False
+                        il = _ev_license_leaves(item.strip(), pd_prov)
+                        if il is None or (allowed_source_leaves is not None and not (il <= allowed_source_leaves)): return False
+                elif not _walk(v, child_path, depth + 1): return False
+            return True
+        if isinstance(node, list): return all(_walk(item, path, depth + 1) for item in node)
+        if isinstance(node, str): return not bool(_RESTRICTIVE_PROSE_RE.search(node))
+        return True
+
+    return _walk(ev_obj, (), 0) and found_primary
 
 
 def _verify_provenance_evidence(
     doc: Mapping[str, Any], source: str, chosen_leaf: str, pd_prov: str | None, source_url: str,
+    chosen_leaves: frozenset[str] | None = None,
 ) -> tuple[str | None, str | None]:
     """Cryptographically verify structured JSON provenance_evidence against SHA-256 and exact typed fields."""
+    exp_leaves = chosen_leaves if chosen_leaves is not None else frozenset({chosen_leaf})
     ev = doc.get("provenance_evidence")
     exp_sha_raw = doc.get("provenance_evidence_sha256")
     if source == "youtube" and not exp_sha_raw:
@@ -182,20 +278,21 @@ def _verify_provenance_evidence(
     else:
         return None, fail_code
 
-    if hashlib.sha256(ev_bytes).hexdigest() != exp_sha or _RESTRICTIVE_CC_RE.search(ev_bytes.decode("utf-8")):
+    if hashlib.sha256(ev_bytes).hexdigest() != exp_sha:
         return None, fail_code
 
-    raw_ev_lic = ev_obj.get("license") or ev_obj.get("license_url")
-    if raw_ev_lic is None and isinstance(ev_obj.get("status"), Mapping):
-        raw_ev_lic = ev_obj["status"].get("license")
-    ev_lic = raw_ev_lic.strip() if isinstance(raw_ev_lic, str) and raw_ev_lic.strip() else None
+    allowed_source_leaves = _source_allowed_leaves(source, pd_prov)
+    if not _validate_evidence_tree(
+        ev_obj, source=source, exp_leaves=exp_leaves, pd_prov=pd_prov,
+        allowed_source_leaves=allowed_source_leaves,
+    ):
+        return None, fail_code
 
     if source == "youtube":
         vid = str(doc.get("video_id") or "").strip()
         yt_sha = str(doc.get("video_license_snapshot_sha256") or "").strip().lower()
         ev_vid = ev_obj.get("video_id")
-        lic_ok = ev_lic is not None and ((ev_lic == "creativeCommon" and chosen_leaf == "CC-BY-3.0") or _norm_ev_lic(ev_lic) == chosen_leaf)
-        if (yt_sha and yt_sha != exp_sha) or not isinstance(ev_vid, str) or ev_vid.strip() != vid or not lic_ok:
+        if (yt_sha and yt_sha != exp_sha) or not isinstance(ev_vid, str) or ev_vid.strip() != vid:
             return None, "youtube_unverified"
     elif source in _US_GOV_SOURCES and pd_prov == "us_gov_work":
         ev_agency = ev_obj.get("agency") if isinstance(ev_obj.get("agency"), str) else ev_obj.get("gov_agency")
@@ -213,11 +310,9 @@ def _verify_provenance_evidence(
                 return None, "provenance_evidence_mismatch"
     elif source == "arxiv_abstracts":
         oai, ev_oai = str(doc.get("oai_identifier") or "").strip(), ev_obj.get("oai_identifier")
-        if not isinstance(ev_oai, str) or ev_oai.strip() != oai or ev_lic is None or _norm_ev_lic(ev_lic) != chosen_leaf:
+        if not isinstance(ev_oai, str) or ev_oai.strip() != oai:
             return None, "provenance_evidence_mismatch"
     else:
-        if ev_lic is None or _norm_ev_lic(ev_lic) != chosen_leaf:
-            return None, "provenance_evidence_mismatch"
         if isinstance(doc.get("oai_identifier"), str) and doc["oai_identifier"].strip():
             ev_oai = ev_obj.get("oai_identifier")
             if not isinstance(ev_oai, str) or ev_oai.strip() != doc["oai_identifier"].strip():
@@ -262,6 +357,10 @@ def evaluate_common_pile_document(
         return GateDecision(False, dhash, pool, "spdx_reject")
 
     chosen_leaf = _select_leaf_license(leaves)
+    sorted_leaves = tuple(sorted(leaves))
+    has_pd_leaf = bool(leaves & PUBLIC_DOMAIN_SPDX)
+    if has_pd_leaf and pd_prov is None:
+        return GateDecision(False, dhash, pool, "missing_provenance")
     detected = doc.get("detected_licenses")
     if detected is not None:
         if not isinstance(detected, list) or not detected:
@@ -286,16 +385,18 @@ def evaluate_common_pile_document(
             return GateDecision(False, dhash, pool, "spdx_reject")
     elif source == "youtube":
         snap_sha = str(doc.get("video_license_snapshot_sha256") or "").strip().lower()
-        if not str(doc.get("video_id") or "").strip() or doc.get("per_video_license_verified") is not True or not _HEX64_RE.match(snap_sha) or chosen_leaf not in {"CC-BY-3.0", "CC-BY-4.0"}:
+        if not str(doc.get("video_id") or "").strip() or doc.get("per_video_license_verified") is not True or not _HEX64_RE.match(snap_sha) or not (leaves <= {"CC-BY-3.0", "CC-BY-4.0"}):
             return GateDecision(False, dhash, pool, "youtube_unverified")
     elif source in _US_GOV_SOURCES:
         if pd_prov == "us_gov_work":
-            if not (bool(str(doc.get("gov_agency") or "").strip()) or _is_us_gov_host(source_url)):
+            if not (leaves <= PUBLIC_DOMAIN_SPDX) or not (bool(str(doc.get("gov_agency") or "").strip()) or _is_us_gov_host(source_url)):
                 return GateDecision(False, dhash, pool, "missing_provenance")
-        elif chosen_leaf != "CC-BY-4.0":
+        elif not (leaves <= {"CC-BY-4.0"}):
             return GateDecision(False, dhash, pool, "missing_provenance")
     elif source in _EXPIRED_PD_SOURCES:
         pub_year = doc.get("publication_year")
+        if not (leaves <= PUBLIC_DOMAIN_SPDX):
+            return GateDecision(False, dhash, pool, "missing_provenance")
         if pd_prov == "copyright_expired":
             if not isinstance(pub_year, int) or isinstance(pub_year, bool) or not (1400 <= pub_year <= 1928):
                 return GateDecision(False, dhash, pool, "missing_provenance")
@@ -305,23 +406,23 @@ def evaluate_common_pile_document(
         else:
             return GateDecision(False, dhash, pool, "missing_provenance")
     elif source == "arxiv_abstracts":
-        if chosen_leaf != "CC0-1.0" or pd_prov != "cc0_dedication" or not _ARXIV_OAI_RE.match(str(doc.get("oai_identifier") or "").strip()):
+        if leaves != frozenset({"CC0-1.0"}) or pd_prov != "cc0_dedication" or not _ARXIV_OAI_RE.match(str(doc.get("oai_identifier") or "").strip()):
             return GateDecision(False, dhash, pool, "missing_provenance")
     elif source in {"ubuntu_irc", "python_enhancement_proposals"}:
-        if pd_prov not in {"cc0_dedication", "pdm_1_0"}:
+        if not (leaves <= PUBLIC_DOMAIN_SPDX) or pd_prov not in {"cc0_dedication", "pdm_1_0"}:
             return GateDecision(False, dhash, pool, "missing_provenance")
     elif source == "foodista":
-        if chosen_leaf != "CC-BY-4.0":
+        if not (leaves <= {"CC-BY-3.0", "CC-BY-4.0"}):
             return GateDecision(False, dhash, pool, "spdx_reject")
 
-    if chosen_leaf in _ATTRIBUTION_SPDX:
+    if bool(leaves & _ATTRIBUTION_SPDX):
         notice = doc.get("copyright_notice")
         if not isinstance(notice, str) or not notice.strip() or len(notice.strip()) > 512:
             return GateDecision(False, dhash, pool, "missing_attribution")
 
     ev_sha: str | None = None
     if require_evidence_proof:
-        ev_sha, ev_err = _verify_provenance_evidence(doc, source, chosen_leaf, pd_prov, source_url)
+        ev_sha, ev_err = _verify_provenance_evidence(doc, source, chosen_leaf, pd_prov, source_url, chosen_leaves=leaves)
         if ev_err is not None:
             return GateDecision(False, dhash, pool, ev_err)
 
@@ -334,7 +435,8 @@ def evaluate_common_pile_document(
 
     return GateDecision(
         True, dhash, pool, "accepted", chosen_leaf,
-        pd_prov if chosen_leaf in PUBLIC_DOMAIN_SPDX else None, out_text, pii_hits, ev_sha,
+        pd_prov if has_pd_leaf else None, out_text, pii_hits, ev_sha,
+        sorted_leaves, " AND ".join(sorted_leaves),
     )
 
 
@@ -518,7 +620,7 @@ def build_permissive_dataset(
     schemas_dir: Path | None = None, license_path: Path | None = None,
 ) -> dict[str, Any]:
     """Filter corpus via OL9 gate + evidence hashes, train Pool-1-only Llama-3 BPE, write 6-tuple homogeneous shards."""
-    evaluate_spdx(aggregate_license_spdx, category="dataset_and_base_weights")
+    evaluate_spdx_no_denied_leaves(aggregate_license_spdx, category="dataset_and_base_weights")
     lic_bytes = read_apache_license_bytes(license_path)
     author_pubkey = pubkey_z32_from_seed(seed_32b)
     out = Path(output_dir)
@@ -539,7 +641,8 @@ def build_permissive_dataset(
         selection_rows.append({
             "doc_hash": dec.doc_hash, "source": str(doc.get("source") or ""), "doc_id": str(doc.get("doc_id") or ""),
             "pool": dec.pool, "accepted": dec.accepted, "reason": dec.reason,
-            "license_spdx": dec.license_spdx, "public_domain_provenance": dec.public_domain_provenance,
+            "license_spdx": dec.license_spdx, "license_spdx_leaves": list(dec.selected_spdx_leaves),
+            "license_expression": dec.normalized_expression, "public_domain_provenance": dec.public_domain_provenance,
             "provenance_evidence_sha256": dec.provenance_evidence_sha256,
         })
         if dec.accepted:
@@ -558,17 +661,22 @@ def build_permissive_dataset(
     tok_dig = file_digests(tok_bytes, piece_length=DEFAULT_PIECE_LENGTH)
     _, tok_infohash_v2 = build_bep52_v2_info_dict("tokenizer.json", [("tokenizer.json", tok_dig["byte_length"], tok_dig["pieces_root"])], DEFAULT_PIECE_LENGTH, is_multi_file=False)
 
-    attributions, license_counts, source_counts = [], Counter(), Counter()
+    attributions, license_counts, expression_counts, source_counts = [], Counter(), Counter(), Counter()
     for pool_name in ("pool1", "pool2", "pool3"):
         for doc, dec in pool_docs[pool_name]:
             assert dec.license_spdx is not None
-            license_counts[dec.license_spdx] += 1
+            leaves_seq = dec.selected_spdx_leaves or (dec.license_spdx,)
+            expr_str = " AND ".join(leaves_seq)
+            for leaf_id in leaves_seq:
+                license_counts[leaf_id] += 1
+            expression_counts[expr_str] += 1
             source_counts[str(doc["source"])] += 1
             notice_val = str(doc["copyright_notice"]).strip() if isinstance(doc.get("copyright_notice"), str) and doc["copyright_notice"].strip() else None
             attributions.append({
                 "doc_hash": dec.doc_hash, "source": str(doc["source"]), "source_commit_sha": str(doc["source_commit_sha"]),
                 "title": str(doc.get("title") or doc["doc_id"]), "author": str(doc.get("author") or doc["source"]),
                 "source_url": str(doc["source_url"]), "license_spdx": dec.license_spdx,
+                "license_spdx_leaves": list(leaves_seq), "license_expression": expr_str,
                 "public_domain_provenance": dec.public_domain_provenance, "copyright_notice": notice_val,
                 "provenance_evidence_sha256": dec.provenance_evidence_sha256,
                 "modifications": "Scrubbed and tokenized to uint16_le .tok16 under OL9 affirmative SPDX gate",
@@ -586,6 +694,7 @@ def build_permissive_dataset(
         "Bundle LICENSE: LICENSE", "Per-document attributions: meta/ATTRIBUTIONS.jsonl",
         "Included sources: " + ", ".join(f"{k}={v}" for k, v in sorted(source_counts.items())),
         "Included licenses: " + ", ".join(f"{k}={v}" for k, v in sorted(license_counts.items())),
+        "Included expressions: " + ", ".join(f"{k}={v}" for k, v in sorted(expression_counts.items())),
     ]) + "\n").encode("utf-8")
     write_file_nofollow(out, "NOTICE", notice_bytes)
     notice_dig = file_digests(notice_bytes, piece_length=DEFAULT_PIECE_LENGTH)
@@ -597,18 +706,20 @@ def build_permissive_dataset(
         write_file_nofollow(out, "meta/selection_report.jsonl", sel_bytes)
         sel_dig = file_digests(sel_bytes, piece_length=DEFAULT_PIECE_LENGTH)
 
-    # Group shards by exact 6-tuple (license, pd_prov, source, source_url, snapshot_id, commit_sha).
+    # Group shards by exact 7-tuple (primary_license, sorted_leaves, pd_prov, source, source_url, snapshot_id, commit_sha).
     pending_shards: list[dict[str, Any]] = []
     shard_idx, total_tokens, total_bytes = 0, 0, 0
     for pool_name in ("pool1", "pool2", "pool3"):
-        grouped: dict[tuple[str, str | None, str, str, str, str], list[tuple[Mapping[str, Any], GateDecision]]] = {}
+        grouped: dict[tuple[str, tuple[str, ...], str | None, str, str, str, str], list[tuple[Mapping[str, Any], GateDecision]]] = {}
         for doc, dec in pool_docs[pool_name]:
             assert dec.license_spdx is not None
-            key6 = (dec.license_spdx, dec.public_domain_provenance, str(doc["source"]), str(doc["source_url"]), str(doc["snapshot_identifier"]), str(doc["source_commit_sha"]))
-            grouped.setdefault(key6, []).append((doc, dec))
+            leaves_key = dec.selected_spdx_leaves or (dec.license_spdx,)
+            key7 = (dec.license_spdx, leaves_key, dec.public_domain_provenance, str(doc["source"]), str(doc["source_url"]), str(doc["snapshot_identifier"]), str(doc["source_commit_sha"]))
+            grouped.setdefault(key7, []).append((doc, dec))
         local_idx = 0
-        for key6, group_docs in sorted(grouped.items(), key=lambda kv: (kv[0][0], kv[0][1] or "", kv[0][2], kv[0][3], kv[0][4], kv[0][5])):
-            shard_lic, shard_pd, shard_src, shard_url, shard_snap, shard_sha = key6
+        for key7, group_docs in sorted(grouped.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or "", kv[0][3], kv[0][4], kv[0][5], kv[0][6])):
+            shard_lic, shard_leaves, shard_pd, shard_src, shard_url, shard_snap, shard_sha = key7
+            shard_leaf_set = frozenset(shard_leaves)
             buf_tokens, buf_docs = [], []
 
             def _flush() -> None:
@@ -620,15 +731,24 @@ def build_permissive_dataset(
                 prov_obj: dict[str, Any] = {
                     "source_name": f"{pool_name}-{shard_src}", "source_url": shard_url,
                     "snapshot_identifier": shard_snap, "license_spdx": shard_lic,
+                    "license_spdx_leaves": list(shard_leaves), "license_expression": " AND ".join(shard_leaves),
                     "filtering_pipeline_commit": shard_sha, "affirmative_per_doc_verified": True, "pii_scrubbed": bool(scrub_pii),
                 }
-                if shard_lic in PUBLIC_DOMAIN_SPDX:
+                if bool(shard_leaf_set & PUBLIC_DOMAIN_SPDX):
                     assert shard_pd is not None
                     prov_obj["public_domain_provenance"] = shard_pd
-                if shard_lic in _ATTRIBUTION_SPDX:
+                if bool(shard_leaf_set & _ATTRIBUTION_SPDX) or len(shard_leaves) > 1:
                     prov_obj["attribution_file_path"] = "meta/ATTRIBUTIONS.jsonl"
-                    notices = sorted({str(d["copyright_notice"]).strip() for d, _ in buf_docs})
-                    prov_obj["copyright_notice"] = notices[0] if len(notices) == 1 else f"Multiple distinct copyright notices ({len(notices)} across {len(buf_docs)} docs); see meta/ATTRIBUTIONS.jsonl"
+                    notices = sorted({str(d["copyright_notice"]).strip() for d, _ in buf_docs if isinstance(d.get("copyright_notice"), str) and str(d["copyright_notice"]).strip()})
+                    if len(notices) == 1 and len(shard_leaves) == 1:
+                        prov_obj["copyright_notice"] = notices[0]
+                    elif len(notices) >= 1 and len(shard_leaves) > 1:
+                        expr_lbl = " AND ".join(shard_leaves)
+                        prov_obj["copyright_notice"] = f"Conjunctive SPDX ({expr_lbl}); {notices[0]} (see meta/ATTRIBUTIONS.jsonl)"[:512]
+                    elif len(notices) > 1:
+                        prov_obj["copyright_notice"] = f"Multiple distinct copyright notices ({len(notices)} across {len(buf_docs)} docs); see meta/ATTRIBUTIONS.jsonl"
+                    else:
+                        prov_obj["copyright_notice"] = f"Conjunctive SPDX ({' AND '.join(shard_leaves)}); see meta/ATTRIBUTIONS.jsonl"[:512]
                 pending_shards.append({
                     "shard_index": shard_idx, "relative_path": rel_path, "format": "tok16",
                     "byte_length": dig["byte_length"], "record_count": len(buf_docs), "token_count": len(buf_tokens),

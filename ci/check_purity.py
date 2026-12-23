@@ -20,7 +20,10 @@ from ck_core.constants import (  # noqa: E402
     BANNED_ARTIFACT_EXTENSIONS, BANNED_NATIVE_LIBRARY_PREFIXES, BANNED_PACKAGE_EXACT,
     BANNED_PACKAGE_PREFIXES, FIRST_PARTY_SPDX, PUBLIC_DOMAIN_SPDX,
 )
-from ck_core.spdx import LicenseCategory, SpdxError, canonicalize_pep503, evaluate_spdx, evaluate_spdx_with_leaves  # noqa: E402
+from ck_core.spdx import (  # noqa: E402
+    CLASSIFIER_TO_SPDX, LicenseCategory, SpdxError, canonicalize_pep503, eval_pep508_requirement,
+    evaluate_spdx, evaluate_spdx_no_denied_leaves, evaluate_spdx_with_leaves, resolve_python_dist_spdx,
+)
 
 UNTRACKED_PRUNE_DIRS = frozenset({".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build"})
 RING1_SPDX_EXTS = frozenset({".rs", ".py", ".pyi", ".pyx", ".pxd", ".pyw", ".mjs", ".cjs", ".js", ".ts", ".tsx", ".css", ".html", ".sh", ".bash", ".zsh", ".c", ".h", ".cc", ".cpp", ".hpp", ".yml", ".yaml"})
@@ -50,12 +53,6 @@ DISGUISED_BIN_MAGICS = (b"\x7fELF", b"MZ", b"\x00asm", b"\x1f\x8b", b"BZh", b"\x
 DANGEROUS_PICKLE_OPS = frozenset({"GLOBAL", "STACK_GLOBAL", "INST", "OBJ", "NEWOBJ", "NEWOBJ_EX", "REDUCE", "BUILD"})
 OVERRIDE_KEYS = frozenset({"ecosystem", "name", "version", "spdx", "sha256", "artifact_filename", "copying_commit", "reason"})
 HASH_LEN_BY_ALG = {"SHA-256": 64, "SHA-384": 96, "SHA-512": 128}
-CLASSIFIER_TO_SPDX = {
-    "License :: OSI Approved :: Apache Software License": "Apache-2.0", "License :: OSI Approved :: MIT License": "MIT",
-    "License :: OSI Approved :: BSD License": "BSD-3-Clause", "License :: OSI Approved :: ISC License (ISCL)": "ISC",
-    "License :: OSI Approved :: zlib/libpng License": "Zlib", "License :: OSI Approved :: Python Software Foundation License": "PSF-2.0",
-    "License :: OSI Approved :: PostgreSQL License": "PostgreSQL", "License :: OSI Approved :: Boost Software License 1.0 (BSL-1.0)": "BSL-1.0",
-}
 SPDX_LINE_RE, SPDX_INLINE_RE = re.compile(r"^\s*(?:#|//|/\*|\*|<!--)?\s*SPDX-License-Identifier:\s*(.+)$"), re.compile(r"`SPDX-License-Identifier:\s*([^`]+)`")
 HEX64_RE, HEX40_RE = re.compile(r"\A[0-9a-f]{64}\Z"), re.compile(r"\A[0-9a-f]{40}\Z")
 UUID_URN_RE, ISO8601_Z_RE = re.compile(r"\Aurn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"), re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
@@ -514,7 +511,7 @@ def load_and_validate_spdx_overrides(repo_root: Path) -> tuple[dict[tuple[str, s
             errors.append(f"[spdx-overrides] overrides[{idx}]: duplicate override key {key}")
         else:
             try:
-                evaluate_spdx(spdx, category="third_party_code")
+                evaluate_spdx_no_denied_leaves(spdx, category="third_party_code")
                 by_key[key] = entry
             except SpdxError as exc:
                 errors.append(f"[spdx-overrides] overrides[{idx}] ({name}=={ver}): {exc}")
@@ -553,7 +550,7 @@ def _build_verified_component(
     if not actual_hash:
         return None, f"[{eco}-dep] {name}=={ver}: missing cryptographic digest for SBOM"
     try:
-        chosen = evaluate_spdx(spdx_expr, category="third_party_code")
+        chosen, _ = evaluate_spdx_no_denied_leaves(spdx_expr, category="third_party_code")
     except SpdxError as exc:
         return None, f"[{eco}-dep] {name}=={ver}: {exc}"
     return {
@@ -582,17 +579,10 @@ def _dist_payload_sha256(dist: importlib_metadata.Distribution) -> str | None:
 
 
 def _python_dist_spdx(dist: importlib_metadata.Distribution) -> str | None:
-    if (expr := (dist.metadata.get("License-Expression") or "").strip()):
-        return expr
-    raw_lic = (dist.metadata.get("License") or "").strip()
-    if raw_lic and "\n" not in raw_lic and len(raw_lic) <= 96:
-        try:
-            evaluate_spdx(raw_lic, category="third_party_code")
-            return raw_lic
-        except SpdxError:
-            pass
-    mapped = list(dict.fromkeys(CLASSIFIER_TO_SPDX[c] for c in (dist.metadata.get_all("Classifier") or []) if c in CLASSIFIER_TO_SPDX))
-    return " OR ".join(mapped) if mapped else (raw_lic or None)
+    try:
+        return resolve_python_dist_spdx(dist, str(dist.metadata.get("Name") or "<unknown>"))
+    except SpdxError:
+        return None
 
 
 def _req_name(s: str) -> str:
@@ -605,18 +595,7 @@ def _req_extras(s: str) -> set[str]:
 
 
 def _eval_dep_marker(dep: str, extras: set[str]) -> tuple[bool, str, set[str]]:
-    try:
-        from packaging.requirements import Requirement
-        r = Requirement(dep)
-        if r.marker is not None:
-            ok = r.marker.evaluate({"extra": ""}) or any(r.marker.evaluate({"extra": ex}) for ex in extras)
-            return ok, r.name, {canonicalize_pep503(x) for x in r.extras}
-        return True, r.name, {canonicalize_pep503(x) for x in r.extras}
-    except ImportError:
-        extra_eqs = [canonicalize_pep503(e) for e in re.findall(r"""extra\s*==\s*["']([^"']+)["']""", dep)]
-        if extra_eqs and not (set(extra_eqs) & extras) and "extra !=" not in dep:
-            return False, _req_name(dep), _req_extras(dep)
-        return True, _req_name(dep), _req_extras(dep)
+    return eval_pep508_requirement(dep, extras)
 
 
 def _collect_python_components(
@@ -683,8 +662,7 @@ def _collect_python_components(
                 else:
                     try:
                         gd = importlib_metadata.distribution(g[1])
-                        if glic := _python_dist_spdx(gd):
-                            evaluate_spdx(glic, category="third_party_code")
+                        resolve_python_dist_spdx(gd, g[1])
                     except importlib_metadata.PackageNotFoundError:
                         pass
                     except SpdxError as exc:
@@ -893,7 +871,7 @@ def _load_cross_os_optional_spdx(repo_root: Path) -> tuple[dict[str, dict[str, s
             errors.append(f"[cross-os-spdx] {key}: invalid integrity or family")
             continue
         try:
-            evaluate_spdx(spdx, category="third_party_code")
+            evaluate_spdx_no_denied_leaves(spdx, category="third_party_code")
         except SpdxError as exc:
             errors.append(f"[cross-os-spdx] {key}: {exc}")
             continue
@@ -1229,7 +1207,7 @@ def _validate_sbom_comp(comp: Any, label: str, cat: LicenseCategory, child_cat: 
                 errors.append(f"[sbom] {name}=={ver}: missing canonical SPDX id/expression")
                 continue
             try:
-                evaluate_spdx(expr, category=cat)
+                evaluate_spdx_no_denied_leaves(expr, category=cat)
             except SpdxError as exc:
                 errors.append(f"[sbom] {name}=={ver}: {exc}")
     nested = comp.get("components")

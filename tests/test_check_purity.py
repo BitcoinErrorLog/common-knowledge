@@ -212,9 +212,61 @@ def test_a3_a4_a5_a6_headers_lockfiles_overrides_and_strict_sbom(tmp_path: Path)
     py_ov = {("pypi", "blake3", "1.0.12"): {"ecosystem": "pypi", "name": "blake3", "version": "1.0.12", "spdx": "Apache-2.0", "sha256": wsha, "artifact_filename": whl.name, "copying_commit": "b" * 40, "reason": "ok"}}
     c_py, e_py = _build_verified_component("pypi", "blake3", "1.0.12", "pkg:pypi/blake3@1.0.12", None, {"alg": "SHA-256", "content": "0" * 64}, py_ov, art_dir, lock_hash_is_archive=False)
     assert e_py is None and c_py is not None and c_py["hashes"][0]["content"] == wsha
+    # Explicit local-artifact override containing a hard-denied OR leaf (MIT OR GPL-3.0-only) MUST fail closed!
+    bad_ov = {("pypi", "blake3", "1.0.12"): {**py_ov[("pypi", "blake3", "1.0.12")], "spdx": "MIT OR GPL-3.0-only"}}
+    c_bad, e_bad = _build_verified_component("pypi", "blake3", "1.0.12", "pkg:pypi/blake3@1.0.12", None, {"alg": "SHA-256", "content": "0" * 64}, bad_ov, art_dir, lock_hash_is_archive=False)
+    assert c_bad is None and e_bad is not None and "hard-denied" in e_bad
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nlicense = {text = "Apache-2.0"}\n[project.optional-dependencies]\ngpu = ["tqdm; extra == \'gpu\'"]\n')
     _, opt_errs, _ = _collect_python_components(tmp_path, {}, static_only=True)
     assert any("tqdm" in e for e in opt_errs)
+
+    # Dual-license classifiers (MIT OR Apache-2.0) + 130+ case packaging-differential PEP 508/440 parity + reversed malformed SBOM rejection!
+    import importlib.metadata as _im_rev, sys, unittest.mock as _um
+    from ck_core.spdx import eval_pep508_requirement, resolve_python_dist_spdx
+    from ck_diloco.checkpoint import CheckpointError, _default_cyclonedx_sbom
+    class _Meta(dict):
+        def get_all(self, k): return self.get(k)
+    class _D:
+        def __init__(self, m): self.metadata = _Meta(m)
+    assert resolve_python_dist_spdx(_D({"Name": "dual", "License-Expression": "MIT OR Apache-2.0", "Classifier": ["License :: OSI Approved :: MIT License", "License :: OSI Approved :: Apache Software License"]}), "dual") == "MIT OR Apache-2.0"
+    with pytest.raises(SpdxError): resolve_python_dist_spdx(_D({"Name": "dual", "License-Expression": "MIT OR Apache-2.0", "Classifier": ["License :: OSI Approved :: BSD License"]}), "dual")
+    with pytest.raises(SpdxError): resolve_python_dist_spdx(_D({"Name": "bad", "License-Expression": "MIT OR GPL-3.0-only"}), "bad")
+    no_pkg = {"packaging": None, "packaging.requirements": None, "packaging.markers": None, "packaging.specifiers": None, "packaging.version": None}
+    diff_cases = [
+        ("demo", set()), ("demo>=1.0,<2.0", set()), ("demo (>=1.0, <2.0)", set()), ("demo==1.2.*", set()), ("demo~=1.2.0", set()), ("demo[]", set()),
+        ("demo[Foo_Bar.Baz]>=1.0,<3.0a1", set()), ("demo @ https://example.com/demo-1.0.whl ; python_version >= '3.10'", set()),
+        ("demo garbage", set()), ("demo [a] bogus", set()), ("demo >= not_a_version", set()), ("demo ;", set()), ("demo @ not a url", set()),
+        ("demo >= 1.2.*", set()), ("demo ~= 3", set()), ("demo ~= 3.12.*", set()), ("demo ; unknown_var == '1'", set()),
+        ("demo ; " + "(" * 64 + "python_version >= '3.10'" + ")" * 64, set()), ("demo ; python_version >= '" + "3" * 5000 + "'", set()),
+        *((f'demo ; python_version {op} "{v}"', set()) for op in ("==", "!=", "<", "<=", ">", ">=") for v in ("3.12", "3.12.0", "0!3.12.0", "1!3.12", "3.11", "3.13", "3.12a1", "3.12.dev0", "3.12.post1")),
+        *((f'demo ; python_full_version {op} "{v}"', set()) for op in ("==", "!=", "<", "<=", ">", ">=") for v in ("3.12.*", "3.13.*", "3.12.0", "3.12.16", "3.12.16.0", "3.12.16rc1", "3.12.16.dev0", "3.12.16.post1")),
+        *((f'demo ; python_full_version ~= "{v}"', set()) for v in ("3.12.0", "3.12", "3.13.0", "3", "3.12.*")),
+        ('demo ; python_full_version === "3.12.16"', set()), ('demo ; python_full_version === "3.12.16.0"', set()),
+        ('demo ; "3.12.0" == python_version', set()), ('demo ; "3.12.0" <= python_version', set()),
+        ('certifi ; "not_a_version" == python_version', set()), ('certifi ; python_version == "not_a_version"', set()),
+        ('demo ; "3.12.*" == python_full_version', set()), ('demo ; "3.12" in python_full_version', set()),
+        ('demo ; python_version < "3.12+local"', set()), ('demo ; python_full_version < "3.12.*"', set()),
+        ('demo ; sys_platform == "darwin"', set()), ('demo ; sys_platform ~= "darwin"', set()), ('demo ; "dar" in sys_platform', set()),
+        ('demo ; extra == "Foo_Bar.Baz"', {"foo-bar-baz"}), ('demo ; extra == "x" or python_version >= "3.11"', set()),
+        ('demo ; os_name == "nt" or (python_version >= "3.12.0" and python_full_version == "3.12.*")', set()),
+    ]
+    assert len(diff_cases) >= 120
+    for dep, ex in diff_cases:
+        try: r_p = ("OK", eval_pep508_requirement(dep, ex))
+        except ValueError: r_p = ("ERR",)
+        with _um.patch.dict(sys.modules, no_pkg):
+            try: r_s = ("OK", eval_pep508_requirement(dep, ex))
+            except ValueError: r_s = ("ERR",)
+        assert r_p == r_s, f"PEP 508 differential mismatch on {dep!r}: packaging={r_p} stdlib={r_s}"
+    st_f = tmp_path / "b3_rev.py"; st_f.write_text("# s\n")
+    class _BadRevD:
+        version = "1.0.0"; files = [Path("b3_rev.py")]; requires = ['certifi; "not_a_version" == python_version']
+        metadata = _Meta({"Name": "blake3", "License-Expression": "Apache-2.0"})
+        def locate_file(self, _): return st_f
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\nlicense = {text = "Apache-2.0"}\ndependencies = [\'certifi; "not_a_version" == python_version\']\n')
+    with _um.patch.dict(sys.modules, no_pkg), _um.patch.object(_im_rev, "distribution", side_effect=lambda n: _BadRevD() if n.lower() == "blake3" else _im_rev.Distribution.from_name(n)):
+        with pytest.raises(CheckpointError, match="PEP 508"): _default_cyclonedx_sbom()
+        with pytest.raises(ValueError): _collect_python_components(tmp_path, {}, static_only=True)
 
 
 _TEST_SRI = "sha512-" + base64.b64encode(bytes.fromhex("11" * 64)).decode("ascii")

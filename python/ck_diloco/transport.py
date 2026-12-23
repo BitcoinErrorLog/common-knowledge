@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Authenticated zero-pickle SafetensorsHTTPTransport and live hivemind 1.1.12 DHT adapter (OL3)."""
+"""Authenticated zero-pickle SafetensorsHTTPTransport and live hivemind 1.1.12 DHT adapter."""
 
 from __future__ import annotations
 
-import hashlib, hmac, http.server, secrets, struct, sys, threading, time, urllib.error, urllib.request
+import hashlib, hmac, http.client, http.server, secrets, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -17,11 +17,14 @@ from ck_core.paths import PUBKY_ID_RE
 from ck_core.validators import ArtifactValidationError, validate_safetensors_bytes
 from ck_diloco.codec import CodecValidationError, SparseLoCoCodec
 
-DELTA_SIG_DOMAIN, MODEL_SIG_DOMAIN, _CKHM_MAGIC, DEFAULT_MAX_CONTENT_LENGTH = b"ck-transport-delta-v1\x00", b"ck-transport-model-v1\x00", b"CKHM1", 320_000_000
+DELTA_SIG_DOMAIN, MODEL_SIG_DOMAIN, _CKHM_MAGIC = b"ck-transport-delta-v1\x00", b"ck-transport-model-v1\x00", b"CKHM1"
+DEFAULT_MAX_DELTA_CONTENT_LENGTH, DEFAULT_MAX_MODEL_CONTENT_LENGTH = 64 * 1024 * 1024, 768 * 1024 * 1024
+DEFAULT_MAX_CONTENT_LENGTH = DEFAULT_MAX_MODEL_CONTENT_LENGTH
+DEFAULT_MAX_TOTAL_BUFFERED_BYTES, DEFAULT_MAX_PUT_RESPONSE_BYTES, DEFAULT_MAX_CONCURRENT_REQUESTS = 1024 * 1024 * 1024, 65_536, 32
 
 
 class TransportError(RuntimeError):
-    """Raised when outer-delta transport fails auth, slot binding, replay, redirect, or wire checks."""
+    """Raised when outer-delta transport fails auth, slot binding, replay, redirect, budget, or wire checks."""
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -74,6 +77,30 @@ def _read_exact_with_deadline(stream: Any, sock: Any | None, n_bytes: int, timeo
     return b"".join(chunks)
 
 
+class _DeadlineLineReader:
+    """Wrap socket rfile to enforce a single monotonic wall-clock deadline across HTTP request line and headers."""
+    def __init__(self, raw_file: Any, sock: Any, deadline: float) -> None:
+        self._raw, self._sock, self._deadline = raw_file, sock, deadline
+    def readline(self, limit: int = -1) -> bytes:
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("HTTP header read exceeded wall-clock deadline")
+        try: self._sock.settimeout(max(0.01, rem))
+        except OSError: pass
+        data = self._raw.readline(limit)
+        if time.monotonic() > self._deadline:
+            raise TimeoutError("HTTP header read exceeded wall-clock deadline")
+        return data
+    def read(self, n: int = -1) -> bytes: return self._raw.read(n)
+    def read1(self, n: int = -1) -> bytes: return self._raw.read1(n) if hasattr(self._raw, "read1") else self._raw.read(n)
+    def flush(self) -> None: self._raw.flush()
+    def close(self) -> None: self._raw.close()
+    def readable(self) -> bool: return self._raw.readable()
+    def fileno(self) -> int: return self._raw.fileno()
+    @property
+    def closed(self) -> bool: return bool(self._raw.closed)
+
+
 def _pack_ckhm_envelope(hdr: Mapping[str, Any], payload: bytes) -> bytes:
     hb = canonicalize_jcs(dict(hdr)); return _CKHM_MAGIC + struct.pack("<I", len(hb)) + hb + payload
 
@@ -109,17 +136,44 @@ def _validate_slot_signers(slot_signers: Mapping[int, str], coordinator_pubkey: 
     return out
 
 
+def _resolve_budget_limits(
+    codec: SparseLoCoCodec, num_slots: int, *,
+    max_content_length: int | None, max_delta_content_length: int | None,
+    max_model_content_length: int | None, max_round_buffered_bytes: int | None,
+    max_total_buffered_bytes: int | None,
+) -> tuple[int, int, int, int]:
+    dense_delta = codec.expected_dense_bf16_wire_bytes()
+    fp32_model = sum(s.numel * 4 for s in codec.specs) + max(65_536, codec.fixed_header_json_bytes + 8)
+    def_d = max(DEFAULT_MAX_DELTA_CONTENT_LENGTH, dense_delta + 65_536)
+    def_m = max(DEFAULT_MAX_MODEL_CONTENT_LENGTH, fp32_model + 1024 * 1024)
+    d_lim = int(max_delta_content_length) if max_delta_content_length is not None else (int(max_content_length) if max_content_length is not None else def_d)
+    m_lim = int(max_model_content_length) if max_model_content_length is not None else (int(max_content_length) if max_content_length is not None else def_m)
+    def_r = max(512 * 1024 * 1024, max(1, num_slots) * d_lim)
+    r_lim = int(max_round_buffered_bytes) if max_round_buffered_bytes is not None else def_r
+    def_tot = max(DEFAULT_MAX_TOTAL_BUFFERED_BYTES, r_lim + 2 * m_lim)
+    tot_lim = int(max_total_buffered_bytes) if max_total_buffered_bytes is not None else def_tot
+    if max_total_buffered_bytes is not None and max_model_content_length is None and max_content_length is None: m_lim = min(m_lim, tot_lim)
+    if max_total_buffered_bytes is not None and max_round_buffered_bytes is None: r_lim = min(r_lim, tot_lim)
+    if min(d_lim, m_lim, r_lim, tot_lim) < 1: raise TransportError("content-length and buffered-byte limits must be >= 1")
+    if d_lim > r_lim: raise TransportError(f"inconsistent transport budgets: max_delta_content_length ({d_lim}) > max_round_buffered_bytes ({r_lim})")
+    if r_lim > tot_lim: raise TransportError(f"inconsistent transport budgets: max_round_buffered_bytes ({r_lim}) > max_total_buffered_bytes ({tot_lim})")
+    if m_lim > tot_lim: raise TransportError(f"inconsistent transport budgets: max_model_content_length ({m_lim}) > max_total_buffered_bytes ({tot_lim})")
+    return d_lim, m_lim, r_lim, tot_lim
+
+
 class _RoundWindowState:
     def __init__(self, max_buffered_rounds: int, max_slots_per_round: int) -> None:
         if max_buffered_rounds < 1 or max_slots_per_round < 1: raise TransportError("max_buffered_rounds and max_slots_per_round must be >= 1")
         self.max_buffered_rounds, self.max_slots_per_round, self.high_water_round, self.high_water_model_round = max_buffered_rounds, max_slots_per_round, 0, 0
-        self.finalized_rounds: set[int] = set(); self.seen_delta_keys: set[tuple[int, int]] = set(); self.seen_model_rounds: set[int] = set()
+        self.finalized_rounds: set[int] = set(); self.staged_rounds: set[int] = set()
+        self.seen_delta_keys: set[tuple[int, int]] = set(); self.seen_model_rounds: set[int] = set()
 
     def check_delta(self, r_idx: int, slot: int) -> str | None:
         if r_idx < 1 or slot < 0 or slot >= self.max_slots_per_round: return "invalid round_idx or slot_index"
         min_r, max_r = max(1, self.high_water_round - self.max_buffered_rounds + 1), (self.high_water_round or 1) + self.max_buffered_rounds
         if r_idx > max_r: return f"far-future round {r_idx} exceeds bounded window (high_water={self.high_water_round})"
-        if r_idx in self.finalized_rounds or r_idx < min_r: return f"stale or finalized round {r_idx} rejected (high_water={self.high_water_round})"
+        if r_idx in self.finalized_rounds or r_idx in self.staged_rounds or r_idx < min_r:
+            return f"stale, staged, or finalized round {r_idx} rejected (high_water={self.high_water_round})"
         return f"duplicate delta for round {r_idx} slot {slot} rejected" if (r_idx, slot) in self.seen_delta_keys else None
 
     def record_delta(self, r_idx: int, slot: int) -> None:
@@ -127,6 +181,7 @@ class _RoundWindowState:
         if r_idx > self.high_water_round:
             self.high_water_round, min_r = r_idx, max(1, r_idx - self.max_buffered_rounds + 1)
             self.finalized_rounds.difference_update({r for r in self.finalized_rounds if r < min_r})
+            self.staged_rounds.difference_update({r for r in self.staged_rounds if r < min_r})
             self.seen_delta_keys.difference_update({k for k in self.seen_delta_keys if k[0] < min_r})
 
     def check_model(self, r_idx: int) -> str | None:
@@ -141,27 +196,132 @@ class _RoundWindowState:
             self.high_water_model_round, min_r = r_idx, max(1, r_idx - self.max_buffered_rounds + 1)
             self.seen_model_rounds.difference_update({r for r in self.seen_model_rounds if r < min_r})
 
+    def stage_round(self, r_idx: int) -> None:
+        if r_idx in self.finalized_rounds: raise TransportError(f"round {r_idx} already finalized")
+        self.staged_rounds.add(r_idx)
+
+    def commit_round(self, r_idx: int) -> None:
+        self.staged_rounds.discard(r_idx); self.finalized_rounds.add(r_idx)
+
+    def abort_round(self, r_idx: int) -> None:
+        if r_idx in self.finalized_rounds: raise TransportError(f"cannot abort already-finalized round {r_idx}")
+        self.staged_rounds.discard(r_idx); self.evict_delta_round(r_idx); self.evict_model_round(r_idx)
+
+    def evict_delta_round(self, r_idx: int) -> None:
+        if r_idx not in self.finalized_rounds and r_idx not in self.staged_rounds:
+            self.seen_delta_keys.difference_update({k for k in self.seen_delta_keys if k[0] == r_idx})
+            self.high_water_round = max(({r for r, _ in self.seen_delta_keys} | self.finalized_rounds | self.staged_rounds), default=0)
+
+    def evict_model_round(self, r_idx: int) -> None:
+        if r_idx not in self.finalized_rounds and r_idx not in self.staged_rounds:
+            self.seen_model_rounds.discard(r_idx); self.high_water_model_round = max(self.seen_model_rounds, default=0)
+
+
+class _BudgetStoreMixin:
+    """Shared non-destructive eviction and two-phase round-budget store for HTTP and offline Hivemind adapters."""
+    _deltas: OrderedDict[int, dict[int, VerifiedDeltaEnvelope]]; _models: OrderedDict[int, tuple[bytes, str, str, str]]; _win: _RoundWindowState
+    max_buffered_rounds: int; max_slots_per_round: int; max_round_buffered_bytes: int; max_total_buffered_bytes: int
+
+    def _retained_total_bytes(self) -> int:
+        return sum(len(e.payload) for b in self._deltas.values() for e in b.values()) + sum(len(v[0]) for v in self._models.values())
+
+    def _plan_eviction(self, need_bytes: int, *, protect_delta_round: int | None = None, protect_model_round: int | None = None, extra_reserved_bytes: int = 0) -> tuple[list[int], list[int]] | None:
+        if need_bytes + extra_reserved_bytes > self.max_total_buffered_bytes: return None
+        cur_total = self._retained_total_bytes()
+        if cur_total + extra_reserved_bytes + need_bytes <= self.max_total_buffered_bytes: return [], []
+        ev_d, ev_m, freed = [], [], 0
+        for r, bucket in self._deltas.items():
+            if r == protect_delta_round or r in self._win.staged_rounds: continue
+            ev_d.append(r); freed += sum(len(e.payload) for e in bucket.values())
+            if cur_total - freed + extra_reserved_bytes + need_bytes <= self.max_total_buffered_bytes: return ev_d, ev_m
+        for r, entry in self._models.items():
+            if r == protect_model_round or r in self._win.staged_rounds:
+                continue
+            ev_m.append(r)
+            freed += len(entry[0])
+            if cur_total - freed + extra_reserved_bytes + need_bytes <= self.max_total_buffered_bytes:
+                return ev_d, ev_m
+        return None
+
+    def _store_delta_bounded(self, env: VerifiedDeltaEnvelope, *, extra_reserved_bytes: int = 0) -> None:
+        if err := self._win.check_delta(env.round_idx, env.slot_index): raise TransportError(err)
+        bucket = self._deltas.get(env.round_idx)
+        cur_round_bytes = sum(len(e.payload) for e in bucket.values()) if bucket is not None else 0
+        if cur_round_bytes + len(env.payload) > self.max_round_buffered_bytes:
+            raise TransportError(f"round {env.round_idx} retained byte budget exceeded ({cur_round_bytes + len(env.payload)} > {self.max_round_buffered_bytes})")
+        if bucket is not None and len(bucket) >= self.max_slots_per_round:
+            raise TransportError(f"round {env.round_idx} slot buffer cap exceeded")
+        plan = self._plan_eviction(len(env.payload), protect_delta_round=env.round_idx, extra_reserved_bytes=extra_reserved_bytes)
+        if plan is None:
+            raise TransportError(f"transport global retained byte budget exceeded ({self.max_total_buffered_bytes} B)")
+        ev_d, ev_m = plan
+        for r in ev_d: self._deltas.pop(r, None); self._win.evict_delta_round(r)
+        for r in ev_m: self._models.pop(r, None); self._win.evict_model_round(r)
+        bucket = self._deltas.get(env.round_idx)
+        if bucket is None:
+            while len(self._deltas) >= self.max_buffered_rounds:
+                victim = next((r for r in self._deltas if r not in self._win.staged_rounds), None)
+                if victim is None: break
+                self._deltas.pop(victim, None); self._win.evict_delta_round(victim)
+            bucket = self._deltas[env.round_idx] = {}
+        else:
+            self._deltas.move_to_end(env.round_idx)
+        bucket[env.slot_index] = env
+        self._win.record_delta(env.round_idx, env.slot_index)
+
+    def _store_model_bounded(self, r_idx: int, entry: tuple[bytes, str, str, str], *, extra_reserved_bytes: int = 0) -> None:
+        if err := self._win.check_model(r_idx): raise TransportError(err)
+        plan = self._plan_eviction(len(entry[0]), protect_model_round=r_idx, extra_reserved_bytes=extra_reserved_bytes)
+        if plan is None:
+            raise TransportError(f"transport global retained byte budget exceeded ({self.max_total_buffered_bytes} B)")
+        ev_d, ev_m = plan
+        for r in ev_d: self._deltas.pop(r, None); self._win.evict_delta_round(r)
+        for r in ev_m: self._models.pop(r, None); self._win.evict_model_round(r)
+        while len(self._models) >= self.max_buffered_rounds:
+            victim = next((r for r in self._models if r not in self._win.staged_rounds), None)
+            if victim is None: break
+            self._models.pop(victim, None); self._win.evict_model_round(victim)
+        self._models[r_idx] = entry
+        self._win.record_model(r_idx)
+
 
 class OuterTransport(ABC):
     @abstractmethod
     def send_delta(self, round_idx: int, slot_index: int, payload: bytes, *, step: int, tokens_processed: int, signer_seed_32b: bytes, wire_mode: str = "sparse", expected_k: int | None = None) -> TransportReceipt: ...
     @abstractmethod
-    def collect_round_deltas(self, round_idx: int, expected_slots: Sequence[int], *, min_workers: int = 3, timeout_sec: float = 60.0) -> dict[int, VerifiedDeltaEnvelope]: ...
+    def collect_round_deltas(self, round_idx: int, expected_slots: Sequence[int], *, min_workers: int = 3, timeout_sec: float = 60.0, finalize: bool = True) -> dict[int, VerifiedDeltaEnvelope]: ...
     @abstractmethod
     def broadcast_global_model(self, round_idx: int, payload: bytes, *, coordinator_seed_32b: bytes) -> str: ...
     @abstractmethod
     def fetch_global_model(self, round_idx: int, *, requester_seed_32b: bytes) -> bytes: ...
     @abstractmethod
     def metrics_snapshot(self) -> TransportMetrics: ...
+    def commit_round(self, round_idx: int) -> None: return
+    def abort_round(self, round_idx: int) -> None: return
 
 
-class SafetensorsHTTPTransport(OuterTransport):
-    """Fail-closed slot-bound Ed25519, replay-resistant, zero-redirect, deadline-bounded HTTP safetensors transport."""
-    def __init__(self, *, codec: SparseLoCoCodec, slot_signers: Mapping[int, str], coordinator_pubkey: str, host: str = "127.0.0.1", port: int = 0, max_content_length: int = DEFAULT_MAX_CONTENT_LENGTH, expected_k: int | None = None, shared_secret: bytes | None = None, socket_timeout_sec: float = 10.0, max_buffered_rounds: int = 4, max_slots_per_round: int = 16, max_clock_skew_sec: int = 300) -> None:
+class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
+    """Fail-closed slot-bound Ed25519, replay-resistant, zero-redirect, deadline- and memory-bounded HTTP safetensors transport."""
+    def __init__(self, *, codec: SparseLoCoCodec, slot_signers: Mapping[int, str], coordinator_pubkey: str, host: str = "127.0.0.1", port: int = 0, max_content_length: int | None = None, max_delta_content_length: int | None = None, max_model_content_length: int | None = None, max_total_buffered_bytes: int | None = None, max_round_buffered_bytes: int | None = None, max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS, max_put_response_bytes: int = DEFAULT_MAX_PUT_RESPONSE_BYTES, expected_k: int | None = None, shared_secret: bytes | None = None, socket_timeout_sec: float = 10.0, max_buffered_rounds: int = 4, max_slots_per_round: int = 16, max_clock_skew_sec: int = 300) -> None:
         self.slot_signers = _validate_slot_signers(slot_signers, coordinator_pubkey)
         self.allowed_signers, self._win = frozenset(self.slot_signers.values()), _RoundWindowState(max_buffered_rounds, max_slots_per_round)
-        self.codec, self.coordinator_pubkey, self.host, self.requested_port, self.max_content_length, self.expected_k, self.shared_secret, self.socket_timeout_sec, self.max_buffered_rounds, self.max_slots_per_round, self.max_clock_skew_sec = codec, coordinator_pubkey, host, port, max_content_length, expected_k, shared_secret, socket_timeout_sec, max_buffered_rounds, max_slots_per_round, max_clock_skew_sec
+        if min(max_concurrent_requests, max_put_response_bytes) < 1:
+            raise TransportError("concurrency and PUT response caps must be >= 1")
+        d_lim, m_lim, r_lim, tot_lim = _resolve_budget_limits(
+            codec, len(self.slot_signers),
+            max_content_length=max_content_length, max_delta_content_length=max_delta_content_length,
+            max_model_content_length=max_model_content_length, max_round_buffered_bytes=max_round_buffered_bytes,
+            max_total_buffered_bytes=max_total_buffered_bytes,
+        )
+        self.codec, self.coordinator_pubkey, self.host, self.requested_port = codec, coordinator_pubkey, host, port
+        self.max_delta_content_length, self.max_model_content_length = d_lim, m_lim
+        self.max_content_length = max(d_lim, m_lim) if max_content_length is None else int(max_content_length)
+        self.max_total_buffered_bytes, self.max_round_buffered_bytes = tot_lim, r_lim
+        self.max_put_response_bytes, self.max_concurrent_requests = int(max_put_response_bytes), int(max_concurrent_requests)
+        self._conn_sem = threading.BoundedSemaphore(self.max_concurrent_requests)
+        self.expected_k, self.shared_secret, self.socket_timeout_sec, self.max_buffered_rounds, self.max_slots_per_round, self.max_clock_skew_sec = expected_k, shared_secret, socket_timeout_sec, max_buffered_rounds, max_slots_per_round, max_clock_skew_sec
         self._lock = threading.Lock(); self._cond = threading.Condition(self._lock)
+        self._inflight_bytes: int = 0; self._inflight_keys: set[tuple[str, int, int]] = set()
         self._deltas: OrderedDict[int, dict[int, VerifiedDeltaEnvelope]] = OrderedDict(); self._models: OrderedDict[int, tuple[bytes, str, str, str]] = OrderedDict(); self._seen_get_nonces: OrderedDict[str, int] = OrderedDict()
         self._metrics, self._server, self._thread = TransportMetrics(transport_name="SafetensorsHTTPTransport"), None, None
 
@@ -181,28 +341,47 @@ class SafetensorsHTTPTransport(OuterTransport):
         if nonce in self._seen_get_nonces: return "replayed GET request nonce rejected"
         self._seen_get_nonces[nonce] = req_ts; return None
 
-    def _store_delta_bounded(self, env: VerifiedDeltaEnvelope) -> None:
-        if err := self._win.check_delta(env.round_idx, env.slot_index): raise TransportError(err)
-        bucket = self._deltas.get(env.round_idx)
-        if bucket is None:
-            while len(self._deltas) >= self.max_buffered_rounds: self._deltas.popitem(last=False)
-            bucket = self._deltas[env.round_idx] = {}
-        else: self._deltas.move_to_end(env.round_idx)
-        if len(bucket) >= self.max_slots_per_round: raise TransportError(f"round {env.round_idx} slot buffer cap exceeded")
-        bucket[env.slot_index] = env; self._win.record_delta(env.round_idx, env.slot_index)
-
-    def _store_model_bounded(self, r_idx: int, entry: tuple[bytes, str, str, str]) -> None:
-        if err := self._win.check_model(r_idx): raise TransportError(err)
-        while len(self._models) >= self.max_buffered_rounds: self._models.popitem(last=False)
-        self._models[r_idx] = entry; self._win.record_model(r_idx)
-
     def start(self) -> str:
         if self._server is not None: return self.base_url
         parent = self
 
+        class _BoundedThreadingHTTPServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+            def process_request(self, request: Any, client_address: Any) -> None:
+                if not parent._conn_sem.acquire(blocking=False):
+                    try:
+                        request.settimeout(0.2)
+                        request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 39\r\nConnection: close\r\n\r\nserver concurrent request limit reached")
+                    except OSError:
+                        pass
+                    self.shutdown_request(request)
+                    return
+                try:
+                    super().process_request(request, client_address)
+                except Exception:
+                    parent._conn_sem.release()
+                    raise
+            def process_request_thread(self, request: Any, client_address: Any) -> None:
+                try:
+                    super().process_request_thread(request, client_address)
+                finally:
+                    parent._conn_sem.release()
+
         class _Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
-            def setup(self) -> None: self.request.settimeout(parent.socket_timeout_sec); super().setup()
+            def setup(self) -> None:
+                self.request.settimeout(parent.socket_timeout_sec)
+                super().setup()
+                self._raw_rfile = self.rfile
+                self._req_deadline = time.monotonic() + max(0.05, parent.socket_timeout_sec)
+            def handle_one_request(self) -> None:
+                self._req_deadline = time.monotonic() + max(0.05, parent.socket_timeout_sec)
+                self.rfile = _DeadlineLineReader(self._raw_rfile, self.connection, self._req_deadline)
+                try:
+                    super().handle_one_request()
+                except TimeoutError:
+                    self.close_connection = True
             def log_message(self, format: str, *args: Any) -> None: return
             def _send(self, code: int, body: bytes = b"", headers: Mapping[str, str] | None = None, *, close: bool = False) -> None:
                 if close: self.close_connection = True
@@ -212,12 +391,12 @@ class SafetensorsHTTPTransport(OuterTransport):
                 self.end_headers()
                 if body: self.wfile.write(body)
 
-            def _check_pre_body(self) -> tuple[int, str, str, str, str] | None:
+            def _check_pre_body(self, route_max_cl: int) -> tuple[int, str, str, str, str] | None:
                 if self.headers.get("Transfer-Encoding") is not None: self._send(400, b"Transfer-Encoding disallowed", close=True); return None
                 cl_all = self.headers.get_all("Content-Length") or []
                 if len(cl_all) != 1 or not cl_all[0].strip().isdigit(): self._send(411, b"single numeric Content-Length required", close=True); return None
                 cl = int(cl_all[0].strip())
-                if cl <= 0 or cl > parent.max_content_length: self._send(400 if cl <= 0 else 413, f"invalid Content-Length {cl}".encode(), close=True); return None
+                if cl <= 0 or cl > route_max_cl: self._send(400 if cl <= 0 else 413, f"invalid Content-Length {cl}".encode(), close=True); return None
                 sha_h, b3_h = (self.headers.get("X-CK-SHA256") or "").strip().lower(), (self.headers.get("X-CK-BLAKE3") or "").strip().lower()
                 if len(sha_h) != 64 or len(b3_h) != 64: self._send(400, b"missing 64-hex X-CK-SHA256 / X-CK-BLAKE3 headers", close=True); return None
                 if parent.shared_secret is not None and not hmac.compare_digest((self.headers.get("X-CK-Auth") or "").strip().lower(), parent._auth_mac("PUT", self.path, sha_h, b3_h)):
@@ -226,41 +405,78 @@ class SafetensorsHTTPTransport(OuterTransport):
                 if not signer or not sig: self._send(401, b"Ed25519 X-CK-Signer and X-CK-Signature required", close=True); return None
                 return cl, sha_h, b3_h, signer, sig
 
-            def _read_and_commit_put(self, cl: int, exp_sha: str, exp_b3: str, signer: str, sig: str, preimage: bytes, validate_fn: Callable[[bytes], None], commit_fn: Callable[[bytes, str, str], None]) -> None:
+            def _read_and_commit_put(
+                self, cl: int, exp_sha: str, exp_b3: str, signer: str, sig: str, preimage: bytes,
+                inflight_key: tuple[str, int, int], pre_check_fn: Callable[[], str | None],
+                protect_delta_round: int | None, protect_model_round: int | None,
+                validate_fn: Callable[[bytes], None], commit_fn: Callable[[bytes, str, str, int], None],
+            ) -> None:
                 try: ed25519_verify_strict(z32_decode(signer, 32), decode_canonical_ed25519_sig(sig), preimage)
                 except CryptoContractError: self._send(403, b"invalid Ed25519 signature", close=True); return
-                try: body = _read_exact_with_deadline(self.rfile, self.connection, cl, parent.socket_timeout_sec)
-                except TimeoutError: self._send(408, b"request body read deadline exceeded", close=True); return
-                if len(body) != cl: self._send(400, b"truncated request body", close=True); return
-                act_sha, act_b3 = hashlib.sha256(body).hexdigest(), blake3.blake3(body).hexdigest()
-                if not (hmac.compare_digest(exp_sha, act_sha) and hmac.compare_digest(exp_b3, act_b3)): self._send(400, b"payload digest mismatch against signed headers"); return
-                try: validate_fn(body)
-                except (TransportError, ArtifactValidationError) as exc: self._send(422, str(exc).encode()); return
-                with parent._cond:
-                    try: commit_fn(body, act_sha, act_b3)
-                    except TransportError as exc: self._send(409, str(exc).encode()); return
-                    parent._cond.notify_all()
-                self._send(200, b"ok", {"X-CK-SHA256": act_sha, "X-CK-BLAKE3": act_b3})
+                with parent._lock:
+                    if inflight_key in parent._inflight_keys:
+                        self._send(409, b"concurrent duplicate upload in progress", close=True); return
+                    if err := pre_check_fn():
+                        self._send(409, err.encode(), close=True); return
+                    if protect_delta_round is not None:
+                        cur_rb = sum(len(e.payload) for e in parent._deltas.get(protect_delta_round, {}).values())
+                        if cur_rb + cl > parent.max_round_buffered_bytes:
+                            self._send(413, b"round retained byte budget exceeded", close=True); return
+                    if parent._inflight_bytes + cl > parent.max_total_buffered_bytes or parent._plan_eviction(cl, protect_delta_round=protect_delta_round, protect_model_round=protect_model_round, extra_reserved_bytes=parent._inflight_bytes) is None:
+                        self._send(413, b"transport in-flight and retained byte budget exceeded", close=True); return
+                    parent._inflight_keys.add(inflight_key)
+                    parent._inflight_bytes += cl
+                try:
+                    rem = self._req_deadline - time.monotonic()
+                    if rem <= 0: self._send(408, b"request deadline exceeded", close=True); return
+                    try: body = _read_exact_with_deadline(self._raw_rfile, self.connection, cl, rem)
+                    except TimeoutError: self._send(408, b"request body read deadline exceeded", close=True); return
+                    if len(body) != cl: self._send(400, b"truncated request body", close=True); return
+                    act_sha, act_b3 = hashlib.sha256(body).hexdigest(), blake3.blake3(body).hexdigest()
+                    if not (hmac.compare_digest(exp_sha, act_sha) and hmac.compare_digest(exp_b3, act_b3)): self._send(400, b"payload digest mismatch against signed headers"); return
+                    try: validate_fn(body)
+                    except (TransportError, ArtifactValidationError) as exc: self._send(422, str(exc).encode()); return
+                    with parent._cond:
+                        try: commit_fn(body, act_sha, act_b3, max(0, parent._inflight_bytes - cl))
+                        except TransportError as exc:
+                            code = 413 if "budget exceeded" in str(exc) else 409
+                            self._send(code, str(exc).encode(), close=(code == 413)); return
+                        parent._cond.notify_all()
+                    self._send(200, b"ok", {"X-CK-SHA256": act_sha, "X-CK-BLAKE3": act_b3})
+                finally:
+                    with parent._lock:
+                        parent._inflight_keys.discard(inflight_key)
+                        parent._inflight_bytes = max(0, parent._inflight_bytes - cl)
 
             def do_PUT(self) -> None:
-                parts, pre = [p for p in self.path.split("/") if p], self._check_pre_body()
-                if pre is None: return
-                cl, exp_sha, exp_b3, signer, sig = pre
+                parts = [p for p in self.path.split("/") if p]
                 if len(parts) == 3 and parts[0] == "delta" and parts[1].isdigit() and parts[2].isdigit():
+                    pre = self._check_pre_body(parent.max_delta_content_length)
+                    if pre is None: return
+                    cl, exp_sha, exp_b3, signer, sig = pre
                     r_idx, slot = int(parts[1]), int(parts[2])
                     if slot >= parent.max_slots_per_round or parent.slot_signers.get(slot) != signer: self._send(403, b"signer not authorized for target slot_index", close=True); return
-                    with parent._lock:
-                        if err := parent._win.check_delta(r_idx, slot): self._send(409, err.encode(), close=True); return
                     step_s, tok_s, mode = (self.headers.get("X-CK-Step") or "").strip(), (self.headers.get("X-CK-Tokens") or "").strip(), (self.headers.get("X-CK-Mode") or "sparse").strip()
                     if not step_s.isdigit() or not tok_s.isdigit() or int(tok_s) <= 0 or mode not in {"sparse", "dense", "dense_bf16"}: self._send(400, b"valid X-CK-Step, positive X-CK-Tokens, and X-CK-Mode required", close=True); return
                     step_v, tok_v = int(step_s), int(tok_s)
-                    self._read_and_commit_put(cl, exp_sha, exp_b3, signer, sig, _delta_preimage(r_idx, slot, step_v, tok_v, mode, exp_sha, exp_b3), lambda b: _validate_wire_payload(parent.codec, b, mode, parent.expected_k if mode == "sparse" else None), lambda b, sh, b3: parent._store_delta_bounded(VerifiedDeltaEnvelope(r_idx, slot, step_v, b, sh, b3, tok_v, mode, signer))); return
+                    self._read_and_commit_put(
+                        cl, exp_sha, exp_b3, signer, sig, _delta_preimage(r_idx, slot, step_v, tok_v, mode, exp_sha, exp_b3),
+                        ("delta", r_idx, slot), lambda: parent._win.check_delta(r_idx, slot), r_idx, None,
+                        lambda b: _validate_wire_payload(parent.codec, b, mode, parent.expected_k if mode == "sparse" else None),
+                        lambda b, sh, b3, ex_res: parent._store_delta_bounded(VerifiedDeltaEnvelope(r_idx, slot, step_v, b, sh, b3, tok_v, mode, signer), extra_reserved_bytes=ex_res),
+                    ); return
                 if len(parts) == 2 and parts[0] == "model" and parts[1].isdigit():
+                    pre = self._check_pre_body(parent.max_model_content_length)
+                    if pre is None: return
+                    cl, exp_sha, exp_b3, signer, sig = pre
                     r_idx = int(parts[1])
                     if signer != parent.coordinator_pubkey: self._send(403, b"only coordinator_pubkey may publish global model", close=True); return
-                    with parent._lock:
-                        if err := parent._win.check_model(r_idx): self._send(409, err.encode(), close=True); return
-                    self._read_and_commit_put(cl, exp_sha, exp_b3, signer, sig, _model_put_preimage(r_idx, exp_sha, exp_b3), validate_safetensors_bytes, lambda b, sh, b3: parent._store_model_bounded(r_idx, (b, sh, b3, sig))); return
+                    self._read_and_commit_put(
+                        cl, exp_sha, exp_b3, signer, sig, _model_put_preimage(r_idx, exp_sha, exp_b3),
+                        ("model", r_idx, -1), lambda: parent._win.check_model(r_idx), None, r_idx,
+                        validate_safetensors_bytes,
+                        lambda b, sh, b3, ex_res: parent._store_model_bounded(r_idx, (b, sh, b3, sig), extra_reserved_bytes=ex_res),
+                    ); return
                 self._send(404, b"unknown route", close=True)
 
             def do_GET(self) -> None:
@@ -280,7 +496,7 @@ class SafetensorsHTTPTransport(OuterTransport):
                 body, sha_h, b3_h, c_sig = item
                 self._send(200, body, {"X-CK-SHA256": sha_h, "X-CK-BLAKE3": b3_h, "X-CK-Coordinator-Signer": parent.coordinator_pubkey, "X-CK-Coordinator-Signature": c_sig})
 
-        self._server = http.server.ThreadingHTTPServer((self.host, self.requested_port), _Handler)
+        self._server = _BoundedThreadingHTTPServer((self.host, self.requested_port), _Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True); self._thread.start()
         return self.base_url
 
@@ -290,17 +506,68 @@ class SafetensorsHTTPTransport(OuterTransport):
     def __enter__(self) -> SafetensorsHTTPTransport: self.start(); return self
     def __exit__(self, *_: Any) -> None: self.stop()
 
-    def _put_signed(self, path: str, payload: bytes, headers_extra: Mapping[str, str]) -> tuple[str, str, float]:
-        if len(payload) > self.max_content_length: raise TransportError(f"payload {len(payload)} B exceeds max_content_length {self.max_content_length}")
+    def _read_bounded_http_response(self, resp: http.client.HTTPResponse, sock: Any, path: str, method: str, deadline: float, max_bytes: int) -> bytes:
+        if resp.status in (301, 302, 303, 307, 308):
+            raise TransportError(f"HTTP redirect ({resp.status} -> {resp.getheader('Location')!r}) forbidden by SSRF policy")
+        if resp.getheader("Transfer-Encoding") is not None:
+            raise TransportError(f"HTTP {method} {path} disallowed Transfer-Encoding response framing")
+        cl_all = resp.headers.get_all("Content-Length") if hasattr(resp.headers, "get_all") else ([resp.getheader("Content-Length")] if resp.getheader("Content-Length") is not None else [])
+        if not cl_all or len(cl_all) != 1 or not str(cl_all[0]).strip().isdigit():
+            raise TransportError(f"HTTP {method} {path} missing or invalid response Content-Length")
+        resp_cl = int(str(cl_all[0]).strip())
+        if resp_cl < 0 or resp_cl > max_bytes:
+            raise TransportError(f"HTTP {method} {path} response Content-Length {resp_cl} exceeds cap {max_bytes}")
+        if resp_cl == 0:
+            return b""
+        if (rem := deadline - time.monotonic()) <= 0:
+            raise TimeoutError(f"HTTP {method} wall-clock deadline exceeded before reading response body")
+        body = _read_exact_with_deadline(resp, sock, resp_cl, rem)
+        if len(body) != resp_cl:
+            raise TransportError(f"HTTP {method} {path} truncated response body ({len(body)} != {resp_cl})")
+        return body
+
+    def _put_signed(self, path: str, payload: bytes, headers_extra: Mapping[str, str], *, max_bytes: int | None = None) -> tuple[str, str, float]:
+        lim = self.max_content_length if max_bytes is None else max_bytes
+        if len(payload) > lim: raise TransportError(f"payload {len(payload)} B exceeds limit {lim}")
         sha_h, b3_h = hashlib.sha256(payload).hexdigest(), blake3.blake3(payload).hexdigest()
         headers = {"Content-Type": "application/octet-stream", "Content-Length": str(len(payload)), "X-CK-SHA256": sha_h, "X-CK-BLAKE3": b3_h, **headers_extra}
         if self.shared_secret is not None: headers["X-CK-Auth"] = self._auth_mac("PUT", path, sha_h, b3_h)
         t0 = time.monotonic()
+        deadline = t0 + max(0.05, self.socket_timeout_sec)
+        parsed = urllib.parse.urlparse(self.base_url)
+        conn = http.client.HTTPConnection(parsed.hostname or self.host, parsed.port or 80, timeout=max(0.05, deadline - time.monotonic()))
+        resp: http.client.HTTPResponse | None = None
         try:
-            with _NO_REDIRECT_OPENER.open(urllib.request.Request(f"{self.base_url}{path}", data=payload, method="PUT", headers=headers), timeout=self.socket_timeout_sec) as resp:
-                resp.read()
-                if resp.status != 200: raise TransportError(f"HTTP PUT {path} failed with status {resp.status}")
-        except urllib.error.HTTPError as exc: raise TransportError(f"HTTP PUT {path} rejected ({exc.code}): {exc.read().decode('utf-8', errors='replace')}") from exc
+            conn.connect()
+            if (rem := deadline - time.monotonic()) <= 0: raise TimeoutError("HTTP PUT wall-clock deadline exceeded after connect")
+            if conn.sock is not None: conn.sock.settimeout(rem)
+            conn.putrequest("PUT", path)
+            for hk, hv in headers.items(): conn.putheader(hk, hv)
+            conn.endheaders()
+            mv, off, send_err = memoryview(payload), 0, None
+            while off < len(mv):
+                if (rem := deadline - time.monotonic()) <= 0: raise TimeoutError("HTTP PUT wall-clock deadline exceeded during body send")
+                if conn.sock is not None: conn.sock.settimeout(rem)
+                try: conn.send(mv[off : off + 65_536])
+                except (BrokenPipeError, ConnectionResetError, OSError) as exc: send_err = exc; break
+                off += 65_536
+            if (rem := deadline - time.monotonic()) <= 0: raise TimeoutError("HTTP PUT wall-clock deadline exceeded waiting for response headers")
+            if conn.sock is not None: conn.sock.settimeout(rem)
+            try: resp = conn.getresponse()
+            except (http.client.HTTPException, BrokenPipeError, ConnectionResetError, OSError, TimeoutError) as exc:
+                cause = send_err if send_err is not None else exc
+                raise TransportError(f"HTTP PUT {path} rejected or aborted pre-body: {cause}") from cause
+            resp_body = self._read_bounded_http_response(resp, conn.sock, path, "PUT", deadline, self.max_put_response_bytes)
+            if resp.status != 200:
+                raise TransportError(f"HTTP PUT {path} rejected ({resp.status}): {resp_body.decode('utf-8', errors='replace')}")
+        except TransportError: raise
+        except (urllib.error.URLError, BrokenPipeError, ConnectionResetError, TimeoutError, http.client.HTTPException, OSError) as exc:
+            raise TransportError(f"HTTP PUT {path} transport error: {exc}") from exc
+        finally:
+            if resp is not None:
+                try: resp.close()
+                except Exception: pass
+            conn.close()
         elapsed = time.monotonic() - t0
         with self._lock: self._metrics.bytes_sent += len(payload); self._metrics.comm_sec += elapsed
         return sha_h, b3_h, elapsed
@@ -310,10 +577,10 @@ class SafetensorsHTTPTransport(OuterTransport):
         _validate_wire_payload(self.codec, payload, wire_mode, expected_k if expected_k is not None else (self.expected_k if wire_mode == "sparse" else None))
         sha_h, b3_h, pk_z32 = hashlib.sha256(payload).hexdigest(), blake3.blake3(payload).hexdigest(), z32_encode(ed25519_pubkey_from_seed(signer_seed_32b))
         sig_b64 = b64url_encode_nopad(ed25519_sign(signer_seed_32b, _delta_preimage(round_idx, slot_index, step, tokens_processed, wire_mode, sha_h, b3_h)))
-        _, _, elapsed = self._put_signed(f"/delta/{round_idx}/{slot_index}", payload, {"X-CK-Step": str(step), "X-CK-Tokens": str(tokens_processed), "X-CK-Mode": wire_mode, "X-CK-Signer": pk_z32, "X-CK-Signature": sig_b64})
+        _, _, elapsed = self._put_signed(f"/delta/{round_idx}/{slot_index}", payload, {"X-CK-Step": str(step), "X-CK-Tokens": str(tokens_processed), "X-CK-Mode": wire_mode, "X-CK-Signer": pk_z32, "X-CK-Signature": sig_b64}, max_bytes=self.max_delta_content_length)
         return TransportReceipt(round_idx, slot_index, step, tokens_processed, len(payload), sha_h, b3_h, elapsed)
 
-    def collect_round_deltas(self, round_idx: int, expected_slots: Sequence[int], *, min_workers: int = 3, timeout_sec: float = 60.0) -> dict[int, VerifiedDeltaEnvelope]:
+    def collect_round_deltas(self, round_idx: int, expected_slots: Sequence[int], *, min_workers: int = 3, timeout_sec: float = 60.0, finalize: bool = True) -> dict[int, VerifiedDeltaEnvelope]:
         exp_set = set(expected_slots)
         if min_workers < 1 or len(exp_set) < min_workers: raise TransportError(f"invalid quorum request: expected_slots={len(exp_set)} < min_workers={min_workers}")
         deadline = time.monotonic() + timeout_sec
@@ -321,30 +588,66 @@ class SafetensorsHTTPTransport(OuterTransport):
             while True:
                 bucket = self._deltas.get(round_idx, {}); found, rem = {s: bucket[s] for s in sorted(exp_set) if s in bucket}, deadline - time.monotonic()
                 if (len(found) == len(exp_set) or rem <= 0) and len(found) >= min_workers:
-                    self._win.finalized_rounds.add(round_idx); self._metrics.rounds_completed += 1; return found
+                    if finalize:
+                        self._win.commit_round(round_idx); self._deltas.pop(round_idx, None); self._metrics.rounds_completed += 1
+                    else:
+                        self._win.stage_round(round_idx)
+                    return found
                 if rem <= 0: raise TransportError(f"round {round_idx} quorum failed: {len(found)} < min_workers={min_workers}")
                 self._cond.wait(timeout=min(rem, 0.05))
+
+    def commit_round(self, round_idx: int) -> None:
+        with self._cond:
+            if round_idx in self._win.finalized_rounds:
+                return
+            self._win.commit_round(round_idx)
+            self._deltas.pop(round_idx, None)
+            self._metrics.rounds_completed += 1
+
+    def abort_round(self, round_idx: int) -> None:
+        with self._cond:
+            self._win.abort_round(round_idx)
+            self._deltas.pop(round_idx, None)
+            self._models.pop(round_idx, None)
 
     def broadcast_global_model(self, round_idx: int, payload: bytes, *, coordinator_seed_32b: bytes) -> str:
         try: validate_safetensors_bytes(payload)
         except ArtifactValidationError as exc: raise TransportError(f"refused non-safetensors model broadcast: {exc}") from exc
         sha_h, b3_h, pk_z32 = hashlib.sha256(payload).hexdigest(), blake3.blake3(payload).hexdigest(), z32_encode(ed25519_pubkey_from_seed(coordinator_seed_32b))
-        return self._put_signed(f"/model/{round_idx}", payload, {"X-CK-Signer": pk_z32, "X-CK-Signature": b64url_encode_nopad(ed25519_sign(coordinator_seed_32b, _model_put_preimage(round_idx, sha_h, b3_h)))})[1]
+        return self._put_signed(f"/model/{round_idx}", payload, {"X-CK-Signer": pk_z32, "X-CK-Signature": b64url_encode_nopad(ed25519_sign(coordinator_seed_32b, _model_put_preimage(round_idx, sha_h, b3_h)))}, max_bytes=self.max_model_content_length)[1]
 
     def fetch_global_model(self, round_idx: int, *, requester_seed_32b: bytes) -> bytes:
         path, req_ts, nonce, pk_z32 = f"/model/{round_idx}", int(time.time()), secrets.token_hex(16), z32_encode(ed25519_pubkey_from_seed(requester_seed_32b))
         headers = {"X-CK-Signer": pk_z32, "X-CK-Signature": b64url_encode_nopad(ed25519_sign(requester_seed_32b, _model_get_preimage(round_idx, req_ts, nonce))), "X-CK-Request-Timestamp": str(req_ts), "X-CK-Request-Nonce": nonce}
         if self.shared_secret is not None: headers["X-CK-Auth"] = self._auth_mac("GET", path, str(req_ts), nonce)
         t0 = time.monotonic()
+        deadline = t0 + max(0.05, self.socket_timeout_sec)
+        parsed = urllib.parse.urlparse(self.base_url)
+        conn = http.client.HTTPConnection(parsed.hostname or self.host, parsed.port or 80, timeout=max(0.05, deadline - time.monotonic()))
+        resp: http.client.HTTPResponse | None = None
         try:
-            with _NO_REDIRECT_OPENER.open(urllib.request.Request(f"{self.base_url}{path}", method="GET", headers=headers), timeout=self.socket_timeout_sec) as resp:
-                cl_hdr = resp.headers.get("Content-Length")
-                if cl_hdr is None or not cl_hdr.strip().isdigit() or int(cl_hdr.strip()) > self.max_content_length: raise TransportError("missing or oversized Content-Length on model response")
-                cl, raw_fp = int(cl_hdr.strip()), getattr(getattr(resp, "fp", None), "raw", None)
-                body = _read_exact_with_deadline(resp, getattr(raw_fp, "_sock", None), cl + 1, self.socket_timeout_sec)
-                if len(body) != cl: raise TransportError("model response length mismatch")
-                exp_sha, exp_b3, c_signer, c_sig = (resp.headers.get("X-CK-SHA256") or "").strip().lower(), (resp.headers.get("X-CK-BLAKE3") or "").strip().lower(), (resp.headers.get("X-CK-Coordinator-Signer") or "").strip(), (resp.headers.get("X-CK-Coordinator-Signature") or "").strip()
-        except (urllib.error.HTTPError, TimeoutError) as exc: raise TransportError(f"HTTP GET {path} failed: {exc}") from exc
+            conn.connect()
+            if (rem := deadline - time.monotonic()) <= 0: raise TimeoutError("HTTP GET wall-clock deadline exceeded after connect")
+            if conn.sock is not None: conn.sock.settimeout(rem)
+            conn.putrequest("GET", path)
+            for hk, hv in headers.items(): conn.putheader(hk, hv)
+            conn.endheaders()
+            if (rem := deadline - time.monotonic()) <= 0: raise TimeoutError("HTTP GET wall-clock deadline exceeded waiting for headers")
+            if conn.sock is not None: conn.sock.settimeout(rem)
+            resp = conn.getresponse()
+            body = self._read_bounded_http_response(resp, conn.sock, path, "GET", deadline, self.max_model_content_length if resp.status == 200 else self.max_put_response_bytes)
+            if resp.status != 200:
+                raise TransportError(f"HTTP GET {path} failed ({resp.status}): {body.decode('utf-8', errors='replace')}")
+            exp_sha, exp_b3 = (resp.getheader("X-CK-SHA256") or "").strip().lower(), (resp.getheader("X-CK-BLAKE3") or "").strip().lower()
+            c_signer, c_sig = (resp.getheader("X-CK-Coordinator-Signer") or "").strip(), (resp.getheader("X-CK-Coordinator-Signature") or "").strip()
+        except TransportError: raise
+        except (urllib.error.URLError, BrokenPipeError, ConnectionResetError, TimeoutError, http.client.HTTPException, OSError) as exc:
+            raise TransportError(f"HTTP GET {path} failed: {exc}") from exc
+        finally:
+            if resp is not None:
+                try: resp.close()
+                except Exception: pass
+            conn.close()
         act_sha, act_b3 = hashlib.sha256(body).hexdigest(), blake3.blake3(body).hexdigest()
         if not (hmac.compare_digest(exp_sha, act_sha) and hmac.compare_digest(exp_b3, act_b3)) or c_signer != self.coordinator_pubkey:
             raise TransportError("downloaded model failed digest or coordinator signer verification")
@@ -367,11 +670,19 @@ def evaluate_bakeoff_kill_gates(metrics: TransportMetrics, *, total_inner_steps:
     return BakeoffVerdict(metrics.transport_name, not kills, tuple(kills), util, metrics.bytes_per_step(total_inner_steps), max_rec)
 
 
-class HivemindTransportAdapter(OuterTransport):
+class HivemindTransportAdapter(_BudgetStoreMixin, OuterTransport):
     """Real hivemind 1.1.12 (MIT) DHT adapter using zero-pickle signed CKHM1 envelopes (live_dht=False is an offline shim)."""
-    def __init__(self, *, codec: SparseLoCoCodec, slot_signers: Mapping[int, str], coordinator_pubkey: str, expected_k: int | None = None, live_dht: bool = True, platform_override: str | None = None, max_buffered_rounds: int = 4, max_slots_per_round: int = 16, initial_peers: Sequence[str] = (), dht_host_maddrs: Sequence[str] = (), key_prefix: str = "ck-diloco-v1", dht_expiration_sec: float = 600.0, dht_factory: Callable[..., Any] | None = None) -> None:
+    def __init__(self, *, codec: SparseLoCoCodec, slot_signers: Mapping[int, str], coordinator_pubkey: str, expected_k: int | None = None, live_dht: bool = True, platform_override: str | None = None, max_buffered_rounds: int = 4, max_slots_per_round: int = 16, max_content_length: int | None = None, max_delta_content_length: int | None = None, max_model_content_length: int | None = None, max_round_buffered_bytes: int | None = None, max_total_buffered_bytes: int | None = None, initial_peers: Sequence[str] = (), dht_host_maddrs: Sequence[str] = (), key_prefix: str = "ck-diloco-v1", dht_expiration_sec: float = 600.0, dht_factory: Callable[..., Any] | None = None) -> None:
         self.slot_signers = _validate_slot_signers(slot_signers, coordinator_pubkey)
         self.allowed_signers, self._win = frozenset(self.slot_signers.values()), _RoundWindowState(max_buffered_rounds, max_slots_per_round)
+        d_lim, m_lim, r_lim, tot_lim = _resolve_budget_limits(
+            codec, len(self.slot_signers),
+            max_content_length=max_content_length, max_delta_content_length=max_delta_content_length,
+            max_model_content_length=max_model_content_length, max_round_buffered_bytes=max_round_buffered_bytes,
+            max_total_buffered_bytes=max_total_buffered_bytes,
+        )
+        self.max_delta_content_length, self.max_model_content_length = d_lim, m_lim
+        self.max_round_buffered_bytes, self.max_total_buffered_bytes = r_lim, tot_lim
         self.codec, self.coordinator_pubkey, self.expected_k, self.live_dht, self.platform, self.max_buffered_rounds, self.max_slots_per_round, self.initial_peers, self.dht_host_maddrs, self.key_prefix, self.dht_expiration_sec, self._dht_factory, self._dht = codec, coordinator_pubkey, expected_k, live_dht, platform_override or sys.platform, max_buffered_rounds, max_slots_per_round, tuple(initial_peers), tuple(dht_host_maddrs), key_prefix, dht_expiration_sec, dht_factory, None
         try: import hivemind; self._hivemind_mod, self.install_ok = hivemind, True  # type: ignore[import-not-found]
         except ImportError: self._hivemind_mod, self.install_ok = None, False
@@ -410,23 +721,21 @@ class HivemindTransportAdapter(OuterTransport):
         dht, pk_z32 = self._require_dht(), z32_encode(ed25519_pubkey_from_seed(signer_seed_32b))
         if self.slot_signers.get(slot_index) != pk_z32: raise TransportError(f"signer {pk_z32!r} not authorized for slot {slot_index}")
         if tokens_processed <= 0 or (err := self._win.check_delta(round_idx, slot_index)): raise TransportError(err or "tokens_processed must be > 0")
+        if len(payload) > self.max_delta_content_length: raise TransportError(f"delta payload {len(payload)} B exceeds max_delta_content_length {self.max_delta_content_length}")
         _validate_wire_payload(self.codec, payload, wire_mode, expected_k if expected_k is not None else (self.expected_k if wire_mode == "sparse" else None))
         sha_h, b3_h = hashlib.sha256(payload).hexdigest(), blake3.blake3(payload).hexdigest()
         sig_b64 = b64url_encode_nopad(ed25519_sign(signer_seed_32b, _delta_preimage(round_idx, slot_index, step, tokens_processed, wire_mode, sha_h, b3_h)))
         t0 = time.monotonic()
         if self.live_dht:
             self._dht_store(dht, f"{self.key_prefix}:delta:{round_idx}", _pack_ckhm_envelope({"kind": "delta", "round": round_idx, "slot": slot_index, "step": step, "tokens": tokens_processed, "mode": wire_mode, "sha256": sha_h, "blake3": b3_h, "signer": pk_z32, "sig": sig_b64}, payload), subkey=str(slot_index))
+            self._win.record_delta(round_idx, slot_index)
         else:
-            bucket = self._deltas.get(round_idx)
-            if bucket is None:
-                while len(self._deltas) >= self.max_buffered_rounds: self._deltas.popitem(last=False)
-                bucket = self._deltas[round_idx] = {}
-            bucket[slot_index] = VerifiedDeltaEnvelope(round_idx, slot_index, step, payload, sha_h, b3_h, tokens_processed, wire_mode, pk_z32)
-        self._win.record_delta(round_idx, slot_index); elapsed = time.monotonic() - t0; self._metrics.bytes_sent += len(payload); self._metrics.comm_sec += elapsed
+            self._store_delta_bounded(VerifiedDeltaEnvelope(round_idx, slot_index, step, payload, sha_h, b3_h, tokens_processed, wire_mode, pk_z32))
+        elapsed = time.monotonic() - t0; self._metrics.bytes_sent += len(payload); self._metrics.comm_sec += elapsed
         return TransportReceipt(round_idx, slot_index, step, tokens_processed, len(payload), sha_h, b3_h, elapsed)
 
     def _decode_dht_delta(self, round_idx: int, slot: int, raw_val: Any) -> VerifiedDeltaEnvelope:
-        hdr, payload = _unpack_ckhm_envelope(getattr(raw_val, "value", raw_val))
+        hdr, payload = _unpack_ckhm_envelope(getattr(raw_val, "value", raw_val), max_bytes=self.max_delta_content_length + 65_536)
         signer, sig_b64, step_v, tok_v, mode = str(hdr.get("signer") or ""), str(hdr.get("sig") or ""), hdr.get("step"), hdr.get("tokens"), str(hdr.get("mode") or "")
         act_sha, act_b3 = hashlib.sha256(payload).hexdigest(), blake3.blake3(payload).hexdigest()
         if hdr.get("kind") != "delta" or hdr.get("round") != round_idx or hdr.get("slot") != slot or self.slot_signers.get(slot) != signer or not isinstance(step_v, int) or isinstance(step_v, bool) or step_v < 0 or not isinstance(tok_v, int) or isinstance(tok_v, bool) or tok_v <= 0 or mode not in {"sparse", "dense", "dense_bf16"} or not (hmac.compare_digest(str(hdr.get("sha256") or ""), act_sha) and hmac.compare_digest(str(hdr.get("blake3") or ""), act_b3)):
@@ -436,13 +745,17 @@ class HivemindTransportAdapter(OuterTransport):
         _validate_wire_payload(self.codec, payload, mode, self.expected_k if mode == "sparse" else None)
         return VerifiedDeltaEnvelope(round_idx, slot, step_v, payload, act_sha, act_b3, tok_v, mode, signer)
 
-    def collect_round_deltas(self, round_idx: int, expected_slots: Sequence[int], *, min_workers: int = 3, timeout_sec: float = 60.0) -> dict[int, VerifiedDeltaEnvelope]:
+    def collect_round_deltas(self, round_idx: int, expected_slots: Sequence[int], *, min_workers: int = 3, timeout_sec: float = 60.0, finalize: bool = True) -> dict[int, VerifiedDeltaEnvelope]:
         dht, exp_set = self._require_dht(), set(expected_slots)
         if min_workers < 1 or len(exp_set) < min_workers: raise TransportError("invalid min_workers quorum")
         if not self.live_dht:
             bucket = self._deltas.get(round_idx, {}); found = {s: bucket[s] for s in sorted(exp_set) if s in bucket}
             if len(found) < min_workers: raise TransportError(f"hivemind round {round_idx} quorum missed ({len(found)} < {min_workers})")
-            self._win.finalized_rounds.add(round_idx); self._metrics.rounds_completed += 1; return found
+            if finalize:
+                self._win.commit_round(round_idx); self._deltas.pop(round_idx, None); self._metrics.rounds_completed += 1
+            else:
+                self._win.stage_round(round_idx)
+            return found
         deadline, key = time.monotonic() + timeout_sec, f"{self.key_prefix}:delta:{round_idx}"
         while True:
             try: res = dht.get(key, latest=True)
@@ -455,21 +768,39 @@ class HivemindTransportAdapter(OuterTransport):
                         except TransportError: continue
             rem = deadline - time.monotonic()
             if (len(found) == len(exp_set) or rem <= 0) and len(found) >= min_workers:
-                self._win.finalized_rounds.add(round_idx); self._metrics.rounds_completed += 1; self._metrics.bytes_received += sum(len(e.payload) for e in found.values()); return found
+                if finalize:
+                    self._win.commit_round(round_idx); self._metrics.rounds_completed += 1
+                else:
+                    self._win.stage_round(round_idx)
+                self._metrics.bytes_received += sum(len(e.payload) for e in found.values()); return found
             if rem <= 0: raise TransportError(f"hivemind live DHT round {round_idx} quorum missed ({len(found)} < {min_workers})")
             time.sleep(min(rem, 0.02))
+
+    def commit_round(self, round_idx: int) -> None:
+        if round_idx in self._win.finalized_rounds:
+            return
+        self._win.commit_round(round_idx)
+        self._deltas.pop(round_idx, None)
+        self._metrics.rounds_completed += 1
+
+    def abort_round(self, round_idx: int) -> None:
+        self._win.abort_round(round_idx)
+        self._deltas.pop(round_idx, None)
+        self._models.pop(round_idx, None)
 
     def broadcast_global_model(self, round_idx: int, payload: bytes, *, coordinator_seed_32b: bytes) -> str:
         dht = self._require_dht()
         if z32_encode(ed25519_pubkey_from_seed(coordinator_seed_32b)) != self.coordinator_pubkey: raise TransportError("only coordinator_pubkey may broadcast global model")
         if err := self._win.check_model(round_idx): raise TransportError(err)
+        if len(payload) > self.max_model_content_length: raise TransportError(f"model payload {len(payload)} B exceeds max_model_content_length {self.max_model_content_length}")
         validate_safetensors_bytes(payload); sha_h, b3_h = hashlib.sha256(payload).hexdigest(), blake3.blake3(payload).hexdigest()
         sig_b64 = b64url_encode_nopad(ed25519_sign(coordinator_seed_32b, _model_put_preimage(round_idx, sha_h, b3_h)))
-        if self.live_dht: self._dht_store(dht, f"{self.key_prefix}:model:{round_idx}", _pack_ckhm_envelope({"kind": "model", "round": round_idx, "sha256": sha_h, "blake3": b3_h, "signer": self.coordinator_pubkey, "sig": sig_b64}, payload))
+        if self.live_dht:
+            self._dht_store(dht, f"{self.key_prefix}:model:{round_idx}", _pack_ckhm_envelope({"kind": "model", "round": round_idx, "sha256": sha_h, "blake3": b3_h, "signer": self.coordinator_pubkey, "sig": sig_b64}, payload))
+            self._win.record_model(round_idx)
         else:
-            while len(self._models) >= self.max_buffered_rounds: self._models.popitem(last=False)
-            self._models[round_idx] = (payload, sha_h, b3_h, sig_b64)
-        self._win.record_model(round_idx); self._metrics.bytes_sent += len(payload); return b3_h
+            self._store_model_bounded(round_idx, (payload, sha_h, b3_h, sig_b64))
+        self._metrics.bytes_sent += len(payload); return b3_h
 
     def fetch_global_model(self, round_idx: int, *, requester_seed_32b: bytes) -> bytes:
         dht = self._require_dht()
@@ -478,7 +809,7 @@ class HivemindTransportAdapter(OuterTransport):
             try: res = dht.get(f"{self.key_prefix}:model:{round_idx}", latest=True)
             except Exception as exc: raise TransportError(f"hivemind DHT.get failed for model round {round_idx}: {exc}") from exc
             if res is None: raise TransportError(f"hivemind live DHT model round {round_idx} missing")
-            hdr, raw = _unpack_ckhm_envelope(getattr(res, "value", res))
+            hdr, raw = _unpack_ckhm_envelope(getattr(res, "value", res), max_bytes=self.max_model_content_length + 65_536)
             sha_h, b3_h, sig_b64 = str(hdr.get("sha256") or ""), str(hdr.get("blake3") or ""), str(hdr.get("sig") or "")
             if hdr.get("kind") != "model" or hdr.get("round") != round_idx or hdr.get("signer") != self.coordinator_pubkey or not (hmac.compare_digest(sha_h, hashlib.sha256(raw).hexdigest()) and hmac.compare_digest(b3_h, blake3.blake3(raw).hexdigest())):
                 raise TransportError("CKHM1 model header, signer, or digest mismatch")

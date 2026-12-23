@@ -115,7 +115,7 @@ def test_fit_math_tiers_spoof_metal_sysctl_gguf_header_and_darwin_guard(tmp_path
         with pytest.raises(FitProbeError):
             evaluate_fit(str(st_b), mode="infer-gguf", context_length=2048, backend="cpu", vram_gib=16.0, free_disk_gib=50.0)
 
-    # Item 8: Metal sysctl failure (rc=1, TimeoutExpired, OSError) -> UNMEASURED/22 (probe_complete=False), NEVER 2/3*RAM
+    # Item 8 + P1-7: Metal sysctl failure -> UNMEASURED/22; when sysctl == 0, exercise real ctypes Metal seam + fault injection!
     monkeypatch.setattr(fit_mod.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(fit_mod.shutil, "which", lambda n: "/usr/sbin/sysctl" if n == "sysctl" else None)
     for behavior in (
@@ -126,6 +126,63 @@ def test_fit_math_tiers_spoof_metal_sysctl_gguf_header_and_darwin_guard(tmp_path
         monkeypatch.setattr(fit_mod.subprocess, "run", behavior)
         r_m = evaluate_fit("qwen3-4b-q4_0", mode="infer-gguf", context_length=2048, backend="metal", free_disk_gib=50.0)
         assert r_m["verdict"] == "UNMEASURED" and r_m["exit_code"] == EXIT_UNMEASURED and r_m["hardware_probe"]["probe_complete"] is False
+
+    import ctypes as _ctypes
+    monkeypatch.setattr(fit_mod.subprocess, "run", lambda *a, **kw: type("P", (), {"returncode": 0, "stdout": "0\n"})())
+    if sys.platform == "darwin":
+        r_live = evaluate_fit("ck-150m", mode="train-pretrain", context_length=2048, backend="metal", free_disk_gib=50.0)
+        assert r_live["verdict"] == "FIT" and r_live["exit_code"] == 0 and r_live["available_vram_gib"] > 0
+
+    def _run_cdll_seam(*, dev_ptr: int = 0x1234, rec_sel: int = 0xA1, rel_sel: int = 0xB2, rec_val: int = 55_662_788_608, missing_lib: bool = False, getter_raises: bool = False) -> tuple[int | None, list[tuple[Any, ...]]]:
+        calls: list[tuple[Any, ...]] = []
+        class _Fn:
+            def __init__(self, fn): self._fn = fn; self.restype = None; self.argtypes = None
+            def __call__(self, *a): return self._fn(*a)
+        class _FakeMetal:
+            def __init__(self): self.MTLCreateSystemDefaultDevice = _Fn(lambda: dev_ptr)
+        class _FakeObjc:
+            def __init__(self):
+                self.sel_registerName = _Fn(lambda s: rec_sel if s == b"recommendedMaxWorkingSetSize" else rel_sel)
+        def _fake_cdll(path: str):
+            if missing_lib: raise OSError(f"missing {path}")
+            return _FakeMetal() if "Metal" in path else _FakeObjc()
+        def _fake_cfunctype(restype, *argtypes):
+            def _bind(spec):
+                sym = spec[0]
+                if sym == "objc_release":
+                    def _rel(d):
+                        calls.append(("objc_release", d))
+                    return _rel
+                def _inv(d, sel):
+                    calls.append((d, sel))
+                    if sel == rec_sel and getter_raises:
+                        raise RuntimeError("getter boom")
+                    return rec_val if restype is not None else None
+                return _inv
+            return _bind
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "torch", None)
+            mp.setattr(_ctypes, "CDLL", _fake_cdll)
+            mp.setattr(_ctypes, "CFUNCTYPE", _fake_cfunctype)
+            return fit_mod._detect_metal_recommended_working_set_bytes(), calls
+
+    val_ok, c_ok = _run_cdll_seam()
+    assert val_ok == 55_662_788_608 and c_ok == [(0x1234, 0xA1), (0x1234, 0xB2)]
+    val_nd, c_nd = _run_cdll_seam(dev_ptr=0)
+    assert val_nd is None and c_nd == []
+    val_ml, c_ml = _run_cdll_seam(missing_lib=True)
+    assert val_ml is None and c_ml == []
+    val_nr, c_nr = _run_cdll_seam(rec_sel=0)
+    assert val_nr is None and c_nr == [(0x1234, 0xB2)]
+    val_nl, c_nl = _run_cdll_seam(rel_sel=0)
+    assert val_nl == 55_662_788_608 and c_nl == [(0x1234, 0xA1), ("objc_release", 0x1234)]
+    val_ex, c_ex = _run_cdll_seam(getter_raises=True)
+    assert val_ex is None and c_ex == [(0x1234, 0xA1), (0x1234, 0xB2)]
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "torch", None)
+        mp.setattr(_ctypes, "CDLL", lambda p: (_ for _ in ()).throw(OSError("no metal")))
+        r_m0_none = evaluate_fit("ck-150m", mode="train-pretrain", context_length=2048, backend="metal", free_disk_gib=50.0)
+        assert r_m0_none["verdict"] == "UNMEASURED" and r_m0_none["exit_code"] == EXIT_UNMEASURED and r_m0_none["hardware_probe"]["probe_complete"] is False
     monkeypatch.undo()
 
     # Item 8: GGUF header rejects non-zero padding and overlapping offsets; darwin /var link exempted while user symlink fails

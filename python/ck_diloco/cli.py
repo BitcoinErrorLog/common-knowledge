@@ -67,12 +67,13 @@ def _cmd_diloco_run(args: argparse.Namespace) -> int:
         if args.checkpoint_in:
             if not args.manifest:
                 raise ValueError("--manifest is required when using --checkpoint-in")
-            loaded = load_and_verify_checkpoint(Path(args.checkpoint_in), loads_strict_ijson(read_file_bounded_nofollow(Path(args.manifest), max_bytes=4_194_304)), expected_coordinator_pubkey=args.expected_coordinator_pubkey, materialize_tensors=True)
+            m_obj = loads_strict_ijson(read_file_bounded_nofollow(Path(args.manifest), max_bytes=4_194_304))
+            loaded = load_and_verify_checkpoint(Path(args.checkpoint_in), m_obj, expected_coordinator_pubkey=args.expected_coordinator_pubkey, materialize_tensors=True)
             if not loaded["model_weights"]:
                 raise CheckpointError("checkpoint resume failed: model_weights empty")
             cfg, ts = DiLoCoConfig.from_dict(loaded["config"]), loaded["trainer_state"]
             rkw.update({k: loaded[k] for k in ("model_weights", "outer_opt_state", "inner_optim_slots", "slot_weights_slots", "ef_residuals_slots")})
-            rkw.update({"rng_state": loaded["rng_state"], "global_step": int(loaded["data_stream_cursor"]["global_step"]), "outer_round": int(ts["outer_round"]), "g_ema": ts.get("g_ema"), "trailing_losses": ts.get("trailing_losses", ()), "round_tokens": ts.get("round_tokens"), "churn_schedule": ChurnSchedule(**ts["churn_schedule"]) if isinstance(ts.get("churn_schedule"), dict) else None})
+            rkw.update({"rng_state": loaded["rng_state"], "global_step": int(m_obj["global_step"]), "outer_round": int(m_obj["outer_round"]), "g_ema": ts.get("g_ema"), "trailing_losses": ts.get("trailing_losses", ()), "round_tokens": ts.get("round_tokens"), "churn_schedule": ChurnSchedule(**ts["churn_schedule"]) if isinstance(ts.get("churn_schedule"), dict) else None})
         stream = DeterministicTokenStream([Path(s) for s in args.shard], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=args.dataset_manifest_blake3, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
         p_stream = DeterministicTokenStream([Path(s) for s in args.probe_shard], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=args.dataset_manifest_blake3, pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
         runner = DiLoCoRunner(cfg, stream, probe_stream=p_stream, **rkw)
