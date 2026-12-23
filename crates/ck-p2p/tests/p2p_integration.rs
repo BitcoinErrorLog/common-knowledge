@@ -515,6 +515,51 @@ fn mk_gguf_opts(
     b
 }
 
+fn mk_gguf_2d(
+    arch: &str,
+    file_type: u32,
+    license: Option<&str>,
+    tensor_name: &str,
+    tensor_dt: u32,
+) -> Vec<u8> {
+    let kvc = 2u64 + u64::from(license.is_some());
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(kvc.to_le_bytes());
+    let push_s = |out: &mut Vec<u8>, s: &str| {
+        out.extend((s.len() as u64).to_le_bytes());
+        out.extend(s.as_bytes());
+    };
+    push_s(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    push_s(&mut b, arch);
+    push_s(&mut b, "general.file_type");
+    b.extend(4u32.to_le_bytes());
+    b.extend(file_type.to_le_bytes());
+    if let Some(lic) = license {
+        push_s(&mut b, "general.license");
+        b.extend(8u32.to_le_bytes());
+        push_s(&mut b, lic);
+    }
+    push_s(&mut b, tensor_name);
+    b.extend(2u32.to_le_bytes());
+    let (d0, payload_len): (u64, usize) = match tensor_dt {
+        2 => (32, 18),
+        12 => (256, 144),
+        14 => (256, 210),
+        _ => (4, 16),
+    };
+    b.extend(d0.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(tensor_dt.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.resize(b.len().div_ceil(32) * 32, 0);
+    b.extend(vec![0u8; payload_len]);
+    b
+}
+
 #[test]
 fn gguf_optional_license_spdx_enforcement_and_large_json_cap() {
     let dir = tdir("gguf_json");
@@ -528,41 +573,50 @@ fn gguf_optional_license_spdx_enforcement_and_large_json_cap() {
         media_type: "application/octet-stream".into(),
     };
 
-    // Valid GGUF from convert_hf_to_gguf.py (architecture + file_type, omitted general.license) passes.
-    let g_nolic = mk_gguf_custom(Some("qwen3"), Some(2), None, false);
+    // Valid GGUF from convert_hf_to_gguf.py (architecture + file_type, omitted general.license) passes for both F32 and 2D Q4_0.
+    let g_nolic = mk_gguf_custom(Some("qwen3"), Some(0), None, false);
     let p_nolic = dir.join("qwen3-nolic.gguf");
     fs::write(&p_nolic, &g_nolic).unwrap();
     verify_artifact_file_streaming(&p_nolic, &ent_for("qwen3-nolic.gguf", g_nolic.len() as u64))
         .unwrap();
 
+    let g_q4_nolic = mk_gguf_2d("qwen3", 2, None, "blk.0.attn_q.weight", 2);
+    let p_q4_nolic = dir.join("qwen3-q4-nolic.gguf");
+    fs::write(&p_q4_nolic, &g_q4_nolic).unwrap();
+    verify_artifact_file_streaming(
+        &p_q4_nolic,
+        &ent_for("qwen3-q4-nolic.gguf", g_q4_nolic.len() as u64),
+    )
+    .unwrap();
+
     // Valid GGUF with permissive general.license passes.
-    let g_oklic = mk_gguf_custom(Some("qwen3"), Some(2), Some("Apache-2.0"), false);
+    let g_oklic = mk_gguf_2d("qwen3", 2, Some("Apache-2.0"), "blk.0.attn_q.weight", 2);
     let p_oklic = dir.join("qwen3-oklic.gguf");
     fs::write(&p_oklic, &g_oklic).unwrap();
     verify_artifact_file_streaming(&p_oklic, &ent_for("qwen3-oklic.gguf", g_oklic.len() as u64))
         .unwrap();
 
-    // Denied licenses, wrong license value type, and missing architecture or file_type all fail closed.
+    // Denied licenses, wrong KV types, missing architecture/file_type, missing primary dtype, and disallowed mixed-K fallback all fail closed.
     for (name, raw) in [
         (
             "nc.gguf",
-            mk_gguf_custom(Some("qwen3"), Some(2), Some("CC-BY-NC-4.0"), false),
+            mk_gguf_custom(Some("qwen3"), Some(0), Some("CC-BY-NC-4.0"), false),
         ),
         (
             "gpl.gguf",
-            mk_gguf_custom(Some("qwen3"), Some(2), Some("GPL-3.0"), false),
+            mk_gguf_custom(Some("qwen3"), Some(0), Some("GPL-3.0"), false),
         ),
         (
             "gpl-only.gguf",
-            mk_gguf_custom(Some("qwen3"), Some(2), Some("GPL-3.0-only"), false),
+            mk_gguf_custom(Some("qwen3"), Some(0), Some("GPL-3.0-only"), false),
         ),
         (
             "bad-lic-type.gguf",
-            mk_gguf_custom(Some("qwen3"), Some(2), None, true),
+            mk_gguf_custom(Some("qwen3"), Some(0), None, true),
         ),
         (
             "no-arch.gguf",
-            mk_gguf_custom(None, Some(2), Some("Apache-2.0"), false),
+            mk_gguf_custom(None, Some(0), Some("Apache-2.0"), false),
         ),
         (
             "no-ft.gguf",
@@ -570,11 +624,11 @@ fn gguf_optional_license_spdx_enforcement_and_large_json_cap() {
         ),
         (
             "empty-arch.gguf",
-            mk_gguf_opts(Some(""), false, Some(2), false, None, false, None, 0),
+            mk_gguf_opts(Some(""), false, Some(0), false, None, false, None, 0),
         ),
         (
             "bad-arch-type.gguf",
-            mk_gguf_opts(None, true, Some(2), false, None, false, None, 0),
+            mk_gguf_opts(None, true, Some(0), false, None, false, None, 0),
         ),
         (
             "bad-ft-type.gguf",
@@ -587,6 +641,14 @@ fn gguf_optional_license_spdx_enforcement_and_large_json_cap() {
         (
             "incompat-dt.gguf",
             mk_gguf_opts(Some("qwen3"), false, Some(0), false, None, false, None, 8),
+        ),
+        (
+            "q4-missing-primary.gguf",
+            mk_gguf_custom(Some("qwen3"), Some(2), None, false),
+        ),
+        (
+            "mixedk-core-fallback.gguf",
+            mk_gguf_2d("qwen3", 14, None, "blk.0.attn_q.weight", 14),
         ),
         (
             "align-16.gguf",

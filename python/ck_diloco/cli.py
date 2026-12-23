@@ -71,6 +71,7 @@ def _cmd_diloco_run(args: argparse.Namespace) -> int:
             m_obj = jread(args.manifest, 4_194_304)
             loaded = load_and_verify_checkpoint(
                 Path(args.checkpoint_in), m_obj,
+                expected_dataset_manifest_blake3=args.expected_dataset_manifest_blake3,
                 project_record=jread(args.project_record, 262_144) if args.project_record else None,
                 experiment_record=jread(args.experiment_record, 262_144) if args.experiment_record else None,
                 parent_checkpoint_record=jread(args.parent_checkpoint_record, 4_194_304) if args.parent_checkpoint_record else None,
@@ -110,7 +111,8 @@ def _cmd_parity_verify(args: argparse.Namespace) -> int:
             checkpoint_dir=Path(args.checkpoint_dir), checkpoint_manifest=jread(args.manifest, 4_194_304),
             dataset_shard_paths=[Path(s) for s in args.shard], probe_shard_paths=[Path(s) for s in args.probe_shard],
             reference_trace=jread(args.reference_trace, 16_777_216), resumed_steps=args.steps, hardware_parity_profile=args.profile,
-            test_profile=args.test_profile, project_record=jread(args.project_record, 262_144) if args.project_record else None,
+            test_profile=args.test_profile, expected_dataset_manifest_blake3=args.expected_dataset_manifest_blake3,
+            project_record=jread(args.project_record, 262_144) if args.project_record else None,
             experiment_record=jread(args.experiment_record, 262_144) if args.experiment_record else None,
             parent_checkpoint_record=jread(args.parent_checkpoint_record, 4_194_304) if args.parent_checkpoint_record else None,
             allow_cross_project_fork_anchor=bool(args.allow_cross_project_fork_anchor),
@@ -170,7 +172,8 @@ def register_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]
         ("--parent-checkpoint-record", {"default": None}), ("--parent-project-record", {"default": None}),
         ("--parent-experiment-record", {"default": None}), ("--allow-cross-project-fork-anchor", {"action": "store_true"}),
         ("--expected-project-uri", {"default": None}), ("--expected-project-blake3", {"default": None}),
-        ("--expected-coordinator-pubkey", {"default": None}), ("--expected-parent-project-uri", {"default": None}),
+        ("--expected-coordinator-pubkey", {"default": None}), ("--expected-dataset-manifest-blake3", {"default": None}),
+        ("--expected-parent-project-uri", {"default": None}),
         ("--expected-parent-checkpoint-blake3", {"default": None}), ("--expected-parent-coordinator-pubkey", {"default": None}),
         ("--dataset-manifest-blake3", {"default": "d" * 64}), ("--trace-out", {"default": None}),
     ), _cmd_diloco_run)
@@ -183,7 +186,8 @@ def register_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]
         ("--parent-checkpoint-record", {"default": None}), ("--parent-project-record", {"default": None}),
         ("--parent-experiment-record", {"default": None}), ("--allow-cross-project-fork-anchor", {"action": "store_true"}),
         ("--expected-project-uri", {"default": None}), ("--expected-project-blake3", {"default": None}),
-        ("--expected-coordinator-pubkey", {"default": None}), ("--expected-parent-project-uri", {"default": None}),
+        ("--expected-coordinator-pubkey", {"default": None}), ("--expected-dataset-manifest-blake3", {"default": None}),
+        ("--expected-parent-project-uri", {"default": None}),
         ("--expected-parent-checkpoint-blake3", {"default": None}), ("--expected-parent-coordinator-pubkey", {"default": None}),
         ("--bt-peer", {"default": None}), ("--bt-staged-dir", {"default": None}), ("--https-mirror-url", {"default": None}),
         ("--https-staged-dir", {"default": None}), ("--allow-loopback-http-mirror", {"action": "store_true"}), ("--locator-report", {"default": None}),

@@ -806,27 +806,48 @@ fn validate_gguf_file(file: File, tot: u64) -> Result<(), P2pError> {
     }
     let end_ok = (req & 3) == 3 && r.stream_position()? <= MAX_GGUF_META;
     ok_e(end_ok, I, "GGUF meta")?;
-    let (_, allowed_dts) = some_e(
-        file_type.and_then(ck_core::validators::gguf_file_type_profile),
+    let ft = some_e(file_type, I, "GGUF file_type")?;
+    let (primary, allowed_dts) = some_e(
+        ck_core::validators::gguf_file_type_profile(ft),
         I,
         "GGUF file_type",
     )?;
+    let is_mixed_k = (10..=17).contains(&ft);
     let (mut spans, mut tnames) = (Vec::with_capacity(tc as usize), BTreeSet::new());
+    let (mut w2d_total, mut w2d_primary) = (0usize, 0usize);
     for _ in 0..tc {
         let (nm, nd) = (r_gstr(&mut r)?, ru(&mut r, 4)?);
-        let tok = !nm.is_empty() && nm.len() <= 64 && tnames.insert(nm) && (1..=4).contains(&nd);
+        let tok =
+            !nm.is_empty() && nm.len() <= 64 && tnames.insert(nm.clone()) && (1..=4).contains(&nd);
         ok_e(tok, I, "tensor")?;
-        let mut ne = 1u64;
-        for _ in 0..nd {
+        let (mut ne, mut d0) = (1u64, 0u64);
+        for dim_i in 0..nd {
             let d = ru(&mut r, 8)?;
+            if dim_i == 0 {
+                d0 = d;
+            }
             ne = some_e((d > 0).then(|| ne.checked_mul(d)).flatten(), I, "dim")?;
         }
         let (dt, off) = (ru(&mut r, 4)?, ru(&mut r, 8)?);
-        ok_e(
-            u32::try_from(dt).is_ok_and(|g| allowed_dts.contains(&g)),
-            I,
-            "GGUF ggml_type compat",
-        )?;
+        let gt = u32::try_from(dt).map_err(|_| I("GGML type".into()))?;
+        let nd_u32 = u32::try_from(nd).map_err(|_| I("tensor".into()))?;
+        ok_e(allowed_dts.contains(&gt), I, "GGUF ggml_type compat")?;
+        let low = nm.to_ascii_lowercase();
+        if !ck_core::validators::is_gguf_utility(&low, nd_u32, gt) {
+            w2d_total += 1;
+            if gt == primary {
+                w2d_primary += 1;
+            } else if is_mixed_k {
+                ok_e(
+                    ck_core::validators::is_gguf_fallback_role(&low),
+                    I,
+                    "GGUF fallback quant on core weight",
+                )?;
+            } else {
+                let eo = low.split('.').any(|s| matches!(s, "token_embd" | "output"));
+                ok_e(matches!(gt, 0 | 1 | 30) && eo, I, "GGUF pure needs primary")?;
+            }
+        }
         let (bs, bb, fdt) = match dt {
             0 => (1, 4, "F32"),
             1 => (1, 2, "F16"),
@@ -838,10 +859,23 @@ fn validate_gguf_file(file: File, tot: u64) -> Result<(), P2pError> {
             34 | 35 => (256, if dt == 34 { 54 } else { 66 }, ""),
             _ => return Err(I("GGML type".into())),
         };
-        ok_e(off % align == 0 && ne % bs == 0, I, "align/block")?;
+        ok_e(off % align == 0 && d0 % bs == 0, I, "align/block")?;
         let sz = some_e((ne / bs).checked_mul(bb), I, "size")?;
         spans.push((off, some_e(off.checked_add(sz), I, "end")?, fdt));
     }
+    if is_mixed_k && w2d_total > 0 {
+        ok_e(
+            w2d_primary.saturating_mul(2) >= w2d_total,
+            I,
+            "GGUF mixed <50% primary",
+        )?;
+    }
+    let needs_primary = w2d_total > 0 || (tc > 0 && !matches!(primary, 0 | 1 | 30));
+    ok_e(
+        !needs_primary || w2d_primary > 0,
+        I,
+        "GGUF needs >=1 primary core weight",
+    )?;
     let pos = r.stream_position()?;
     let ds = some_e(pos.div_ceil(align).checked_mul(align), I, "ds")?;
     ok_e(ds <= tot, I, "GGUF EOF")?;

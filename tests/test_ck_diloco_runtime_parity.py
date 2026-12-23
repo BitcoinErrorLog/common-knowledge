@@ -1094,14 +1094,17 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
         {**{k: v for k, v in proj_b.items() if k != "signature"}, "name": "Conflicting Duplicate"},
         proj_b_path, fork_seed,
     )
+    dup_parent = tmp_path / "dup_stage_check"
+    dup_parent.mkdir()
     with pytest.raises(CheckpointError, match="conflicting duplicate record URI"):
         runner.save_checkpoint(
-            checkpoint_dir=tmp_path / "fork_dup_conflict", project_record=proj_b, experiment_record=exp_b,
+            checkpoint_dir=dup_parent / "fork_dup_conflict", project_record=proj_b, experiment_record=exp_b,
             parent_checkpoint_record=fork_m, prior_records=[conflict_proj],
             seed_32b=fork_seed, created_at_micros=1_797_772_260_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
         )
+    assert list(dup_parent.iterdir()) == []
 
-    # 5b. Bundled DatasetManifest binding: matching exp dataset_manifest_ref and manifest dataset_manifest_blake3 passes; mismatch rejects.
+    # 5b. Bundled AND omitted DatasetManifest binding: matching exp dataset_manifest_ref and manifest dataset_manifest_blake3 passes; mismatch rejects even when DatasetManifest is omitted.
     from ck_diloco.spdx_gate import build_permissive_dataset
     ds_docs = []
     for i in range(12):
@@ -1134,15 +1137,118 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
     ds_ok_dir = tmp_path / "ds_ckpt_ok"
     ds_ok_m, _ = r_ds_ok.save_checkpoint(checkpoint_dir=ds_ok_dir, project_record=proj_b, experiment_record=exp_ds, prior_records=[ds_m], seed_32b=fork_seed, created_at_micros=1_797_772_300_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
     assert load_and_verify_checkpoint(ds_ok_dir, ds_ok_m, expected_coordinator_pubkey=fork_pk)["publisher_authorized"] is True
-    # Mismatched manifest dataset_manifest_blake3 vs bundled DatasetManifest must fail closed!
+    # Mismatched manifest dataset_manifest_blake3 vs bundled DatasetManifest AND omitted DatasetManifest must both fail closed!
     st_ds_bad = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3="a" * 64, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
     r_ds_bad = DiLoCoRunner(cfg, st_ds_bad, probe_stream=st2)
     ds_bad_dir = tmp_path / "ds_ckpt_bad"
     ds_bad_m, _ = r_ds_bad.save_checkpoint(checkpoint_dir=ds_bad_dir, project_record=proj_b, experiment_record=exp_ds, prior_records=[ds_m], seed_32b=fork_seed, created_at_micros=1_797_772_350_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
     with pytest.raises(CheckpointError, match="disagrees with CheckpointManifest dataset_manifest_blake3"):
         load_and_verify_checkpoint(ds_bad_dir, ds_bad_m, expected_coordinator_pubkey=fork_pk)
+    ds_omit_dir = tmp_path / "ds_ckpt_omit_bad"
+    ds_omit_m, _ = r_ds_bad.save_checkpoint(checkpoint_dir=ds_omit_dir, project_record=proj_b, experiment_record=exp_ds, prior_records=[], seed_32b=fork_seed, created_at_micros=1_797_772_360_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    with pytest.raises(CheckpointError, match="disagrees with CheckpointManifest dataset_manifest_blake3"):
+        load_and_verify_checkpoint(ds_omit_dir, ds_omit_m, expected_coordinator_pubkey=fork_pk)
 
-    # 6 & 7. Standard BEP 52 BitTorrent v2 wire peer (normal, early TCP close before 68B reply, tampered block, control-message flood, CLI opt-in, DNS deadline)!
+    # 5c. Bundled ContributionRecord (gradient_step) verifies without KeyError and rejects tampered artifact_blake3!
+    from ck_core.paths import build_contribution_path, step_bucket
+    contrib_seed = bytes.fromhex("66" * 32)
+    contrib_pk = pubkey_z32_from_seed(contrib_seed)
+    contrib_ts = 1_797_772_150_000_000
+    contrib_tid = crockford_encode_timestamp_id(contrib_ts)
+    contrib_path = build_contribution_path(same_slug, same_exp_id, 9, contrib_tid)
+    art_b3 = "7" * 64
+    contrib_rec = sign_public_record(
+        {
+            "schema_version": "common-knowledge.contribution.v1",
+            "timestamp_id": contrib_tid,
+            "author_pubkey": contrib_pk,
+            "project_slug": same_slug,
+            "project_uri": proj_b_uri,
+            "experiment_id": same_exp_id,
+            "experiment_uri": f"pubky://{fork_pk}{exp_b_path}",
+            "created_at": contrib_ts,
+            "step_bucket": step_bucket(9),
+            "target_step": 9,
+            "kind": "gradient_step",
+            "license_spdx": "Apache-2.0",
+            "parent_checkpoint_uri": f"pubky://{fork_pk}{fork_m['signature']['canonical_storage_path']}",
+            "parent_checkpoint_blake3": blake3.blake3(canonicalize_jcs(fork_m)).hexdigest(),
+            "parent_bundle_merkle_blake3": fork_m["bundle_merkle_blake3"],
+            "base_step": 4,
+            "worker_slot": 0,
+            "inner_steps_completed": 5,
+            "tokens_processed": 1024,
+            "local_train_loss": 3.5,
+            "compression": {"scheme": "none"},
+            "artifact": {
+                "relative_path": "delta_slot_0.safetensors",
+                "format": "safetensors",
+                "byte_length": 1024,
+                "sha256": "5" * 64,
+                "blake3": art_b3,
+                "pieces_root": "6" * 64,
+                "locators": [
+                    {"scheme": "btih-v2", "infohash_v2": "8" * 64, "torrent_name": "delta.safetensors", "piece_length": 16384, "is_multi_file": False, "single_file_pieces_root": "6" * 64},
+                    {"scheme": "https", "url": "https://mirror.example.org/ck/delta.safetensors", "supports_range": True, "bep19_webseed": True},
+                ],
+            },
+            "hardware_attestation": {"accelerator": "cpu", "precision": "fp32", "wall_time_sec": 1.0},
+        },
+        contrib_path, contrib_seed,
+    )
+    contrib_uri = f"pubky://{contrib_pk}{contrib_path}"
+    contrib_b3 = blake3.blake3(canonicalize_jcs(contrib_rec)).hexdigest()
+    contrib_ok_dir = tmp_path / "fork_with_contrib_ok"
+    contrib_ok_m, _ = runner.save_checkpoint(
+        checkpoint_dir=contrib_ok_dir, project_record=proj_b, experiment_record=exp_b,
+        parent_checkpoint_record=fork_m, prior_records=[contrib_rec],
+        included_contributions=[{"contribution_uri": contrib_uri, "contribution_record_blake3": contrib_b3, "contributor_pubkey": contrib_pk, "artifact_blake3": art_b3}],
+        seed_32b=fork_seed, created_at_micros=1_797_772_370_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+    )
+    assert load_and_verify_checkpoint(contrib_ok_dir, contrib_ok_m, expected_coordinator_pubkey=fork_pk)["publisher_authorized"] is True
+    contrib_bad_dir = tmp_path / "fork_with_contrib_bad"
+    contrib_bad_m, _ = runner.save_checkpoint(
+        checkpoint_dir=contrib_bad_dir, project_record=proj_b, experiment_record=exp_b,
+        parent_checkpoint_record=fork_m, prior_records=[contrib_rec],
+        included_contributions=[{"contribution_uri": contrib_uri, "contribution_record_blake3": contrib_b3, "contributor_pubkey": contrib_pk, "artifact_blake3": "9" * 64}],
+        seed_32b=fork_seed, created_at_micros=1_797_772_380_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+    )
+    with pytest.raises(CheckpointError, match="artifact\\.blake3 disagrees"):
+        load_and_verify_checkpoint(contrib_bad_dir, contrib_bad_m, expected_coordinator_pubkey=fork_pk)
+
+    # 5d. Project-only trust anchors accept expected_project_uri for project-authored experiment and reject attacker-authored bundled ExperimentRecord!
+    assert load_and_verify_checkpoint(fork_dir, fork_m, expected_project_uri=proj_b_uri, allow_cross_project_fork_anchor=True)["publisher_authorized"] is True
+    evil_seed = bytes.fromhex("88" * 32)
+    evil_pk = pubkey_z32_from_seed(evil_seed)
+    proj_a_b3 = blake3.blake3(canonicalize_jcs(proj_a)).hexdigest()
+    evil_exp_id = crockford_encode_timestamp_id(1_797_769_100_000_000)
+    evil_exp_path = f"/pub/common-knowledge/v1/experiments/{same_slug}/{evil_exp_id}.json"
+    evil_exp = sign_public_record(
+        {**{k: v for k, v in exp_a.items() if k != "signature"}, "experiment_id": evil_exp_id, "created_at": 1_797_769_100_000_000, "author_pubkey": evil_pk, "coordinator_pubkey": evil_pk},
+        evil_exp_path, evil_seed,
+    )
+    r_evil = DiLoCoRunner(cfg, st1, probe_stream=st2)
+    evil_dir = tmp_path / "evil_proj_anchor"
+    evil_m, _ = r_evil.save_checkpoint(checkpoint_dir=evil_dir, project_record=proj_a, experiment_record=evil_exp, seed_32b=evil_seed, created_at_micros=1_797_772_390_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    for bad_anchor_kw in (
+        {"expected_project_uri": proj_a_uri},
+        {"expected_project_blake3": proj_a_b3},
+        {"project_record": proj_a},
+    ):
+        with pytest.raises(CheckpointError, match="bundled ExperimentRecord not authored by pinned ProjectRecord owner"):
+            load_and_verify_checkpoint(evil_dir, evil_m, **bad_anchor_kw)
+    evil_fork_dir = tmp_path / "evil_parent_anchor"
+    r_evil.run_steps(4)
+    evil_fork_m, _ = r_evil.save_checkpoint(
+        checkpoint_dir=evil_fork_dir, project_record=proj_b, experiment_record=exp_b,
+        parent_checkpoint_record=evil_m, allow_cross_project_fork_anchor=True,
+        parent_project_record=proj_a, parent_experiment_record=evil_exp,
+        seed_32b=fork_seed, created_at_micros=1_797_772_400_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40,
+    )
+    with pytest.raises(CheckpointError, match="bundled parent ExperimentRecord not authored by parent ProjectRecord owner"):
+        load_and_verify_checkpoint(evil_fork_dir, evil_fork_m, expected_coordinator_pubkey=fork_pk, allow_cross_project_fork_anchor=True, expected_parent_project_uri=proj_a_uri)
+
+    # 6 & 7. Standard BEP 52 BitTorrent v2 wire peer (normal, early TCP close before 68B reply, tampered block, control-message flood, CLI opt-in, DNS subprocess isolation)!
     trace_p = tmp_path / "ref_trace.json"
     trace_p.write_text(json.dumps(ref_trace), encoding="utf-8")
     fork_tname = str(next(l for l in fork_m["bundle_locators"] if l["scheme"] == "btih-v2")["torrent_name"])
@@ -1161,23 +1267,65 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
         assert bad_res is False and bad_bytes == 0
         flood_res, flood_bytes = _verify_bep52_peer(addr_flood, fork_m, allow_loopback=True, timeout_sec=10.0)
         assert flood_res is False and flood_bytes == 0
+        assert _verify_bep52_peer(addr_ok, fork_m, allow_loopback=True, timeout_sec=0.0) == (False, 0)
+        assert _verify_https_mirror(http_url, fork_m, allow_loopback_http=True, timeout_sec=0.0) == (False, 0)
 
         assert ck_main(["diloco", "run", "--profile", "smoke", "--steps", "2", "--shard", str(s1), "--probe-shard", str(s2), "--checkpoint-in", str(fork_dir), "--manifest", str(fork_m_path), "--expected-coordinator-pubkey", fork_pk]) == 2
-        assert ck_main(["diloco", "run", "--profile", "smoke", "--steps", "2", "--shard", str(s1), "--probe-shard", str(s2), "--checkpoint-in", str(fork_dir), "--manifest", str(fork_m_path), "--expected-coordinator-pubkey", fork_pk, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3]) == 0
+        assert ck_main(["diloco", "run", "--profile", "smoke", "--steps", "2", "--shard", str(s1), "--probe-shard", str(s2), "--checkpoint-in", str(fork_dir), "--manifest", str(fork_m_path), "--expected-coordinator-pubkey", fork_pk, "--expected-dataset-manifest-blake3", "d" * 64, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3]) == 0
+        assert ck_main(["diloco", "run", "--profile", "smoke", "--steps", "2", "--shard", str(s1), "--probe-shard", str(s2), "--checkpoint-in", str(fork_dir), "--manifest", str(fork_m_path), "--expected-coordinator-pubkey", fork_pk, "--expected-dataset-manifest-blake3", "0" * 64, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3]) == 2
         assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 1
-        assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3, "--expected-parent-coordinator-pubkey", coord_pk, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 0
+        assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--expected-dataset-manifest-blake3", "d" * 64, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3, "--expected-parent-coordinator-pubkey", coord_pk, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 0
+        assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--expected-dataset-manifest-blake3", "0" * 64, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3, "--expected-parent-coordinator-pubkey", coord_pk, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 1
         assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--allow-cross-project-fork-anchor", "--expected-parent-checkpoint-blake3", "0" * 64, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 1
     finally:
         http_srv.shutdown(); http_srv.server_close()
         for ev, s in ((stop_ok, bt_ok), (stop_early, bt_early), (stop_bad, bt_bad), (stop_flood, bt_flood)):
             ev.set(); s.close()
 
-    def _slow_dns(*_a: Any, **_kw: Any) -> list[Any]:
-        _time.sleep(2.0)
-        return []
+    # 8. Subprocess-isolated DNS deadlines: 0 thread growth, <1.0s child process exit, semaphore saturation, and real subprocess SSRF/multicast checks!
+    import subprocess as _sp
+    monkeypatch.setattr(parity_mod, "_DNS_HELPER_CODE", "import time; time.sleep(5)")
+    base_threads = threading.active_count()
+    for _ in range(3):
+        t0 = _time.monotonic()
+        with pytest.raises(TimeoutError):
+            _resolve_and_pin_host("slow-peer.example.invalid", 51413, scheme="bt", allow_loopback=False, deadline=_time.monotonic() + 0.15)
+        assert _time.monotonic() - t0 < 1.0
+    assert threading.active_count() <= base_threads
+    assert parity_mod._DNS_INFLIGHT_SEM._value == parity_mod._MAX_DNS_INFLIGHT
 
-    monkeypatch.setattr(parity_mod.socket, "getaddrinfo", _slow_dns)
-    t0 = _time.monotonic()
-    with pytest.raises(TimeoutError):
-        _resolve_and_pin_host("slow-peer.example.invalid", 51413, scheme="bt", allow_loopback=False, deadline=_time.monotonic() + 0.15)
-    assert _time.monotonic() - t0 < 1.0
+    child_code = (
+        "import time; from ck_diloco import parity as p; "
+        "p._DNS_HELPER_CODE = 'import time; time.sleep(5)'; "
+        "t0 = time.monotonic()\n"
+        "try:\n"
+        "    p._resolve_and_pin_host('slow.invalid', 443, scheme='https', allow_loopback=False, deadline=time.monotonic() + 0.15)\n"
+        "    raise SystemExit(2)\n"
+        "except TimeoutError:\n"
+        "    assert time.monotonic() - t0 < 1.0\n"
+    )
+    t_proc = _time.monotonic()
+    r_child = _sp.run([sys.executable, "-B", "-c", child_code], env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent / "python")}, capture_output=True, text=True, check=False)
+    assert r_child.returncode == 0, (r_child.returncode, r_child.stderr)
+    assert _time.monotonic() - t_proc < 1.0
+
+    sat_sem = threading.BoundedSemaphore(1)
+    assert sat_sem.acquire(blocking=False)
+    monkeypatch.setattr(parity_mod, "_DNS_INFLIGHT_SEM", sat_sem)
+    t_sat = _time.monotonic()
+    with pytest.raises(TimeoutError, match="concurrency limit"):
+        _resolve_and_pin_host("sat.example.invalid", 443, scheme="https", allow_loopback=False, deadline=_time.monotonic() + 0.15)
+    assert _time.monotonic() - t_sat < 1.0
+    sat_sem.release()
+    monkeypatch.undo()
+
+    monkeypatch.setattr(parity_mod, "_DNS_HELPER_CODE", "import json; print(json.dumps(['93.184.216.34']))")
+    assert _resolve_and_pin_host("pub.example.invalid", 443, scheme="https", allow_loopback=False, deadline=_time.monotonic() + 3.0) == "93.184.216.34"
+    monkeypatch.setattr(parity_mod, "_DNS_HELPER_CODE", "import json; print(json.dumps(['169.254.169.254']))")
+    with pytest.raises(ValueError, match="SSRF"):
+        _resolve_and_pin_host("meta.example.invalid", 443, scheme="https", allow_loopback=False, deadline=_time.monotonic() + 3.0)
+    monkeypatch.setattr(parity_mod, "_DNS_HELPER_CODE", "import json; print(json.dumps(['224.0.0.1']))")
+    with pytest.raises(ValueError, match="SSRF"):
+        _resolve_and_pin_host("mcast.example.invalid", 443, scheme="https", allow_loopback=False, deadline=_time.monotonic() + 3.0)
+    with pytest.raises(ValueError, match="SSRF"):
+        _resolve_and_pin_host("224.0.0.1", 443, scheme="https", allow_loopback=False, deadline=_time.monotonic() + 3.0)

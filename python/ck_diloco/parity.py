@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import concurrent.futures, hashlib, http.client, ipaddress, math, re, socket, ssl, struct, time, urllib.parse
+import hashlib, http.client, ipaddress, json, math, re, socket, ssl, struct, subprocess, sys, threading, time, urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -23,6 +23,11 @@ from ck_diloco.transport import _read_exact_with_deadline
 REQUIRED_CHECKPOINT_ROLES: frozenset[str] = frozenset({"model_weights", "outer_optimizer_state", "inner_optimizer_state", "error_feedback_residuals", "data_stream_cursor", "rng_state", "source_file", "sbom_cyclonedx", "license_text", "attribution_notice", "records_bundle"})
 RING1_CHECKPOINT_ROLES: frozenset[str] = frozenset({"model_weights", "outer_optimizer_state", "inner_optimizer_state", "error_feedback_residuals", "data_stream_cursor", "rng_state", "lora_adapter", "config", "source_file", "sbom_cyclonedx", "license_text", "records_bundle"})
 _PURL_RE, _HASH_LENS, _HEX_RE, _LAST_ATTESTATION_US = re.compile(r"\Apkg:[a-z][a-z0-9.+-]*/(?:[^/@?#]+/)?[^/@?#]+@[^?#\s]+\Z"), {"SHA-256": 64, "SHA-384": 96, "SHA-512": 128}, re.compile(r"\A[0-9a-f]+\Z"), 0
+_ORIG_GETADDRINFO = socket.getaddrinfo
+_MAX_DNS_INFLIGHT = 8
+_DEFAULT_DNS_TIMEOUT_SEC = 15.0
+_DNS_INFLIGHT_SEM = threading.BoundedSemaphore(_MAX_DNS_INFLIGHT)
+_DNS_HELPER_CODE = "import json,socket,sys; print(json.dumps([a[4][0] for a in socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), 0, socket.SOCK_STREAM)]))"
 _BEP52_PROTO = b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x00\x00\x10"
 
 
@@ -101,38 +106,81 @@ def _verify_spdx_and_sbom(manifest: Mapping[str, Any], loaded_raw: Mapping[str, 
     return spdx_ok and sbom_ok, sbom_ok
 
 
+def _resolve_host_subprocess(host: str, port: int, timeout: float) -> list[str]:
+    if timeout <= 0:
+        raise TimeoutError(f"DNS deadline already expired for {host!r}")
+    port_i = int(port)
+    if not (1 <= port_i <= 65_535):
+        raise ValueError(f"invalid TCP port for DNS resolution: {port!r}")
+    t_start = time.monotonic()
+    if not _DNS_INFLIGHT_SEM.acquire(timeout=timeout):
+        raise TimeoutError(f"DNS resolver concurrency limit ({_MAX_DNS_INFLIGHT}) saturated for {host!r}")
+    try:
+        rem = timeout - (time.monotonic() - t_start)
+        if rem <= 0:
+            raise TimeoutError(f"DNS deadline expired waiting for resolver slot for {host!r}")
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", _DNS_HELPER_CODE, host, str(port_i)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            try:
+                out, err = proc.communicate(timeout=rem)
+            except subprocess.TimeoutExpired as exc:
+                proc.kill()
+                proc.wait()
+                raise TimeoutError(f"DNS resolution timed out for {host!r}") from exc
+            if proc.returncode != 0:
+                raise OSError(f"DNS resolution failed for {host!r}: {(err or '').strip()}")
+            addrs = json.loads(out)
+            if not isinstance(addrs, list) or not all(isinstance(a, str) for a in addrs):
+                raise ValueError(f"malformed DNS helper response for {host!r}")
+            return addrs
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+    finally:
+        _DNS_INFLIGHT_SEM.release()
+
+
 def _resolve_and_pin_host(host: str, port: int, *, scheme: str, allow_loopback: bool, deadline: float | None = None) -> str:
     try:
         ip_lit = ipaddress.ip_address(host)
     except ValueError:
         ip_lit = None
     if ip_lit is not None:
-        if not (allow_loopback and ip_lit.is_loopback) and (scheme == "http" or not ip_lit.is_global):
+        if not (allow_loopback and ip_lit.is_loopback) and (scheme == "http" or not ip_lit.is_global or ip_lit.is_multicast):
             raise ValueError(f"IP {ip_lit} blocked by SSRF policy")
         return str(ip_lit)
-    if deadline is not None:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            raise TimeoutError("deadline exceeded before DNS resolution")
-        ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        fut = ex.submit(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM)
-        try:
-            infos = fut.result(timeout=rem)
-        except concurrent.futures.TimeoutError as exc:
-            raise TimeoutError(f"DNS resolution timed out for {host!r}") from exc
-        finally:
-            ex.shutdown(wait=False, cancel_futures=True)
-        if time.monotonic() >= deadline:
-            raise TimeoutError("deadline exceeded after DNS resolution")
+    rem = (deadline - time.monotonic()) if deadline is not None else _DEFAULT_DNS_TIMEOUT_SEC
+    if rem <= 0:
+        raise TimeoutError("deadline exceeded before DNS resolution")
+    if socket.getaddrinfo is _ORIG_GETADDRINFO:
+        addrs = _resolve_host_subprocess(host, port, rem)
     else:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    if not infos: raise ValueError("hostname failed DNS resolution")
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        addrs = [sockaddr[0] for _, _, _, _, sockaddr in infos]
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("deadline exceeded after DNS resolution")
+    if not addrs:
+        raise ValueError("hostname failed DNS resolution")
     pinned: str | None = None
-    for _, _, _, _, sockaddr in infos:
-        ip = ipaddress.ip_address(sockaddr[0])
-        if not (allow_loopback and ip.is_loopback) and (scheme == "http" or not ip.is_global): raise ValueError(f"IP {ip} blocked by SSRF policy")
-        if pinned is None: pinned = str(ip)
-    assert pinned is not None; return pinned
+    for addr in addrs:
+        ip = ipaddress.ip_address(addr)
+        if not (allow_loopback and ip.is_loopback) and (scheme == "http" or not ip.is_global or ip.is_multicast):
+            raise ValueError(f"IP {ip} blocked by SSRF policy")
+        if pinned is None:
+            pinned = str(ip)
+    assert pinned is not None
+    return pinned
 
 
 def _check_mirror_url_safe(url: str, *, allow_loopback_http: bool, deadline: float | None = None) -> tuple[str, str, int, str, str]:
@@ -160,7 +208,9 @@ def _verify_https_mirror(mirror_url: str, manifest: Mapping[str, Any], *, allow_
     """Verify BEP 19 mirror over single-DNS pinned socket using Range/206, Content-Range, strong ETag, and full digests."""
     conn: http.client.HTTPConnection | None = None
     try:
-        deadline = time.monotonic() + max(0.5, timeout_sec)
+        if timeout_sec <= 0:
+            return False, 0
+        deadline = time.monotonic() + timeout_sec
         scheme, orig_host, port, pinned_ip, raw_path = _check_mirror_url_safe(mirror_url, allow_loopback_http=allow_loopback_http, deadline=deadline)
         files = manifest.get("files")
         if not isinstance(files, list) or not files: return False, 0
@@ -170,13 +220,15 @@ def _verify_https_mirror(mirror_url: str, manifest: Mapping[str, Any], *, allow_
         host_hdr = orig_host if port == (443 if scheme == "https" else 80) else f"{orig_host}:{port}"
         rem = deadline - time.monotonic()
         if rem <= 0: return False, 0
-        conn = (_PinnedHTTPSConn if scheme == "https" else _PinnedHTTPConn)(pinned_ip, orig_host, port, min(timeout_sec, max(0.5, rem)))
+        conn = (_PinnedHTTPSConn if scheme == "https" else _PinnedHTTPConn)(pinned_ip, orig_host, port, min(timeout_sec, rem))
         verified_entries, total_bytes = [], 0
         for entry in files:
             rel, exp_len = str(entry["relative_path"]), int(entry["byte_length"]); validate_relative_path(rel, safe_only=True)
             hasher, file_etag, start = StreamingBep52Hasher(piece_len), None, 0
             while start < exp_len:
                 if (rem := deadline - time.monotonic()) <= 0: return False, 0
+                if conn.sock is not None:
+                    conn.sock.settimeout(rem)
                 end = min(exp_len - 1, start + range_chunk_bytes - 1)
                 conn.request("GET", f"{base_path}{rel}", headers={"Host": host_hdr, "Range": f"bytes={start}-{end}"})
                 resp = conn.getresponse()
@@ -319,7 +371,9 @@ def _verify_bep52_peer(peer_addr: str, manifest: Mapping[str, Any], *, allow_loo
     ih = tname = ""
     piece_len = 262_144
     is_multi = True
-    deadline = time.monotonic() + max(0.5, timeout_sec)
+    if timeout_sec <= 0:
+        return False, 0
+    deadline = time.monotonic() + timeout_sec
     try:
         parsed = urllib.parse.urlparse(peer_addr if "://" in peer_addr else f"bt://{peer_addr}")
         if not parsed.hostname or not parsed.port: return False, 0
@@ -333,7 +387,7 @@ def _verify_bep52_peer(peer_addr: str, manifest: Mapping[str, Any], *, allow_loo
         rem = deadline - time.monotonic()
         if rem <= 0:
             return False, 0
-        sock = socket.create_connection((pinned_ip, port), timeout=max(0.5, rem))
+        sock = socket.create_connection((pinned_ip, port), timeout=rem)
         ih_trunc, hs_tail = bytes.fromhex(ih)[:20], f"urn:btmh:1220:{ih}\n".encode("ascii")
         sock.sendall(_BEP52_PROTO + ih_trunc + b"-CK0100-000000000000" + hs_tail)
         try:

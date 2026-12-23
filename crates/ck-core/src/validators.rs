@@ -302,7 +302,7 @@ pub fn gguf_file_type_profile(ft: u64) -> Option<(u32, &'static [u32])> {
     }
 }
 
-fn is_gguf_utility(low: &str, nd: u32, gt: u32) -> bool {
+pub fn is_gguf_utility(low: &str, nd: u32, gt: u32) -> bool {
     const S: &[&str] = &[
         ".norm.weight",
         "_norm.weight",
@@ -322,7 +322,7 @@ fn is_gguf_utility(low: &str, nd: u32, gt: u32) -> bool {
     matches!(gt, 0 | 1 | 30) && (nd == 1 || S.iter().any(hit))
 }
 
-fn is_gguf_fallback_role(low: &str) -> bool {
+pub fn is_gguf_fallback_role(low: &str) -> bool {
     const R: &[&str] = &[
         "token_embd",
         "output",

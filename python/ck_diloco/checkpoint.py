@@ -444,6 +444,7 @@ def save_four_slot_checkpoint(
     allow_cross_project_fork_anchor: bool = False,
     parent_project_record: Mapping[str, Any] | None = None,
     parent_experiment_record: Mapping[str, Any] | None = None,
+    included_contributions: Sequence[Mapping[str, Any]] = (),
     source_files: Mapping[str, str] | None = None,
     sbom_bytes: bytes | None = None, tokenizer_bytes: bytes | None = None, attributions_bytes: bytes | None = None,
     mirror_base_url: str = "https://mirror.example.org/ck/checkpoints/",
@@ -469,14 +470,6 @@ def save_four_slot_checkpoint(
     raw_m_path = Path(manifest_out_path) if manifest_out_path is not None else raw_ckpt_dir.with_suffix(".manifest.json")
     try: ckpt_dir, m_path = assert_no_symlink_components(raw_ckpt_dir), assert_no_symlink_components(raw_m_path.parent, raw_m_path.name)
     except ValueError as exc: raise CheckpointError(f"unsafe checkpoint or manifest path: {exc}") from exc
-    recover_checkpoint_journal(ckpt_dir); ckpt_dir.parent.mkdir(parents=True, exist_ok=True); m_path.parent.mkdir(parents=True, exist_ok=True)
-    nonce = uuid.uuid4().hex[:8]
-    stage_dir, backup_dir = ckpt_dir.parent / f".gen-{ckpt_dir.name}-{nonce}", ckpt_dir.parent / f".old-{ckpt_dir.name}-{nonce}"
-    stage_m_name, backup_m_name = f"gen-{nonce}-{m_path.name}", f"old-{nonce}-{m_path.name}"
-    stage_manifest, backup_manifest = m_path.parent / stage_m_name, m_path.parent / backup_m_name
-    tmp_txn_name, txn_path = f"txn-{nonce}-{ckpt_dir.name}.json", ckpt_dir.parent / f".txn-{ckpt_dir.name}.json"
-    stage_dir.mkdir(parents=True, exist_ok=False)
-
     extra_parents = [r for r in (parent_checkpoint_record, *((parent_project_record, parent_experiment_record) if allow_cross_project_fork_anchor else ())) if r is not None]
     all_prior: dict[str, Mapping[str, Any]] = {}
     for r in (project_record, experiment_record, *extra_parents, *prior_records):
@@ -484,6 +477,14 @@ def save_four_slot_checkpoint(
         if uri in all_prior and canonicalize_jcs(dict(all_prior[uri])) != canonicalize_jcs(dict(r)):
             raise CheckpointError(f"conflicting duplicate record URI in prior_records: {uri!r}")
         all_prior[uri] = r
+
+    recover_checkpoint_journal(ckpt_dir); ckpt_dir.parent.mkdir(parents=True, exist_ok=True); m_path.parent.mkdir(parents=True, exist_ok=True)
+    nonce = uuid.uuid4().hex[:8]
+    stage_dir, backup_dir = ckpt_dir.parent / f".gen-{ckpt_dir.name}-{nonce}", ckpt_dir.parent / f".old-{ckpt_dir.name}-{nonce}"
+    stage_m_name, backup_m_name = f"gen-{nonce}-{m_path.name}", f"old-{nonce}-{m_path.name}"
+    stage_manifest, backup_manifest = m_path.parent / stage_m_name, m_path.parent / backup_m_name
+    tmp_txn_name, txn_path = f"txn-{nonce}-{ckpt_dir.name}.json", ckpt_dir.parent / f".txn-{ckpt_dir.name}.json"
+    stage_dir.mkdir(parents=True, exist_ok=False)
     committed_wal = False
     try:
         file_entries: list[dict[str, Any]] = []
@@ -532,7 +533,7 @@ def save_four_slot_checkpoint(
             "project_record_blake3": proj_b3, "experiment_id": experiment_id, "experiment_uri": experiment_uri, "experiment_record_blake3": exp_b3,
             "author_pubkey": author_pubkey, "created_at": created_at_micros, "checkpoint_seq": checkpoint_seq, "global_step": global_step,
             "step_bucket": bucket, "outer_round": outer_round, "tokens_consumed": tokens_consumed, "parent_checkpoint_uri": p_uri,
-            "parent_checkpoint_blake3": p_b3, "parent_bundle_merkle_blake3": p_merkle, "included_contributions": [], "license_spdx": "Apache-2.0",
+            "parent_checkpoint_blake3": p_b3, "parent_bundle_merkle_blake3": p_merkle, "included_contributions": [dict(c) for c in included_contributions], "license_spdx": "Apache-2.0",
             "transitive_license_closure": {"first_party_spdx": "Apache-2.0", "third_party_code_spdx_set": ["Apache-2.0", "MIT", "BSD-3-Clause"], "dataset_and_base_weights_spdx_set": ["Apache-2.0", "CC0-1.0", "CC-BY-4.0"], "sbom_blake3": sbom_b3},
             "dataset_manifest_blake3": dataset_manifest_blake3, "code_commit_sha": code_commit_sha, "metrics": {k: float(v) for k, v in metrics.items()},
             "data_stream_cursor": dict(data_stream_cursor), "rng_state_summary": {"format": "safetensors", "file_path": "rng_and_schedule.safetensors", "cross_device_deterministic": True, "seed_base": int(rng_state.get("seed_base", 0))},
@@ -602,39 +603,56 @@ def _verify_records_bundle_provenance_closure(
             continue
         visited_b3.add(cur_b3)
         sv = cur.get("schema_version")
-        edges: list[tuple[str, str | None, str | None, str | None]] = []
+        edges: list[tuple[str, str | None, str | None, str | None, str | None]] = []
         if sv == "common-knowledge.checkpoint.v1":
-            edges.append((str(cur["project_uri"]), str(cur["project_record_blake3"]), "common-knowledge.project.v1", None))
-            edges.append((str(cur["experiment_uri"]), str(cur["experiment_record_blake3"]), "common-knowledge.experiment.v1", None))
+            edges.append((str(cur["project_uri"]), str(cur["project_record_blake3"]), "common-knowledge.project.v1", None, None))
+            edges.append((str(cur["experiment_uri"]), str(cur["experiment_record_blake3"]), "common-knowledge.experiment.v1", None, None))
             if cur.get("parent_checkpoint_uri") is not None:
-                edges.append((str(cur["parent_checkpoint_uri"]), str(cur["parent_checkpoint_blake3"]), "common-knowledge.checkpoint.v1", None))
+                edges.append((str(cur["parent_checkpoint_uri"]), str(cur["parent_checkpoint_blake3"]), "common-knowledge.checkpoint.v1", None, None))
             for ic in cur.get("included_contributions") or ():
                 if isinstance(ic, Mapping) and ic.get("contribution_uri"):
-                    edges.append((str(ic["contribution_uri"]), str(ic["contribution_record_blake3"]), "common-knowledge.contribution.v1", str(ic.get("contributor_pubkey") or "")))
+                    edges.append((
+                        str(ic["contribution_uri"]),
+                        str(ic["contribution_record_blake3"]),
+                        "common-knowledge.contribution.v1",
+                        str(ic.get("contributor_pubkey") or ""),
+                        str(ic.get("artifact_blake3") or "") or None,
+                    ))
         elif sv == "common-knowledge.experiment.v1":
-            edges.append((str(cur["project_uri"]), str(cur["project_record_blake3"]), "common-knowledge.project.v1", None))
+            edges.append((str(cur["project_uri"]), str(cur["project_record_blake3"]), "common-knowledge.project.v1", None, None))
+            if cur.get("genesis_checkpoint_uri") and cur.get("genesis_checkpoint_blake3"):
+                edges.append((str(cur["genesis_checkpoint_uri"]), str(cur["genesis_checkpoint_blake3"]), "common-knowledge.checkpoint.v1", None, None))
             dref = cur.get("dataset_manifest_ref")
             if isinstance(dref, Mapping) and dref.get("manifest_uri"):
                 d_uri, d_b3 = str(dref["manifest_uri"]), str(dref["record_blake3"])
-                edges.append((d_uri, d_b3, "common-knowledge.dataset.v1", None))
+                cur_uri = f"pubky://{cur['author_pubkey']}{cur['signature']['canonical_storage_path']}"
+                if cur_uri == exp_uri_cur and d_b3 != str(manifest["dataset_manifest_blake3"]):
+                    raise CheckpointError("ExperimentRecord dataset_manifest_ref.record_blake3 disagrees with CheckpointManifest dataset_manifest_blake3", stages=stages)
+                edges.append((d_uri, d_b3, "common-knowledge.dataset.v1", None, None))
                 if d_uri in by_uri:
                     ds_rec = by_uri[d_uri]
                     if ds_rec.get("dataset_urn") != dref.get("dataset_urn"):
                         raise CheckpointError(f"bundled DatasetManifest {d_uri!r} dataset_urn disagrees with ExperimentRecord", stages=stages)
-                    cur_uri = f"pubky://{cur['author_pubkey']}{cur['signature']['canonical_storage_path']}"
-                    if cur_uri == exp_uri_cur and d_b3 != str(manifest["dataset_manifest_blake3"]):
-                        raise CheckpointError("bundled DatasetManifest record_blake3 disagrees with CheckpointManifest dataset_manifest_blake3", stages=stages)
+        elif sv == "common-knowledge.project.v1":
+            if cur.get("parent_fork_uri") and cur.get("parent_fork_blake3"):
+                edges.append((str(cur["parent_fork_uri"]), str(cur["parent_fork_blake3"]), "common-knowledge.fork.v1", None, None))
         elif sv == "common-knowledge.dataset.v1":
             if cur.get("project_uri") and cur.get("project_record_blake3"):
-                edges.append((str(cur["project_uri"]), str(cur["project_record_blake3"]), "common-knowledge.project.v1", None))
+                edges.append((str(cur["project_uri"]), str(cur["project_record_blake3"]), "common-knowledge.project.v1", None, None))
             if cur.get("parent_dataset_uri") and cur.get("parent_dataset_blake3"):
-                edges.append((str(cur["parent_dataset_uri"]), str(cur["parent_dataset_blake3"]), "common-knowledge.dataset.v1", None))
+                edges.append((str(cur["parent_dataset_uri"]), str(cur["parent_dataset_blake3"]), "common-knowledge.dataset.v1", None, None))
         elif sv == "common-knowledge.contribution.v1":
-            edges.append((str(cur["project_uri"]), str(cur["project_record_blake3"]), "common-knowledge.project.v1", None))
-            edges.append((str(cur["experiment_uri"]), str(cur["experiment_record_blake3"]), "common-knowledge.experiment.v1", None))
+            edges.append((str(cur["project_uri"]), None, "common-knowledge.project.v1", None, None))
+            edges.append((str(cur["experiment_uri"]), None, "common-knowledge.experiment.v1", None, None))
+            if cur.get("parent_checkpoint_uri") and cur.get("parent_checkpoint_blake3"):
+                edges.append((str(cur["parent_checkpoint_uri"]), str(cur["parent_checkpoint_blake3"]), "common-knowledge.checkpoint.v1", None, None))
+            if cur.get("target_uri") and cur.get("target_record_blake3"):
+                edges.append((str(cur["target_uri"]), str(cur["target_record_blake3"]), None, None, None))
 
-        for ref_uri, exp_b3, exp_sv, exp_author in edges:
+        for ref_uri, exp_b3, exp_sv, exp_author, exp_artifact_b3 in edges:
             in_bundle = ref_uri in by_uri
+            if in_bundle and ref_uri in ext_by_uri and record_canonical_blake3(by_uri[ref_uri]) != record_canonical_blake3(ext_by_uri[ref_uri]):
+                raise CheckpointError(f"bundled record {ref_uri!r} disagrees with external trust context record", stages=stages)
             target = by_uri.get(ref_uri) if in_bundle else ext_by_uri.get(ref_uri)
             if target is None:
                 continue
@@ -644,6 +662,10 @@ def _verify_records_bundle_provenance_closure(
                 raise CheckpointError(f"bundled record {ref_uri!r} digest disagrees with provenance reference", stages=stages)
             if exp_author is not None and str(target.get("author_pubkey")) != exp_author:
                 raise CheckpointError(f"bundled record {ref_uri!r} author disagrees with provenance reference", stages=stages)
+            if exp_artifact_b3 is not None:
+                art = target.get("artifact")
+                if not isinstance(art, Mapping) or str(art.get("blake3") or "") != exp_artifact_b3:
+                    raise CheckpointError(f"bundled record {ref_uri!r} artifact.blake3 disagrees with included_contributions reference", stages=stages)
             if in_bundle:
                 reachable_uris.add(ref_uri)
             queue.append(target)
@@ -761,8 +783,8 @@ def load_and_verify_checkpoint(
                 ef_slots[s_idx] = MmapSafetensorsDict(root / rel, skip_keys=frozenset({"_empty_sentinel"})) if use_mmap else {k: v for k, v in _ld(rel).items() if k != "_empty_sentinel"}
         stages["state_roles_complete"] = True
 
-        if (project_record is None) and (expected_project_blake3 is None) and (expected_coordinator_pubkey is None):
-            raise CheckpointError("unauthorized publisher: external trust anchor required (project_record, expected_project_blake3, or expected_coordinator_pubkey)", stages=stages)
+        if (project_record is None) and (expected_project_uri is None) and (expected_project_blake3 is None) and (expected_coordinator_pubkey is None):
+            raise CheckpointError("unauthorized publisher: external trust anchor required (project_record, expected_project_uri, expected_project_blake3, or expected_coordinator_pubkey)", stages=stages)
         by_uri = {f"pubky://{r['author_pubkey']}{r['signature']['canonical_storage_path']}": r for r in prior_records}
         proj = project_record if project_record is not None else by_uri.get(str(manifest["project_uri"]))
         exp = experiment_record if experiment_record is not None else by_uri.get(str(manifest["experiment_uri"]))
@@ -771,8 +793,20 @@ def load_and_verify_checkpoint(
         proj_uri_actual, proj_b3_actual = f"pubky://{proj['author_pubkey']}{proj['signature']['canonical_storage_path']}", verify_public_record_strict(proj)
         if (expected_project_uri is not None and proj_uri_actual != expected_project_uri) or (expected_project_blake3 is not None and proj_b3_actual != expected_project_blake3) or (expected_coordinator_pubkey is not None and (str(exp.get("coordinator_pubkey")) != expected_coordinator_pubkey or str(proj.get("author_pubkey")) != expected_coordinator_pubkey)):
             raise CheckpointError("unauthorized publisher: external trust anchor mismatch (expected_project_uri / expected_project_blake3 / expected_coordinator_pubkey)", stages=stages)
+        if experiment_record is None and expected_coordinator_pubkey is None and str(exp.get("author_pubkey")) != str(proj.get("author_pubkey")):
+            raise CheckpointError("unauthorized publisher: bundled ExperimentRecord not authored by pinned ProjectRecord owner (supply experiment_record or expected_coordinator_pubkey for third-party experiment)", stages=stages)
         p_proj = parent_project_record if parent_project_record is not None else (by_uri.get(str(parent_ckpt["project_uri"])) if (allow_cross_project_fork_anchor and parent_ckpt is not None) else None)
         p_exp = parent_experiment_record if parent_experiment_record is not None else (by_uri.get(str(parent_ckpt["experiment_uri"])) if (allow_cross_project_fork_anchor and parent_ckpt is not None) else None)
+        if (
+            allow_cross_project_fork_anchor
+            and p_proj is not None
+            and p_exp is not None
+            and parent_experiment_record is None
+            and expected_parent_coordinator_pubkey is None
+            and expected_parent_checkpoint_blake3 is None
+            and str(p_exp.get("author_pubkey")) != str(p_proj.get("author_pubkey"))
+        ):
+            raise CheckpointError("unauthorized publisher: bundled parent ExperimentRecord not authored by parent ProjectRecord owner", stages=stages)
         verify_publisher_authorization(
             manifest, proj, exp, parent_checkpoint=parent_ckpt,
             allow_cross_project_fork_anchor=allow_cross_project_fork_anchor,
