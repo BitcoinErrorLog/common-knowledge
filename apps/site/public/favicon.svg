@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <linearGradient id="ck-hex-stroke" x1="6" y1="6" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4f8cff" />
+      <stop offset="100%" stop-color="#ffb020" />
+    </linearGradient>
+  </defs>
+  <rect width="36" height="36" rx="9" fill="#070b14" />
+  <rect x="1.5" y="1.5" width="33" height="33" rx="8" fill="#0c1528" stroke="#4f8cff" stroke-opacity="0.45" stroke-width="1.1" />
+  <path d="M18 6.5L28 12.25V23.75L18 29.5L8 23.75V12.25L18 6.5Z" stroke="url(#ck-hex-stroke)" stroke-width="1.9" />
+  <path d="M18 12.2L12.6 21.8H23.4L18 12.2Z" stroke="#6ba3ff" stroke-width="1.35" stroke-opacity="0.85" />
+  <circle cx="18" cy="12.2" r="2.7" fill="#ffb020" />
+  <circle cx="12.6" cy="21.8" r="2.3" fill="#4f8cff" />
+  <circle cx="23.4" cy="21.8" r="2.3" fill="#f4f7fb" />
+</svg>

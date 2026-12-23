@@ -14,22 +14,27 @@ export function BrandMark({ className }: IconProps) {
       fill="none"
       aria-hidden="true"
     >
-      <rect width="36" height="36" rx="9" fill="#0d1520" stroke="#2dd4bf" strokeOpacity="0.4" />
+      <defs>
+        <linearGradient id="ck-mark-hex" x1="6" y1="6" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#4f8cff" />
+          <stop offset="100%" stopColor="#ffb020" />
+        </linearGradient>
+      </defs>
+      <rect width="36" height="36" rx="9" fill="#0c1528" stroke="#4f8cff" strokeOpacity="0.48" />
       <path
         d="M18 6.5L28 12.25V23.75L18 29.5L8 23.75V12.25L18 6.5Z"
-        stroke="#2dd4bf"
-        strokeWidth="1.6"
-        strokeOpacity="0.85"
+        stroke="url(#ck-mark-hex)"
+        strokeWidth="1.75"
       />
       <path
         d="M18 12.2L12.6 21.8H23.4L18 12.2Z"
-        stroke="#94a3b8"
+        stroke="#6ba3ff"
         strokeWidth="1.25"
-        strokeOpacity="0.8"
+        strokeOpacity="0.82"
       />
-      <circle cx="18" cy="12.2" r="2.5" fill="#2dd4bf" />
-      <circle cx="12.6" cy="21.8" r="2.3" fill="#f1f5f9" />
-      <circle cx="23.4" cy="21.8" r="2.3" fill="#f1f5f9" />
+      <circle cx="18" cy="12.2" r="2.6" fill="#ffb020" />
+      <circle cx="12.6" cy="21.8" r="2.3" fill="#4f8cff" />
+      <circle cx="23.4" cy="21.8" r="2.3" fill="#f4f7fb" />
     </svg>
   );
 }

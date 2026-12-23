@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { CLI_COMMANDS, SITE_DOMAIN, type CliCommandSpec } from "../data/siteContent";
 import { CheckIcon, CopyIcon } from "./Icons";
 
@@ -25,6 +25,42 @@ async function copyText(text: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function renderCommandTokens(command: string) {
+  const parts = command.split(" ");
+  return parts.map((tok, index) => {
+    const cls =
+      index === 0 || index === 1 ? "cli-tok-verb"
+      : tok.startsWith("--") ? "cli-tok-flag"
+      : tok.startsWith("https://") ? "cli-tok-url"
+      : "cli-tok-val";
+    return (
+      <Fragment key={`${tok}-${index}`}>
+        {index > 0 ? " " : ""}
+        <span className={cls}>{tok}</span>
+      </Fragment>
+    );
+  });
+}
+
+function renderOutputLine(text: string, tone?: "muted" | "accent" | "success") {
+  const match = /^([A-Za-z]+:)(\s+)(.*)$/.exec(text);
+  if (!match) {
+    return text;
+  }
+  const [, label, spacing, value] = match;
+  const valCls =
+    tone === "success" ? "cli-out-success"
+    : tone === "accent" ? "cli-out-accent"
+    : "cli-out-value";
+  return (
+    <>
+      <span className="cli-out-key">{label}</span>
+      {spacing}
+      <span className={valCls}>{value}</span>
+    </>
+  );
 }
 
 export function CliStudio() {
@@ -90,7 +126,7 @@ export function CliStudio() {
     : "Copy command";
 
   return (
-    <section id="quickstart" className="section" aria-labelledby="quickstart-heading">
+    <section id="quickstart" className="section section-cli" aria-labelledby="quickstart-heading">
       <div className="container">
         <div className="section-header">
           <p className="section-eyebrow">Collaborative Developer Quickstart</p>
@@ -136,8 +172,8 @@ export function CliStudio() {
             <div className="terminal-pane">
               <div className="terminal-chrome">
                 <div className="terminal-dots" aria-hidden="true">
-                  <span className="terminal-dot terminal-dot-live" />
-                  <span className="terminal-dot" />
+                  <span className="terminal-dot terminal-dot-cobalt" />
+                  <span className="terminal-dot terminal-dot-amber" />
                   <span className="terminal-dot" />
                 </div>
                 <span className="terminal-session-label">
@@ -164,13 +200,13 @@ export function CliStudio() {
                     onClick={selectCommandCode}
                     title="Click to select command"
                   >
-                    {activeSpec.command}
+                    {renderCommandTokens(activeSpec.command)}
                   </code>
                 </div>
                 <div className="terminal-output" data-testid="cli-terminal-output">
                   {activeSpec.outputLines.map((line, index) => (
                     <p key={`${activeSpec.id}-${index}`} className={`terminal-line ${line.tone ? `terminal-line-${line.tone}` : ""}`}>
-                      {line.text}
+                      {renderOutputLine(line.text, line.tone)}
                     </p>
                   ))}
                 </div>
