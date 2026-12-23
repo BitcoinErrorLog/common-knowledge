@@ -5,7 +5,7 @@ import { Header } from "./components/Header";
 import { HeroArchitecture } from "./components/HeroArchitecture";
 import { BrandMark, GitHubIcon, PillarIcon } from "./components/Icons";
 import { ThreeRingsSection } from "./components/ThreeRingsSection";
-import { GITHUB_REPO_URL, PRODUCT_PILLARS, PUBKY_ORG_URL } from "./data/siteContent";
+import { GITHUB_REPO_URL, PRODUCT_PILLARS, PUBKY_ORG_URL, SITE_DOMAIN } from "./data/siteContent";
 
 export function App() {
   return (
@@ -32,7 +32,7 @@ export function App() {
               </h1>
 
               <p className="hero-thesis">
-                An open, unstoppable intelligence commons where open-source AI enthusiasts, researchers, compute contributors, dataset curators, and freedom advocates collaboratively train, merge, benchmark, verify, fork, and locally run Apache-2.0 models without gatekeepers, closed frontier monopolies, rent-seeking tokens, or platform lock-in.
+                An unstoppable open-source AI commons where contributors collaboratively train, merge, benchmark, verify, fork, and locally run Apache-2.0 models with zero gatekeepers, zero tokens, and zero platform lock-in.
               </p>
 
               <div className="hero-ctas">
@@ -114,10 +114,13 @@ export function App() {
         <div className="container">
           <div className="footer-grid">
             <div className="footer-brand">
-              <a href="#top" className="brand-link">
-                <BrandMark />
-                <span>Common Knowledge</span>
-              </a>
+              <div className="footer-brand-row">
+                <a href="#top" className="brand-link">
+                  <BrandMark />
+                  <span>Common Knowledge</span>
+                </a>
+                <span className="domain-tag">{SITE_DOMAIN}</span>
+              </div>
               <p className="footer-tagline">
                 An open-source AI commons under Apache-2.0. Freeing knowledge through distributed training, collaborative evaluation, peer-to-peer distribution, and local execution.
               </p>
@@ -159,7 +162,7 @@ export function App() {
           </div>
 
           <div className="footer-meta">
-            <span>Licensed under Apache-2.0 | BitcoinErrorLog/common-knowledge</span>
+            <span>{`${SITE_DOMAIN} | Licensed under Apache-2.0 | BitcoinErrorLog/common-knowledge`}</span>
             <span>Self-contained static build. Zero external fonts, zero trackers, zero cookies.</span>
           </div>
         </div>

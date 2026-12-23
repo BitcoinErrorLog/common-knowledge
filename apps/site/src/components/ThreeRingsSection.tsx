@@ -20,14 +20,14 @@ export function ThreeRingsSection() {
           <div className="rings-visual-card">
             <svg
               className="rings-svg"
-              viewBox="0 0 320 320"
+              viewBox="0 0 320 348"
               role="img"
               aria-label="Concentric diagram of Ring 1 Apache-2.0 core, Ring 2 permissive dependencies and datasets, and Ring 3 optional hardware plugins"
             >
               <circle
                 cx="160"
-                cy="160"
-                r="146"
+                cy="154"
+                r="142"
                 fill="rgba(148, 163, 184, 0.04)"
                 stroke="rgba(148, 163, 184, 0.36)"
                 strokeWidth="1.5"
@@ -35,34 +35,34 @@ export function ThreeRingsSection() {
               />
               <circle
                 cx="160"
-                cy="160"
-                r="102"
+                cy="154"
+                r="99"
                 fill="rgba(45, 212, 191, 0.06)"
                 stroke="rgba(45, 212, 191, 0.52)"
                 strokeWidth="1.7"
               />
               <circle
                 cx="160"
-                cy="160"
-                r="58"
+                cy="154"
+                r="56"
                 fill="rgba(45, 212, 191, 0.16)"
                 stroke="#2dd4bf"
                 strokeWidth="2.1"
               />
 
-              <text x="160" y="42" textAnchor="middle" fill="#b0bccf" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
+              <text x="160" y="39" textAnchor="middle" fill="#b0bccf" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
                 RING 3 | PLUGINS
               </text>
-              <text x="160" y="84" textAnchor="middle" fill="#e2e8f0" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
+              <text x="160" y="80" textAnchor="middle" fill="#e2e8f0" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
                 RING 2 | PERMISSIVE
               </text>
-              <text x="160" y="153" textAnchor="middle" fill="#5eead4" fontSize="12" fontWeight="700" fontFamily="var(--font-mono)">
+              <text x="160" y="147" textAnchor="middle" fill="#5eead4" fontSize="12" fontWeight="700" fontFamily="var(--font-mono)">
                 RING 1
               </text>
-              <text x="160" y="173" textAnchor="middle" fill="#f8fafc" fontSize="13" fontWeight="700" fontFamily="var(--font-sans)">
+              <text x="160" y="167" textAnchor="middle" fill="#f8fafc" fontSize="13" fontWeight="700" fontFamily="var(--font-sans)">
                 Apache-2.0
               </text>
-              <text x="160" y="286" textAnchor="middle" fill="#94a3b8" fontSize="10" fontWeight="600" fontFamily="var(--font-mono)">
+              <text x="160" y="330" textAnchor="middle" fill="#94a3b8" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
                 ZERO TOKENS | ZERO LOCK-IN
               </text>
             </svg>

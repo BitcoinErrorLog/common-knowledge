@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+export const SITE_DOMAIN = "ck.tools";
+export const SITE_URL = "https://ck.tools";
 export const GITHUB_REPO_URL = "https://github.com/BitcoinErrorLog/common-knowledge";
 export const PUBKY_ORG_URL = "https://pubky.org";
 
@@ -51,7 +53,7 @@ export const CLI_COMMANDS: CliCommandSpec[] = [
     id: "p2p",
     label: "ck p2p",
     title: "Fetch verified open weights over BitTorrent v2 and HTTPS",
-    command: "ck p2p fetch https://mirrors.common-knowledge.org/releases/qwen3-4b-open.json --transport auto --seed",
+    command: "ck p2p fetch https://mirrors.ck.tools/releases/qwen3-4b-open.json --transport auto --seed",
     summary: "Resolves the author-signed release manifest, pulls verified pieces across peer swarms and HTTPS web seeds, and seeds cleanly in place without duplicating files.",
     highlights: ["Per-piece Merkle verification on the wire", "Interchangeable HTTPS web-seed mirrors", "1.0x in-place storage footprint while seeding"],
     outputLines: [

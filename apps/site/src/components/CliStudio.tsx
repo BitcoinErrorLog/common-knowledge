@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { CLI_COMMANDS, type CliCommandSpec } from "../data/siteContent";
+import { CLI_COMMANDS, SITE_DOMAIN, type CliCommandSpec } from "../data/siteContent";
 import { CheckIcon, CopyIcon } from "./Icons";
 
 async function copyText(text: string): Promise<boolean> {
@@ -16,8 +16,7 @@ async function copyText(text: string): Promise<boolean> {
     const helper = document.createElement("textarea");
     helper.value = text;
     helper.setAttribute("readonly", "");
-    helper.style.position = "fixed";
-    helper.style.opacity = "0";
+    helper.className = "copy-helper";
     document.body.appendChild(helper);
     helper.select();
     const ok = document.execCommand("copy");
@@ -30,16 +29,18 @@ async function copyText(text: string): Promise<boolean> {
 
 export function CliStudio() {
   const [activeId, setActiveId] = useState<CliCommandSpec["id"]>("fit");
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "fallback">("idle");
   const timerRef = useRef<number | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const activeSpec = CLI_COMMANDS.find((item) => item.id === activeId) ?? CLI_COMMANDS[0];
+  const codeRef = useRef<HTMLElement | null>(null);
+  const activeIndex = Math.max(0, CLI_COMMANDS.findIndex((item) => item.id === activeId));
+  const activeSpec = CLI_COMMANDS[activeIndex] ?? CLI_COMMANDS[0];
 
   useEffect(() => () => { if (timerRef.current !== null) window.clearTimeout(timerRef.current); }, []);
 
   function selectTab(nextId: CliCommandSpec["id"]) {
     setActiveId(nextId);
-    setCopied(false);
+    setCopyState("idle");
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -61,13 +62,32 @@ export function CliStudio() {
     }
   }
 
+  function selectCommandCode() {
+    if (!codeRef.current || typeof window === "undefined") return;
+    const selection = window.getSelection();
+    if (!selection) return;
+    const range = document.createRange();
+    range.selectNodeContents(codeRef.current);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
   async function handleCopy() {
     const ok = await copyText(activeSpec.command);
-    if (!ok) return;
-    setCopied(true);
+    if (!ok) {
+      selectCommandCode();
+      setCopyState("fallback");
+    } else {
+      setCopyState("copied");
+    }
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => { setCopied(false); timerRef.current = null; }, 2200);
+    timerRef.current = window.setTimeout(() => { setCopyState("idle"); timerRef.current = null; }, 2400);
   }
+
+  const copyLabel =
+    copyState === "copied" ? "Copied"
+    : copyState === "fallback" ? "Press Ctrl/Cmd+C"
+    : "Copy command";
 
   return (
     <section id="quickstart" className="section" aria-labelledby="quickstart-heading">
@@ -100,7 +120,8 @@ export function CliStudio() {
                   onClick={() => selectTab(item.id)}
                   onKeyDown={(event) => handleTabKeyDown(event, idx)}
                 >
-                  {item.label}
+                  <span className="cli-tab-step" aria-hidden="true">{`0${idx + 1}`}</span>
+                  <span>{item.label}</span>
                 </button>
               );
             })}
@@ -119,21 +140,32 @@ export function CliStudio() {
                   <span className="terminal-dot" />
                   <span className="terminal-dot" />
                 </div>
+                <span className="terminal-session-label">
+                  {`${SITE_DOMAIN} | step ${activeIndex + 1} of ${CLI_COMMANDS.length}`}
+                </span>
                 <button
                   type="button"
-                  className={`copy-btn ${copied ? "copy-btn-copied" : ""}`}
+                  className={`copy-btn ${copyState === "copied" ? "copy-btn-copied" : ""}`}
                   onClick={() => void handleCopy()}
                   aria-live="polite"
                 >
-                  {copied ? <CheckIcon /> : <CopyIcon />}
-                  <span>{copied ? "Copied" : "Copy command"}</span>
+                  {copyState === "copied" ? <CheckIcon /> : <CopyIcon />}
+                  <span>{copyLabel}</span>
                 </button>
               </div>
 
               <div className="terminal-body">
                 <div className="terminal-command-line">
                   <span className="terminal-prompt" aria-hidden="true">$</span>
-                  <code data-testid="cli-command-code">{activeSpec.command}</code>
+                  <code
+                    ref={codeRef}
+                    data-testid="cli-command-code"
+                    className="terminal-command-code"
+                    onClick={selectCommandCode}
+                    title="Click to select command"
+                  >
+                    {activeSpec.command}
+                  </code>
                 </div>
                 <div className="terminal-output" data-testid="cli-terminal-output">
                   {activeSpec.outputLines.map((line, index) => (
@@ -147,6 +179,7 @@ export function CliStudio() {
 
             <div className="cli-explainer">
               <div>
+                <span className="cli-step-pill">{`Step ${activeIndex + 1} of ${CLI_COMMANDS.length}`}</span>
                 <h3 className="cli-explainer-title">{activeSpec.title}</h3>
                 <p className="cli-explainer-summary">{activeSpec.summary}</p>
               </div>

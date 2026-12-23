@@ -1,0 +1,25 @@
+# Common Knowledge (ck.tools)
+
+> An open, unstoppable Apache-2.0 open-source AI commons built through distributed training, reproducible merging, verifiable benchmarks, peer-to-peer artifact swarms, and private local execution, with zero gatekeepers, zero tokens, and zero lock-in.
+
+- Canonical site: https://ck.tools/
+- Full machine-readable reference: https://ck.tools/llms-full.txt
+- Source repository: https://github.com/BitcoinErrorLog/common-knowledge
+- License: Apache-2.0 (Ring 1 core, CLI, specs, schemas, trained weights, and LoRA adapters)
+
+## Core Architecture
+
+- Unified `ck` CLI: `ck fit` (hardware preflight), `ck p2p` (BitTorrent v2 BEP 52 and BEP 19 HTTPS mirror fetch with 1.0x in-place seeding), `ck lora` (GGUF-native and QLoRA training with full optimizer resume), `ck merge` (deterministic CPU float64 adapter merging with minimum energy guardrails), and `ck serve` (offline loopback llama.cpp and OpenCode serving with bundled local documentation retrieval).
+- Distributed training: Low-bandwidth DiLoCo and SparseLoCo synchronization across everyday consumer GPUs and Apple Silicon, publishing full resumable checkpoints with weights, optimizer states, data cursors, and unpacked source trees.
+- Artifact distribution and safety: BEP 52 BitTorrent v2 peer swarms paired with interchangeable HTTPS web seeds, 16 KiB piece-level Merkle verification, and strict zero-pickle safetensors and GGUF validation.
+- Deterministic benchmarks: Isolated rootless two-container evaluation sandboxes separating untrusted candidate code from deterministic verification oracles with zero external egress.
+- Credible-Exit guarantee: Every checkpoint publishes complete resumable state across independent open Pubky homeservers, Mainline DHT, BitTorrent v2 seeders, and HTTPS mirrors so any outside machine holding only the project key can fork and continue training or local serving if the original coordinator disappears.
+- Three-Ring open-source boundary (OL9): Ring 1 is 100% Apache-2.0 first-party code and weights; Ring 2 restricts third-party dependencies and datasets to a machine-enforced permissive SPDX allowlist backed by lockfiles and CycloneDX 1.6 SBOMs; Ring 3 isolates optional vendor hardware acceleration plugins out of tree.
+- Lower-layer provenance substrate: Author-signed Ed25519 manifests published on open Pubky homeservers and discovered over the BitTorrent Mainline DHT via [PKARR](https://github.com/pubky/pkarr).
+
+## Key Links
+
+- [Common Knowledge Home](https://ck.tools/): Product overview, interactive architecture topology, `ck` CLI quickstart, Credible-Exit explorer, and Three-Ring Apache-2.0 guarantees.
+- [Full Reference (llms-full.txt)](https://ck.tools/llms-full.txt): Complete CLI command workflows, pillars, substrate primitives, Credible-Exit states, and OL9 license details.
+- [GitHub Repository](https://github.com/BitcoinErrorLog/common-knowledge): Apache-2.0 Rust and Python workspace, CLI source, schemas, specs, and OL9 purity checks.
+- [PKARR](https://github.com/pubky/pkarr): Public-Key Addressable Resource Records over the BitTorrent Mainline DHT.

@@ -4,27 +4,108 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#07090d" />
     <title>Common Knowledge | Free Knowledge with Open-Source AI</title>
     <meta
       name="description"
-      content="An unstoppable open-source AI commons built through distributed training and collaborative work. Train, merge, benchmark, verify, fork, and run Apache-2.0 models locally with zero gatekeepers, zero tokens, and zero lock-in."
+      content="Collaboratively train, merge, benchmark, verify, fork, and locally run Apache-2.0 open-source AI models with zero gatekeepers, zero tokens, and credible exit."
     />
-    <meta property="og:type" content="website" />
-    <meta property="og:title" content="Common Knowledge | Free Knowledge with Open-Source AI" />
-    <meta
-      property="og:description"
-      content="Collaboratively train, merge, benchmark, verify, fork, and locally run Apache-2.0 AI models across a distributed peer-to-peer network without monopolies, tokens, or lock-in."
-    />
-    <meta
-      http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'"
-    />
-    <meta name="theme-color" content="#07090d" />
+    <link rel="canonical" href="https://ck.tools/" />
+    <link rel="alternate" type="text/plain" href="https://ck.tools/llms.txt" title="LLMs.txt" />
+    <link rel="manifest" href="/manifest.json" />
     <link
       rel="icon"
       type="image/svg+xml"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2307090d'/%3E%3Cpath d='M16 5L25.5 10.5V21.5L16 27L6.5 21.5V10.5L16 5Z' fill='none' stroke='%232dd4bf' stroke-width='2'/%3E%3Ccircle cx='16' cy='11' r='2.3' fill='%232dd4bf'/%3E%3Ccircle cx='11' cy='19.5' r='2.3' fill='%23f1f5f9'/%3E%3Ccircle cx='21' cy='19.5' r='2.3' fill='%23f1f5f9'/%3E%3Cpath d='M16 11L11 19.5M16 11L21 19.5M11 19.5H21' stroke='%232dd4bf' stroke-width='1.5' stroke-opacity='0.7'/%3E%3C/svg%3E"
     />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Common Knowledge" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:url" content="https://ck.tools/" />
+    <meta property="og:title" content="Common Knowledge | Free Knowledge with Open-Source AI" />
+    <meta
+      property="og:description"
+      content="Collaboratively train, merge, benchmark, verify, fork, and locally run Apache-2.0 open-source AI models across a peer-to-peer network with zero tokens or lock-in."
+    />
+    <meta property="og:image" content="https://ck.tools/og-image.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Common Knowledge (ck.tools): Free Knowledge Through Distributed Open-Source AI, 100% Apache-2.0 with Credible Exit"
+    />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Common Knowledge | Free Knowledge with Open-Source AI" />
+    <meta
+      name="twitter:description"
+      content="Collaboratively train, merge, benchmark, verify, fork, and locally run Apache-2.0 open-source AI models with zero gatekeepers, zero tokens, and credible exit."
+    />
+    <meta name="twitter:image" content="https://ck.tools/og-image.png" />
+    <meta
+      name="twitter:image:alt"
+      content="Common Knowledge (ck.tools): Free Knowledge Through Distributed Open-Source AI"
+    />
+
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'"
+    />
+
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://ck.tools/#website",
+            "url": "https://ck.tools/",
+            "name": "Common Knowledge",
+            "alternateName": "ck.tools",
+            "description": "An unstoppable Apache-2.0 open-source AI commons for distributed training, reproducible merging, verifiable benchmarks, peer-to-peer weights, and local execution.",
+            "inLanguage": "en-US"
+          },
+          {
+            "@type": "Organization",
+            "@id": "https://ck.tools/#organization",
+            "name": "Common Knowledge",
+            "url": "https://ck.tools/",
+            "logo": {
+              "@type": "ImageObject",
+              "url": "https://ck.tools/icon-512.png",
+              "width": 512,
+              "height": 512
+            },
+            "sameAs": [
+              "https://github.com/BitcoinErrorLog/common-knowledge"
+            ]
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://ck.tools/#ck-cli",
+            "name": "ck (Common Knowledge CLI)",
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "Linux, macOS, Windows",
+            "url": "https://ck.tools/",
+            "downloadUrl": "https://github.com/BitcoinErrorLog/common-knowledge",
+            "codeRepository": "https://github.com/BitcoinErrorLog/common-knowledge",
+            "license": "https://www.apache.org/licenses/LICENSE-2.0",
+            "isAccessibleForFree": true,
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            },
+            "description": "Apache-2.0 command-line toolchain to check hardware fit, fetch peer-to-peer weights over BitTorrent v2 and HTTPS, train LoRA adapters with DiLoCo and SparseLoCo, merge adapters deterministically on CPU, and serve models locally offline."
+          }
+        ]
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

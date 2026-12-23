@@ -1,0 +1,22 @@
+{
+  "name": "Common Knowledge",
+  "short_name": "ck.tools",
+  "description": "An unstoppable Apache-2.0 open-source AI commons for distributed training, deterministic merging, verifiable benchmarks, peer-to-peer weights, and local execution.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#07090d",
+  "theme_color": "#07090d",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

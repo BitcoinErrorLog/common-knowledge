@@ -12,7 +12,8 @@
   },
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 4173",
-    "build": "vite build",
+    "build": "vite build && vite build --ssr src/entry-server.tsx --outDir .ssr-tmp && node scripts/prerender.mjs",
+    "generate:assets": "node scripts/generate-brand-assets.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
     "typecheck": "tsc --noEmit",
     "check:spdx": "node scripts/check-spdx.mjs --self-test",
