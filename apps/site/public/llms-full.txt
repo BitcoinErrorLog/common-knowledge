@@ -1,6 +1,7 @@
 # Common Knowledge (ck.tools): Full Reference
 
 Canonical URL: https://ck.tools/
+Technical FAQ: https://ck.tools/faq
 Summary index: https://ck.tools/llms.txt
 Source repository: https://github.com/BitcoinErrorLog/common-knowledge
 License: Apache-2.0 (Ring 1 core, `ck` CLI, schemas, specifications, trained model weights, and LoRA adapters)
@@ -90,3 +91,53 @@ Machine-enforced by `ci/check_purity.py` across code, lockfiles, CycloneDX 1.6 S
 - Ring 1 (100% Apache-2.0): All first-party Common Knowledge code, specifications, JSON Schemas, `ck` CLI commands, trained model weights, and LoRA adapters ship under Apache-2.0 with zero vendored non-Apache code.
 - Ring 2 (100% Permissive Open): Direct and transitive dependencies and datasets are restricted to a strict 12-item permissive SPDX allowlist (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `Unicode-3.0`, `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl` for code). Copyleft (`GPL`, `LGPL`, `AGPL`, `MPL`), Business Source (`BUSL`), non-commercial (`CC-BY-NC`), native tokens, and proof-of-compute mining are excluded.
 - Ring 3 (Isolated Out-of-Tree Hardware Plugins): Default installs and Credible-Exit bundles stay purely open across CPU, Apple Metal, and Vulkan; optional host vendor GPU acceleration bridges live strictly out-of-tree.
+
+## Technical FAQ (https://ck.tools/faq)
+
+### 1. How do I discover peers for model weights, datasets, and checkpoints?
+Every `DatasetManifest`, `CheckpointManifest`, and `ReleaseRecord` pins a 32-byte SHA-256 BitTorrent v2 (`BEP 52`) `infohash_v2` plus interchangeable `BEP 19` HTTPS Range WebSeed URLs. Common Knowledge runs one shared `pubky/mainline` `AsyncDht` actor (`crates/ck-dht`), calls `BEP 5` `get_peers` and `announce_peer` on the 20-byte prefix (`btih_v2[0..20]`) of `infohash_v2`, injects peers into BitTorrent (`enable_dht: false`), stripes cold-start ranges from HTTPS WebSeeds with 16 KiB Merkle verification, and discovers compute and verifier peers through signed capability and `ReproductionAttestation` records.
+
+### 2. How do peers discover projects, experiments, and forks without a central registry?
+Direct resolution starts from canonical `pubky://<z32>/pub/common-knowledge/v1/projects/<id>.json` URIs resolved via `_pubky.<z32>` [PKARR](https://github.com/pubky/pkarr) packets, anonymous HTTP `GET`, and `GET /events-stream` SSE decimal cursors. Cross-author discovery uses `pubky-social-specs` v1 `PubkySocialTag` records (`/pub/social/v1/tags/`) and `PubkySocialCollection` lists as strictly read-only hints. Every client runs `@synonymdev/pubky-indexer` (`CommonKnowledgeDomain`) locally to crawl homeservers directly and verify `BLAKE3`, `common-knowledge-record-v1` Ed25519 signatures, and `OL9` licenses with zero required Nexus server, falling back to the offline `MetadataTorrentDescriptor` micro-torrent when an origin homeserver goes dark.
+
+### 3. Why BitTorrent v2 (BEP 52) and HTTPS WebSeeds (BEP 19) instead of Hugging Face, Git LFS, IPFS, or Holepunch?
+Pubky already uses the BitTorrent Mainline DHT, avoiding duplicate P2P stacks (`IPFS`/`libp2p` or Holepunch `hyperswarm`/`corestore`). `BEP 52` provides per-file SHA-256 Merkle trees (`pieces_root`) with 16 KiB chunk verification before disk commit and 1.0x in-place seeding. `BEP 19` lets plain HTTPS Range mirrors (S3, R2, or community hosts) serve cold-start slices alongside peers with zero platform lock-in.
+
+### 4. How does Common Knowledge use Pubky and PKARR under the hood?
+Contributors hold 52-char lowercase `z-base-32` Ed25519 keys publishing signed `BEP 44` `_pubky.<z32>` DNS packets over [PKARR](https://github.com/pubky/pkarr). Native clients authenticate homeservers via `PubkyTLS` (RFC 7250 Raw Public Key TLS 1.3) with transparent ICANN HTTPS fallback. Public signed records live under `/pub/common-knowledge/v1/` with `BLAKE3` ETags and RFC 8785 JCS Ed25519 signatures (`common-knowledge-record-v1`); private node policies, sponsor caps, and `ck-fsm` state live under `/priv/common-knowledge/v1/` encrypted client-side with `:rwe` HKDF-SHA-256 keys and `AES-256-GCM`. One shared `mainline::AsyncDht` UDP actor handles both `BEP 44` and `BEP 5`.
+
+### 5. What happens if a project coordinator disappears, stalls, or censors contributors (Credible Exit)?
+Local `ck-fsm` nodes auto-pause compute and spend when deadlines lapse. Any participant publishes a signed `ForkRecord` under their own `z-base-32` key referencing the last clean `CheckpointManifest`, pulls the 4-slot checkpoint (`model`, `inner_opt`, `outer_opt` and error-feedback residuals, `rng_stream`) from BitTorrent v2 or HTTPS WebSeeds, and resumes training within `<= 1e-5` step-1 relative loss parity without touching the original coordinator.
+
+### 6. Do I need to self-host a Pubky homeserver to participate?
+No. Start on any community homeserver such as Homegate using compact record ceilings (`64 KiB` core records, `512 KiB` manifests) and byte-adaptive retention, and migrate anytime to a self-hosted homeserver simply by publishing a new `_pubky.<z32>` PKARR packet while keeping your `z-base-32` identity and `pubky://` URIs unchanged.
+
+### 7. How can consumer GPUs over residential internet train models together without datacenter InfiniBand?
+`DiLoCo` and `SparseLoCo` run `H` local inner AdamW steps (`H = 125` to `500`) before exchanging `top-k` sparsified outer pseudo-gradients with error-feedback residuals, reducing cross-WAN bandwidth by ~100x so `12 GB` and `24 GB` consumer GPUs on `16` to `20 Mbit/s` residential uplinks contribute at high utilization.
+
+### 8. What happens when a volunteer or spot GPU drops mid-round?
+Deterministic `.tok16` (`uint16_le`) token-stream scheduling reassigns unfinished microbatches across surviving peers during the round, two-phase outer staging (`stage_round`, `commit_round`, `abort_round`) prevents corrupted optimizer state, and rejoining workers sync atomically at the next checkpoint boundary.
+
+### 9. Can I train domain-specific adapters, RAG corpora, or post-training stages as well as base models?
+Yes. One signed provenance graph covers base pretraining (`ck diloco`), SFT and preference LoRA/QLoRA (`ck lora`), deterministic float64 CPU merging (`ck merge`), verifiable `.tok16` corpora, offline `BM25` documentation packs (`ck bm25`), and `GGUF` packaging, shipping signed `documentation_bundle` releases whenever retrieval beats adapter overhead (`OL10`, `OL12`).
+
+### 10. Why is there no native token, blockchain, or per-gradient mining reward?
+Per-gradient token mining incentivizes Sybil noise, fake compute, and collusion rather than genuine model capability. Common Knowledge has zero native token and zero token-gated access; optional compute sponsorships use static Bitcoin and Lightning endpoints (such as BOLT12 offers) published via Paykit v0.2 (`/pub/pubky-dispatch/v1/apps/<app_id>.json`) with mandatory local encrypted spend ceilings.
+
+### 11. How do you prevent poisoned gradients and benchmark Goodharting?
+Layer 1 screens outer updates against rotating private Pool 2 canary probes before merge. Layer 2 executes release candidates inside rootless network-isolated two-container `ck-verifier` / `ck-candidate` sandboxes against single-shot sealed Pool 3 holdouts, emitting independently signed `ReproductionAttestation` records.
+
+### 12. What is the Three-Ring (OL9) open-source licensing boundary?
+Ring 1 keeps 100% of first-party code, prompts, schemas, and trained weights `Apache-2.0`. Ring 2 restricts third-party code and datasets to permissive SPDX allowlists (`Apache-2.0`, `MIT`, `BSD`, `CC0`, `CC-BY-4.0`, `ODC-By-1.0`, etc.) checked via lockfiles and CycloneDX 1.6 SBOMs with zero `GPL`/`LGPL`/`AGPL`/`MPL-2.0`/`BUSL`/`CC-BY-NC`. Ring 3 isolates optional proprietary GPU vendor bridges like CUDA strictly out of tree behind `common-knowledge-accel-*`.
+
+### 13. Why are Python pickle and standard torch.load banned across the stack?
+`pickle` executes arbitrary code when loading untrusted files. Common Knowledge bans `pickle`, `torch.load`, `joblib`, `marshal`, `dill`, and ZIP/ASCII pickle polyglots across static AST checks (`ci/check_purity.py`) and runtime validators, allowing only pure-data `safetensors`, `GGUF`, `.tok16`, and strict I-JSON pinned by `BLAKE3` and `SHA-256`.
+
+### 14. How does Common Knowledge protect private node state, secrets, and benchmark holdouts?
+`ck scrub` checks outgoing datasets and source trees for credentials, PII, license issues, and holdout leakage (with redacted `--preview` diffs and zero unsalted public holdout hashes per `OL11`). Private `/priv/common-knowledge/v1/` policies and `ck-fsm` state use client-side `:rwe` `AES-256-GCM` encryption with versioned AAD path binding and monotonic `state_seq` WAL rollback protection.
+
+### 15. How do I run Common Knowledge models locally offline?
+Run `ck fit` to verify hardware headroom, `ck p2p fetch` to verify the signed `ReleaseRecord` and `SHA-256`/`BLAKE3` digests while fetching the quantized `GGUF` bundle over BitTorrent v2 or HTTPS WebSeeds, and `ck serve` to launch standalone `ggml-org/llama.cpp` on private loopback (`127.0.0.1:8787/v1/chat/completions`) with zero cloud calls or telemetry.
+
+### 16. What hardware do I need to run models, contribute compute, or verify a release?
+Local `Qwen3 4B Q4_0` serving runs on Apple Silicon or a `6 GB`+ VRAM GPU (`5.45 GiB` base / `5.58 GiB` with LoRA at `8192` context), `ck merge` runs on ordinary CPUs, `12 GB` to `24 GB` consumer GPUs join distributed `ck diloco` and `ck lora` runs, and even a single GPU can verify 4-slot checkpoints via sequential `ck parity` emulation.
