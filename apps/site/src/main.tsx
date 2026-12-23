@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, hydrateRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/global.css";
 import { App } from "./App";
@@ -10,8 +10,14 @@ if (!rootEl) {
   throw new Error("Missing #root mount element");
 }
 
-createRoot(rootEl).render(
+const app = (
   <StrictMode>
     <App />
   </StrictMode>
 );
+
+if (rootEl.hasChildNodes()) {
+  hydrateRoot(rootEl, app);
+} else {
+  createRoot(rootEl).render(app);
+}

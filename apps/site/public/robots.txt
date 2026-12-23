@@ -1,0 +1,36 @@
+# Common Knowledge (https://ck.tools)
+# Welcome search engines and AI answer engines.
+# LLMs summary: https://ck.tools/llms.txt
+# Full reference: https://ck.tools/llms-full.txt
+
+User-agent: *
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: Claude-Web
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: Applebot-Extended
+Allow: /
+
+User-agent: Amazonbot
+Allow: /
+
+Sitemap: https://ck.tools/sitemap.xml

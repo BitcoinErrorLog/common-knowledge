@@ -2,6 +2,12 @@
 import { THREE_RINGS } from "../data/siteContent";
 import { CheckIcon } from "./Icons";
 
+const RING_VARIANT: Record<string, string> = {
+  "Ring 1": "ring-card-amber",
+  "Ring 2": "ring-card-cobalt",
+  "Ring 3": "ring-card-violet",
+};
+
 export function ThreeRingsSection() {
   return (
     <section id="open-source" className="section" aria-labelledby="open-source-heading">
@@ -20,49 +26,55 @@ export function ThreeRingsSection() {
           <div className="rings-visual-card">
             <svg
               className="rings-svg"
-              viewBox="0 0 320 320"
+              viewBox="0 0 320 348"
               role="img"
-              aria-label="Concentric diagram of Ring 1 Apache-2.0 core, Ring 2 permissive dependencies and datasets, and Ring 3 optional hardware plugins"
+              aria-label="Concentric diagram of Ring 1 Apache-2.0 core in warm amber, Ring 2 permissive dependencies and datasets in electric cobalt, and Ring 3 optional hardware plugins in slate-violet"
             >
+              <defs>
+                <radialGradient id="ck-ring1-glow" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stopColor="rgba(255, 176, 32, 0.30)" />
+                  <stop offset="100%" stopColor="rgba(255, 176, 32, 0.06)" />
+                </radialGradient>
+              </defs>
               <circle
                 cx="160"
-                cy="160"
-                r="146"
-                fill="rgba(148, 163, 184, 0.04)"
-                stroke="rgba(148, 163, 184, 0.36)"
-                strokeWidth="1.5"
+                cy="154"
+                r="142"
+                fill="rgba(167, 139, 250, 0.05)"
+                stroke="rgba(167, 139, 250, 0.45)"
+                strokeWidth="1.6"
                 strokeDasharray="6 5"
               />
               <circle
                 cx="160"
-                cy="160"
-                r="102"
-                fill="rgba(45, 212, 191, 0.06)"
-                stroke="rgba(45, 212, 191, 0.52)"
-                strokeWidth="1.7"
+                cy="154"
+                r="99"
+                fill="rgba(79, 140, 255, 0.09)"
+                stroke="#4f8cff"
+                strokeWidth="1.8"
               />
               <circle
                 cx="160"
-                cy="160"
-                r="58"
-                fill="rgba(45, 212, 191, 0.16)"
-                stroke="#2dd4bf"
-                strokeWidth="2.1"
+                cy="154"
+                r="56"
+                fill="url(#ck-ring1-glow)"
+                stroke="#ffb020"
+                strokeWidth="2.2"
               />
 
-              <text x="160" y="42" textAnchor="middle" fill="#b0bccf" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
+              <text x="160" y="39" textAnchor="middle" fill="#c4b5fd" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
                 RING 3 | PLUGINS
               </text>
-              <text x="160" y="84" textAnchor="middle" fill="#e2e8f0" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
+              <text x="160" y="80" textAnchor="middle" fill="#93c5fd" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
                 RING 2 | PERMISSIVE
               </text>
-              <text x="160" y="153" textAnchor="middle" fill="#5eead4" fontSize="12" fontWeight="700" fontFamily="var(--font-mono)">
+              <text x="160" y="147" textAnchor="middle" fill="#fcd34d" fontSize="12" fontWeight="700" fontFamily="var(--font-mono)">
                 RING 1
               </text>
-              <text x="160" y="173" textAnchor="middle" fill="#f8fafc" fontSize="13" fontWeight="700" fontFamily="var(--font-sans)">
+              <text x="160" y="167" textAnchor="middle" fill="#f8fafc" fontSize="13" fontWeight="700" fontFamily="var(--font-sans)">
                 Apache-2.0
               </text>
-              <text x="160" y="286" textAnchor="middle" fill="#94a3b8" fontSize="10" fontWeight="600" fontFamily="var(--font-mono)">
+              <text x="160" y="330" textAnchor="middle" fill="#b7c4da" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
                 ZERO TOKENS | ZERO LOCK-IN
               </text>
             </svg>
@@ -73,7 +85,7 @@ export function ThreeRingsSection() {
 
           <div className="rings-cards">
             {THREE_RINGS.map((item) => (
-              <article key={item.ring} className="ring-card">
+              <article key={item.ring} className={`ring-card ${RING_VARIANT[item.ring] ?? ""}`}>
                 <div className="ring-card-header">
                   <div className="ring-label-group">
                     <span className="ring-number">{item.ring}</span>

@@ -1,0 +1,92 @@
+# Common Knowledge (ck.tools): Full Reference
+
+Canonical URL: https://ck.tools/
+Summary index: https://ck.tools/llms.txt
+Source repository: https://github.com/BitcoinErrorLog/common-knowledge
+License: Apache-2.0 (Ring 1 core, `ck` CLI, schemas, specifications, trained model weights, and LoRA adapters)
+
+## Mission
+
+Common Knowledge is an unstoppable open-source AI commons for freeing knowledge through collaborative distributed work. Open-source AI enthusiasts, researchers, compute contributors, dataset curators, and freedom advocates collaboratively train, merge, benchmark, verify, fork, and locally run Apache-2.0 models without closed frontier monopolies, rent-seeking tokens, or platform lock-in.
+
+## Unified `ck` CLI Workflows
+
+### 1. Hardware Preflight (`ck fit`)
+Command:
+`ck fit qwen3-4b-q4_0.gguf --mode train-lora-gguf --ctx 4096`
+
+Behavior:
+- Inspects only the model header before downloading gigabytes.
+- Checks calibrated per-backend memory budgets, disk headroom, and compute backend readiness.
+- Fails cleanly before out-of-memory crashes.
+
+### 2. Peer-to-Peer Distribution (`ck p2p`)
+Command:
+`ck p2p fetch https://mirrors.ck.tools/releases/qwen3-4b-open.json --transport auto --seed`
+
+Behavior:
+- Resolves author-signed release manifests verified with Ed25519 keys.
+- Pulls verified pieces across BitTorrent v2 (BEP 52) peer swarms and interchangeable BEP 19 HTTPS web-seed mirrors.
+- Enforces 16 KiB piece-level Merkle verification and zero-pickle safetensors/GGUF validation.
+- Seeds cleanly in place at a 1.0x storage footprint without duplicating files.
+
+### 3. Collaborative LoRA Training (`ck lora`)
+Command:
+`ck lora train --base qwen3-4b-q4_0.gguf --data open-knowledge-corpus.jsonl --ctx 4096 --rank 16 --engine auto`
+
+Behavior:
+- Runs native GGUF or QLoRA fine-tuning across consumer desktop GPUs and Apple Silicon.
+- Enforces strict preflight invariants (quantization check, context alignment, license scan).
+- Persists full optimizer and scheduler state for safe resume across interruptions.
+- Exports zero-pickle `.safetensors` and `.gguf` adapters.
+
+### 4. Deterministic CPU Merging (`ck merge`)
+Command:
+`ck merge --adapters skills-a.safetensors,skills-b.safetensors --method dare_ties --output-kind adapter --min-energy 0.95`
+
+Behavior:
+- Computes bit-reproducible full-delta adapter merges on CPU float64 so independent researchers verify identical merged weights across machines.
+- Enforces a minimum retained layer energy guardrail (`--min-energy`).
+- Emits a complete Apache-2.0 merge provenance manifest.
+
+### 5. Private Local Serving (`ck serve`)
+Command:
+`ck serve --model qwen3-4b-q4_0.gguf --lora open-knowledge-merged.gguf --ctx 8192`
+
+Behavior:
+- Launches an offline loopback `/v1/chat/completions` HTTP endpoint (`http://127.0.0.1:8787/v1/chat/completions`) backed by standalone `llama.cpp` and compatible with OpenCode.
+- Applies a pinned verified chat template and bundled offline documentation retrieval (`open-skills` pack).
+- Operates completely offline with zero account sign-in and zero telemetry.
+
+## Four Product Pillars
+
+1. Collaborative Distributed Training: Pool everyday desktop GPUs and Apple Silicon over ordinary home connections using low-bandwidth DiLoCo and SparseLoCo synchronization. Every checkpoint preserves full optimizer state so any run can resume cleanly across independent contributors.
+2. Reproducible Merging and Benchmarks: Merge community LoRA adapters deterministically on CPU and verify real capability gains inside isolated rootless two-container evaluation sandboxes.
+3. Unstoppable Peer-to-Peer Distribution: Distribute weights, adapters, token shards, and training source trees over BitTorrent v2 swarms and HTTPS web seeds with 16 KiB Merkle verification and zero-pickle safety.
+4. Local-First Sovereign Execution: Serve Apache-2.0 models offline on hardware you own via `llama.cpp`, OpenCode, and bundled local documentation over private loopback with zero closed APIs, zero tokens, and zero lock-in.
+
+## Open Cryptographic and Distributed Substrate
+
+- Signed Provenance (Pubky, Ed25519, Mainline DHT, [PKARR](https://github.com/pubky/pkarr)): Self-sovereign Ed25519 keys publish author-signed dataset, checkpoint, evaluation, and release manifests on open Pubky homeservers discovered over the shared BitTorrent Mainline DHT.
+- Bulk Artifact Swarms (BEP 52 BitTorrent v2 and BEP 19 HTTPS): Multi-file content-addressed peer swarms with per-file Merkle proofs paired with interchangeable HTTPS web-seed mirrors and 1.0x in-place seeding.
+- Safe Tensor Formats (Zero-Pickle safetensors and GGUF): Structural validation across safetensors, GGUF, and token shards eliminates Python pickle code execution across untrusted peer artifacts.
+- Distributed Optimization (DiLoCo and SparseLoCo): Low-bandwidth outer-step gradient synchronization and deterministic CPU full-delta merging let consumer GPUs contribute without data-center interconnects.
+- Deterministic Benchmarks (Two-Container Eval Sandbox): Rootless two-container evaluation isolates untrusted candidate code from deterministic verification oracles with zero external network egress.
+- Offline Local Runtime (`llama.cpp` and OpenCode): Standalone open runtimes serve verified weights and bundled offline documentation over private loopback with zero sign-in.
+
+## Credible-Exit Guarantee
+
+Every release publishes complete resumable state (weights, optimizer buffers, data cursors, configs, and unpacked source trees) across independent open Pubky homeservers, Mainline DHT, BitTorrent v2 swarms, and community HTTPS mirrors.
+
+When the original coordinator goes offline:
+- Manifest Discovery: Outside machines holding only the project key resolve signed manifests directly from independent homeservers and cached peers.
+- Weights and Datasets: Independent BitTorrent v2 seeders and community HTTPS mirrors keep serving verified checkpoints, datasets, and source trees uninterrupted.
+- Collaborative Training: Volunteer nodes auto-pause when deadlines lapse, switch to a community-verified fork, and resume distributed training cleanly from the last verified checkpoint.
+- Local Execution: Standalone `llama.cpp` and OpenCode runtimes continue serving offline with zero external network traffic.
+
+## Three-Ring Open-Source Guarantee (OL9)
+
+Machine-enforced by `ci/check_purity.py` across code, lockfiles, CycloneDX 1.6 SBOMs, and binary scans:
+- Ring 1 (100% Apache-2.0): All first-party Common Knowledge code, specifications, JSON Schemas, `ck` CLI commands, trained model weights, and LoRA adapters ship under Apache-2.0 with zero vendored non-Apache code.
+- Ring 2 (100% Permissive Open): Direct and transitive dependencies and datasets are restricted to a strict 12-item permissive SPDX allowlist (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `Unicode-3.0`, `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl` for code). Copyleft (`GPL`, `LGPL`, `AGPL`, `MPL`), Business Source (`BUSL`), non-commercial (`CC-BY-NC`), native tokens, and proof-of-compute mining are excluded.
+- Ring 3 (Isolated Out-of-Tree Hardware Plugins): Default installs and Credible-Exit bundles stay purely open across CPU, Apple Metal, and Vulkan; optional host vendor GPU acceleration bridges live strictly out-of-tree.

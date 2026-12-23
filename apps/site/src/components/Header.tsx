@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect, useRef, useState } from "react";
-import { GITHUB_REPO_URL } from "../data/siteContent";
+import { GITHUB_REPO_URL, SITE_DOMAIN } from "../data/siteContent";
 import { BrandMark, GitHubIcon, MenuIcon } from "./Icons";
 
 const NAV_ITEMS = [
@@ -34,6 +34,7 @@ export function Header() {
             <BrandMark />
             <span>Common Knowledge</span>
           </a>
+          <span className="header-domain-pill">{SITE_DOMAIN}</span>
           <span className="ecosystem-badge">
             <span className="ecosystem-dot" aria-hidden="true" />
             Open-Source AI Commons

@@ -14,22 +14,27 @@ export function BrandMark({ className }: IconProps) {
       fill="none"
       aria-hidden="true"
     >
-      <rect width="36" height="36" rx="9" fill="#0d1520" stroke="#2dd4bf" strokeOpacity="0.4" />
+      <defs>
+        <linearGradient id="ck-mark-hex" x1="6" y1="6" x2="30" y2="30" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#4f8cff" />
+          <stop offset="100%" stopColor="#ffb020" />
+        </linearGradient>
+      </defs>
+      <rect width="36" height="36" rx="9" fill="#0c1528" stroke="#4f8cff" strokeOpacity="0.48" />
       <path
         d="M18 6.5L28 12.25V23.75L18 29.5L8 23.75V12.25L18 6.5Z"
-        stroke="#2dd4bf"
-        strokeWidth="1.6"
-        strokeOpacity="0.85"
+        stroke="url(#ck-mark-hex)"
+        strokeWidth="1.75"
       />
       <path
         d="M18 12.2L12.6 21.8H23.4L18 12.2Z"
-        stroke="#94a3b8"
+        stroke="#6ba3ff"
         strokeWidth="1.25"
-        strokeOpacity="0.8"
+        strokeOpacity="0.82"
       />
-      <circle cx="18" cy="12.2" r="2.5" fill="#2dd4bf" />
-      <circle cx="12.6" cy="21.8" r="2.3" fill="#f1f5f9" />
-      <circle cx="23.4" cy="21.8" r="2.3" fill="#f1f5f9" />
+      <circle cx="18" cy="12.2" r="2.6" fill="#ffb020" />
+      <circle cx="12.6" cy="21.8" r="2.3" fill="#4f8cff" />
+      <circle cx="23.4" cy="21.8" r="2.3" fill="#f4f7fb" />
     </svg>
   );
 }
@@ -110,5 +115,47 @@ export function MenuIcon({ open, className }: { open: boolean; className?: strin
         <path d="M4 7h16M4 12h16M4 17h16" strokeLinecap="round" />
       )}
     </svg>
+  );
+}
+
+export function StageGlyph({ id, x, y, color }: { id: "datasets" | "training" | "evals" | "swarm" | "local"; x: number; y: number; color: string }) {
+  return (
+    <g transform={`translate(${x}, ${y})`} fill="none" stroke={color} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {id === "datasets" && (
+        <>
+          <ellipse cx="7" cy="3.5" rx="5.2" ry="2.1" />
+          <path d="M1.8 3.5v6.8c0 1.2 2.3 2.1 5.2 2.1s5.2-.9 5.2-2.1V3.5" />
+          <path d="M1.8 7c0 1.2 2.3 2.1 5.2 2.1s5.2-.9 5.2-2.1" />
+        </>
+      )}
+      {id === "training" && (
+        <>
+          <rect x="2" y="2" width="10" height="10" rx="2" />
+          <path d="M5 5h4v4H5z" />
+          <path d="M5 0.5V2M9 0.5V2M5 12v1.5M9 12v1.5M0.5 5H2M0.5 9H2M12 5h1.5M12 9h1.5" />
+        </>
+      )}
+      {id === "evals" && (
+        <>
+          <path d="M7 1.2l5 2.2v3.6c0 3.2-2 5.6-5 6.6-3-1-5-3.4-5-6.6V3.4l5-2.2z" />
+          <path d="M4.6 7.1l1.7 1.7 3.3-3.4" />
+        </>
+      )}
+      {id === "swarm" && (
+        <>
+          <circle cx="7" cy="2.6" r="1.7" />
+          <circle cx="2.5" cy="11.2" r="1.7" />
+          <circle cx="11.5" cy="11.2" r="1.7" />
+          <path d="M6.1 4.1L3.4 9.7M7.9 4.1l2.7 5.6M4.2 11.2h5.6" />
+        </>
+      )}
+      {id === "local" && (
+        <>
+          <rect x="1.5" y="2" width="11" height="8" rx="1.6" />
+          <path d="M4.5 12.5h5M7 10v2.5" />
+          <path d="M4.8 6.2l1.4 1.3 3-2.7" />
+        </>
+      )}
+    </g>
   );
 }
