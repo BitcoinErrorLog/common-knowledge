@@ -1,107 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
-import { THREE_RINGS } from "../data/siteContent";
-import { CheckIcon } from "./Icons";
-
-const RING_VARIANT: Record<string, string> = {
-  "Ring 1": "ring-card-amber",
-  "Ring 2": "ring-card-cobalt",
-  "Ring 3": "ring-card-violet",
-};
+import { GITHUB_REPO_URL, THREE_RINGS } from "../data/siteContent";
 
 export function ThreeRingsSection() {
   return (
     <section id="open-source" className="section" aria-labelledby="open-source-heading">
       <div className="container">
         <div className="section-header">
-          <p className="section-eyebrow">Three-Ring Open-Source Guarantee</p>
-          <h2 id="open-source-heading" className="section-title">
-            Permissive from core weights down to the lockfile
-          </h2>
-          <p className="section-subtitle">
-            Common Knowledge separates first-party Apache-2.0 core code and weights, verified permissive dependencies and open datasets, and isolated out-of-tree hardware acceleration plugins so nothing restrictive ever slips into the stack.
-          </p>
-        </div>
-
-        <div className="rings-layout">
-          <div className="rings-visual-card">
-            <svg
-              className="rings-svg"
-              viewBox="0 0 320 348"
-              role="img"
-              aria-label="Concentric diagram of Ring 1 Apache-2.0 core in warm amber, Ring 2 permissive dependencies and datasets in electric cobalt, and Ring 3 optional hardware plugins in slate-violet"
-            >
-              <defs>
-                <radialGradient id="ck-ring1-glow" cx="50%" cy="50%" r="50%">
-                  <stop offset="0%" stopColor="rgba(255, 176, 32, 0.30)" />
-                  <stop offset="100%" stopColor="rgba(255, 176, 32, 0.06)" />
-                </radialGradient>
-              </defs>
-              <circle
-                cx="160"
-                cy="154"
-                r="142"
-                fill="rgba(167, 139, 250, 0.05)"
-                stroke="rgba(167, 139, 250, 0.45)"
-                strokeWidth="1.6"
-                strokeDasharray="6 5"
-              />
-              <circle
-                cx="160"
-                cy="154"
-                r="99"
-                fill="rgba(79, 140, 255, 0.09)"
-                stroke="#4f8cff"
-                strokeWidth="1.8"
-              />
-              <circle
-                cx="160"
-                cy="154"
-                r="56"
-                fill="url(#ck-ring1-glow)"
-                stroke="#ffb020"
-                strokeWidth="2.2"
-              />
-
-              <text x="160" y="39" textAnchor="middle" fill="#c4b5fd" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
-                RING 3 | PLUGINS
-              </text>
-              <text x="160" y="80" textAnchor="middle" fill="#93c5fd" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
-                RING 2 | PERMISSIVE
-              </text>
-              <text x="160" y="147" textAnchor="middle" fill="#fcd34d" fontSize="12" fontWeight="700" fontFamily="var(--font-mono)">
-                RING 1
-              </text>
-              <text x="160" y="167" textAnchor="middle" fill="#f8fafc" fontSize="13" fontWeight="700" fontFamily="var(--font-sans)">
-                Apache-2.0
-              </text>
-              <text x="160" y="330" textAnchor="middle" fill="#b7c4da" fontSize="10.5" fontWeight="600" fontFamily="var(--font-mono)">
-                ZERO TOKENS | ZERO LOCK-IN
-              </text>
-            </svg>
-            <p className="rings-visual-caption">
-              Machine-enforced SPDX checks audit every release from source files through lockfiles and software bills of materials.
-            </p>
+          <div>
+            <p className="eyebrow">Licensing</p>
+            <h2 id="open-source-heading">Three rings of <em>open source.</em></h2>
           </div>
-
-          <div className="rings-cards">
-            {THREE_RINGS.map((item) => (
-              <article key={item.ring} className={`ring-card ${RING_VARIANT[item.ring] ?? ""}`}>
-                <div className="ring-card-header">
-                  <div className="ring-label-group">
-                    <span className="ring-number">{item.ring}</span>
-                    <h3 className="ring-title">{item.title}</h3>
-                  </div>
-                  <span className="ring-badge">{item.badge}</span>
-                </div>
-                <p className="ring-summary">{item.summary}</p>
-                <ul className="ring-list">
-                  {item.guarantees.map((guarantee) => (
-                    <li key={guarantee}>
-                      <CheckIcon className="cli-check" />
-                      <span>{guarantee}</span>
-                    </li>
-                  ))}
-                </ul>
+          <a className="text-link" href={`${GITHUB_REPO_URL}/blob/main/ci/check_purity.py`}>Inspect the license checks</a>
+        </div>
+        <div className="split rings">
+          <svg viewBox="0 0 480 400" className="rings-svg" role="img"
+            aria-label="Apache-2.0 core, permissive dependencies and data, then optional out-of-tree plugins">
+            <defs>
+              <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse">
+                <path d="M0 6 6 0" stroke="#626266" strokeWidth=".8" />
+              </pattern>
+            </defs>
+            <g transform="translate(196 200)" fill="none">
+              <circle r="181" stroke="#8a8a8f" strokeWidth="5" strokeDasharray="1 5.32" />
+              <circle r="166" stroke="#86868a" strokeDasharray="5 5" />
+              <circle r="124" stroke="#deddd9" fill="url(#hatch)" />
+              <circle r="96" fill="var(--paper)" stroke="#9f9fa6" />
+              <path d="M-190 0H190M0-190V190" stroke="#414147" strokeDasharray="3 6" />
+              <circle r="74" fill="var(--raised)" stroke="var(--copper)" />
+              <circle r="66" stroke="var(--copper)" strokeOpacity=".38" />
+              <image href="/favicon.svg" x="-21" y="-35" width="42" height="42" />
+              <text y="31" textAnchor="middle" fill="var(--ink)" fontSize="14">Apache-2.0</text>
+              {[[53, -52], [110, 0], [144, 83]].map(([x, y], i) => (
+                <g key={i} stroke={i === 0 ? "var(--copper)" : "var(--ink)"}>
+                  <path d={`M${x} ${y}h28L205 ${100 * (i - 1)}h24`} />
+                  <circle cx={x} cy={y} r="4" fill="var(--paper)" strokeWidth="2" />
+                  <text x="242" y={100 * (i - 1) + 5} stroke="none" fill="var(--ink)" fontSize="16">0{i + 1}</text>
+                </g>
+              ))}
+            </g>
+          </svg>
+          <div className="rail">
+            {THREE_RINGS.map(([title, summary], i) => (
+              <article key={title}>
+                <span className="index">0{i + 1}</span>
+                <div><h3>{title}</h3><p>{summary}</p></div>
               </article>
             ))}
           </div>

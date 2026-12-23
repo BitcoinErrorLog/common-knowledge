@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect, useRef, useState, type MouseEvent } from "react";
-import { GITHUB_REPO_URL, SITE_DOMAIN } from "../data/siteContent";
+import { GITHUB_REPO_URL } from "../data/siteContent";
 import type { RouteId } from "../lib/router";
 import { BrandMark, GitHubIcon, MenuIcon } from "./Icons";
 
@@ -11,9 +11,9 @@ interface HeaderProps {
 
 const NAV_ITEMS = [
   { href: "/#quickstart", label: "Quickstart", route: "home" as const },
-  { href: "/#pillars", label: "Why Open AI", route: "home" as const },
-  { href: "/#architecture", label: "How It Works", route: "home" as const },
-  { href: "/#open-source", label: "Apache-2.0", route: "home" as const },
+  { href: "/#pillars", label: "Principles", route: "home" as const },
+  { href: "/#architecture", label: "Network", route: "home" as const },
+  { href: "/#open-source", label: "Licensing", route: "home" as const },
   { href: "/faq", label: "FAQ", route: "faq" as const },
 ];
 
@@ -51,11 +51,6 @@ export function Header({ currentRoute, onNavigate }: HeaderProps) {
             <BrandMark />
             <span>Common Knowledge</span>
           </a>
-          <span className="header-domain-pill">{SITE_DOMAIN}</span>
-          <span className="ecosystem-badge">
-            <span className="ecosystem-dot" aria-hidden="true" />
-            Open-Source AI Commons
-          </span>
         </div>
 
         <nav className="desktop-nav" aria-label="Primary navigation">
@@ -109,7 +104,7 @@ export function Header({ currentRoute, onNavigate }: HeaderProps) {
                 <a
                   key={item.href}
                   href={item.href}
-                  className={`mobile-drawer-link ${isActiveFaq ? "mobile-drawer-link-active" : ""}`}
+                  className="mobile-drawer-link"
                   aria-current={isActiveFaq ? "page" : undefined}
                   onClick={(event) => handleNavClick(item.href, event)}
                 >

@@ -126,7 +126,7 @@ async function main() {
     }
 
     const renderedHome = mod.render("/");
-    for (const marker of ["<header", "<main", "<h1", "<footer", "Free Knowledge Through"]) {
+    for (const marker of ["<header", "<main", "<h1", "<footer", "Open-source AI,", "Knowledge should be free."]) {
       if (!renderedHome.includes(marker)) {
         throw new Error(`Prerendered home HTML missing expected semantic landmark ${marker}`);
       }
@@ -158,6 +158,15 @@ async function main() {
 
     fs.mkdirSync(DIST_FAQ_DIR, { recursive: true });
     fs.writeFileSync(DIST_FAQ_INDEX, faqOutput, "utf8");
+    const reference = mod.fullReference();
+    assertCleanRenderedText(reference, "full reference");
+    const source = path.join(SITE_ROOT, "public", "llms-full.txt");
+    if (process.env.CK_SYNC_REFERENCE === "1") {
+      fs.writeFileSync(source, reference, "utf8");
+      fs.writeFileSync(path.join(DIST_DIR, "llms-full.txt"), reference, "utf8");
+    } else if (fs.readFileSync(source, "utf8") !== reference) {
+      throw new Error("Reference is out of date. Regenerate with CK_SYNC_REFERENCE=1 pnpm run build.");
+    }
     console.log(
       `Prerendered dist/faq/index.html (${Buffer.byteLength(faqOutput, "utf8")} bytes, ${faqMeta.questionCount} questions).`
     );

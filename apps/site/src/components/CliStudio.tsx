@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { CLI_COMMANDS, SITE_DOMAIN, type CliCommandSpec } from "../data/siteContent";
+import { CLI_COMMANDS, GITHUB_REPO_URL, type CliCommandSpec } from "../data/siteContent";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { CheckIcon, CopyIcon } from "./Icons";
 
@@ -22,7 +22,7 @@ function renderCommandTokens(command: string) {
 }
 
 function renderOutputLine(text: string, tone?: "muted" | "accent" | "success") {
-  const match = /^([A-Za-z]+:)(\s+)(.*)$/.exec(text);
+  const match = /^([A-Za-z ]+:)(\s+)(.*)$/.exec(text);
   if (!match) {
     return text;
   }
@@ -46,12 +46,13 @@ export function CliStudio() {
   const timerRef = useRef<number | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const codeRef = useRef<HTMLElement | null>(null);
-  const activeIndex = Math.max(0, CLI_COMMANDS.findIndex((item) => item.id === activeId));
-  const activeSpec = CLI_COMMANDS[activeIndex] ?? CLI_COMMANDS[0];
+  const activeSpec = CLI_COMMANDS.find((item) => item.id === activeId) ?? CLI_COMMANDS[0];
+  const copyAttempt = useRef(0);
 
   useEffect(() => () => { if (timerRef.current !== null) window.clearTimeout(timerRef.current); }, []);
 
   function selectTab(nextId: CliCommandSpec["id"]) {
+    copyAttempt.current++;
     setActiveId(nextId);
     setCopyState("idle");
     if (timerRef.current !== null) {
@@ -86,7 +87,9 @@ export function CliStudio() {
   }
 
   async function handleCopy() {
+    const attempt = ++copyAttempt.current;
     const ok = await copyTextToClipboard(activeSpec.command);
+    if (attempt !== copyAttempt.current) return;
     if (!ok) {
       selectCommandCode();
       setCopyState("fallback");
@@ -106,13 +109,11 @@ export function CliStudio() {
     <section id="quickstart" className="section section-cli" aria-labelledby="quickstart-heading">
       <div className="container">
         <div className="section-header">
-          <p className="section-eyebrow">Collaborative Developer Quickstart</p>
-          <h2 id="quickstart-heading" className="section-title">
-            One open <span className="hero-title-accent">ck</span> CLI to train, merge, verify, and serve locally
-          </h2>
-          <p className="section-subtitle">
-            Check hardware fit, pull peer-to-peer weights over BitTorrent v2 and HTTPS, train LoRA adapters on everyday GPUs, merge community work deterministically, and run models offline on hardware you own.
-          </p>
+          <div>
+            <p className="eyebrow">Quickstart</p>
+            <h2 id="quickstart-heading">Start on your machine.</h2>
+          </div>
+          <a className="text-link" href={`${GITHUB_REPO_URL}#readme`}>Repository guide</a>
         </div>
 
         <div className="cli-studio">
@@ -125,6 +126,7 @@ export function CliStudio() {
                   ref={(el) => { tabRefs.current[idx] = el; }}
                   type="button"
                   role="tab"
+                  aria-label={item.label}
                   id={`cli-tab-${item.id}`}
                   aria-selected={selected}
                   aria-controls={selected ? `cli-panel-${item.id}` : undefined}
@@ -134,7 +136,8 @@ export function CliStudio() {
                   onKeyDown={(event) => handleTabKeyDown(event, idx)}
                 >
                   <span className="cli-tab-step" aria-hidden="true">{`0${idx + 1}`}</span>
-                  <span>{item.label}</span>
+                  <span className="cli-full-label">{item.label}</span>
+                  <span className="cli-short-label">{item.id}</span>
                 </button>
               );
             })}
@@ -148,14 +151,7 @@ export function CliStudio() {
           >
             <div className="terminal-pane">
               <div className="terminal-chrome">
-                <div className="terminal-dots" aria-hidden="true">
-                  <span className="terminal-dot terminal-dot-cobalt" />
-                  <span className="terminal-dot terminal-dot-amber" />
-                  <span className="terminal-dot" />
-                </div>
-                <span className="terminal-session-label">
-                  {`${SITE_DOMAIN} | step ${activeIndex + 1} of ${CLI_COMMANDS.length}`}
-                </span>
+                <span>Terminal</span>
                 <button
                   type="button"
                   className={`copy-btn ${copyState === "copied" ? "copy-btn-copied" : ""}`}
@@ -181,6 +177,7 @@ export function CliStudio() {
                   </code>
                 </div>
                 <div className="terminal-output" data-testid="cli-terminal-output">
+                  <span className="terminal-label">Illustrative result</span>
                   {activeSpec.outputLines.map((line, index) => (
                     <p key={`${activeSpec.id}-${index}`} className={`terminal-line ${line.tone ? `terminal-line-${line.tone}` : ""}`}>
                       {renderOutputLine(line.text, line.tone)}
@@ -191,19 +188,10 @@ export function CliStudio() {
             </div>
 
             <div className="cli-explainer">
-              <div>
-                <span className="cli-step-pill">{`Step ${activeIndex + 1} of ${CLI_COMMANDS.length}`}</span>
-                <h3 className="cli-explainer-title">{activeSpec.title}</h3>
-                <p className="cli-explainer-summary">{activeSpec.summary}</p>
-              </div>
-              <ul className="cli-highlights">
-                {activeSpec.highlights.map((highlight) => (
-                  <li key={highlight}>
-                    <CheckIcon className="cli-check" />
-                    <span>{highlight}</span>
-                  </li>
-                ))}
-              </ul>
+              <h3>{activeSpec.title}</h3>
+              <p>{activeSpec.summary}</p>
+              <a href={`${GITHUB_REPO_URL}/blob/main/${activeId === "p2p" ? "crates/ck-p2p/src/main.rs" : "python/ck_runtime/cli.py"}`}
+                className="text-link">View source</a>
             </div>
           </div>
         </div>
