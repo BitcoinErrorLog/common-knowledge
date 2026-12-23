@@ -204,6 +204,12 @@ button { font: inherit; color: inherit; }
   .hero-ctas .btn, .mode-toggle-group { width: 100%; }
   .mode-toggle-btn { flex: 1 1 100%; text-align: center; }
 }
+@media (max-width: 480px) {
+  .header-inner { gap: 0.5rem; }
+  .brand-link { gap: 0.45rem; font-size: 0.94rem; }
+  .header-actions { gap: 0.45rem; }
+  .header-github { padding: 0.42rem 0.72rem; font-size: 0.82rem; }
+}
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   .arch-flow-line { animation: none; }
