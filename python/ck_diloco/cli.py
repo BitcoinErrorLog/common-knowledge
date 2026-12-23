@@ -67,8 +67,25 @@ def _cmd_diloco_run(args: argparse.Namespace) -> int:
         if args.checkpoint_in:
             if not args.manifest:
                 raise ValueError("--manifest is required when using --checkpoint-in")
-            m_obj = loads_strict_ijson(read_file_bounded_nofollow(Path(args.manifest), max_bytes=4_194_304))
-            loaded = load_and_verify_checkpoint(Path(args.checkpoint_in), m_obj, expected_coordinator_pubkey=args.expected_coordinator_pubkey, materialize_tensors=True)
+            jread = lambda p, mb: loads_strict_ijson(read_file_bounded_nofollow(Path(p), max_bytes=mb))
+            m_obj = jread(args.manifest, 4_194_304)
+            loaded = load_and_verify_checkpoint(
+                Path(args.checkpoint_in), m_obj,
+                expected_dataset_manifest_blake3=args.expected_dataset_manifest_blake3,
+                project_record=jread(args.project_record, 262_144) if args.project_record else None,
+                experiment_record=jread(args.experiment_record, 262_144) if args.experiment_record else None,
+                parent_checkpoint_record=jread(args.parent_checkpoint_record, 4_194_304) if args.parent_checkpoint_record else None,
+                allow_cross_project_fork_anchor=bool(args.allow_cross_project_fork_anchor),
+                parent_project_record=jread(args.parent_project_record, 262_144) if args.parent_project_record else None,
+                parent_experiment_record=jread(args.parent_experiment_record, 262_144) if args.parent_experiment_record else None,
+                expected_project_uri=args.expected_project_uri,
+                expected_project_blake3=args.expected_project_blake3,
+                expected_coordinator_pubkey=args.expected_coordinator_pubkey,
+                expected_parent_project_uri=args.expected_parent_project_uri,
+                expected_parent_checkpoint_blake3=args.expected_parent_checkpoint_blake3,
+                expected_parent_coordinator_pubkey=args.expected_parent_coordinator_pubkey,
+                materialize_tensors=True,
+            )
             if not loaded["model_weights"]:
                 raise CheckpointError("checkpoint resume failed: model_weights empty")
             cfg, ts = DiLoCoConfig.from_dict(loaded["config"]), loaded["trainer_state"]
@@ -94,10 +111,18 @@ def _cmd_parity_verify(args: argparse.Namespace) -> int:
             checkpoint_dir=Path(args.checkpoint_dir), checkpoint_manifest=jread(args.manifest, 4_194_304),
             dataset_shard_paths=[Path(s) for s in args.shard], probe_shard_paths=[Path(s) for s in args.probe_shard],
             reference_trace=jread(args.reference_trace, 16_777_216), resumed_steps=args.steps, hardware_parity_profile=args.profile,
-            test_profile=args.test_profile, project_record=jread(args.project_record, 262_144) if args.project_record else None,
+            test_profile=args.test_profile, expected_dataset_manifest_blake3=args.expected_dataset_manifest_blake3,
+            project_record=jread(args.project_record, 262_144) if args.project_record else None,
             experiment_record=jread(args.experiment_record, 262_144) if args.experiment_record else None,
+            parent_checkpoint_record=jread(args.parent_checkpoint_record, 4_194_304) if args.parent_checkpoint_record else None,
+            allow_cross_project_fork_anchor=bool(args.allow_cross_project_fork_anchor),
+            parent_project_record=jread(args.parent_project_record, 262_144) if args.parent_project_record else None,
+            parent_experiment_record=jread(args.parent_experiment_record, 262_144) if args.parent_experiment_record else None,
             expected_project_uri=args.expected_project_uri, expected_project_blake3=args.expected_project_blake3,
             expected_coordinator_pubkey=args.expected_coordinator_pubkey,
+            expected_parent_project_uri=args.expected_parent_project_uri,
+            expected_parent_checkpoint_blake3=args.expected_parent_checkpoint_blake3,
+            expected_parent_coordinator_pubkey=args.expected_parent_coordinator_pubkey,
             bt_peer_addr=args.bt_peer, bt_staging_dir=Path(args.bt_staged_dir) if args.bt_staged_dir else None,
             https_mirror_url=args.https_mirror_url, https_staging_dir=Path(args.https_staged_dir) if args.https_staged_dir else None,
             allow_loopback_http=args.allow_loopback_http_mirror,
@@ -142,7 +167,14 @@ def register_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]
         ("--inner-steps-h", {"type": int, "default": 125}), ("--ef-warmup-steps", {"type": int, "default": 5}),
         ("--sparseloco-k", {"type": int, "choices": (128, 82, 41), "default": 128}), ("--steps", {"type": int, "default": 10}),
         ("--shard", {"action": "append", "default": []}), ("--probe-shard", {"action": "append", "default": []}),
-        ("--checkpoint-in", {"default": None}), ("--manifest", {"default": None}), ("--expected-coordinator-pubkey", {"default": None}),
+        ("--checkpoint-in", {"default": None}), ("--manifest", {"default": None}),
+        ("--project-record", {"default": None}), ("--experiment-record", {"default": None}),
+        ("--parent-checkpoint-record", {"default": None}), ("--parent-project-record", {"default": None}),
+        ("--parent-experiment-record", {"default": None}), ("--allow-cross-project-fork-anchor", {"action": "store_true"}),
+        ("--expected-project-uri", {"default": None}), ("--expected-project-blake3", {"default": None}),
+        ("--expected-coordinator-pubkey", {"default": None}), ("--expected-dataset-manifest-blake3", {"default": None}),
+        ("--expected-parent-project-uri", {"default": None}),
+        ("--expected-parent-checkpoint-blake3", {"default": None}), ("--expected-parent-coordinator-pubkey", {"default": None}),
         ("--dataset-manifest-blake3", {"default": "d" * 64}), ("--trace-out", {"default": None}),
     ), _cmd_diloco_run)
 
@@ -150,8 +182,13 @@ def register_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]
     _add_flags(pr.add_parser("verify", help="Verify 4-slot checkpoint continuation against external trust anchor and live network locators"), (
         ("--checkpoint-dir", {"required": True}), ("--manifest", {"required": True}), ("--reference-trace", {"required": True}),
         ("--shard", {"action": "append", "required": True}), ("--probe-shard", {"action": "append", "required": True}),
-        ("--project-record", {"default": None}), ("--experiment-record", {"default": None}), ("--expected-project-uri", {"default": None}),
-        ("--expected-project-blake3", {"default": None}), ("--expected-coordinator-pubkey", {"default": None}),
+        ("--project-record", {"default": None}), ("--experiment-record", {"default": None}),
+        ("--parent-checkpoint-record", {"default": None}), ("--parent-project-record", {"default": None}),
+        ("--parent-experiment-record", {"default": None}), ("--allow-cross-project-fork-anchor", {"action": "store_true"}),
+        ("--expected-project-uri", {"default": None}), ("--expected-project-blake3", {"default": None}),
+        ("--expected-coordinator-pubkey", {"default": None}), ("--expected-dataset-manifest-blake3", {"default": None}),
+        ("--expected-parent-project-uri", {"default": None}),
+        ("--expected-parent-checkpoint-blake3", {"default": None}), ("--expected-parent-coordinator-pubkey", {"default": None}),
         ("--bt-peer", {"default": None}), ("--bt-staged-dir", {"default": None}), ("--https-mirror-url", {"default": None}),
         ("--https-staged-dir", {"default": None}), ("--allow-loopback-http-mirror", {"action": "store_true"}), ("--locator-report", {"default": None}),
         ("--steps", {"type": int, "default": 20}), ("--profile", {"choices": tuple(PARITY_PROFILES.keys()), "default": "same_arch_deterministic"}),

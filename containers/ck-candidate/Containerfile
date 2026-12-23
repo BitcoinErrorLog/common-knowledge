@@ -86,12 +86,72 @@ RUN set -eu; apk add --no-cache ca-certificates lld python3; \
       'nm_real = nm.resolve()' \
       'tools = [("nodejs", "24", "pkg:generic/nodejs@24", "MIT", os.environ.get("CK_NODE_BIN", "/usr/local/bin/node")), ("rustc", "1.91", "pkg:generic/rustc@1.91", "MIT OR Apache-2.0", os.environ.get("CK_RUSTC_BIN", "/usr/local/cargo/bin/rustc")), ("lld", "19", "pkg:generic/lld@19", "Apache-2.0 WITH LLVM-exception", os.environ.get("CK_LLD_BIN") or shutil.which("lld")), ("python", "3.12", "pkg:generic/python@3.12", "PSF-2.0", os.environ.get("CK_PYTHON_BIN") or shutil.which("python3"))]' \
       'comps = [{"type": "library", "name": n, "version": v, "purl": pu, "licenses": [{"expression": lic}], "hashes": [{"alg": "SHA-256", "content": hashlib.sha256(Path(fp).read_bytes()).hexdigest()}]} for n, v, pu, lic, fp in tools]' \
-      'def is_subpkg(rel):' \
+      'def pkg_root_rel(rel):' \
       '    idx = -1' \
       '    for k, part in enumerate(rel):' \
       '        if part == "node_modules": idx = k' \
       '    tail = rel[idx + 1:]' \
-      '    return len(tail) >= (4 if tail and tail[0].startswith("@") else 3)' \
+      '    n = 2 if tail and tail[0].startswith("@") else 1' \
+      '    return rel[:idx + 1 + n] + ("package.json",) if len(tail) >= n + 2 else None' \
+      'shim_keys = {"type", "main", "module", "browser", "react-native", "types", "//", "version"}' \
+      'path_keys = {"main", "module", "types"}' \
+      'map_keys = {"browser", "react-native"}' \
+      'bare_re = re.compile(r"^(?:node:[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*|@[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*|[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*)$")' \
+      'def is_bare_pkg_spec(s):' \
+      '    return isinstance(s, str) and bool(bare_re.fullmatch(s)) and all(seg not in ("", ".", "..", "node_modules") for seg in s.split("/"))' \
+      'def check_shim_path(base_dir, pkg_dir, pkg_real, raw_p, exts=("", ".js", ".cjs", ".mjs", ".json")):' \
+      '    if not isinstance(raw_p, str) or not raw_p or raw_p.endswith("/") or chr(0) in raw_p or chr(92) in raw_p or raw_p.startswith("/") or os.path.isabs(raw_p) or any(ord(c) < 32 for c in raw_p): return False' \
+      '    segs = raw_p.split("/")' \
+      '    if "" in segs: return False' \
+      '    cur = base_dir' \
+      '    for seg in segs:' \
+      '        if seg == ".": continue' \
+      '        if seg == "..":' \
+      '            cur = cur.parent' \
+      '            if cur != pkg_dir and not cur.is_relative_to(pkg_dir): return False' \
+      '        else: cur = cur / seg' \
+      '    if cur == base_dir or cur == pkg_dir or not cur.is_relative_to(pkg_dir) or "node_modules" in cur.relative_to(pkg_dir).parts: return False' \
+      '    for ext in exts:' \
+      '        cand = Path(str(cur) + ext) if ext else cur' \
+      '        w, sym = pkg_dir, False' \
+      '        for part in cand.relative_to(pkg_dir).parts:' \
+      '            w = w / part' \
+      '            if w.is_symlink(): sym = True; break' \
+      '        if sym or not os.path.lexists(cand) or not stat.S_ISREG(os.lstat(cand).st_mode): continue' \
+      '        try: res = cand.resolve(strict=True)' \
+      '        except OSError: continue' \
+      '        if res != pkg_real and res.is_relative_to(pkg_real) and "node_modules" not in res.relative_to(pkg_real).parts: return True' \
+      '    return False' \
+      'def check_rel_path(base_dir, pkg_dir, pkg_real, raw_p):' \
+      '    return isinstance(raw_p, str) and raw_p.startswith(("./", "../")) and check_shim_path(base_dir, pkg_dir, pkg_real, raw_p)' \
+      'def is_subpath_shim(pj, rel, d, pjs_rel):' \
+      '    root_rel = pkg_root_rel(rel)' \
+      '    if root_rel is None or root_rel not in pjs_rel or not d or not (set(d.keys()) <= shim_keys): return False' \
+      '    if "type" in d and d["type"] not in ("commonjs", "module"): return False' \
+      '    if "//" in d and not isinstance(d["//"], str): return False' \
+      '    if "version" in d and d["version"] != "0.0.0": return False' \
+      '    pkg_dir = nm.joinpath(*root_rel[:-1])' \
+      '    pkg_real = pkg_dir.resolve()' \
+      '    if pkg_dir.is_symlink() or not pkg_real.is_relative_to(nm_real): return False' \
+      '    for k, v in d.items():' \
+      '        if k in path_keys:' \
+      '            exts = ("", ".d.ts", ".d.mts", ".d.cts", ".js") if k == "types" else ("", ".js", ".cjs", ".mjs", ".json")' \
+      '            if not check_shim_path(pj.parent, pkg_dir, pkg_real, v, exts=exts): return False' \
+      '        elif k in map_keys:' \
+      '            if isinstance(v, str):' \
+      '                if not check_rel_path(pj.parent, pkg_dir, pkg_real, v): return False' \
+      '            elif isinstance(v, dict) and v:' \
+      '                for sk, sv in v.items():' \
+      '                    if not isinstance(sk, str): return False' \
+      '                    if sv is False:' \
+      '                        if sk.startswith(("./", "../")):' \
+      '                            if not check_shim_path(pj.parent, pkg_dir, pkg_real, sk): return False' \
+      '                        elif not is_bare_pkg_spec(sk): return False' \
+      '                    elif isinstance(sv, str):' \
+      '                        if not (check_rel_path(pj.parent, pkg_dir, pkg_real, sk) and check_rel_path(pj.parent, pkg_dir, pkg_real, sv)): return False' \
+      '                    else: return False' \
+      '            else: return False' \
+      '    return True' \
       'def check_bin_link(fp):' \
       '    parent = fp.parent' \
       '    if parent.name != ".bin" or (parent.parent != nm and parent.parent.name != "node_modules") or fp.name == "package.json": return False' \
@@ -104,23 +164,43 @@ RUN set -eu; apk add --no-cache ca-certificates lld python3; \
       'pjs = []' \
       'for dp, dns, fns in os.walk(nm, topdown=True, followlinks=False):' \
       '    dns.sort(); fns.sort(); cur = Path(dp)' \
+      '    is_nm = (cur == nm or cur.name == "node_modules")' \
+      '    is_bin = (cur.name == ".bin" and (cur.parent == nm or cur.parent.name == "node_modules"))' \
+      '    if is_bin and dns: raise SystemExit("guest-sdk fail: subdir in .bin " + str(cur / dns[0]))' \
       '    for dn in dns:' \
       '        p = cur / dn' \
       '        if p.is_symlink(): raise SystemExit("guest-sdk fail: dir symlink " + str(p))' \
+      '        if is_nm:' \
+      '            if dn == ".bin": continue' \
+      '            if dn.startswith("."): raise SystemExit("guest-sdk fail: hidden dir in node_modules " + str(p))' \
+      '            if dn.startswith("@"):' \
+      '                ents = sorted(os.listdir(p))' \
+      '                if not ents: raise SystemExit("guest-sdk fail: empty scope dir " + str(p))' \
+      '                for sn in ents:' \
+      '                    sp = p / sn' \
+      '                    if sn.startswith(".") or sp.is_symlink() or not sp.is_dir(): raise SystemExit("guest-sdk fail: bad scope entry " + str(sp))' \
+      '                    spj = sp / "package.json"' \
+      '                    if not os.path.lexists(spj) or spj.is_symlink() or not stat.S_ISREG(os.lstat(spj).st_mode): raise SystemExit("guest-sdk fail: unlicensed package dir " + str(sp))' \
+      '            else:' \
+      '                dpj = p / "package.json"' \
+      '                if not os.path.lexists(dpj) or dpj.is_symlink() or not stat.S_ISREG(os.lstat(dpj).st_mode): raise SystemExit("guest-sdk fail: unlicensed package dir " + str(p))' \
       '    for fn in fns:' \
       '        p = cur / fn' \
       '        if p.is_symlink():' \
       '            if not check_bin_link(p): raise SystemExit("guest-sdk fail: symlink " + str(p))' \
       '            continue' \
+      '        if is_bin: raise SystemExit("guest-sdk fail: non-symlink in .bin " + str(p))' \
       '        if not stat.S_ISREG(os.lstat(p).st_mode): raise SystemExit("guest-sdk fail: non-regular " + str(p))' \
+      '        if is_nm and not (cur == nm and fn == ".package-lock.json"): raise SystemExit("guest-sdk fail: stray file in node_modules " + str(p))' \
       '        if fn == "package.json": pjs.append(p)' \
+      'pjs_rel = {pj.relative_to(nm).parts for pj in pjs}' \
       'npm_count = 0' \
       'for pj in sorted(pjs):' \
       '    rel = pj.relative_to(nm).parts' \
       '    raw = pj.read_bytes()' \
       '    d = json.loads(raw.decode("utf-8"))' \
       '    if not isinstance(d, dict): raise SystemExit("guest-sdk fail: non-object " + str(pj))' \
-      '    if is_subpkg(rel) and set(d.keys()) == {"type"} and d["type"] in ("commonjs", "module"): continue' \
+      '    if is_subpath_shim(pj, rel, d, pjs_rel): continue' \
       '    if "licenses" in d: raise SystemExit("guest-sdk fail: legacy licenses field " + str(pj))' \
       '    name, ver, lic = d.get("name"), d.get("version"), d.get("license")' \
       '    if not isinstance(name, str) or not name.strip() or not isinstance(ver, str) or not ver.strip(): raise SystemExit("guest-sdk fail: missing name/version " + str(pj))' \

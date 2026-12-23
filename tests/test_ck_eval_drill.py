@@ -171,6 +171,8 @@ def test_step0_host_isolation_enforces_full_dns_snapshot_daddr_sets_and_dynamic_
     cfg = _sample_config()
     script = generate_step0_script(cfg)
     assert "podman run --rm --pull=never --network bridge" in script and "podman run --rm --pull=never --network ck-probe-v6" in script
+    assert 'nc -n -z -w 1 "$1" 443' in script and "nc -4 -zw2" not in script and "nc -6 -zw2" not in script
+    assert script.index("nft delete table inet ck_drill 2>/dev/null || true") < script.index('for d in "${BLOCKED_DOMAINS[@]}"; do')
     assert "BLOCKED_DOMAINS=(" in script and 'dig +short @127.0.0.1 A "${d}"' in script
     assert parse_nft_json_counters(_nft_snapshot("output", "ck_output_blocked_v4", 5, ["198.51.100.10"], [], include_match=False)) == {}
 
