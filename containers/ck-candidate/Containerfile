@@ -86,12 +86,19 @@ RUN set -eu; apk add --no-cache ca-certificates lld python3; \
       'nm_real = nm.resolve()' \
       'tools = [("nodejs", "24", "pkg:generic/nodejs@24", "MIT", os.environ.get("CK_NODE_BIN", "/usr/local/bin/node")), ("rustc", "1.91", "pkg:generic/rustc@1.91", "MIT OR Apache-2.0", os.environ.get("CK_RUSTC_BIN", "/usr/local/cargo/bin/rustc")), ("lld", "19", "pkg:generic/lld@19", "Apache-2.0 WITH LLVM-exception", os.environ.get("CK_LLD_BIN") or shutil.which("lld")), ("python", "3.12", "pkg:generic/python@3.12", "PSF-2.0", os.environ.get("CK_PYTHON_BIN") or shutil.which("python3"))]' \
       'comps = [{"type": "library", "name": n, "version": v, "purl": pu, "licenses": [{"expression": lic}], "hashes": [{"alg": "SHA-256", "content": hashlib.sha256(Path(fp).read_bytes()).hexdigest()}]} for n, v, pu, lic, fp in tools]' \
-      'def is_subpkg(rel):' \
+      'def pkg_root_rel(rel):' \
       '    idx = -1' \
       '    for k, part in enumerate(rel):' \
       '        if part == "node_modules": idx = k' \
       '    tail = rel[idx + 1:]' \
-      '    return len(tail) >= (4 if tail and tail[0].startswith("@") else 3)' \
+      '    n = 2 if tail and tail[0].startswith("@") else 1' \
+      '    return rel[:idx + 1 + n] + ("package.json",) if len(tail) >= n + 2 else None' \
+      'shim_keys = {"type", "main", "module", "browser", "react-native", "types", "//", "version"}' \
+      'def is_subpath_shim(rel, d, pjs_rel):' \
+      '    root_rel = pkg_root_rel(rel)' \
+      '    if root_rel is None or root_rel not in pjs_rel or not d or not (set(d.keys()) <= shim_keys): return False' \
+      '    if "type" in d and d["type"] not in ("commonjs", "module"): return False' \
+      '    return all(isinstance(v, str) or (k in ("browser", "react-native") and isinstance(v, dict) and all(isinstance(sk, str) and (isinstance(sv, str) or sv is False) for sk, sv in v.items())) for k, v in d.items())' \
       'def check_bin_link(fp):' \
       '    parent = fp.parent' \
       '    if parent.name != ".bin" or (parent.parent != nm and parent.parent.name != "node_modules") or fp.name == "package.json": return False' \
@@ -114,13 +121,14 @@ RUN set -eu; apk add --no-cache ca-certificates lld python3; \
       '            continue' \
       '        if not stat.S_ISREG(os.lstat(p).st_mode): raise SystemExit("guest-sdk fail: non-regular " + str(p))' \
       '        if fn == "package.json": pjs.append(p)' \
+      'pjs_rel = {pj.relative_to(nm).parts for pj in pjs}' \
       'npm_count = 0' \
       'for pj in sorted(pjs):' \
       '    rel = pj.relative_to(nm).parts' \
       '    raw = pj.read_bytes()' \
       '    d = json.loads(raw.decode("utf-8"))' \
       '    if not isinstance(d, dict): raise SystemExit("guest-sdk fail: non-object " + str(pj))' \
-      '    if is_subpkg(rel) and set(d.keys()) == {"type"} and d["type"] in ("commonjs", "module"): continue' \
+      '    if is_subpath_shim(rel, d, pjs_rel): continue' \
       '    if "licenses" in d: raise SystemExit("guest-sdk fail: legacy licenses field " + str(pj))' \
       '    name, ver, lic = d.get("name"), d.get("version"), d.get("license")' \
       '    if not isinstance(name, str) or not name.strip() or not isinstance(ver, str) or not ver.strip(): raise SystemExit("guest-sdk fail: missing name/version " + str(pj))' \

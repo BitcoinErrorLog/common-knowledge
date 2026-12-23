@@ -416,6 +416,145 @@ fn bep52_bep19_ssrf_streaming_staging_preflight_tls_and_faults() {
     }
 }
 
+fn mk_gguf_custom(
+    arch: Option<&str>,
+    file_type: Option<u32>,
+    license: Option<&str>,
+    bad_license_type: bool,
+) -> Vec<u8> {
+    let mut kvc = 0u64;
+    if arch.is_some() {
+        kvc += 1;
+    }
+    if file_type.is_some() {
+        kvc += 1;
+    }
+    if license.is_some() || bad_license_type {
+        kvc += 1;
+    }
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    b.extend(kvc.to_le_bytes());
+    let push_s = |out: &mut Vec<u8>, s: &str| {
+        out.extend((s.len() as u64).to_le_bytes());
+        out.extend(s.as_bytes());
+    };
+    if let Some(a) = arch {
+        push_s(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        push_s(&mut b, a);
+    }
+    if let Some(ft) = file_type {
+        push_s(&mut b, "general.file_type");
+        b.extend(4u32.to_le_bytes());
+        b.extend(ft.to_le_bytes());
+    }
+    if bad_license_type {
+        push_s(&mut b, "general.license");
+        b.extend(4u32.to_le_bytes());
+        b.extend(1u32.to_le_bytes());
+    } else if let Some(lic) = license {
+        push_s(&mut b, "general.license");
+        b.extend(8u32.to_le_bytes());
+        push_s(&mut b, lic);
+    }
+    push_s(&mut b, "w");
+    b.extend(1u32.to_le_bytes());
+    b.extend(2u64.to_le_bytes());
+    b.extend(0u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.resize(b.len().div_ceil(32) * 32, 0);
+    b.extend([1.0f32, 2.0f32].iter().flat_map(|v| v.to_le_bytes()));
+    b
+}
+
+#[test]
+fn gguf_optional_license_spdx_enforcement_and_large_json_cap() {
+    let dir = tdir("gguf_json");
+    let ent_for = |rel: &str, len: u64| BundleFileEntry {
+        relative_path: rel.into(),
+        role: "config".into(),
+        byte_length: len,
+        sha256: "0".repeat(64),
+        blake3: "0".repeat(64),
+        pieces_root: None,
+        media_type: "application/octet-stream".into(),
+    };
+
+    // Valid GGUF from convert_hf_to_gguf.py (architecture + file_type, omitted general.license) passes.
+    let g_nolic = mk_gguf_custom(Some("qwen3"), Some(2), None, false);
+    let p_nolic = dir.join("qwen3-nolic.gguf");
+    fs::write(&p_nolic, &g_nolic).unwrap();
+    verify_artifact_file_streaming(&p_nolic, &ent_for("qwen3-nolic.gguf", g_nolic.len() as u64))
+        .unwrap();
+
+    // Valid GGUF with permissive general.license passes.
+    let g_oklic = mk_gguf_custom(Some("qwen3"), Some(2), Some("Apache-2.0"), false);
+    let p_oklic = dir.join("qwen3-oklic.gguf");
+    fs::write(&p_oklic, &g_oklic).unwrap();
+    verify_artifact_file_streaming(&p_oklic, &ent_for("qwen3-oklic.gguf", g_oklic.len() as u64))
+        .unwrap();
+
+    // Denied licenses, wrong license value type, and missing architecture or file_type all fail closed.
+    for (name, raw) in [
+        (
+            "nc.gguf",
+            mk_gguf_custom(Some("qwen3"), Some(2), Some("CC-BY-NC-4.0"), false),
+        ),
+        (
+            "gpl.gguf",
+            mk_gguf_custom(Some("qwen3"), Some(2), Some("GPL-3.0"), false),
+        ),
+        (
+            "gpl-only.gguf",
+            mk_gguf_custom(Some("qwen3"), Some(2), Some("GPL-3.0-only"), false),
+        ),
+        (
+            "bad-lic-type.gguf",
+            mk_gguf_custom(Some("qwen3"), Some(2), None, true),
+        ),
+        (
+            "no-arch.gguf",
+            mk_gguf_custom(None, Some(2), Some("Apache-2.0"), false),
+        ),
+        (
+            "no-ft.gguf",
+            mk_gguf_custom(Some("qwen3"), None, Some("Apache-2.0"), false),
+        ),
+    ] {
+        let p = dir.join(name);
+        fs::write(&p, &raw).unwrap();
+        assert!(
+            verify_artifact_file_streaming(&p, &ent_for(name, raw.len() as u64)).is_err(),
+            "{name} should be rejected"
+        );
+    }
+
+    // Large JSON (1.5 MiB, modeling tokenizer.json / bm25 index) passes; >32 MiB JSON fails closed.
+    let pad = "a".repeat(1_500_000);
+    let big_ok = format!(r#"{{"pad":"{pad}"}}"#).into_bytes();
+    let p_big = dir.join("tokenizer.json");
+    fs::write(&p_big, &big_ok).unwrap();
+    verify_artifact_file_streaming(&p_big, &ent_for("tokenizer.json", big_ok.len() as u64))
+        .unwrap();
+
+    let over_cap = 33_554_432usize + 64;
+    let p_over = dir.join("oversized.json");
+    let mut over_buf = vec![b' '; over_cap];
+    over_buf[0] = b'{';
+    over_buf[over_cap - 1] = b'}';
+    fs::write(&p_over, &over_buf).unwrap();
+    assert!(verify_artifact_file_streaming(
+        &p_over,
+        &ent_for("oversized.json", over_buf.len() as u64)
+    )
+    .is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn opt_in_seeding_policy_exit_24_and_safe_purge() {
     let (np0, sp0) = (NodePrivacyPolicy::default(), SeedingPolicy::default());

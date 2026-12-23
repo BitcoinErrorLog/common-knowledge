@@ -123,6 +123,11 @@ def test_candidate_container_paykit_git_pin_sbin_path_and_verbatim_license_gate(
             ("fetch-cookie/package.json", {"name": "fetch-cookie", "version": "3.1.0", "license": "Unlicense"}),
             ("cc0-leaf/package.json", {"name": "cc0-leaf", "version": "1.0.0", "license": "CC0-1.0"}),
             ("@synonymdev/pubky/package.json", {"name": "@synonymdev/pubky", "version": "0.20.0", "license": "(MIT OR Apache-2.0)"}),
+            ("@synonymdev/pubky/dist/package.json", {"type": "module"}),
+            ("nanoid/package.json", {"name": "nanoid", "version": "3.3.20", "license": "MIT"}),
+            ("nanoid/async/package.json", {"type": "module", "main": "index.cjs", "module": "index.js", "react-native": {"./index.js": "./index.native.js"}, "browser": {"./index.js": "./index.browser.js"}}),
+            ("vite/package.json", {"name": "vite", "version": "6.4.6", "license": "MIT"}),
+            ("vite/types/package.json", {"//": "node16 moduleResolution shim", "version": "0.0.0"}),
             ("pkg-a/package.json", {"name": "pkg-a", "version": "1.0.0", "license": "MIT AND Apache-2.0 WITH LLVM-exception"}),
             ("pkg-a/dist/cjs/package.json", {"type": "commonjs"}),
             ("pkg-a/node_modules/nested-ok/package.json", {"name": "nested-ok", "version": "1.0.0", "license": "MIT"}),
@@ -140,11 +145,19 @@ def test_candidate_container_paykit_git_pin_sbin_path_and_verbatim_license_gate(
         assert r_ok.returncode == 0, (label, r_ok.stderr)
         bom = json.loads(sbom_out.read_text(encoding="utf-8"))
         assert bom["specVersion"] == "1.6" and bom["metadata"]["component"]["name"] == exp_comp
-        assert {"fetch-cookie", "cc0-leaf", "@synonymdev/pubky", "pkg-a", "nested-ok"}.issubset({c["name"] for c in bom["components"]})
+        assert {"fetch-cookie", "cc0-leaf", "@synonymdev/pubky", "nanoid", "vite", "pkg-a", "nested-ok"}.issubset({c["name"] for c in bom["components"]})
 
-        # Negative manifest cases (dist/cjs real GPL, root/nested pure shims, malformed SPDX, legacy licenses, missing metadata).
+        # Negative manifest cases (dist/cjs real GPL, orphan/malicious shims, root/nested pure shims, malformed SPDX, legacy licenses, missing metadata).
         neg_manifests = (
             ("pkg-a/dist/cjs/package.json", {"name": "bad-real", "version": "1.0.0", "main": "index.js", "license": "GPL-3.0-only"}),
+            ("orphan-no-root/async/package.json", {"type": "module", "main": "index.cjs"}),
+            ("pkg-a/bad-deps/package.json", {"type": "module", "dependencies": {"evil": "1.0.0"}}),
+            ("pkg-a/bad-optdeps/package.json", {"type": "module", "optionalDependencies": {"evil": "1.0.0"}}),
+            ("pkg-a/bad-peerdeps/package.json", {"type": "module", "peerDependencies": {"evil": "1.0.0"}}),
+            ("pkg-a/bad-shim-lic/package.json", {"type": "module", "license": "GPL-3.0-only"}),
+            ("pkg-a/bad-shim-type/package.json", {"type": "invalid"}),
+            ("pkg-a/bad-shim-empty/package.json", {}),
+            ("pkg-a/bad-shim-browser/package.json", {"type": "module", "browser": ["not-str-or-dict"]}),
             ("shim-root/package.json", {"type": "commonjs"}),
             ("pkg-a/node_modules/shim-nested/package.json", {"type": "commonjs"}),
             ("pkg-a/node_modules/bad-gpl/package.json", {"name": "bad-gpl", "version": "1.0.0", "license": "GPL-3.0-only"}),

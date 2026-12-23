@@ -555,7 +555,8 @@ BLOCKED_DOMAINS=(
   "qvac.tether.io" "registry.qvac.tether.io" "qv.ac" "www.qv.ac"
 )
 
-# 1. Resolve blocked A/AAAA records BEFORE switching host resolver to local sinkhole
+# 1. Clear any prior drill table and resolve blocked A/AAAA records BEFORE switching host resolver to local sinkhole
+nft delete table inet ck_drill 2>/dev/null || true
 RESOLVED_V4=("${ORIG_COORDINATOR_IPV4}")
 RESOLVED_V6=()
 [ -n "${ORIG_COORDINATOR_IPV6}" ] && RESOLVED_V6+=("${ORIG_COORDINATOR_IPV6}")
@@ -658,7 +659,7 @@ for ip4 in "${UNIQUE_V4[@]}"; do
 
   # Bridged container forward-chain probe (do NOT mask podman run startup errors; tolerate only inner nc drop exit)
   fb4="$(get_drops ck_forward_blocked_v4)"
-  podman run --rm --network bridge alpine:3.21 sh -c 'nc -4 -zw2 "$1" 443; rc=$?; [ "$rc" -ne 0 ]' sh "${ip4}"
+  podman run --rm --network bridge alpine:3.21 sh -c 'nc -n -z -w 1 "$1" 443; rc=$?; [ "$rc" -ne 0 ]' sh "${ip4}"
   fa4="$(get_drops ck_forward_blocked_v4)"
   [ "${fa4}" -gt "${fb4}" ] || { echo "FAIL: forward blocked_v4 delta=0 (${fb4} to ${fa4}) for ${ip4}" >&2; exit 1; }
 done
@@ -678,7 +679,7 @@ if [ "$(sysctl -n net.ipv6.conf.all.disable_ipv6)" != "1" ]; then
 
     # Matching IPv6 container-forward probe across EVERY blocked IPv6 endpoint (do NOT mask podman run errors)
     fb6="$(get_drops ck_forward_blocked_v6)"
-    podman run --rm --network ck-probe-v6 alpine:3.21 sh -c 'nc -6 -zw2 "$1" 443; rc=$?; [ "$rc" -ne 0 ]' sh "${ip6}"
+    podman run --rm --network ck-probe-v6 alpine:3.21 sh -c 'nc -n -z -w 1 "$1" 443; rc=$?; [ "$rc" -ne 0 ]' sh "${ip6}"
     fa6="$(get_drops ck_forward_blocked_v6)"
     [ "${fa6}" -gt "${fb6}" ] || { echo "FAIL: forward blocked_v6 delta=0 (${fb6} to ${fa6}) for ${ip6}" >&2; exit 1; }
   done

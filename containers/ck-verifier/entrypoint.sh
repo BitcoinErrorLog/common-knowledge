@@ -64,7 +64,7 @@ if [ ! -f "${PGDATA}/PG_VERSION" ]; then
   rm -f "${PW_FILE}"
   printf 'local all %s peer\nhost all all 127.0.0.1/32 scram-sha-256\n' "${PG_USER}" > "${PGDATA}/pg_hba.conf"
   chmod 0600 "${PGDATA}/pg_hba.conf"
-  printf "listen_addresses = '127.0.0.1'\nport = %s\nunix_socket_directories = '%s'\npassword_encryption = 'scram-sha-256'\nssl = off\n" "${PG_PORT}" "${PGRUN}" >> "${PGDATA}/postgresql.conf"
+  printf "listen_addresses = '127.0.0.1'\nport = %s\nunix_socket_directories = '%s'\npassword_encryption = 'scram-sha-256'\nssl = off\nio_method = 'sync'\n" "${PG_PORT}" "${PGRUN}" >> "${PGDATA}/postgresql.conf"
 fi
 
 pg_ctl -D "${PGDATA}" -l "${TESTNET_DIR}/postgres.log" -w start >/dev/null

@@ -440,7 +440,11 @@ def save_four_slot_checkpoint(
     inner_optim_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]], ef_residuals_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]],
     trainer_state: Mapping[str, Any], config: Mapping[str, Any], prior_records: Sequence[Mapping[str, Any]] = (),
     slot_weights_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]] | None = None,
-    parent_checkpoint_record: Mapping[str, Any] | None = None, source_files: Mapping[str, str] | None = None,
+    parent_checkpoint_record: Mapping[str, Any] | None = None,
+    allow_cross_project_fork_anchor: bool = False,
+    parent_project_record: Mapping[str, Any] | None = None,
+    parent_experiment_record: Mapping[str, Any] | None = None,
+    source_files: Mapping[str, str] | None = None,
     sbom_bytes: bytes | None = None, tokenizer_bytes: bytes | None = None, attributions_bytes: bytes | None = None,
     mirror_base_url: str = "https://mirror.example.org/ck/checkpoints/",
 ) -> tuple[dict[str, Any], Path]:
@@ -473,7 +477,8 @@ def save_four_slot_checkpoint(
     tmp_txn_name, txn_path = f"txn-{nonce}-{ckpt_dir.name}.json", ckpt_dir.parent / f".txn-{ckpt_dir.name}.json"
     stage_dir.mkdir(parents=True, exist_ok=False)
 
-    all_prior = {str(r["signature"]["canonical_storage_path"]): r for r in (project_record, experiment_record, *([parent_checkpoint_record] if parent_checkpoint_record is not None else []), *prior_records)}
+    extra_parents = [r for r in (parent_checkpoint_record, *((parent_project_record, parent_experiment_record) if allow_cross_project_fork_anchor else ())) if r is not None]
+    all_prior = {f"pubky://{r['author_pubkey']}{r['signature']['canonical_storage_path']}": r for r in (project_record, experiment_record, *extra_parents, *prior_records)}
     committed_wal = False
     try:
         file_entries: list[dict[str, Any]] = []
@@ -530,7 +535,13 @@ def save_four_slot_checkpoint(
         }
         manifest = sign_public_record(body, storage_path, seed_32b)
         validate_against_v1_schema(manifest, "common-knowledge.checkpoint.v1")
-        verify_publisher_authorization(manifest, project_record, experiment_record, parent_checkpoint=parent_checkpoint_record)
+        verify_publisher_authorization(
+            manifest, project_record, experiment_record,
+            parent_checkpoint=parent_checkpoint_record,
+            allow_cross_project_fork_anchor=allow_cross_project_fork_anchor,
+            parent_project=parent_project_record,
+            parent_experiment=parent_experiment_record,
+        )
         m_b3 = record_canonical_blake3(manifest)
         validate_records_bundle_acyclic(records_bytes, forbidden_storage_path=storage_path, forbidden_record_blake3=m_b3, forbidden_checkpoint_id=ckpt_id)
 
@@ -563,7 +574,11 @@ def _audit_checkpoint_tree(root: Path, expected_paths: set[str], stages: dict[st
 def load_and_verify_checkpoint(
     checkpoint_dir: Path, manifest: Mapping[str, Any], *, expected_dataset_manifest_blake3: str | None = None,
     project_record: Mapping[str, Any] | None = None, experiment_record: Mapping[str, Any] | None = None,
-    parent_checkpoint_record: Mapping[str, Any] | None = None, expected_project_uri: str | None = None,
+    parent_checkpoint_record: Mapping[str, Any] | None = None,
+    allow_cross_project_fork_anchor: bool = False,
+    parent_project_record: Mapping[str, Any] | None = None,
+    parent_experiment_record: Mapping[str, Any] | None = None,
+    expected_project_uri: str | None = None,
     expected_project_blake3: str | None = None, expected_coordinator_pubkey: str | None = None, materialize_tensors: bool = True,
 ) -> dict[str, Any]:
     stages: dict[str, bool] = {"schema_valid": False, "zero_pickle_verified": False, "bundle_hashes_verified": False, "state_roles_complete": False, "publisher_authorized": False}
@@ -670,7 +685,14 @@ def load_and_verify_checkpoint(
         proj_uri_actual, proj_b3_actual = f"pubky://{proj['author_pubkey']}{proj['signature']['canonical_storage_path']}", verify_public_record_strict(proj)
         if (expected_project_uri is not None and proj_uri_actual != expected_project_uri) or (expected_project_blake3 is not None and proj_b3_actual != expected_project_blake3) or (expected_coordinator_pubkey is not None and (str(exp.get("coordinator_pubkey")) != expected_coordinator_pubkey or str(proj.get("author_pubkey")) != expected_coordinator_pubkey)):
             raise CheckpointError("unauthorized publisher: external trust anchor mismatch (expected_project_uri / expected_project_blake3 / expected_coordinator_pubkey)", stages=stages)
-        verify_publisher_authorization(manifest, proj, exp, parent_checkpoint=parent_ckpt); stages["publisher_authorized"] = True
+        p_proj = parent_project_record if parent_project_record is not None else (by_uri.get(str(parent_ckpt["project_uri"])) if (allow_cross_project_fork_anchor and parent_ckpt is not None) else None)
+        p_exp = parent_experiment_record if parent_experiment_record is not None else (by_uri.get(str(parent_ckpt["experiment_uri"])) if (allow_cross_project_fork_anchor and parent_ckpt is not None) else None)
+        verify_publisher_authorization(
+            manifest, proj, exp, parent_checkpoint=parent_ckpt,
+            allow_cross_project_fork_anchor=allow_cross_project_fork_anchor,
+            parent_project=p_proj, parent_experiment=p_exp,
+        )
+        stages["publisher_authorized"] = True
     except CheckpointError: raise
     except (ArtifactValidationError, CryptoContractError, ValidationError, KeyError, OSError, ValueError, struct.error) as exc:
         raise CheckpointError(f"checkpoint verification failed: {exc}", stages=stages) from exc

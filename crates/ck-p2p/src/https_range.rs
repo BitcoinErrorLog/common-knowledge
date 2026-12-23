@@ -39,7 +39,9 @@ pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_GGUF_COUNTS: u64 = 65_536;
 const MAX_GGUF_META: u64 = 64 * 1024 * 1024;
-const MAX_JSON_FILE: u64 = 1_048_576;
+const MAX_GGUF_STR: u64 = 1_048_576;
+const MAX_JSON_FILE: u64 = 33_554_432;
+const MAX_JSONL_LINE: usize = 1_048_576;
 const STREAM_BUF: usize = 65_536;
 const UNIQ_HDRS: &str =
     "content-length content-range content-encoding transfer-encoding etag location";
@@ -617,7 +619,7 @@ pub fn verify_artifact_file_streaming(p: &Path, e: &BundleFileEntry) -> Result<(
         "tok16" => ok_e(tot > 0 && tot % 2 == 0, I, "tok16"),
         "parquet" => validate_parquet_file(&mut f, tot, &sample),
         "json" => {
-            ok_e(tot <= MAX_JSON_FILE, I, "JSON > 1 MiB")?;
+            ok_e(tot <= MAX_JSON_FILE, I, "JSON > 32 MiB")?;
             parse_strict_ijson(&fs::read(p)?).map_err(|er| I(er.0))?;
             Ok(())
         }
@@ -625,7 +627,7 @@ pub fn verify_artifact_file_streaming(p: &Path, e: &BundleFileEntry) -> Result<(
             let is_jl = ext.eq_ignore_ascii_case("jsonl");
             f.seek(SeekFrom::Start(0))?;
             let (mut br, mut line) = (BufReader::with_capacity(STREAM_BUF, f), Vec::new());
-            while read_cap(&mut br, b"\n", MAX_JSON_FILE as usize, &mut line)? {
+            while read_cap(&mut br, b"\n", MAX_JSONL_LINE, &mut line)? {
                 ok_e(!line.contains(&0), I, "text NUL")?;
                 let s = std::str::from_utf8(&line).map_err(|_| I("UTF-8".into()))?;
                 if is_jl && !s.trim().is_empty() {
@@ -731,7 +733,7 @@ fn ru(r: &mut BufReader<File>, n: usize) -> Result<u64, P2pError> {
 }
 fn r_gstr(r: &mut BufReader<File>) -> Result<String, P2pError> {
     let n = ru(r, 8)?;
-    ok_e(n <= MAX_JSON_FILE, I, "GGUF str")?;
+    ok_e(n <= MAX_GGUF_STR, I, "GGUF str")?;
     let mut b = vec![0u8; n as usize];
     r.read_exact(&mut b)?;
     String::from_utf8(b).map_err(|_| I("GGUF UTF-8".into()))
@@ -778,12 +780,18 @@ fn validate_gguf_file(file: File, tot: u64) -> Result<(), P2pError> {
         ok_e(keys.insert(k.clone()), I, "dup key")?;
         let vt = ru(&mut r, 4)?;
         match (k.as_str(), vt) {
-            ("general.architecture", 8) => req |= u8::from(!r_gstr(&mut r)?.is_empty()),
+            ("general.architecture", 8) => {
+                ok_e(!r_gstr(&mut r)?.is_empty(), I, "GGUF arch empty")?;
+                req |= 1;
+            }
+            ("general.architecture", _) => return Err(I("GGUF arch type".into())),
             ("general.file_type", 4) => ru(&mut r, 4).map(|_| req |= 2)?,
+            ("general.file_type", _) => return Err(I("GGUF file_type type".into())),
             ("general.license", 8) => {
                 validate_spdx_expression(&r_gstr(&mut r)?, gcat).map_err(|e| I(e.message))?;
                 req |= 4;
             }
+            ("general.license", _) => return Err(I("GGUF license type".into())),
             ("general.alignment", 4) => {
                 align = ru(&mut r, 4)?;
                 let aok = align > 0 && align.is_power_of_two() && align <= 65_536;
@@ -792,7 +800,7 @@ fn validate_gguf_file(file: File, tot: u64) -> Result<(), P2pError> {
             _ => skip_gval(&mut r, vt, 0, MAX_GGUF_META.min(tot))?,
         }
     }
-    let end_ok = req == 7 && r.stream_position()? <= MAX_GGUF_META;
+    let end_ok = (req & 3) == 3 && r.stream_position()? <= MAX_GGUF_META;
     ok_e(end_ok, I, "GGUF meta")?;
     let (mut spans, mut tnames) = (Vec::with_capacity(tc as usize), BTreeSet::new());
     for _ in 0..tc {
