@@ -167,6 +167,9 @@ fn pat_ok(pat: &str, s: &str) -> bool {
             let bok = bld.is_none_or(|b| b.split('.').all(id));
             cp.len() == 3 && cp.into_iter().all(num) && pok && bok
         }
+        p if p.starts_with("^(?:0BSD|Apache-2") => s
+            .split(" AND ")
+            .all(|x| ck_core::spdx::DATASET_AND_BASE_WEIGHTS_SPDX.contains(&x)),
         p if p.starts_with("^(?:[0-9]+") => match s.split_once('.') {
             Some((i, f)) => dg(i) && dg(f) && f.len() <= 18 && (!i.is_empty() || !f.is_empty()),
             None => !s.is_empty() && dg(s),
@@ -238,6 +241,7 @@ fn eval_schema(val: &Jv, sc: &Jv, defs: &Jv) -> bool {
             ao.is_none() || v.as_object().unwrap().iter().all(f)
         }
         "allOf" => aa(v).iter().all(|s| ev(val, s)),
+        "anyOf" => aa(v).iter().any(|s| ev(val, s)),
         "oneOf" => aa(v).iter().filter(|s| ev(val, s)).count() == 1,
         "not" => !ev(val, v),
         "if" => !ev(val, v) || sc.get("then").is_none_or(|t| ev(val, t)),

@@ -330,7 +330,41 @@ pub fn stage2_validate_authorized_content(rec: &Jv, sbom: Option<&[&str]>) -> SR
             let pv = sh.get("provenance").unwrap();
             let l = gs(pv, "license_spdx").unwrap();
             let pd = gs(pv, "public_domain_provenance");
-            let ok = evaluate_spdx(l, LC::DatasetAndBaseWeights, pd).is_ok();
+            let expr = gs(pv, "license_expression");
+            let leaves = ga(pv, "license_spdx_leaves");
+            let ok = match (expr, leaves) {
+                (Some(ex), Some(lvs)) => {
+                    let lvec: Vec<&str> = lvs.iter().filter_map(|v| v.as_str()).collect();
+                    let canonical = !lvec.is_empty()
+                        && lvec.len() == lvs.len()
+                        && lvec.windows(2).all(|w| w[0] < w[1])
+                        && lvec.contains(&l)
+                        && ex == lvec.join(" AND ");
+                    if !canonical {
+                        false
+                    } else if let Ok((_, parsed)) =
+                        ck_core::spdx::evaluate_spdx_with_leaves(ex, LC::DatasetAndBaseWeights, pd)
+                    {
+                        let decl: std::collections::HashSet<String> =
+                            lvec.iter().map(|s| (*s).to_string()).collect();
+                        let attr_need = parsed.iter().any(|x| {
+                            matches!(x.as_str(), "CC-BY-3.0" | "CC-BY-4.0" | "ODC-By-1.0")
+                        });
+                        let pd_need = parsed
+                            .iter()
+                            .any(|x| matches!(x.as_str(), "CC0-1.0" | "PDM-1.0" | "Unlicense"));
+                        parsed == decl
+                            && (!attr_need
+                                || (gs(pv, "attribution_file_path").is_some()
+                                    && gs(pv, "copyright_notice").is_some()))
+                            && (!pd_need || pd.is_some())
+                    } else {
+                        false
+                    }
+                }
+                (None, None) => evaluate_spdx(l, LC::DatasetAndBaseWeights, pd).is_ok(),
+                _ => false,
+            };
             chk!(ok, "prov".into());
         }
     } else if sv == "common-knowledge.fork.v1" {

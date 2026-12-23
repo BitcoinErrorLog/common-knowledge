@@ -161,6 +161,51 @@ def _detect_drm_vram_bytes() -> int | None:
     return max(vals) if vals and max(vals) > 0 else None
 
 
+def _detect_metal_recommended_working_set_bytes() -> int | None:
+    if platform.system() != "Darwin":
+        return None
+    try:
+        import ctypes
+        metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+        objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+        metal.MTLCreateSystemDefaultDevice.argtypes = []
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        dev = metal.MTLCreateSystemDefaultDevice()
+        if dev:
+            try:
+                sel_rec = objc.sel_registerName(b"recommendedMaxWorkingSetSize")
+                if sel_rec:
+                    msg_u64 = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+                    val = int(msg_u64(dev, sel_rec))
+                    if val > 0:
+                        return val
+            finally:
+                sel_rel = None
+                try:
+                    sel_rel = objc.sel_registerName(b"release")
+                except Exception:
+                    sel_rel = None
+                if sel_rel:
+                    rel_fn = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+                    rel_fn(dev, sel_rel)
+                else:
+                    direct_rel = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(("objc_release", objc))
+                    direct_rel(dev)
+    except Exception:
+        pass
+    try:
+        import torch  # type: ignore[import-not-found]
+        if hasattr(torch, "mps") and torch.backends.mps.is_available():
+            val = int(torch.mps.recommended_max_memory())
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    return None
+
+
 def _detect_metal_unified_limit_bytes(ram_bytes: int | None, *, simulated: bool = False) -> int | None:
     if simulated:
         return int(ram_bytes * (2.0 / 3.0)) if ram_bytes is not None else None
@@ -171,7 +216,12 @@ def _detect_metal_unified_limit_bytes(ram_bytes: int | None, *, simulated: bool 
     except (OSError, subprocess.SubprocessError):
         return None
     s = proc.stdout.strip()
-    return int(s) * int(MIB) if proc.returncode == 0 and s.isdigit() and int(s) > 0 else None
+    if proc.returncode != 0 or not s.isdigit():
+        return None
+    limit_mb = int(s)
+    if limit_mb > 0:
+        return limit_mb * int(MIB)
+    return _detect_metal_recommended_working_set_bytes()
 
 
 def probe_hardware(*, backend_override: str | None = None, vram_gib_override: float | None = None, ram_gib_override: float | None = None, ram_bytes_override: int | None = None, free_disk_gib_override: float | None = None, unified_memory: bool | None = None, workdir: Path | None = None, probe_plugins: bool = True) -> dict[str, Any]:

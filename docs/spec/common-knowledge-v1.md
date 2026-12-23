@@ -2241,6 +2241,21 @@ All Common Knowledge v1 public, metadata-torrent, and private records use JSON S
               "license_spdx": {
                 "$ref": "common-knowledge.common.v1.schema.json#/$defs/DatasetAndBaseWeightsSpdx"
               },
+              "license_spdx_leaves": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "$ref": "common-knowledge.common.v1.schema.json#/$defs/DatasetAndBaseWeightsSpdx"
+                }
+              },
+              "license_expression": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^(?:0BSD|Apache-2\\.0|BSD-2-Clause|BSD-3-Clause|CC-BY-3\\.0|CC-BY-4\\.0|CC0-1\\.0|CDLA-Permissive-2\\.0|MIT|ODC-By-1\\.0|PDM-1\\.0|Unlicense)(?: AND (?:0BSD|Apache-2\\.0|BSD-2-Clause|BSD-3-Clause|CC-BY-3\\.0|CC-BY-4\\.0|CC0-1\\.0|CDLA-Permissive-2\\.0|MIT|ODC-By-1\\.0|PDM-1\\.0|Unlicense))*$"
+              },
               "public_domain_provenance": {
                 "$ref": "common-knowledge.common.v1.schema.json#/$defs/PublicDomainProvenance"
               },
@@ -2262,20 +2277,48 @@ All Common Knowledge v1 public, metadata-torrent, and private records use JSON S
                 "type": "boolean"
               }
             },
+            "dependentRequired": {
+              "license_spdx_leaves": [
+                "license_expression"
+              ],
+              "license_expression": [
+                "license_spdx_leaves"
+              ]
+            },
             "allOf": [
               {
                 "if": {
-                  "properties": {
-                    "license_spdx": {
-                      "enum": [
-                        "CC0-1.0",
-                        "PDM-1.0",
-                        "Unlicense"
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "license_spdx": {
+                          "enum": [
+                            "CC0-1.0",
+                            "PDM-1.0",
+                            "Unlicense"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "license_spdx"
+                      ]
+                    },
+                    {
+                      "properties": {
+                        "license_spdx_leaves": {
+                          "contains": {
+                            "enum": [
+                              "CC0-1.0",
+                              "PDM-1.0",
+                              "Unlicense"
+                            ]
+                          }
+                        }
+                      },
+                      "required": [
+                        "license_spdx_leaves"
                       ]
                     }
-                  },
-                  "required": [
-                    "license_spdx"
                   ]
                 },
                 "then": {
@@ -2286,17 +2329,37 @@ All Common Knowledge v1 public, metadata-torrent, and private records use JSON S
               },
               {
                 "if": {
-                  "properties": {
-                    "license_spdx": {
-                      "enum": [
-                        "CC-BY-3.0",
-                        "CC-BY-4.0",
-                        "ODC-By-1.0"
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "license_spdx": {
+                          "enum": [
+                            "CC-BY-3.0",
+                            "CC-BY-4.0",
+                            "ODC-By-1.0"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "license_spdx"
+                      ]
+                    },
+                    {
+                      "properties": {
+                        "license_spdx_leaves": {
+                          "contains": {
+                            "enum": [
+                              "CC-BY-3.0",
+                              "CC-BY-4.0",
+                              "ODC-By-1.0"
+                            ]
+                          }
+                        }
+                      },
+                      "required": [
+                        "license_spdx_leaves"
                       ]
                     }
-                  },
-                  "required": [
-                    "license_spdx"
                   ]
                 },
                 "then": {

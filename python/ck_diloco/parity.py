@@ -14,7 +14,7 @@ from ck_core.constants import BANNED_PACKAGE_EXACT, BANNED_PACKAGE_PREFIXES, DAT
 from ck_core.crypto import record_canonical_blake3
 from ck_core.jcs import loads_strict_ijson
 from ck_core.paths import build_attestation_path, compute_bundle_merkle_blake3, day_bucket, validate_relative_path
-from ck_core.spdx import SpdxError, canonicalize_pep503, evaluate_spdx
+from ck_core.spdx import SpdxError, canonicalize_pep503, evaluate_spdx_no_denied_leaves
 from ck_diloco.checkpoint import DEFAULT_MAX_CKPT_FILE_BYTES, DEFAULT_MAX_TENSOR_BYTES, CheckpointError, StreamingBep52Hasher, load_and_verify_checkpoint, stream_file_digests_nofollow
 from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_dict, crockford_encode_timestamp_id, pubkey_z32_from_seed, sign_public_record, validate_against_v1_schema
 from ck_diloco.runner import ChurnSchedule, DeterministicTokenStream, DiLoCoConfig, DiLoCoRunner
@@ -76,7 +76,7 @@ def _check_sbom_component(comp: Any, *, category: str, require_purl_hash: bool, 
     for entry in lics:
         expr = entry.get("expression") if isinstance(entry, dict) and isinstance(entry.get("expression"), str) else (entry["license"].get("id") if isinstance(entry, dict) and isinstance(entry.get("license"), dict) and isinstance(entry["license"].get("id"), str) else None)
         if not expr: return False
-        try: evaluate_spdx(expr, category=category)  # type: ignore[arg-type]
+        try: evaluate_spdx_no_denied_leaves(expr, category=category)  # type: ignore[arg-type]
         except SpdxError: return False
     nested = comp.get("components")
     return not (nested is not None and (not isinstance(nested, list) or any(not _check_sbom_component(ch, category="third_party_code", require_purl_hash=True, depth=depth + 1) for ch in nested)))
@@ -86,11 +86,11 @@ def _verify_spdx_and_sbom(manifest: Mapping[str, Any], loaded_raw: Mapping[str, 
     spdx_ok, sbom_ok = True, False
     try:
         tlc = manifest["transitive_license_closure"]
-        evaluate_spdx(str(manifest["license_spdx"]), category="first_party"); evaluate_spdx(str(tlc["first_party_spdx"]), category="first_party")
-        for expr in tlc.get("third_party_code_spdx_set", []): evaluate_spdx(str(expr), category="third_party_code")
+        evaluate_spdx_no_denied_leaves(str(manifest["license_spdx"]), category="first_party"); evaluate_spdx_no_denied_leaves(str(tlc["first_party_spdx"]), category="first_party")
+        for expr in tlc.get("third_party_code_spdx_set", []): evaluate_spdx_no_denied_leaves(str(expr), category="third_party_code")
         for expr in tlc.get("dataset_and_base_weights_spdx_set", []):
-            if str(expr) not in DATASET_AND_BASE_WEIGHTS_SPDX: evaluate_spdx(str(expr), category="dataset_and_base_weights")
-        for f in manifest.get("files", []): evaluate_spdx(str(f["license_spdx"]), category="first_party" if str(f.get("role")) in RING1_CHECKPOINT_ROLES else "dataset_and_base_weights")
+            if str(expr) not in DATASET_AND_BASE_WEIGHTS_SPDX: evaluate_spdx_no_denied_leaves(str(expr), category="dataset_and_base_weights")
+        for f in manifest.get("files", []): evaluate_spdx_no_denied_leaves(str(f["license_spdx"]), category="first_party" if str(f.get("role")) in RING1_CHECKPOINT_ROLES else "dataset_and_base_weights")
     except (SpdxError, KeyError, TypeError): spdx_ok = False
     sbom_entry = next((f for f in manifest.get("files", []) if f.get("role") == "sbom_cyclonedx"), None)
     if sbom_entry is not None and sbom_entry["relative_path"] in loaded_raw and blake3.blake3(loaded_raw[sbom_entry["relative_path"]]).hexdigest() == manifest["transitive_license_closure"].get("sbom_blake3"):
@@ -299,7 +299,7 @@ def verify_checkpoint_parity(
 
     stream = DeterministicTokenStream(dataset_shard_paths, vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=effective_seed, dataset_manifest_blake3=str(cursor["dataset_manifest_blake3"]), pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
     p_stream = DeterministicTokenStream(probe_shard_paths, vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=effective_seed, dataset_manifest_blake3=str(cursor["dataset_manifest_blake3"]), pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
-    runner = DiLoCoRunner(cfg, stream, probe_stream=p_stream, churn_schedule=ChurnSchedule(**ts["churn_schedule"]) if isinstance(ts.get("churn_schedule"), Mapping) else None, model_weights=loaded["model_weights"], outer_opt_state=loaded["outer_opt_state"], inner_optim_slots=loaded["inner_optim_slots"], slot_weights_slots=loaded["slot_weights_slots"], ef_residuals_slots=loaded["ef_residuals_slots"], rng_state=loaded["rng_state"], global_step=effective_step, outer_round=int(ts["outer_round"]), g_ema=ts.get("g_ema"), trailing_losses=ts.get("trailing_losses", ()), round_tokens=ts.get("round_tokens"))
+    runner = DiLoCoRunner(cfg, stream, probe_stream=p_stream, churn_schedule=ChurnSchedule(**ts["churn_schedule"]) if isinstance(ts.get("churn_schedule"), Mapping) else None, model_weights=loaded["model_weights"], outer_opt_state=loaded["outer_opt_state"], inner_optim_slots=loaded["inner_optim_slots"], slot_weights_slots=loaded["slot_weights_slots"], ef_residuals_slots=loaded["ef_residuals_slots"], rng_state=loaded["rng_state"], global_step=effective_step, outer_round=int(checkpoint_manifest["outer_round"]), g_ema=ts.get("g_ema"), trailing_losses=ts.get("trailing_losses", ()), round_tokens=ts.get("round_tokens"))
 
     first_step, ref_step1_loss = effective_step + 1, float(reference_trace[0]["loss"])
     neg_prev_shift, neg_next_shift = abs(runner.evaluate_step_loss(max(0, first_step - 1)) - ref_step1_loss), abs(runner.evaluate_step_loss(first_step + 1) - ref_step1_loss)

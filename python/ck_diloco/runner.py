@@ -8,13 +8,14 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-import blake3
+import blake3, numpy as np
 
 from ck_core.jcs import canonicalize_jcs
 from ck_core.validators import validate_tok16_bytes
 from ck_diloco.checkpoint import load_and_verify_checkpoint, save_four_slot_checkpoint
 from ck_diloco.codec import BLOCK_SIDE, BLOCK_SIZE, CANONICAL_150M_ARCH, DEFAULT_MAX_MATERIALIZE_PARAMS, VALID_SPARSELOCO_KS, ModelArchSpec, SparseLoCoCodec, bf16_u16_to_f32, decode_safetensors_dict, decode_tensor_2d_blob, encode_safetensors_dict, encode_tensor_2d_blob, f32_to_bf16_u16, pack_f32_bytes, unpack_f32_bytes
 from ck_diloco.records import read_file_bounded_nofollow
+from ck_diloco.sparseloco import compress_2d_delta_fast, decode_dense_bf16_wire_arrays_fast, decode_wire_arrays_fast, encode_dense_bf16_wire_fast, encode_wire_fast, pack_bf16_array_fast, unpack_bf16_array_fast
 from ck_diloco.transport import OuterTransport
 
 EF_WARMUP_STEPS, TOTAL_MICROBATCHES_PER_STEP, SEQUENCES_PER_MICROBATCH, CANONICAL_SEQUENCE_LENGTH = 500, 64, 4, 2_048
@@ -335,8 +336,39 @@ def _host_ram_bytes() -> int:
     except (ValueError, OSError, AttributeError): return 0
 
 
+def _resolve_torch_device(torch_mod: Any, requested: str) -> str:
+    dev = str(requested or "cpu").strip().lower()
+    has_real = hasattr(torch_mod, "device") and hasattr(torch_mod, "cuda")
+    if dev == "auto":
+        if not has_real:
+            return "cpu"
+        if torch_mod.cuda.is_available():
+            return "cuda"
+        if hasattr(torch_mod, "backends") and hasattr(torch_mod.backends, "mps") and torch_mod.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+    if dev == "cpu":
+        return "cpu"
+    if not has_real:
+        raise ValueError(f"accelerator device {requested!r} requires real PyTorch runtime")
+    if dev == "mps":
+        if not (hasattr(torch_mod, "backends") and hasattr(torch_mod.backends, "mps") and torch_mod.backends.mps.is_available()):
+            raise ValueError("requested device 'mps' is not available on this host")
+        return "mps"
+    if dev == "rocm":
+        if not torch_mod.cuda.is_available():
+            raise ValueError("requested device 'rocm' (HIP/CUDA backend) is not available on this host")
+        return "cuda"
+    if dev == "cuda" or (dev.startswith("cuda:") and dev[5:].isdigit()):
+        if not torch_mod.cuda.is_available():
+            raise ValueError(f"requested device {requested!r} is not available on this host")
+        return dev
+    raise ValueError(f"unsupported device {requested!r}; expected one of cpu, mps, cuda[:idx], rocm, auto")
+
+
 def _build_torch_canonical_model(arch: ModelArchSpec, init_seed: int = 0) -> Any:
     import torch, torch.nn as nn, torch.nn.functional as F  # type: ignore[import-not-found]
+    from torch.utils.checkpoint import checkpoint as grad_checkpoint  # type: ignore[import-not-found]
     kv_d, hd, eps = arch.n_kv_heads * arch.head_dim, arch.head_dim, arch.rms_norm_eps
 
     class _RN(nn.Module):
@@ -359,10 +391,17 @@ def _build_torch_canonical_model(arch: ModelArchSpec, init_seed: int = 0) -> Any
 
     class _LM(nn.Module):
         def __init__(self) -> None:
-            super().__init__(); self.model = nn.Module(); self.model.embed_tokens, self.model.layers, self.model.norm = nn.Embedding(arch.vocab_size, arch.d_model), nn.ModuleList([_Lyr() for _ in range(arch.n_layers)]), _RN(arch.d_model)
+            super().__init__(); self.model = nn.Module(); self.model.embed_tokens, self.model.layers, self.model.norm = nn.Embedding(arch.vocab_size, arch.d_model), nn.ModuleList([_Lyr() for _ in range(arch.n_layers)]), _RN(arch.d_model); self.use_grad_checkpoint = False
         def forward_loss(self, ids: Any) -> Any:
+            dev = self.model.embed_tokens.weight.device
+            if ids.device != dev:
+                ids = ids.to(dev)
             h = self.model.embed_tokens(ids[:, :-1])
-            for lyr in self.model.layers: h = lyr(h)
+            for lyr in self.model.layers:
+                if self.use_grad_checkpoint and torch.is_grad_enabled():
+                    h = grad_checkpoint(lyr, h, use_reentrant=False)
+                else:
+                    h = lyr(h)
             h, tgt, w_e = self.model.norm(h).reshape(-1, arch.d_model).float(), ids[:, 1:].reshape(-1), self.model.embed_tokens.weight.float()
             total, n_tok = h.new_tensor(0.0), tgt.numel()
             for i in range(0, n_tok, 512):
@@ -393,21 +432,7 @@ def _bf16_roundtrip(vals: Sequence[float]) -> list[float]: return [bf16_u16_to_f
 
 
 def _compress_2d_delta(vals: Sequence[float], shape: Sequence[int], k: int) -> list[float]:
-    if len(shape) == 2 and shape[0] % BLOCK_SIDE == 0 and shape[1] % BLOCK_SIDE == 0:
-        return decode_tensor_2d_blob(encode_tensor_2d_blob(vals, (int(shape[0]), int(shape[1])), k), (int(shape[0]), int(shape[1])), k)
-    fvals = [float(v) for v in vals]
-    if any(not math.isfinite(v) for v in fvals): raise ValueError("non-finite value in 2D delta")
-    n, k_eff = len(fvals), max(1, min(len(fvals), round(len(fvals) * (k / BLOCK_SIZE))))
-    ranked = sorted(sorted(range(n), key=lambda i: (-abs(fvals[i]), i))[:k_eff]); sel = [fvals[i] for i in ranked]; mu = sum(sel) / k_eff; sigma = math.sqrt(sum((v - mu) ** 2 for v in sel) / k_eff); out = [0.0] * n
-    if sigma < 1e-12:
-        c = float(struct.unpack("<e", struct.pack("<e", max(-65504.0, min(65504.0, mu))))[0])
-        for idx in ranked: out[idx] = c
-        return out
-    lo, hi = mu - 6.0 * sigma, mu + 6.0 * sigma; width, bins, codes = (hi - lo) / 4.0, [[], [], [], []], []
-    for v in sel: cl = min(hi, max(lo, v)); b = min(3, max(0, int((cl - lo) / width))); codes.append(b); bins[b].append(cl)
-    lut = [float(struct.unpack("<e", struct.pack("<e", max(-65504.0, min(65504.0, (sum(bins[c]) / len(bins[c])) if bins[c] else (lo + (c + 0.5) * width)))))[0]) for c in range(4)]
-    for idx, c in zip(ranked, codes): out[idx] = lut[c]
-    return out
+    return compress_2d_delta_fast(vals, shape, k).reshape(-1).tolist()
 
 
 @dataclass
@@ -418,12 +443,21 @@ class DiLoCoConfig:
     peak_lr: float = 6e-4; min_lr: float = 6e-5; lr_warmup_steps: int = 300; total_steps: int = 6_000
     microbatches_per_step: int = TOTAL_MICROBATCHES_PER_STEP; seqs_per_microbatch: int = SEQUENCES_PER_MICROBATCH
     init_seed: int = 0; permutation_seed: int = 34_521; use_sparseloco: bool = True; arch_spec: ModelArchSpec | None = None
+    microbatch_size: int | None = None; grad_checkpoint: bool = False; use_bf16_amp: bool = False; device: str = "cpu"
+    @property
+    def effective_microbatch_size(self) -> int:
+        mb = self.seqs_per_microbatch if self.microbatch_size is None else self.microbatch_size
+        if isinstance(mb, bool) or not isinstance(mb, int) or mb < 1:
+            raise ValueError(f"microbatch_size must be an integer >= 1, got {mb!r}")
+        return mb
+    def grad_accum_steps_for(self, num_sequences: int) -> int:
+        return max(1, math.ceil(max(1, num_sequences) / self.effective_microbatch_size))
     @classmethod
-    def canonical_150m(cls, *, inner_steps_h: int = 125, sparseloco_k: int = 128) -> DiLoCoConfig:
-        return cls(vocab_size=CANONICAL_150M_ARCH.vocab_size, d_model=CANONICAL_150M_ARCH.d_model, seq_len=CANONICAL_150M_ARCH.seq_len, inner_steps_h=inner_steps_h, sparseloco_k=sparseloco_k, arch_spec=CANONICAL_150M_ARCH)
+    def canonical_150m(cls, *, inner_steps_h: int = 125, sparseloco_k: int = 128, microbatch_size: int = 4, grad_checkpoint: bool = True, use_bf16_amp: bool = True, device: str = "cpu") -> DiLoCoConfig:
+        return cls(vocab_size=CANONICAL_150M_ARCH.vocab_size, d_model=CANONICAL_150M_ARCH.d_model, seq_len=CANONICAL_150M_ARCH.seq_len, inner_steps_h=inner_steps_h, sparseloco_k=sparseloco_k, arch_spec=CANONICAL_150M_ARCH, microbatch_size=microbatch_size, grad_checkpoint=grad_checkpoint, use_bf16_amp=use_bf16_amp, device=device)
     @classmethod
-    def for_arch(cls, arch: ModelArchSpec, *, seq_len: int = 8, inner_steps_h: int = 5, ef_warmup_steps: int = 5, sparseloco_k: int = 128, microbatches_per_step: int = 4, seqs_per_microbatch: int = 1, use_sparseloco: bool = True) -> DiLoCoConfig:
-        return cls(vocab_size=arch.vocab_size, d_model=arch.d_model, seq_len=seq_len, inner_steps_h=inner_steps_h, ef_warmup_steps=ef_warmup_steps, sparseloco_k=sparseloco_k, lr_warmup_steps=10, total_steps=60, microbatches_per_step=microbatches_per_step, seqs_per_microbatch=seqs_per_microbatch, use_sparseloco=use_sparseloco, arch_spec=arch)
+    def for_arch(cls, arch: ModelArchSpec, *, seq_len: int = 8, inner_steps_h: int = 5, ef_warmup_steps: int = 5, sparseloco_k: int = 128, microbatches_per_step: int = 4, seqs_per_microbatch: int = 1, use_sparseloco: bool = True, microbatch_size: int | None = None, grad_checkpoint: bool = False, use_bf16_amp: bool = False, device: str = "cpu") -> DiLoCoConfig:
+        return cls(vocab_size=arch.vocab_size, d_model=arch.d_model, seq_len=seq_len, inner_steps_h=inner_steps_h, ef_warmup_steps=ef_warmup_steps, sparseloco_k=sparseloco_k, lr_warmup_steps=10, total_steps=60, microbatches_per_step=microbatches_per_step, seqs_per_microbatch=seqs_per_microbatch, use_sparseloco=use_sparseloco, arch_spec=arch, microbatch_size=microbatch_size, grad_checkpoint=grad_checkpoint, use_bf16_amp=use_bf16_amp, device=device)
     @classmethod
     def smoke(cls, *, vocab_size: int = 32, d_model: int = 8, seq_len: int = 16, inner_steps_h: int = 5, ef_warmup_steps: int = 5) -> DiLoCoConfig:
         return cls(vocab_size=vocab_size, d_model=d_model, seq_len=seq_len, inner_steps_h=inner_steps_h, ef_warmup_steps=ef_warmup_steps, lr_warmup_steps=10, total_steps=60, microbatches_per_step=8, seqs_per_microbatch=3, arch_spec=None)
@@ -440,9 +474,11 @@ class DiLoCoRunner:
 
     def __init__(self, config: DiLoCoConfig, stream: DeterministicTokenStream, *, probe_stream: DeterministicTokenStream, churn_schedule: ChurnSchedule | None = None, transport: OuterTransport | None = None, wire_codec: SparseLoCoCodec | None = None, worker_seeds: Mapping[int, bytes] | None = None, coordinator_seed: bytes | None = None, model_weights: Mapping[str, tuple[Sequence[int], Sequence[float]]] | None = None, outer_opt_state: Mapping[str, tuple[Sequence[int], Sequence[float]]] | None = None, inner_optim_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]] | None = None, slot_weights_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]] | None = None, ef_residuals_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]] | None = None, rng_state: dict[str, Any] | None = None, global_step: int = 0, outer_round: int = 0, g_ema: float | None = None, trailing_losses: Sequence[float] = (), round_tokens: Mapping[int, int] | None = None, use_torch_backend: bool = False) -> None:
         if config.sparseloco_k not in VALID_SPARSELOCO_KS: raise ValueError(f"invalid sparseloco_k={config.sparseloco_k}")
+        _ = config.effective_microbatch_size
         if probe_stream is None or probe_stream is stream or probe_stream.pool_name != "pool2" or set(probe_stream.shard_paths) & set(stream.shard_paths):
             raise ValueError("distinct Pool-2 probe_stream (pool_name='pool2', disjoint shard paths from Pool 1) is required")
         self.config, self.stream, self.probe_stream, self.churn_schedule, self.worker_seeds, self.coordinator_seed, self.global_step, self.outer_round, self._torch_model, self.arch_spec = config, stream, probe_stream, churn_schedule, dict(worker_seeds or {}), coordinator_seed, global_step, outer_round, None, config.arch_spec
+        self._torch_device, self._has_real_torch = "cpu", False
         n_s = config.logical_worker_slots
         need_torch = use_torch_backend or (self.arch_spec is not None and sum(s.numel for s in self.arch_spec.tensor_specs()) > DEFAULT_MAX_MATERIALIZE_PARAMS)
         if need_torch:
@@ -451,7 +487,13 @@ class DiLoCoRunner:
             except ImportError as exc: raise RuntimeError(f"canonical {sum(s.numel for s in self.arch_spec.tensor_specs())}-param execution requires torch (not installed)") from exc
             if sum(s.numel for s in self.arch_spec.tensor_specs()) > DEFAULT_MAX_MATERIALIZE_PARAMS and (ram := _host_ram_bytes()) and ram < MIN_CANONICAL_RAM_BYTES:
                 raise RuntimeError(f"canonical execution requires >= 8 GiB host RAM (detected {ram} B)")
-            self._torch_mod, self._torch_model = torch, _build_torch_canonical_model(self.arch_spec, config.init_seed)
+            self._torch_mod = torch
+            self._torch_device = _resolve_torch_device(torch, config.device)
+            self._torch_model = _build_torch_canonical_model(self.arch_spec, config.init_seed)
+            self._has_real_torch = hasattr(torch, "Tensor") and hasattr(self._torch_model, "to")
+            if self._has_real_torch:
+                self._torch_model.use_grad_checkpoint = bool(config.grad_checkpoint)
+                self._torch_model.to(self._torch_device)
             self._init_torch_slots(model_weights, outer_opt_state, inner_optim_slots, slot_weights_slots, ef_residuals_slots); self.model_weights = {}
         elif self.arch_spec is not None:
             exp_specs = {sp.name: sp.shape for sp in self.arch_spec.tensor_specs()}
@@ -475,9 +517,102 @@ class DiLoCoRunner:
         self.hygiene, self.trailing_losses, self.last_hygiene_result = NumericalFaultHygieneGate(g_ema=g_ema), list(trailing_losses)[-20:], None
         self.slot_weights = {s: copy.deepcopy(slot_weights_slots[s]) if (slot_weights_slots and s in slot_weights_slots and self._torch_model is None) else copy.deepcopy(self.model_weights) for s in range(n_s)}
         self._round_tokens = {s: int((round_tokens or {}).get(str(s), (round_tokens or {}).get(s, 0))) for s in range(n_s)}
+        self.quarantined: bool = False
+        self.quarantine_reason: str | None = None
+        self._pending_transport_round: int | None = None
+        if self._has_real_torch:
+            self._restore_torch_rng(self.rng_state)
+            self._record_torch_rng(self.rng_state)
+        self._round_snapshot: dict[str, Any] = self._capture_round_snapshot()
 
-    def _t_from_vals(self, vals: Sequence[float], shape: Sequence[int]) -> Any:
-        return self._torch_mod.tensor(list(vals), dtype=self._torch_mod.float32).reshape(*[int(d) for d in shape])
+    def _cuda_device_index(self) -> int:
+        torch = self._torch_mod
+        if ":" in self._torch_device:
+            return int(self._torch_device.split(":", 1)[1])
+        return int(torch.cuda.current_device())
+
+    def _record_torch_rng(self, target_rng: dict[str, Any]) -> None:
+        if not self._has_real_torch:
+            return
+        torch = self._torch_mod
+        target_rng["torch_cpu_rng_hex"] = torch.get_rng_state().cpu().numpy().tobytes().hex()
+        if self._torch_device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "get_rng_state"):
+            target_rng["torch_mps_rng_hex"] = torch.mps.get_rng_state().cpu().numpy().tobytes().hex()
+        elif self._torch_device.startswith("cuda") and torch.cuda.is_available():
+            idx = self._cuda_device_index()
+            target_rng["torch_cuda_device_index"] = idx
+            target_rng["torch_cuda_rng_hex"] = torch.cuda.get_rng_state(idx).cpu().numpy().tobytes().hex()
+
+    def _restore_torch_rng(self, src_rng: Mapping[str, Any]) -> None:
+        if not self._has_real_torch:
+            return
+        torch = self._torch_mod
+        if isinstance(src_rng.get("torch_cpu_rng_hex"), str) and src_rng["torch_cpu_rng_hex"]:
+            raw = bytes.fromhex(src_rng["torch_cpu_rng_hex"])
+            torch.set_rng_state(torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy()))
+        if self._torch_device == "mps" and isinstance(src_rng.get("torch_mps_rng_hex"), str) and src_rng["torch_mps_rng_hex"] and hasattr(torch, "mps") and hasattr(torch.mps, "set_rng_state"):
+            raw = bytes.fromhex(src_rng["torch_mps_rng_hex"])
+            torch.mps.set_rng_state(torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy()))
+        elif self._torch_device.startswith("cuda") and isinstance(src_rng.get("torch_cuda_rng_hex"), str) and src_rng["torch_cuda_rng_hex"] and torch.cuda.is_available():
+            raw = bytes.fromhex(src_rng["torch_cuda_rng_hex"])
+            idx = self._cuda_device_index()
+            torch.cuda.set_rng_state(torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy()), idx)
+
+    def _clear_torch_model_grads(self) -> None:
+        if self._torch_model is not None:
+            for _, p in self._torch_model.named_parameters(): p.grad = None
+
+    def _capture_round_snapshot(self, **ov: Any) -> dict[str, Any]:
+        rng_copy = copy.deepcopy(self.rng_state); self._record_torch_rng(rng_copy)
+        snap: dict[str, Any] = {"global_step": ov.get("global_step", self.global_step), "outer_round": ov.get("outer_round", self.outer_round), "trailing_losses": list(self.trailing_losses), "g_ema": ov.get("g_ema", self.hygiene.g_ema), "round_tokens": dict(ov.get("round_tokens", self._round_tokens)), "rng_state": rng_copy, "last_hygiene_result": copy.deepcopy(ov.get("last_hygiene_result", self.last_hygiene_result))}
+        if self._torch_model is not None:
+            tg, ts, tv, te, to = ov.get("torch_global", self._torch_global), ov.get("torch_slot_params", self._torch_slot_params), ov.get("torch_outer_v", self._torch_outer_v), ov.get("torch_ef_slots", self._torch_ef_slots), ov.get("torch_slot_opt", self._torch_slot_opt)
+            snap["torch_global"] = {n: t.detach().clone() for n, t in tg.items()}
+            snap["torch_slot_params"] = {s: {n: t.detach().clone() for n, t in p.items()} for s, p in ts.items()}
+            snap["torch_outer_v"] = {n: t.detach().clone() for n, t in tv.items()}
+            snap["torch_ef_slots"] = {s: {n: t.detach().clone() for n, t in e.items()} for s, e in te.items()}
+            snap["torch_slot_opt"] = {s: {"step": int(o["step"]), "m": {n: t.detach().clone() for n, t in o["m"].items()}, "v": {n: t.detach().clone() for n, t in o["v"].items()}} for s, o in to.items()}
+        else:
+            for k, cur in (("model_weights", self.model_weights), ("slot_weights", self.slot_weights), ("outer_opt_state", self.outer_opt_state), ("inner_optim_slots", self.inner_optim_slots), ("ef_residuals_slots", self.ef_residuals_slots)):
+                snap[k] = copy.deepcopy(ov.get(k, cur))
+        return snap
+
+    def _restore_round_snapshot(self, snap: Mapping[str, Any], *, preserve_hygiene_result: bool = False) -> None:
+        self.global_step, self.outer_round, self.trailing_losses, self.hygiene.g_ema, self._round_tokens, self.rng_state = int(snap["global_step"]), int(snap["outer_round"]), list(snap["trailing_losses"]), snap["g_ema"], dict(snap["round_tokens"]), copy.deepcopy(snap["rng_state"])
+        if not preserve_hygiene_result: self.last_hygiene_result = copy.deepcopy(snap.get("last_hygiene_result"))
+        if self._torch_model is not None:
+            self._clear_torch_model_grads()
+            self._torch_global = {n: t.detach().clone() for n, t in snap["torch_global"].items()}
+            self._torch_slot_params = {s: {n: t.detach().clone() for n, t in p.items()} for s, p in snap["torch_slot_params"].items()}
+            self._torch_outer_v = {n: t.detach().clone() for n, t in snap["torch_outer_v"].items()}
+            self._torch_ef_slots = {s: {n: t.detach().clone() for n, t in e.items()} for s, e in snap["torch_ef_slots"].items()}
+            self._torch_slot_opt = {s: {"step": int(o["step"]), "m": {n: t.detach().clone() for n, t in o["m"].items()}, "v": {n: t.detach().clone() for n, t in o["v"].items()}} for s, o in snap["torch_slot_opt"].items()}
+            self._torch_load_params(self._torch_global); self._restore_torch_rng(self.rng_state)
+        else:
+            self.model_weights, self.slot_weights, self.outer_opt_state, self.inner_optim_slots, self.ef_residuals_slots = (copy.deepcopy(snap[k]) for k in ("model_weights", "slot_weights", "outer_opt_state", "inner_optim_slots", "ef_residuals_slots"))
+
+    def _abort_pending_transport(self, *, raise_on_error: bool = False) -> None:
+        if self._pending_transport_round is not None and self.transport is not None:
+            try: self.transport.abort_round(self._pending_transport_round)
+            except Exception:
+                if raise_on_error: raise
+                return
+            self._pending_transport_round = None
+
+    def clear_quarantine(self) -> None:
+        """Clear operator-inspected quarantine state, abort any pending transport round, and refresh snapshot."""
+        self._abort_pending_transport(raise_on_error=True); self.quarantined, self.quarantine_reason = False, None
+        self._round_snapshot = self._capture_round_snapshot()
+
+    def _t_from_vals(self, vals: Any, shape: Sequence[int]) -> Any:
+        sh = [int(d) for d in shape]
+        if self._has_real_torch:
+            if isinstance(vals, self._torch_mod.Tensor): return vals.detach().cpu().to(dtype=self._torch_mod.float32).reshape(*sh).clone()
+            if hasattr(vals, "_mm") and hasattr(vals, "_start") and hasattr(vals, "_end"):
+                return self._torch_mod.from_numpy(np.frombuffer(memoryview(vals._mm)[vals._start : vals._end], dtype="<f4").reshape(sh).copy())
+            return self._torch_mod.from_numpy(np.ascontiguousarray(np.asarray(vals, dtype=np.float32)).reshape(sh).copy())
+        return self._torch_mod.tensor(list(vals), dtype=self._torch_mod.float32).reshape(*sh)
+
     def _t_to_map(self, tmap: Mapping[str, Any]) -> dict[str, tuple[list[int], list[float]]]:
         return {n: ([int(d) for d in t.shape], [float(x) for x in t.detach().reshape(-1).tolist()]) for n, t in tmap.items()}
 
@@ -487,7 +622,7 @@ class DiLoCoRunner:
         if not named: raise ValueError("torch model must expose at least one trainable parameter")
         if mw is not None and set(mw.keys()) != {n for n, _ in named}:
             raise ValueError("checkpoint model_weights keys do not match torch model parameters")
-        self._torch_global: dict[str, Any] = {n: (self._t_from_vals(mw[n][1], mw[n][0]) if mw is not None else p.detach().clone()) for n, p in named}
+        self._torch_global: dict[str, Any] = {n: (self._t_from_vals(mw[n][1], mw[n][0]) if mw is not None else (p.detach().cpu().float().clone() if self._has_real_torch else p.detach().clone())) for n, p in named}
         self._torch_load_params(self._torch_global)
         self._torch_slot_params: dict[int, dict[str, Any]] = {s: {n: (self._t_from_vals(slot_w[s][n][1], slot_w[s][n][0]) if (slot_w and s in slot_w and n in slot_w[s]) else t.detach().clone()) for n, t in self._torch_global.items()} for s in range(n_s)}
         self._torch_outer_v: dict[str, Any] = {n: (self._t_from_vals(outer_s[n][1], outer_s[n][0]) if (outer_s and n in outer_s) else torch.zeros_like(t)) for n, t in self._torch_global.items()}
@@ -496,27 +631,91 @@ class DiLoCoRunner:
 
     def _torch_load_params(self, pmap: Mapping[str, Any]) -> None:
         with self._torch_mod.no_grad():
-            for n, p in self._torch_model.named_parameters(): p.copy_(pmap[n])
+            for n, p in self._torch_model.named_parameters():
+                src = pmap[n]
+                if tuple(src.shape) != tuple(p.shape):
+                    raise ValueError(f"parameter {n!r} shape mismatch: {tuple(src.shape)} != {tuple(p.shape)}")
+                if self._has_real_torch:
+                    p.copy_(src.to(device=p.device, dtype=p.dtype))
+                else:
+                    p.copy_(src)
 
-    def _torch_eval_loss(self, theta_map: Mapping[str, tuple[Sequence[int], Sequence[float]]], seqs: Sequence[Sequence[int]]) -> float:
-        torch = self._torch_mod; self._torch_load_params({n: self._t_from_vals(v, sh) for n, (sh, v) in theta_map.items()})
+    def _torch_amp_context(self) -> Any:
+        import contextlib
+        if not (self._has_real_torch and self.config.use_bf16_amp and hasattr(self._torch_mod, "autocast")):
+            return contextlib.nullcontext()
+        amp_type = "cuda" if self._torch_device.startswith("cuda") else self._torch_device
+        return self._torch_mod.autocast(device_type=amp_type, dtype=self._torch_mod.bfloat16)
+
+    def _torch_eval_seqs_chunked(self, seqs: Sequence[Sequence[int]]) -> float:
+        torch = self._torch_mod
+        eff_mb = self.config.effective_microbatch_size
+        total_toks = sum(max(0, len(s) - 1) for s in seqs)
+        if total_toks == 0:
+            raise ValueError("empty sequences passed to torch evaluation")
+        if not self._has_real_torch or len(seqs) <= eff_mb:
+            with torch.no_grad():
+                with self._torch_amp_context():
+                    return float(self._torch_model.forward_loss(torch.tensor(seqs, dtype=torch.long)).item())
+        acc_loss = 0.0
+        with torch.no_grad():
+            for i in range(0, len(seqs), eff_mb):
+                chunk = seqs[i : i + eff_mb]
+                mb_toks = sum(max(0, len(s) - 1) for s in chunk)
+                if mb_toks == 0:
+                    continue
+                with self._torch_amp_context():
+                    loss_val = float(self._torch_model.forward_loss(torch.tensor(chunk, dtype=torch.long)).item())
+                acc_loss += loss_val * (mb_toks / total_toks)
+        return acc_loss
+
+    def _torch_eval_loss(self, theta_map: Mapping[str, Any], seqs: Sequence[Sequence[int]]) -> float:
         try:
-            with torch.no_grad(): return float(self._torch_model.forward_loss(torch.tensor(seqs, dtype=torch.long)).item())
-        finally: self._torch_load_params(self._torch_global)
+            if self._has_real_torch and all(isinstance(v, self._torch_mod.Tensor) for v in theta_map.values()):
+                self._torch_load_params(theta_map)
+            else:
+                self._torch_load_params({n: self._t_from_vals(v, sh) for n, (sh, v) in theta_map.items()})
+            return self._torch_eval_seqs_chunked(seqs)
+        finally:
+            self._torch_load_params(self._torch_global)
 
     def _torch_inner_adamw_step(self, slot: int, seqs: Sequence[Sequence[int]], lr: float) -> float:
-        torch, sp, opt = self._torch_mod, self._torch_slot_params[slot], self._torch_slot_opt[slot]; self._torch_load_params(sp)
-        for _, p in self._torch_model.named_parameters(): p.grad = None
-        loss_t = self._torch_model.forward_loss(torch.tensor(seqs, dtype=torch.long)); loss_t.backward()
-        with torch.no_grad():
-            grads = {n: (p.grad.detach().clone() if p.grad is not None else torch.zeros_like(p)) for n, p in self._torch_model.named_parameters()}
-            gnorm = math.sqrt(sum(float((g * g).sum().item()) for g in grads.values())); scale = (1.0 / gnorm) if gnorm > 1.0 else 1.0
-            opt["step"] += 1; step_n = opt["step"]; bc1, bc2 = 1.0 - (0.9 ** step_n), 1.0 - (0.95 ** step_n)
-            for n, g_raw in grads.items():
-                g = g_raw * scale; m = opt["m"][n] = opt["m"][n] * 0.9 + g * 0.1; v = opt["v"][n] = opt["v"][n] * 0.95 + (g * g) * 0.05
-                wd = (lr * 0.1) if (len(sp[n].shape) == 2 and "embed_tokens" not in n) else 0.0
-                sp[n] = (sp[n] * (1.0 - wd)) - ((m / bc1) / ((v / bc2).sqrt() + 1e-8)) * lr
-        return float(loss_t.item())
+        torch, sp, opt = self._torch_mod, self._torch_slot_params[slot], self._torch_slot_opt[slot]
+        self._torch_load_params(sp)
+        self._clear_torch_model_grads()
+        try:
+            total_toks = sum(max(0, len(s) - 1) for s in seqs)
+            if total_toks == 0:
+                raise ValueError("empty sequences passed to _torch_inner_adamw_step")
+            eff_mb = self.config.effective_microbatch_size
+            chunks = [seqs[i : i + eff_mb] for i in range(0, len(seqs), eff_mb)] if self._has_real_torch else [seqs]
+            total_loss = 0.0
+            for chunk in chunks:
+                mb_toks = sum(max(0, len(s) - 1) for s in chunk)
+                if mb_toks == 0:
+                    continue
+                weight = mb_toks / total_toks
+                with self._torch_amp_context():
+                    loss_t = self._torch_model.forward_loss(torch.tensor(chunk, dtype=torch.long))
+                if len(chunks) == 1:
+                    loss_t.backward()
+                else:
+                    (loss_t * weight).backward()
+                total_loss += float(loss_t.item()) * weight
+            with torch.no_grad():
+                if self._has_real_torch:
+                    grads = {n: (p.grad.detach().cpu().float().clone() if p.grad is not None else torch.zeros_like(sp[n])) for n, p in self._torch_model.named_parameters()}
+                else:
+                    grads = {n: (p.grad.detach().clone() if p.grad is not None else torch.zeros_like(p)) for n, p in self._torch_model.named_parameters()}
+                gnorm = math.sqrt(sum(float((g * g).sum().item()) for g in grads.values())); scale = (1.0 / gnorm) if gnorm > 1.0 else 1.0
+                opt["step"] += 1; step_n = opt["step"]; bc1, bc2 = 1.0 - (0.9 ** step_n), 1.0 - (0.95 ** step_n)
+                for n, g_raw in grads.items():
+                    g = g_raw * scale; m = opt["m"][n] = opt["m"][n] * 0.9 + g * 0.1; v = opt["v"][n] = opt["v"][n] * 0.95 + (g * g) * 0.05
+                    wd = (lr * 0.1) if (len(sp[n].shape) == 2 and "embed_tokens" not in n) else 0.0
+                    sp[n] = (sp[n] * (1.0 - wd)) - ((m / bc1) / ((v / bc2).sqrt() + 1e-8)) * lr
+            return total_loss
+        finally:
+            self._clear_torch_model_grads()
 
     def _forward_and_grad(self, weights: Mapping[str, tuple[Sequence[int], Sequence[float]]], sequences: Sequence[Sequence[int]], *, compute_grads: bool = True) -> tuple[float, dict[str, list[float]]]:
         return arch_forward_and_grad(self.arch_spec, weights, sequences, compute_grads=compute_grads) if self.arch_spec is not None else micro_forward_and_grad(weights, sequences, compute_grads=compute_grads)
@@ -527,133 +726,359 @@ class DiLoCoRunner:
         seqs = [seq for _, b in sorted(self.stream.step_slot_batches(step, self.step_allocation(step)).items()) for seq in b]
         if self._torch_model is not None:
             self._torch_load_params(self._torch_global)
-            with self._torch_mod.no_grad(): return float(self._torch_model.forward_loss(self._torch_mod.tensor(seqs, dtype=self._torch_mod.long)).item())
+            return self._torch_eval_seqs_chunked(seqs)
         return self._forward_and_grad(self.model_weights, seqs, compute_grads=False)[0]
 
     def rejoin_slot_from_checkpoint(self, slot_index: int, checkpoint_dir: Path, manifest: Mapping[str, Any], **auth_kwargs: Any) -> None:
-        loaded = load_and_verify_checkpoint(checkpoint_dir, manifest, **auth_kwargs)
-        sw_src, ins, ef_src = loaded["slot_weights_slots"].get(slot_index, loaded["model_weights"]), loaded["inner_optim_slots"][slot_index], loaded["ef_residuals_slots"][slot_index]
-        if self._torch_model is not None:
-            torch = self._torch_mod
-            self._torch_slot_params[slot_index] = {n: self._t_from_vals(sw_src[n][1], sw_src[n][0]) for n in self._torch_global}
-            self._torch_slot_opt[slot_index] = {"step": int(ins["adamw.step"][1][0]) if "adamw.step" in ins else 0, "m": {n: (self._t_from_vals(ins[f"m.{n}"][1], ins[f"m.{n}"][0]) if f"m.{n}" in ins else torch.zeros_like(t)) for n, t in self._torch_global.items()}, "v": {n: (self._t_from_vals(ins[f"v.{n}"][1], ins[f"v.{n}"][0]) if f"v.{n}" in ins else torch.zeros_like(t)) for n, t in self._torch_global.items()}}
-            self._torch_ef_slots[slot_index] = {n: (self._t_from_vals(ef_src[n][1], ef_src[n][0]) if n in ef_src else torch.zeros_like(t)) for n, t in self._torch_global.items() if len(t.shape) == 2}
-        else:
-            self.slot_weights[slot_index], self.inner_optim_slots[slot_index], self.ef_residuals_slots[slot_index] = copy.deepcopy(sw_src), copy.deepcopy(ins), copy.deepcopy(ef_src)
-        self._round_tokens[slot_index] = 0
+        if self.quarantined:
+            raise RuntimeError(f"refusing rejoin_slot_from_checkpoint while runner is quarantined ({self.quarantine_reason})")
+        if slot_index not in range(self.config.logical_worker_slots):
+            raise ValueError(f"invalid slot_index {slot_index}")
+        pre_snap = self._capture_round_snapshot()
+        try:
+            loaded = load_and_verify_checkpoint(checkpoint_dir, manifest, **auth_kwargs)
+            if slot_index not in loaded["inner_optim_slots"] or slot_index not in loaded["ef_residuals_slots"]:
+                raise ValueError(f"checkpoint missing state for slot {slot_index}")
+            sw_src, ins, ef_src = loaded["slot_weights_slots"].get(slot_index, loaded["model_weights"]), loaded["inner_optim_slots"][slot_index], loaded["ef_residuals_slots"][slot_index]
+            exp_shapes = {n: tuple(int(d) for d in (t.shape if self._torch_model is not None else t[0])) for n, t in (self._torch_global if self._torch_model is not None else self.model_weights).items()}
+            if set(sw_src.keys()) != set(exp_shapes.keys()) or any(tuple(int(d) for d in sw_src[n][0]) != exp_shapes[n] for n in exp_shapes):
+                raise ValueError("checkpoint slot weights keys/shapes disagree with target runner model")
+            for k, entry in ins.items():
+                sh = tuple(int(d) for d in entry[0])
+                if k == "adamw.step":
+                    if sh != (1,): raise ValueError(f"checkpoint adamw.step invalid shape {sh}")
+                elif k.startswith(("m.", "v.")):
+                    pname = k[2:]
+                    if pname not in exp_shapes or sh != exp_shapes[pname]:
+                        raise ValueError(f"checkpoint optimizer tensor {k!r} shape {sh} mismatches model")
+                else:
+                    raise ValueError(f"checkpoint optimizer unexpected tensor key {k!r}")
+            for n, entry in ef_src.items():
+                sh = tuple(int(d) for d in entry[0])
+                if n not in exp_shapes or len(exp_shapes[n]) != 2 or sh != exp_shapes[n]:
+                    raise ValueError(f"checkpoint EF residual {n!r} shape {sh} mismatches 2D model weight")
+            next_rt = {**self._round_tokens, slot_index: 0}
+            if self._torch_model is not None:
+                torch = self._torch_mod
+                new_sw = {n: self._t_from_vals(sw_src[n][1], sw_src[n][0]) for n in self._torch_global}
+                new_opt = {"step": int(ins["adamw.step"][1][0]) if "adamw.step" in ins else 0, "m": {n: (self._t_from_vals(ins[f"m.{n}"][1], ins[f"m.{n}"][0]) if f"m.{n}" in ins else torch.zeros_like(t)) for n, t in self._torch_global.items()}, "v": {n: (self._t_from_vals(ins[f"v.{n}"][1], ins[f"v.{n}"][0]) if f"v.{n}" in ins else torch.zeros_like(t)) for n, t in self._torch_global.items()}}
+                new_ef = {n: (self._t_from_vals(ef_src[n][1], ef_src[n][0]) if n in ef_src else torch.zeros_like(t)) for n, t in self._torch_global.items() if len(t.shape) == 2}
+                st_sw = {**self._torch_slot_params, slot_index: new_sw}
+                st_opt = {**self._torch_slot_opt, slot_index: new_opt}
+                st_ef = {**self._torch_ef_slots, slot_index: new_ef}
+                next_snap = self._capture_round_snapshot(torch_slot_params=st_sw, torch_slot_opt=st_opt, torch_ef_slots=st_ef, round_tokens=next_rt)
+                self._torch_slot_params, self._torch_slot_opt, self._torch_ef_slots, self._round_tokens, self._round_snapshot = st_sw, st_opt, st_ef, next_rt, next_snap
+            else:
+                st_sw = {**self.slot_weights, slot_index: copy.deepcopy(sw_src)}
+                st_opt = {**self.inner_optim_slots, slot_index: copy.deepcopy(ins)}
+                st_ef = {**self.ef_residuals_slots, slot_index: copy.deepcopy(ef_src)}
+                next_snap = self._capture_round_snapshot(slot_weights=st_sw, inner_optim_slots=st_opt, ef_residuals_slots=st_ef, round_tokens=next_rt)
+                self.slot_weights, self.inner_optim_slots, self.ef_residuals_slots, self._round_tokens, self._round_snapshot = st_sw, st_opt, st_ef, next_rt, next_snap
+        except Exception as exc:
+            self._restore_round_snapshot(pre_snap, preserve_hygiene_result=True)
+            self.quarantined, self.quarantine_reason = True, f"rejoin_slot_failed (slot={slot_index}, dir={checkpoint_dir}): {exc}"
+            raise
 
     def run_steps(self, num_steps: int) -> list[dict[str, Any]]:
+        if self.quarantined:
+            raise RuntimeError(f"runner is quarantined ({self.quarantine_reason}); call clear_quarantine() after operator review")
         trace: list[dict[str, Any]] = []
-        for _ in range(num_steps):
-            step = self.global_step + 1; lr = compute_inner_lr(step, warmup_steps=self.config.lr_warmup_steps, total_steps=self.config.total_steps, peak_lr=self.config.peak_lr, min_lr=self.config.min_lr)
-            alloc, s_losses, s_toks = self.step_allocation(step), [], []; batches = self.stream.step_slot_batches(step, alloc)
-            for slot in sorted(alloc.keys()):
-                if self._torch_model is not None: loss_s = self._torch_inner_adamw_step(slot, batches[slot], lr)
-                else:
-                    loss_s, grads_s = self._forward_and_grad(self.slot_weights[slot], batches[slot], compute_grads=True)
-                    adamw_step_slot(self.slot_weights[slot], grads_s, self.inner_optim_slots[slot], lr=lr)
-                self.rng_state["slots"][str(slot)]["counter"] = step; toks_s = alloc[slot] * self.stream.tokens_per_microbatch
-                self._round_tokens[slot] = self._round_tokens.get(slot, 0) + toks_s; s_losses.append(loss_s); s_toks.append(toks_s)
-            step_loss = sum(l * w for l, w in zip(s_losses, s_toks)) / max(1, sum(s_toks))
-            self.global_step, self.trailing_losses = step, (self.trailing_losses + [step_loss])[-20:]
-            outer_synced, sl_used = (step % self.config.inner_steps_h == 0), (self.config.use_sparseloco and is_sparseloco_active(step, self.config.ef_warmup_steps))
-            rolled_back = self._perform_outer_sync(step, sorted(alloc.keys())) if outer_synced else False
-            trace.append({"global_step": step, "loss": step_loss, "inner_lr": lr, "active_slots": sorted(alloc.keys()), "microbatch_allocation": alloc, "global_tokens_step": sum(alloc.values()) * self.stream.tokens_per_microbatch, "outer_synced": outer_synced, "sparseloco_active": outer_synced and sl_used, "rolled_back": rolled_back})
+        try:
+            for _ in range(num_steps):
+                step = self.global_step + 1; lr = compute_inner_lr(step, warmup_steps=self.config.lr_warmup_steps, total_steps=self.config.total_steps, peak_lr=self.config.peak_lr, min_lr=self.config.min_lr)
+                alloc, s_losses, s_toks = self.step_allocation(step), [], []; batches = self.stream.step_slot_batches(step, alloc)
+                for slot in sorted(alloc.keys()):
+                    if self._torch_model is not None: loss_s = self._torch_inner_adamw_step(slot, batches[slot], lr)
+                    else:
+                        loss_s, grads_s = self._forward_and_grad(self.slot_weights[slot], batches[slot], compute_grads=True)
+                        adamw_step_slot(self.slot_weights[slot], grads_s, self.inner_optim_slots[slot], lr=lr)
+                    self.rng_state["slots"][str(slot)]["counter"] = step; toks_s = alloc[slot] * self.stream.tokens_per_microbatch
+                    self._round_tokens[slot] = self._round_tokens.get(slot, 0) + toks_s; s_losses.append(loss_s); s_toks.append(toks_s)
+                step_loss = sum(l * w for l, w in zip(s_losses, s_toks)) / max(1, sum(s_toks))
+                self.global_step, self.trailing_losses = step, (self.trailing_losses + [step_loss])[-20:]
+                outer_synced, sl_used = (step % self.config.inner_steps_h == 0), (self.config.use_sparseloco and is_sparseloco_active(step, self.config.ef_warmup_steps))
+                rolled_back = self._perform_outer_sync(step, sorted(alloc.keys())) if outer_synced else False
+                trace.append({"global_step": step, "loss": step_loss, "inner_lr": lr, "active_slots": sorted(alloc.keys()), "microbatch_allocation": alloc, "global_tokens_step": sum(alloc.values()) * self.stream.tokens_per_microbatch, "outer_synced": outer_synced, "sparseloco_active": outer_synced and sl_used, "rolled_back": rolled_back, "quarantined": self.quarantined})
+                if rolled_back:
+                    break
+        except Exception as exc:
+            if not self.quarantined:
+                self._enter_quarantine(f"step_exception: {exc}", preserve_hygiene_result=False)
+            raise
         return trace
 
-    def _sync_slots_from_global(self, updated_g: Mapping[str, tuple[list[int], list[float]]], step: int) -> None:
+    def _stage_slots_from_global(self, updated_g: Mapping[str, tuple[list[int], list[float]]], step: int, next_round: int) -> tuple[dict[int, Any], dict[str, Any] | None]:
         is_t = self._torch_model is not None
+        staged_slots: dict[int, Any] = {}
         if self.transport is not None and self.coordinator_seed is not None:
-            mb = encode_safetensors_dict({k: ("F32", list(sh), pack_f32_bytes(v)) for k, (sh, v) in updated_g.items()}, metadata={"round": str(self.outer_round), "step": str(step)})
-            self.transport.broadcast_global_model(self.outer_round, mb, coordinator_seed_32b=self.coordinator_seed)
+            mb = encode_safetensors_dict({k: ("F32", list(sh), pack_f32_bytes(v)) for k, (sh, v) in updated_g.items()}, metadata={"round": str(next_round), "step": str(step)})
+            self.transport.broadcast_global_model(next_round, mb, coordinator_seed_32b=self.coordinator_seed)
             for s in range(self.config.logical_worker_slots):
-                _, tensors, _ = decode_safetensors_dict(self.transport.fetch_global_model(self.outer_round, requester_seed_32b=self.worker_seeds[s]))
-                if is_t: self._torch_slot_params[s] = {k: self._t_from_vals(unpack_f32_bytes(buf), sh) for k, (_, sh, buf) in tensors.items()}
-                else: self.slot_weights[s] = {k: (list(sh), unpack_f32_bytes(buf)) for k, (_, sh, buf) in tensors.items()}
-                self._round_tokens[s] = 0
-            if is_t:
-                self._torch_global = {n: t.detach().clone() for n, t in self._torch_slot_params[0].items()}; self._torch_load_params(self._torch_global)
-        else:
+                _, tensors, _ = decode_safetensors_dict(self.transport.fetch_global_model(next_round, requester_seed_32b=self.worker_seeds[s]))
+                if is_t: staged_slots[s] = {k: self._t_from_vals(unpack_f32_bytes(buf), sh) for k, (_, sh, buf) in tensors.items()}
+                else: staged_slots[s] = {k: (list(sh), unpack_f32_bytes(buf)) for k, (_, sh, buf) in tensors.items()}
+            synced_g = ({n: t.detach().clone() for n, t in staged_slots[0].items()} if is_t else copy.deepcopy(staged_slots[0]))
+            return staged_slots, synced_g
+        if is_t:
+            base = {n: self._t_from_vals(v, sh) for n, (sh, v) in updated_g.items()}
             for s in range(self.config.logical_worker_slots):
-                if is_t: self._torch_slot_params[s] = {n: t.detach().clone() for n, t in self._torch_global.items()}
-                else: self.slot_weights[s] = copy.deepcopy(self.model_weights)
-                self._round_tokens[s] = 0
+                staged_slots[s] = {n: t.detach().clone() for n, t in base.items()}
+            return staged_slots, base
+        for s in range(self.config.logical_worker_slots):
+            staged_slots[s] = copy.deepcopy(updated_g)
+        return staged_slots, None
 
-    def _perform_outer_sync(self, step: int, active_slots: Sequence[int]) -> bool:
-        self.outer_round += 1; use_sl = self.config.use_sparseloco and is_sparseloco_active(step, self.config.ef_warmup_steps)
-        beta_ef, peer_deltas, expected_slot_tokens, staged_ef, is_t = (self.config.beta_ef if use_sl else 0.0), {}, {}, {}, (self._torch_model is not None)
+    def _stage_torch_slots_from_global_fast(self, staged_global: Mapping[str, Any], step: int, next_round: int) -> tuple[dict[int, dict[str, Any]], dict[str, Any]]:
+        torch = self._torch_mod
+        staged_slots: dict[int, dict[str, Any]] = {}
+        if self.transport is not None and self.coordinator_seed is not None:
+            from ck_diloco.checkpoint import _pack_f32_state_dict
+            mb, _ = _pack_f32_state_dict(staged_global, {"round": str(next_round), "step": str(step)})
+            self.transport.broadcast_global_model(next_round, mb, coordinator_seed_32b=self.coordinator_seed)
+            for s in range(self.config.logical_worker_slots):
+                _, tensors, _ = decode_safetensors_dict(self.transport.fetch_global_model(next_round, requester_seed_32b=self.worker_seeds[s]))
+                staged_slots[s] = {k: torch.from_numpy(np.frombuffer(buf, dtype="<f4").reshape(sh).copy()) for k, (_, sh, buf) in tensors.items()}
+            return staged_slots, {n: t.detach().clone() for n, t in staged_slots[0].items()}
+        for s in range(self.config.logical_worker_slots):
+            staged_slots[s] = {n: t.detach().clone() for n, t in staged_global.items()}
+        return staged_slots, {n: t.detach().clone() for n, t in staged_global.items()}
+
+    def _enter_quarantine(self, reason: str, *, preserve_hygiene_result: bool = True) -> None:
+        self._abort_pending_transport()
+        self._restore_round_snapshot(self._round_snapshot, preserve_hygiene_result=preserve_hygiene_result)
+        self.quarantined = True
+        self.quarantine_reason = reason
+
+    def _perform_outer_sync_torch_fast(self, step: int, active_slots: Sequence[int], use_sl: bool, next_round: int) -> bool:
+        torch = self._torch_mod
+        beta_ef = self.config.beta_ef if use_sl else 0.0
+        staged_ef: dict[int, dict[str, Any]] = {}
+        peer_deltas: dict[int, dict[str, np.ndarray]] = {}
+        expected_slot_tokens: dict[int, int] = {}
         peer_wire: dict[int, bytes] | None = {} if self.transport is not None else None
-        g_map = self._t_to_map(self._torch_global) if is_t else self.model_weights
         for slot in active_slots:
             staged_ef[slot], toks = {}, max(1, self._round_tokens.get(slot, 1)); expected_slot_tokens[slot] = toks
-            s_map = self._t_to_map(self._torch_slot_params[slot]) if is_t else self.slot_weights[slot]
-            e_map = self._t_to_map(self._torch_ef_slots[slot]) if is_t else self.ef_residuals_slots[slot]
-            acc_map = {n: ([beta_ef * e + (g - l) for e, g, l in zip(e_map[n][1], g_v, s_map[n][1])] if (len(sh) == 2 and use_sl) else [g - l for g, l in zip(g_v, s_map[n][1])]) for n, (sh, g_v) in g_map.items()}
+            acc_np: dict[str, np.ndarray] = {}
+            for n, g_t in self._torch_global.items():
+                delta_t = g_t - self._torch_slot_params[slot][n]
+                acc_t = (beta_ef * self._torch_ef_slots[slot][n] + delta_t) if (len(g_t.shape) == 2 and use_sl) else delta_t
+                acc_np[n] = acc_t.detach().cpu().numpy().astype(np.float32, copy=False)
             if self.wire_codec is not None:
                 mode = "sparse" if use_sl else "dense"
-                wb = self.wire_codec.encode_wire(acc_map, k=self.config.sparseloco_k) if use_sl else self.wire_codec.encode_dense_bf16_wire(acc_map)
-                hat_map = self.wire_codec.decode_wire_dense(wb, expected_k=self.config.sparseloco_k) if use_sl else self.wire_codec.decode_dense_bf16_wire(wb)
-                for n, (sh, _) in g_map.items():
-                    if len(sh) == 2: staged_ef[slot][n] = (list(sh), [a - h for a, h in zip(acc_map[n], hat_map[n])] if use_sl else [0.0] * len(acc_map[n]))
-                peer_deltas[slot] = hat_map
+                wb = encode_wire_fast(self.wire_codec, acc_np, k=self.config.sparseloco_k) if use_sl else encode_dense_bf16_wire_fast(self.wire_codec, acc_np)
+                hat_np = decode_wire_arrays_fast(self.wire_codec, wb, expected_k=self.config.sparseloco_k) if use_sl else decode_dense_bf16_wire_arrays_fast(self.wire_codec, wb)
+                for n, g_t in self._torch_global.items():
+                    if len(g_t.shape) == 2: staged_ef[slot][n] = torch.from_numpy((acc_np[n] - hat_np[n]).astype(np.float32, copy=True)) if use_sl else torch.zeros_like(g_t)
+                del acc_np
                 if self.transport is not None:
-                    self.transport.send_delta(self.outer_round, slot, wb, step=step, tokens_processed=toks, signer_seed_32b=self.worker_seeds[slot], wire_mode=mode, expected_k=self.config.sparseloco_k if use_sl else None)
+                    del hat_np
+                    self.transport.send_delta(next_round, slot, wb, step=step, tokens_processed=toks, signer_seed_32b=self.worker_seeds[slot], wire_mode=mode, expected_k=self.config.sparseloco_k if use_sl else None)
+                else: peer_deltas[slot] = hat_np
             else:
-                hat_map = {}
-                for n, (sh, _) in g_map.items():
-                    if len(sh) == 2 and use_sl: hat = _compress_2d_delta(acc_map[n], sh, self.config.sparseloco_k); staged_ef[slot][n], hat_map[n] = (list(sh), [a - h for a, h in zip(acc_map[n], hat)]), hat
+                hat_np = {}
+                for n, g_t in self._torch_global.items():
+                    if len(g_t.shape) == 2 and use_sl:
+                        hat = compress_2d_delta_fast(acc_np[n], g_t.shape, self.config.sparseloco_k)
+                        staged_ef[slot][n], hat_np[n] = torch.from_numpy((acc_np[n] - hat).astype(np.float32, copy=True)), hat
                     else:
-                        if len(sh) == 2: staged_ef[slot][n] = (list(sh), [0.0] * len(acc_map[n]))
-                        hat_map[n] = _bf16_roundtrip(acc_map[n])
-                peer_deltas[slot] = hat_map
+                        if len(g_t.shape) == 2: staged_ef[slot][n] = torch.zeros_like(g_t)
+                        hat_np[n] = unpack_bf16_array_fast(pack_bf16_array_fast(acc_np[n]), g_t.shape)
+                del acc_np; peer_deltas[slot] = hat_np
 
         peer_tokens = dict(expected_slot_tokens)
         if self.transport is not None:
             assert self.wire_codec is not None
-            envelopes = self.transport.collect_round_deltas(self.outer_round, active_slots, min_workers=min(3, len(active_slots)), timeout_sec=10.0)
+            envelopes = self.transport.collect_round_deltas(next_round, active_slots, min_workers=min(3, len(active_slots)), timeout_sec=10.0, finalize=False)
             for s, env in envelopes.items():
-                if env.tokens_processed != expected_slot_tokens.get(s) or env.round_idx != self.outer_round or env.step != step:
+                if env.tokens_processed != expected_slot_tokens.get(s) or env.round_idx != next_round or env.step != step:
                     raise ValueError(f"slot {s} signed tokens_processed ({env.tokens_processed}) or round/step != coordinator allocation ({expected_slot_tokens.get(s)})")
-            peer_wire, peer_tokens = {s: e.payload for s, e in envelopes.items()}, {s: e.tokens_processed for s, e in envelopes.items()}
+            peer_wire, peer_tokens = {s: e.payload for s, e in envelopes.items()}, {s: e.tokens_processed for s, e in envelopes.items()}; peer_deltas.clear()
+
+        rejected, norms, clean = {}, {}, {}
+        for slot in (sorted(peer_wire.keys()) if peer_wire is not None else sorted(peer_deltas.keys())):
+            if peer_wire is not None:
+                assert self.wire_codec is not None
+                try: d_arrs = decode_wire_arrays_fast(self.wire_codec, peer_wire[slot], expected_k=self.config.sparseloco_k) if use_sl else decode_dense_bf16_wire_arrays_fast(self.wire_codec, peer_wire[slot])
+                except Exception: rejected[slot] = "wire_codec_invalid"; continue
+            else: d_arrs = peer_deltas[slot]
+            if set(d_arrs.keys()) != set(self._torch_global.keys()): rejected[slot] = "tensor_key_mismatch"; continue
+            if any(tuple(d_arrs[k].shape) != tuple(self._torch_global[k].shape) for k in self._torch_global): rejected[slot] = "tensor_shape_mismatch"; continue
+            sq_sum, finite = 0.0, True
+            for arr in d_arrs.values():
+                if not np.isfinite(arr).all(): finite = False; break
+                sq_sum += float(np.dot(arr.reshape(-1).astype(np.float64), arr.reshape(-1).astype(np.float64)))
+            if not finite: rejected[slot] = "non_finite"; continue
+            norm, floor = math.sqrt(sq_sum), (1e-8 if self.hygiene.g_ema is None else (1e-6 * self.hygiene.g_ema))
+            if norm < floor: rejected[slot] = "stalled_noop"; continue
+            norms[slot], clean[slot] = norm, d_arrs
 
         n_probe = min(16, self.probe_stream.num_windows) if (self.arch_spec is not None and self.config.seq_len >= 256) else min(2, self.probe_stream.num_windows)
-        eval_fn = (lambda th, b: self._torch_eval_loss(th, b)) if is_t else (lambda th, b: self._forward_and_grad(th, b, compute_grads=False)[0])
-        hres = self.hygiene.screen_round(round_idx=self.outer_round, theta_prev=g_map, peer_deltas=None if peer_wire is not None else peer_deltas, peer_tokens=peer_tokens, eval_loss_fn=eval_fn, probe_batch=self.probe_stream.probe_batch(self.outer_round, n_seqs=n_probe), probe_pool="pool2", outer_lr=self.config.outer_lr, peer_wire_bytes=peer_wire, wire_codec=self.wire_codec, wire_mode="sparse" if use_sl else "dense", expected_k=self.config.sparseloco_k if use_sl else None)
-        self.last_hygiene_result = hres
-        if hres.rolled_back or hres.aggregated_delta is None:
-            for s in range(self.config.logical_worker_slots):
-                if is_t: self._torch_slot_params[s] = {n: t.detach().clone() for n, t in self._torch_global.items()}
-                else: self.slot_weights[s] = copy.deepcopy(self.model_weights)
-                self._round_tokens[s] = 0
+        probe_batch = self.probe_stream.probe_batch(next_round, n_seqs=n_probe)
+        base_loss = self._torch_eval_loss(self._torch_global, probe_batch)
+        if not norms:
+            self.last_hygiene_result = HygieneRoundResult((), rejected, (), {}, None, True, base_loss, None, self.hygiene.g_ema, ())
+            self._enter_quarantine("all_peers_rejected_pre_loss_score"); return True
+
+        g_med, g_ema = float(statistics.median(norms.values())), self.hygiene.g_ema
+        hard_cap = 5.0 * g_med if g_ema is None else min(5.0 * g_med, 4.0 * g_ema)
+        soft_cap = 2.0 * g_med if g_ema is None else min(2.0 * g_med, 2.5 * g_ema)
+        clipped, norm_ok = [], {}
+        for slot in sorted(clean.keys()):
+            gp = norms[slot]
+            if gp > hard_cap: rejected[slot] = "norm_hard_reject"
+            elif gp > soft_cap:
+                fac = np.float32(soft_cap / gp); norm_ok[slot] = {k: (arr * fac) for k, arr in clean[slot].items()}; clipped.append(slot)
+            else: norm_ok[slot] = clean[slot]
+
+        beta_t = 0.5 * self.config.outer_lr
+        loss_scores: dict[int, float] = {}
+        accepted: dict[int, dict[str, np.ndarray]] = {}
+        for slot in sorted(norm_ok.keys()):
+            cand_theta = {k: (self._torch_global[k] - beta_t * torch.from_numpy(norm_ok[slot][k])) for k in self._torch_global}
+            cand_loss = self._torch_eval_loss(cand_theta, probe_batch)
+            score = base_loss - cand_loss
+            loss_scores[slot] = score
+            if not math.isfinite(cand_loss) or score < -0.02:
+                rejected[slot] = "loss_score_quarantine"
+            else:
+                accepted[slot] = norm_ok[slot]
+
+        if not accepted:
+            self.last_hygiene_result = HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, None, self.hygiene.g_ema, ())
+            self._enter_quarantine("all_peers_rejected_loss_score")
             return True
 
-        agg, mu, o_v = hres.aggregated_delta, self.config.outer_momentum, (self._t_to_map(self._torch_outer_v) if is_t else self.outer_opt_state)
-        updated_g: dict[str, tuple[list[int], list[float]]] = {}
-        for n, (sh, vals) in g_map.items():
-            if use_sl or self.config.use_sparseloco:
-                updated_g[n] = (list(sh), [w - self.config.outer_lr * d for w, d in zip(vals, agg[n])])
-            else:
-                v_new = [mu * vp + d for vp, d in zip(o_v[n][1], agg[n])]
-                if is_t: self._torch_outer_v[n] = self._t_from_vals(v_new, sh)
-                else: self.outer_opt_state[n] = (list(sh), v_new)
-                updated_g[n] = (list(sh), [w - self.config.outer_lr * (d + mu * vn) for w, d, vn in zip(vals, agg[n], v_new)])
-        if is_t:
-            for slot in active_slots:
-                for n, (sh, ev) in staged_ef[slot].items(): self._torch_ef_slots[slot][n] = self._t_from_vals(ev, sh)
-            self._torch_global = {n: self._t_from_vals(v, sh) for n, (sh, v) in updated_g.items()}; self._torch_load_params(self._torch_global)
-        else:
-            for slot in active_slots: self.ef_residuals_slots[slot].update(staged_ef[slot])
-            self.model_weights = updated_g
-        self._sync_slots_from_global(updated_g, step)
+        total_tok = sum(max(1, int(peer_tokens.get(s, 1))) for s in accepted)
+        agg_t: dict[str, Any] = {k: torch.zeros_like(t) for k, t in self._torch_global.items()}
+        for slot in sorted(accepted.keys()):
+            w_r = max(1, int(peer_tokens.get(slot, 1))) / total_tok
+            for k, arr in accepted[slot].items():
+                agg_t[k] = agg_t[k] + (w_r * torch.from_numpy(arr))
+
+        cand_comb = {k: (self._torch_global[k] - self.config.outer_lr * agg_t[k]) for k in self._torch_global}
+        combined_loss = self._torch_eval_loss(cand_comb, probe_batch)
+        if not math.isfinite(combined_loss) or (combined_loss - base_loss) > 0.02:
+            self.last_hygiene_result = HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, combined_loss, self.hygiene.g_ema, ())
+            self._enter_quarantine(f"combined_canary_rollback (base={base_loss:.6f}, combined={combined_loss:.6f})")
+            return True
+
+        new_g_ema = g_med if g_ema is None else (self.hygiene.alpha_ema * g_ema + (1.0 - self.hygiene.alpha_ema) * float(statistics.median(norms[s] for s in accepted)))
+        mu = self.config.outer_momentum
+        staged_global: dict[str, Any] = {}
+        staged_outer_v: dict[str, Any] = {n: t.detach().clone() for n, t in self._torch_outer_v.items()}
+        with torch.no_grad():
+            for n in self._torch_global:
+                if use_sl or self.config.use_sparseloco:
+                    staged_global[n] = self._torch_global[n] - self.config.outer_lr * agg_t[n]
+                else:
+                    v_new = mu * staged_outer_v[n] + agg_t[n]
+                    staged_outer_v[n] = v_new
+                    staged_global[n] = self._torch_global[n] - self.config.outer_lr * (agg_t[n] + mu * v_new)
+
+        staged_slots, final_global = self._stage_torch_slots_from_global_fast(staged_global, step, next_round)
+        total_params = sum(int(t.numel()) for t in agg_t.values())
+        agg_payload: Any = {k: t.detach().cpu().reshape(-1).tolist() for k, t in agg_t.items()} if total_params <= DEFAULT_MAX_MATERIALIZE_PARAMS else {k: t.detach().clone() for k, t in agg_t.items()}
+        staged_ef_slots = {s: ({**self._torch_ef_slots[s], **staged_ef[s]} if s in staged_ef else self._torch_ef_slots[s]) for s in self._torch_ef_slots}
+        next_rt = {s: 0 for s in range(self.config.logical_worker_slots)}
+        next_hres = HygieneRoundResult(tuple(sorted(accepted.keys())), rejected, tuple(clipped), loss_scores, agg_payload, False, base_loss, combined_loss, new_g_ema, ())
+        # Complete ALL fallible device loads and next-snapshot allocation BEFORE commit_round!
+        self._torch_load_params(final_global)
+        next_snap = self._capture_round_snapshot(outer_round=next_round, g_ema=new_g_ema, round_tokens=next_rt, last_hygiene_result=next_hres, torch_global=final_global, torch_slot_params=staged_slots, torch_outer_v=staged_outer_v, torch_ef_slots=staged_ef_slots)
+        if self.transport is not None: self.transport.commit_round(next_round); self._pending_transport_round = None
+        self.outer_round, self.hygiene.g_ema = next_round, new_g_ema
+        self._torch_global, self._torch_outer_v, self._torch_slot_params, self._torch_ef_slots = final_global, staged_outer_v, staged_slots, staged_ef_slots
+        self._round_tokens, self.last_hygiene_result, self._round_snapshot = next_rt, next_hres, next_snap
         return False
 
+    def _perform_outer_sync(self, step: int, active_slots: Sequence[int]) -> bool:
+        next_round = self.outer_round + 1
+        use_sl = self.config.use_sparseloco and is_sparseloco_active(step, self.config.ef_warmup_steps)
+        if self.transport is not None: self._pending_transport_round = next_round
+        try:
+            if self._has_real_torch: return self._perform_outer_sync_torch_fast(step, active_slots, use_sl, next_round)
+            beta_ef, peer_deltas, expected_slot_tokens, staged_ef, is_t = (self.config.beta_ef if use_sl else 0.0), {}, {}, {}, (self._torch_model is not None)
+            peer_wire: dict[int, bytes] | None = {} if self.transport is not None else None
+            g_map = self._t_to_map(self._torch_global) if is_t else self.model_weights
+            for slot in active_slots:
+                staged_ef[slot], toks = {}, max(1, self._round_tokens.get(slot, 1)); expected_slot_tokens[slot] = toks
+                s_map = self._t_to_map(self._torch_slot_params[slot]) if is_t else self.slot_weights[slot]
+                e_map = self._t_to_map(self._torch_ef_slots[slot]) if is_t else self.ef_residuals_slots[slot]
+                acc_map = {n: ([beta_ef * e + (g - l) for e, g, l in zip(e_map[n][1], g_v, s_map[n][1])] if (len(sh) == 2 and use_sl) else [g - l for g, l in zip(g_v, s_map[n][1])]) for n, (sh, g_v) in g_map.items()}
+                if self.wire_codec is not None:
+                    mode = "sparse" if use_sl else "dense"
+                    wb = self.wire_codec.encode_wire(acc_map, k=self.config.sparseloco_k) if use_sl else self.wire_codec.encode_dense_bf16_wire(acc_map)
+                    hat_map = self.wire_codec.decode_wire_dense(wb, expected_k=self.config.sparseloco_k) if use_sl else self.wire_codec.decode_dense_bf16_wire(wb)
+                    for n, (sh, _) in g_map.items():
+                        if len(sh) == 2: staged_ef[slot][n] = (list(sh), [a - h for a, h in zip(acc_map[n], hat_map[n])] if use_sl else [0.0] * len(acc_map[n]))
+                    peer_deltas[slot] = hat_map
+                    if self.transport is not None: self.transport.send_delta(next_round, slot, wb, step=step, tokens_processed=toks, signer_seed_32b=self.worker_seeds[slot], wire_mode=mode, expected_k=self.config.sparseloco_k if use_sl else None)
+                else:
+                    hat_map = {}
+                    for n, (sh, _) in g_map.items():
+                        if len(sh) == 2 and use_sl: hat = _compress_2d_delta(acc_map[n], sh, self.config.sparseloco_k); staged_ef[slot][n], hat_map[n] = (list(sh), [a - h for a, h in zip(acc_map[n], hat)]), hat
+                        else:
+                            if len(sh) == 2: staged_ef[slot][n] = (list(sh), [0.0] * len(acc_map[n]))
+                            hat_map[n] = _bf16_roundtrip(acc_map[n])
+                    peer_deltas[slot] = hat_map
+            peer_tokens = dict(expected_slot_tokens)
+            if self.transport is not None:
+                assert self.wire_codec is not None
+                envelopes = self.transport.collect_round_deltas(next_round, active_slots, min_workers=min(3, len(active_slots)), timeout_sec=10.0, finalize=False)
+                for s, env in envelopes.items():
+                    if env.tokens_processed != expected_slot_tokens.get(s) or env.round_idx != next_round or env.step != step:
+                        raise ValueError(f"slot {s} signed tokens_processed ({env.tokens_processed}) or round/step != coordinator allocation ({expected_slot_tokens.get(s)})")
+                peer_wire, peer_tokens = {s: e.payload for s, e in envelopes.items()}, {s: e.tokens_processed for s, e in envelopes.items()}
+            n_probe = min(16, self.probe_stream.num_windows) if (self.arch_spec is not None and self.config.seq_len >= 256) else min(2, self.probe_stream.num_windows)
+            eval_fn = (lambda th, b: self._torch_eval_loss(th, b)) if is_t else (lambda th, b: self._forward_and_grad(th, b, compute_grads=False)[0])
+            hres = self.hygiene.screen_round(round_idx=next_round, theta_prev=g_map, peer_deltas=None if peer_wire is not None else peer_deltas, peer_tokens=peer_tokens, eval_loss_fn=eval_fn, probe_batch=self.probe_stream.probe_batch(next_round, n_seqs=n_probe), probe_pool="pool2", outer_lr=self.config.outer_lr, peer_wire_bytes=peer_wire, wire_codec=self.wire_codec, wire_mode="sparse" if use_sl else "dense", expected_k=self.config.sparseloco_k if use_sl else None)
+            if hres.rolled_back or hres.aggregated_delta is None:
+                self.last_hygiene_result = hres; self._enter_quarantine("hygiene_canary_rollback", preserve_hygiene_result=True); return True
+            agg, mu, o_v = hres.aggregated_delta, self.config.outer_momentum, (self._t_to_map(self._torch_outer_v) if is_t else self.outer_opt_state)
+            updated_g: dict[str, tuple[list[int], list[float]]] = {}; staged_ov: dict[str, Any] = {}
+            for n, (sh, vals) in g_map.items():
+                if use_sl or self.config.use_sparseloco: updated_g[n] = (list(sh), [w - self.config.outer_lr * d for w, d in zip(vals, agg[n])])
+                else:
+                    v_new = [mu * vp + d for vp, d in zip(o_v[n][1], agg[n])]
+                    staged_ov[n] = self._t_from_vals(v_new, sh) if is_t else (list(sh), v_new)
+                    updated_g[n] = (list(sh), [w - self.config.outer_lr * (d + mu * vn) for w, d, vn in zip(vals, agg[n], v_new)])
+            staged_slots, synced_g = self._stage_slots_from_global(updated_g, step, next_round)
+            next_rt = {s: 0 for s in range(self.config.logical_worker_slots)}
+            if is_t:
+                assert synced_g is not None
+                next_ov = {**self._torch_outer_v, **staged_ov}
+                next_ef = {s: ({**self._torch_ef_slots[s], **{n: self._t_from_vals(ev, sh) for n, (sh, ev) in staged_ef[s].items()}} if s in staged_ef else self._torch_ef_slots[s]) for s in self._torch_ef_slots}
+                self._torch_load_params(synced_g)
+                next_snap = self._capture_round_snapshot(outer_round=next_round, round_tokens=next_rt, last_hygiene_result=hres, torch_global=synced_g, torch_slot_params=staged_slots, torch_outer_v=next_ov, torch_ef_slots=next_ef)
+            else:
+                next_g = synced_g if synced_g is not None else updated_g
+                next_ov = {**self.outer_opt_state, **staged_ov}
+                next_ef = {s: ({**self.ef_residuals_slots[s], **staged_ef[s]} if s in staged_ef else self.ef_residuals_slots[s]) for s in self.ef_residuals_slots}
+                next_snap = self._capture_round_snapshot(outer_round=next_round, round_tokens=next_rt, last_hygiene_result=hres, model_weights=next_g, slot_weights=staged_slots, outer_opt_state=next_ov, ef_residuals_slots=next_ef)
+            if self.transport is not None: self.transport.commit_round(next_round); self._pending_transport_round = None
+            self.outer_round = next_round
+            if is_t: self._torch_outer_v, self._torch_ef_slots, self._torch_global, self._torch_slot_params = next_ov, next_ef, synced_g, staged_slots
+            else: self.outer_opt_state, self.ef_residuals_slots, self.model_weights, self.slot_weights = next_ov, next_ef, next_g, staged_slots
+            self._round_tokens, self.last_hygiene_result, self._round_snapshot = next_rt, hres, next_snap
+            return False
+        except Exception as exc:
+            self._enter_quarantine(f"outer_sync_exception: {exc}", preserve_hygiene_result=False); raise
+
     def save_checkpoint(self, *, parent_round_hash: str | None = None, **kwargs: Any) -> tuple[dict[str, Any], Path]:
+        if self.quarantined:
+            raise RuntimeError(f"refusing save_checkpoint while runner is quarantined ({self.quarantine_reason})")
+        self._record_torch_rng(self.rng_state)
         next_step = self.global_step + 1; alloc = self.step_allocation(next_step)
         cursor = self.stream.build_cursor(global_step=self.global_step, slot_alloc=alloc, rng_state=self.rng_state, parent_round_hash=parent_round_hash)
         cur_lr = compute_inner_lr(self.global_step, warmup_steps=self.config.lr_warmup_steps, total_steps=self.config.total_steps, peak_lr=self.config.peak_lr, min_lr=self.config.min_lr)
         train_loss = self.trailing_losses[-1] if self.trailing_losses else self.evaluate_step_loss(next_step)
         ts = {"global_step": self.global_step, "outer_round": self.outer_round, "trailing_losses": list(self.trailing_losses), "g_ema": self.hygiene.g_ema, "active_slots": sorted(alloc.keys()), "round_tokens": {str(k): int(v) for k, v in self._round_tokens.items()}, "churn_schedule": asdict(self.churn_schedule) if self.churn_schedule is not None else None}
-        if self._torch_model is not None:
+        if self._has_real_torch:
+            mw = {n: (list(t.shape), t) for n, t in self._torch_global.items()}
+            ov = {n: (list(t.shape), t) for n, t in self._torch_outer_v.items()}
+            sw = {s: {n: (list(t.shape), t) for n, t in p.items()} for s, p in self._torch_slot_params.items()}
+            ef = {s: {n: (list(t.shape), t) for n, t in e.items()} for s, e in self._torch_ef_slots.items()}
+            inn = {s: {"adamw.step": ([1], [float(o["step"])]), **{f"m.{n}": (list(t.shape), t) for n, t in o["m"].items()}, **{f"v.{n}": (list(t.shape), t) for n, t in o["v"].items()}} for s, o in self._torch_slot_opt.items()}
+        elif self._torch_model is not None:
             mw, ov = self._t_to_map(self._torch_global), self._t_to_map(self._torch_outer_v)
             sw, ef = {s: self._t_to_map(p) for s, p in self._torch_slot_params.items()}, {s: self._t_to_map(e) for s, e in self._torch_ef_slots.items()}
             inn = {s: {"adamw.step": ([1], [float(o["step"])]), **{f"m.{n}": v for n, v in self._t_to_map(o["m"]).items()}, **{f"v.{n}": v for n, v in self._t_to_map(o["v"]).items()}} for s, o in self._torch_slot_opt.items()}

@@ -206,3 +206,265 @@ def evaluate_spdx(expr: str, category: LicenseCategory = "third_party_code", pub
 
 def validate_spdx_expression(expr: str, category: LicenseCategory = "third_party_code", public_domain_provenance: str | None = None) -> str:
     return evaluate_spdx(expr, category=category, public_domain_provenance=public_domain_provenance)
+
+
+CLASSIFIER_TO_SPDX: dict[str, str] = {
+    "License :: OSI Approved :: Apache Software License": "Apache-2.0", "License :: OSI Approved :: MIT License": "MIT",
+    "License :: OSI Approved :: BSD License": "BSD-3-Clause", "License :: OSI Approved :: ISC License (ISCL)": "ISC",
+    "License :: OSI Approved :: zlib/libpng License": "Zlib", "License :: OSI Approved :: Python Software Foundation License": "PSF-2.0",
+    "License :: OSI Approved :: PostgreSQL License": "PostgreSQL", "License :: OSI Approved :: Boost Software License 1.0 (BSL-1.0)": "BSL-1.0",
+}
+_LEGACY_SHORT_LIC = {"BSD": "BSD-3-Clause", "BSD License": "BSD-3-Clause", "MIT License": "MIT", "Apache 2.0": "Apache-2.0", "Apache Software License": "Apache-2.0"}
+_RESTRICTIVE_TEXT_RE = re.compile(r"(?i)(?:gnu\s+(?:general|lesser|affero)|mozilla\s+public|eclipse\s+public|business\s+source|non[\s_-]*commercial|cc[\s_-]*by[\s_-]*(?:nc|sa|nd)|\b(?:a?gpl|lgpl|mpl|sspl|busl|cddl|epl|odbl|proprietary|copyleft)\b)")
+_PREAMBLE_MARKERS: dict[str, tuple[str, ...]] = {
+    "BSD-3-Clause": ("redistribution and use in source and binary forms",), "MIT": ("permission is hereby granted, free of charge",),
+    "Apache-2.0": ("apache license", "2.0"), "ISC": ("permission to use, copy, modify",),
+    "Zlib": ("altered source versions",), "PSF-2.0": ("python software foundation",),
+    "BSL-1.0": ("boost software license",), "PostgreSQL": ("postgresql",),
+}
+_PEP508_TOK_RE = re.compile(r"""\s*(?:(===|==|!=|<=|>=|~=|<(?!>)|>|\(|\))|'([^']*)'|"([^"]*)"|(not\s+in\b|and\b|or\b|in\b)|([A-Za-z_][A-Za-z0-9_.]*))""")
+_STRICT_VER_VARS = frozenset({"python_version", "python_full_version", "implementation_version"})
+_PEP508_VER_VARS = _STRICT_VER_VARS | {"platform_release"}
+_PEP508_IDENT = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+_PEP508_HEAD_RE = re.compile(rf"^\s*({_PEP508_IDENT})(?:\s*\[\s*([^\]]*)\s*\])?(?:\s*(.*))?\s*$")
+_PEP508_URL_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|file:)[^\s]+$")
+_PEP440_RE = re.compile(r"^\s*v?(?:(?P<ep>\d+)!)?(?P<rel>\d+(?:\.\d+)*)(?:[-_.]?(?P<pl>a|alpha|b|beta|c|rc|pre|preview)[-_.]?(?P<pn>\d*))?(?:-(?P<po1>\d+)|[-_.]?(?P<pol>post|rev|r)[-_.]?(?P<po2>\d*))?(?:[-_.]?(?P<dl>dev)[-_.]?(?P<dn>\d*))?(?:\+(?P<loc>[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*))?\s*$", re.I)
+MAX_PEP508_BYTES, MAX_PEP508_TOKENS, MAX_PEP508_DEPTH = 4096, 256, 32
+
+
+class _Sent:
+    def __init__(self, hi: bool) -> None: self._hi = hi
+    def __lt__(self, o: object) -> bool: return False if self._hi else (o is not self)
+    def __gt__(self, o: object) -> bool: return (o is not self) if self._hi else False
+    def __le__(self, o: object) -> bool: return (o is self) if self._hi else True
+    def __ge__(self, o: object) -> bool: return True if self._hi else (o is self)
+
+_INF, _NEG_INF = _Sent(True), _Sent(False)
+_PRE_MAP = {"a": "a", "alpha": "a", "b": "b", "beta": "b", "c": "rc", "rc": "rc", "pre": "rc", "preview": "rc"}
+
+def _ast_has_denied_leaf(node: _Expr) -> bool:
+    return is_hard_denied_spdx(node.license_id) if isinstance(node, _Simple) else (_ast_has_denied_leaf(node.left) or _ast_has_denied_leaf(node.right))
+
+def _ast_allowlisted_leaves(node: _Expr, category: LicenseCategory) -> frozenset[str]:
+    return (frozenset({node.license_id}) if node.license_id in _ALLOWLISTS[category] else frozenset()) if isinstance(node, _Simple) else (_ast_allowlisted_leaves(node.left, category) | _ast_allowlisted_leaves(node.right, category))
+
+def evaluate_spdx_no_denied_leaves(expr: str, category: LicenseCategory = "third_party_code") -> tuple[str, frozenset[str]]:
+    if not isinstance(expr, str) or not expr.strip(): raise SpdxError("SPDX expression must be a non-empty string")
+    ast = _Parser(_tokenize(expr)).parse()
+    if _ast_has_denied_leaf(ast): raise SpdxError(f"SPDX expression {expr!r} contains a hard-denied license leaf")
+    return evaluate_spdx_with_leaves(expr, category=category)[0], _ast_allowlisted_leaves(ast, category)
+
+def resolve_python_dist_spdx(dist: object, pkg_name: str) -> str:
+    """Fail-closed SPDX resolver across License-Expression, legacy License, and all License :: classifiers."""
+    meta = dist.metadata  # type: ignore[attr-defined]
+    raw_cls = (meta.get_all("Classifier") if hasattr(meta, "get_all") else meta.get("Classifier")) or []
+    lic_cls = [c for c in ([raw_cls] if isinstance(raw_cls, str) else raw_cls) if isinstance(c, str) and c.startswith("License ::")]
+    if bad := [c for c in lic_cls if c not in CLASSIFIER_TO_SPDX]: raise SpdxError(f"{pkg_name!r} carries unallowlisted license classifier {bad[0]!r}")
+    mapped = list(dict.fromkeys(CLASSIFIER_TO_SPDX[c] for c in lic_cls))
+    def _check_cls(leaves: frozenset[str]) -> None:
+        for cid in mapped:
+            if cid not in leaves and not (cid == "BSD-3-Clause" and bool(leaves & {"BSD-2-Clause", "BSD-3-Clause"})):
+                raise SpdxError(f"{pkg_name!r} classifier {cid!r} contradicts license leaves {sorted(leaves)}")
+    expr, raw_lic = (meta.get("License-Expression") or "").strip(), (meta.get("License") or "").strip()
+    if expr:
+        _, leaves = evaluate_spdx_no_denied_leaves(expr, category="third_party_code"); _check_cls(leaves)
+        if raw_lic and "\n" not in raw_lic and len(raw_lic) <= 96:
+            if not (evaluate_spdx_no_denied_leaves(_LEGACY_SHORT_LIC.get(raw_lic, raw_lic), category="third_party_code")[1] <= leaves):
+                raise SpdxError(f"{pkg_name!r} legacy License {raw_lic!r} contradicts License-Expression {expr!r}")
+        return expr
+    if raw_lic:
+        if "\n" not in raw_lic and len(raw_lic) <= 96:
+            norm = _LEGACY_SHORT_LIC.get(raw_lic, raw_lic); _check_cls(evaluate_spdx_no_denied_leaves(norm, category="third_party_code")[1]); return norm
+        if not mapped: raise SpdxError(f"{pkg_name!r} multiline legacy License lacks verifiable OSI classifiers")
+        lines = raw_lic.splitlines()[:35]
+        hdr = "\n".join(lines[: next((i for i, ln in enumerate(lines) if i >= 5 and (ln.strip().startswith("----") or ln.lstrip().startswith("Name:"))), len(lines))])[:2500]
+        if _RESTRICTIVE_TEXT_RE.search(hdr): raise SpdxError(f"{pkg_name!r} multiline legacy License primary header contains restrictive prose")
+        if any(not all(m in hdr.lower() for m in _PREAMBLE_MARKERS.get(cid, ())) for cid in mapped):
+            raise SpdxError(f"{pkg_name!r} multiline legacy License primary header contradicts classifiers {mapped}")
+    if not mapped: raise SpdxError(f"{pkg_name!r} lacks verifiable SPDX license metadata")
+    cand = " OR ".join(mapped); evaluate_spdx_no_denied_leaves(cand, category="third_party_code"); return cand
+
+
+def _pep508_env(extra: str) -> dict[str, str]:
+    import os, platform, sys
+    vi, iv = sys.version_info, sys.implementation.version
+    impl_v = f"{iv.major}.{iv.minor}.{iv.micro}" + (f"{iv.releaselevel[0]}{iv.serial}" if iv.releaselevel != "final" else "")
+    return {"os_name": os.name, "sys_platform": sys.platform, "platform_machine": platform.machine(), "platform_python_implementation": platform.python_implementation(), "platform_release": platform.release(), "platform_system": platform.system(), "platform_version": platform.version(), "python_version": f"{vi.major}.{vi.minor}", "python_full_version": f"{vi.major}.{vi.minor}.{vi.micro}", "implementation_name": sys.implementation.name, "implementation_version": impl_v, "extra": canonicalize_pep503(extra)}
+
+
+def _parse_pep440(s: str) -> tuple[int, tuple[int, ...], tuple[int, ...], tuple[object, ...], tuple[object, ...], bool, bool, bool] | None:
+    m = _PEP440_RE.match(s)
+    if not m: return None
+    ep, raw_rel = int(m.group("ep") or 0), tuple(int(p) for p in m.group("rel").split("."))
+    rel = raw_rel
+    while rel and rel[-1] == 0: rel = rel[:-1]
+    pre = (_PRE_MAP[m.group("pl").lower()], int(m.group("pn") or 0)) if m.group("pl") else None
+    post = ("post", int(m.group("po1") or m.group("po2") or 0)) if (m.group("po1") or m.group("pol")) else None
+    dev = ("dev", int(m.group("dn") or 0)) if m.group("dl") else None
+    loc_s = m.group("loc")
+    loc = tuple((int(p), "") if p.isdigit() else (-1, p.lower()) for p in re.split(r"[-_.]", loc_s)) if loc_s else None
+    _pre: object = _NEG_INF if (pre is None and post is None and dev is not None) else (_INF if pre is None else pre)
+    _post: object = _NEG_INF if post is None else post
+    _dev: object = _INF if dev is None else dev
+    pub: tuple[object, ...] = (ep, rel, _pre, _post, _dev, _NEG_INF)
+    full: tuple[object, ...] = (ep, rel, _pre, _post, _dev, _NEG_INF if loc is None else loc)
+    return ep, raw_rel, rel, pub, full, (pre is not None or dev is not None), (post is not None), (loc is not None)
+
+
+def _validate_pep440_spec(op: str, ver: str) -> None:
+    if op == "===":
+        if not ver: raise ValueError("empty === version")
+        return
+    if ver.endswith(".*"):
+        if op not in {"==", "!="}: raise ValueError(f"wildcard not allowed with operator {op!r}")
+        p = _parse_pep440(ver[:-2])
+        if p is None or p[5] or p[6] or p[7]: raise ValueError(f"invalid PEP 440 wildcard version {ver!r}")
+        return
+    p = _parse_pep440(ver)
+    if p is None: raise ValueError(f"invalid PEP 440 version {ver!r}")
+    if op == "~=" and (len(p[1]) < 2 or p[7]): raise ValueError(f"invalid compatible release specifier ~={ver!r}")
+    if op in {"<", "<=", ">", ">="} and p[7]: raise ValueError(f"local version disallowed with {op!r}")
+
+
+def _pep440_match(lhs: str, op: str, rhs: str) -> bool | None:
+    if op == "===": return lhs.lower() == rhs.lower()
+    if rhs.endswith(".*"):
+        _validate_pep440_spec(op, rhs)
+        lv, rv = _parse_pep440(lhs), _parse_pep440(rhs[:-2])
+        if lv is None or rv is None: return None
+        pad = lv[1] + (0,) * max(0, len(rv[1]) - len(lv[1]))
+        hit = lv[0] == rv[0] and pad[: len(rv[1])] == rv[1]
+        return hit if op == "==" else (not hit)
+    if op == "~=":
+        _validate_pep440_spec(op, rhs)
+        lv, rv = _parse_pep440(lhs), _parse_pep440(rhs)
+        if lv is None or rv is None: raise ValueError(f"invalid ~= operand {lhs!r}")
+        pref = rv[1][:-1]; pad = lv[1] + (0,) * max(0, len(pref) - len(lv[1]))
+        return lv[3] >= rv[3] and lv[0] == rv[0] and pad[: len(pref)] == pref
+    lv, rv = _parse_pep440(lhs), _parse_pep440(rhs)
+    if lv is None or rv is None: return None
+    if op == "<": return bool(lv[4] < rv[3]) and not (lv[5] and not rv[5] and lv[0] == rv[0] and lv[2] == rv[2])
+    if op == ">": return bool(lv[4] > rv[3]) and not (((lv[6] and not rv[6]) or lv[7]) and lv[0] == rv[0] and lv[2] == rv[2])
+    lk, rk = (lv[4], rv[4]) if (op in {"==", "!="} and rv[7]) else (lv[3], rv[3])
+    return {"==": lk == rk, "!=": lk != rk, "<=": lk <= rk, ">=": lk >= rk}.get(op)  # type: ignore[operator]
+
+
+def _tokenize_pep508_marker(marker: str) -> list[tuple[str, str]]:
+    toks: list[tuple[str, str]] = []; pos, n, depth = 0, len(marker), 0
+    while pos < n:
+        if marker[pos].isspace(): pos += 1; continue
+        if len(toks) >= MAX_PEP508_TOKENS: raise ValueError(f"PEP 508 marker exceeds {MAX_PEP508_TOKENS}-token cap")
+        m = _PEP508_TOK_RE.match(marker, pos)
+        if not m: raise ValueError(f"invalid PEP 508 marker token at {marker[pos:]!r}")
+        pos = m.end()
+        if g := m.group(1):
+            depth += (1 if g == "(" else (-1 if g == ")" else 0))
+            if depth < 0 or depth > MAX_PEP508_DEPTH: raise ValueError("PEP 508 marker parenthesis depth/balance invalid")
+            toks.append(("OP" if g not in "()" else g, g))
+        elif m.group(2) is not None or m.group(3) is not None: toks.append(("STR", m.group(2) if m.group(2) is not None else m.group(3)))
+        elif m.group(4): kw = re.sub(r"\s+", " ", m.group(4)); toks.append((kw if kw in {"and", "or"} else "OP", kw))
+        else: toks.append(("VAR", m.group(5)))
+    if not toks or depth != 0: raise ValueError("empty or unbalanced PEP 508 marker")
+    for (k1, v1), (k2, v2), (k3, v3) in zip(toks, toks[1:], toks[2:]):
+        if k2 != "OP": continue
+        if k1 == k3: raise ValueError(f"PEP 508 marker comparison requires one variable and one string, got ({k1}, {k3})")
+        if v2 in {"in", "not in"}: continue
+        any_v = (k1 == "VAR" and v1 in _PEP508_VER_VARS) or (k3 == "VAR" and v3 in _PEP508_VER_VARS)
+        strict_v = (k1 == "VAR" and v1 in _STRICT_VER_VARS) or (k3 == "VAR" and v3 in _STRICT_VER_VARS)
+        if v2 == "===":
+            if not any_v or (k3 == "STR" and not v3): raise ValueError("arbitrary equality === requires a version variable and non-empty RHS")
+        elif strict_v:
+            if k3 == "STR": _validate_pep440_spec(v2, v3)
+            if k1 == "STR" and _parse_pep440(v1) is None: raise ValueError(f"invalid PEP 440 LHS version {v1!r}")
+        elif any_v:
+            if k3 == "STR" and (v3.endswith(".*") or v2 == "~="): _validate_pep440_spec(v2, v3)
+            if k1 == "STR" and v1.endswith(".*"): raise ValueError(f"wildcard disallowed on LHS {v1!r}")
+        elif v2 not in {"==", "!="}:
+            raise ValueError(f"ordered operator {v2!r} requires a version marker variable")
+    return toks
+
+
+def _parse_pep508_head(head: str) -> tuple[str, set[str]]:
+    m = _PEP508_HEAD_RE.fullmatch(head)
+    if not m: raise ValueError(f"invalid PEP 508 requirement head {head!r}")
+    name, ex_raw, rest = m.group(1), m.group(2), (m.group(3) or "").strip()
+    dex: set[str] = set()
+    if ex_raw is not None and ex_raw.strip():
+        parts = [p.strip() for p in ex_raw.split(",")]
+        if any(not re.fullmatch(_PEP508_IDENT, p) for p in parts): raise ValueError(f"invalid PEP 508 extras {ex_raw!r}")
+        dex = {canonicalize_pep503(p) for p in parts}
+    if not rest: return name, dex
+    if rest.startswith("@"):
+        if not _PEP508_URL_RE.fullmatch(url := rest[1:].strip()): raise ValueError(f"invalid PEP 508 URL {url!r}")
+        return name, dex
+    if rest.startswith("("):
+        if not rest.endswith(")"): raise ValueError(f"unclosed version specifier '(' in {head!r}")
+        rest = rest[1:-1].strip()
+    if not rest: return name, dex
+    for sp in rest.split(","):
+        if not (sm := re.fullmatch(r"\s*(===|==|!=|<=|>=|~=|<(?!>)|>)\s*([^\s,()]+)\s*", sp)): raise ValueError(f"invalid PEP 508 version specifier {sp!r} in {head!r}")
+        _validate_pep440_spec(sm.group(1), sm.group(2))
+    return name, dex
+
+def _eval_pep508_marker(toks: list[tuple[str, str]], env: dict[str, str]) -> bool:
+    idx = 0
+    def _val() -> tuple[str, str]:
+        nonlocal idx
+        if idx >= len(toks): raise ValueError("unexpected end of PEP 508 marker")
+        k, v = toks[idx]; idx += 1
+        if k == "STR": return ("STR", v)
+        if k == "VAR" and v in env: return (v, env[v])
+        raise ValueError(f"unknown PEP 508 marker operand {v!r}")
+    def _cmp(lk: str, lv: str, op: str, rk: str, rv: str) -> bool:
+        if "extra" in (lk, rk): lv, rv = canonicalize_pep503(lv), canonicalize_pep503(rv)
+        if op in {"in", "not in"}: return (lv in rv) if op == "in" else (lv not in rv)
+        if lk in _STRICT_VER_VARS or rk in _STRICT_VER_VARS:
+            if (res := _pep440_match(lv, op, rv)) is None: raise ValueError(f"invalid PEP 440 version comparison ({lv!r} {op} {rv!r})")
+            return res
+        if lk == "platform_release" or rk == "platform_release":
+            if (res := _pep440_match(lv, op, rv)) is not None: return res
+        if op == "==": return lv == rv
+        if op == "!=": return lv != rv
+        raise ValueError(f"unsupported PEP 508 marker operator {op!r} on ({lv!r}, {rv!r})")
+    def _atom() -> bool:
+        nonlocal idx
+        if idx < len(toks) and toks[idx][0] == "(":
+            idx += 1; res = _or()
+            if idx >= len(toks) or toks[idx][0] != ")": raise ValueError("unclosed '(' in PEP 508 marker")
+            idx += 1; return res
+        lk, lv = _val()
+        if idx >= len(toks) or toks[idx][0] != "OP": raise ValueError("expected operator in PEP 508 marker")
+        op = toks[idx][1]; idx += 1; rk, rv = _val(); return _cmp(lk, lv, op, rk, rv)
+    def _and() -> bool:
+        nonlocal idx; res = _atom()
+        while idx < len(toks) and toks[idx][0] == "and": idx += 1; rhs = _atom(); res = res and rhs
+        return res
+    def _or() -> bool:
+        nonlocal idx; res = _and()
+        while idx < len(toks) and toks[idx][0] == "or": idx += 1; rhs = _and(); res = res or rhs
+        return res
+    out = _or()
+    if idx != len(toks): raise ValueError(f"trailing PEP 508 marker token {toks[idx][1]!r}")
+    return out
+
+
+def eval_pep508_requirement(dep: str, extras: set[str]) -> tuple[bool, str, set[str]]:
+    """Evaluate a PEP 508 requirement string fail-closed with bounded resources and PEP 440 parity."""
+    if not isinstance(dep, str) or not dep.strip() or len(dep.encode("utf-8")) > MAX_PEP508_BYTES:
+        raise ValueError(f"PEP 508 requirement invalid or exceeds {MAX_PEP508_BYTES}-byte cap")
+    head, marker = (dep.split(";", 1) if ";" in dep else (dep, None))
+    toks = _tokenize_pep508_marker(marker) if marker is not None else None
+    try:
+        import packaging as _pkg
+        from packaging.requirements import Requirement
+    except ImportError:
+        dname, dex = _parse_pep508_head(head)
+        return (True if toks is None else (_eval_pep508_marker(toks, _pep508_env("")) or any(_eval_pep508_marker(toks, _pep508_env(ex)) for ex in extras))), dname, dex
+    try:
+        r = Requirement(dep); dex = {canonicalize_pep503(x) for x in r.extras}
+        if r.marker is None or toks is None: return True, r.name, dex
+        if int(_pkg.__version__.split(".")[0]) >= 25:
+            return (r.marker.evaluate({"extra": ""}) or any(r.marker.evaluate({"extra": ex}) for ex in extras)), r.name, dex
+        return (_eval_pep508_marker(toks, _pep508_env("")) or any(_eval_pep508_marker(toks, _pep508_env(ex)) for ex in extras)), r.name, dex
+    except Exception as exc:
+        raise ValueError(f"invalid PEP 508 requirement {dep!r}: {exc}") from exc

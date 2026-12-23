@@ -90,9 +90,23 @@ def test_common_pile_31_source_matrix_cryptographic_evidence_and_pii_gate() -> N
         _doc("github_archive", "gh1", "MIT", extra={"license_type": "permissive", "repo_name": "org/repo", "detected_licenses": ["MIT", "Apache-2.0"]}),
         _doc("peS2o", "p1", "CC-BY-4.0"),
         _doc("news", "n1", "CC-BY-4.0", extra={"publisher": "Open Civic News"}),
+        _doc("foodista", "f-cc3", "https://creativecommons.org/licenses/by/3.0/"),
+        _doc("stackv2_edu", "st-and", "MIT AND Apache-2.0", extra={"detected_licenses": ["MIT", "Apache-2.0"]}),
+        _doc("stackv2_edu", "st-and-lo", "mit AND apache-2.0", extra={"detected_licenses": ["mit", "apache-2.0"]}),
+        _doc("github_archive", "gh-lo-mit", "mit", extra={"license_type": "permissive", "repo_name": "org/lo", "detected_licenses": ["mit"]}),
+        _doc("github_archive", "gh-lo-ap", "apache-2.0", extra={"license_type": "permissive", "repo_name": "org/lo2", "detected_licenses": ["apache-2.0"]}),
+        _doc("github_archive", "gh-lo-bsd3", "bsd-3-clause", extra={"license_type": "permissive", "repo_name": "org/lo3", "detected_licenses": ["bsd-3-clause"]}),
+        _doc("github_archive", "gh-lo-cc4", "cc-by-4.0", extra={"license_type": "permissive", "repo_name": "org/lo4", "detected_licenses": ["cc-by-4.0"]}),
+        _doc("peS2o", "or-ev-ok", "MIT", evidence={"source": "peS2o", "license": "MIT OR GPL-3.0-only"}),
+        _doc("peS2o", "and-pd-ccby", "CC0-1.0 AND CC-BY-4.0", pd_prov="cc0_dedication", copyright_notice="Copyright (c) Dual Author"),
     ]
     for gd in good_docs:
-        assert evaluate_common_pile_document(gd).accepted, f"expected accept for {gd['source']}: {evaluate_common_pile_document(gd)}"
+        dec = evaluate_common_pile_document(gd)
+        assert dec.accepted, f"expected accept for {gd['source']}: {dec}"
+        if gd["doc_id"] == "and-pd-ccby":
+            assert dec.selected_spdx_leaves == ("CC-BY-4.0", "CC0-1.0")
+            assert dec.public_domain_provenance == "cc0_dedication"
+            assert dec.normalized_expression == "CC-BY-4.0 AND CC0-1.0"
 
     # Strict negative controls: YouTube NC/SA/ND URL bypass, uncorroborated us_gov_work, 'mit' inside 'submitted',
     # spoofed .gov path, unhashed youtube snapshot, tampered evidence hash, invalid OAI/year, Tier 3, copyleft, secrets.
@@ -138,6 +152,29 @@ def test_common_pile_31_source_matrix_cryptographic_evidence_and_pii_gate() -> N
         yt_no_ev, tampered_ev,
         _doc("news", "ox", "CC-BY-4.0", extra={"publisher": "Oxpeckers"}),
         _doc("github_archive", "copyleft-det", "MIT", extra={"license_type": "permissive", "repo_name": "a/b", "detected_licenses": ["MIT", "GPL-3.0-only"]}),
+        _doc("stackv2_edu", "and-gpl", "MIT AND GPL-3.0-only", extra={"detected_licenses": ["MIT", "GPL-3.0-only"]}),
+        _doc("stackv2_edu", "and-isc", "MIT AND ISC", extra={"detected_licenses": ["MIT", "ISC"]}),
+        _doc("stackv2_edu", "and-ev-mis", "MIT AND Apache-2.0", extra={"detected_licenses": ["MIT", "Apache-2.0"]}, evidence={"source": "stackv2_edu", "license": "MIT", "detected_licenses": ["MIT", "Apache-2.0"]}),
+        _doc("github_archive", "gh-isc", "isc", extra={"license_type": "permissive", "repo_name": "a/isc", "detected_licenses": ["isc"]}),
+        _doc("github_archive", "gh-mpl", "mpl-2.0", extra={"license_type": "permissive", "repo_name": "a/mpl", "detected_licenses": ["mpl-2.0"]}),
+        _doc("peS2o", "unver-ccby", "CCBY"),
+        _doc("peS2o", "unver-cc0", "CC0"),
+        _doc("foodista", "food-sa", "CC-BY-SA-4.0"),
+        _doc("foodista", "food-and-mit", "CC-BY-4.0 AND MIT"),
+        _doc("youtube", "yt-and-missing-leaf", "CC-BY-3.0 AND CC-BY-4.0", extra={"video_id": "v2leaf", "per_video_license_verified": True}, evidence={"video_id": "v2leaf", "license": "CC-BY-4.0"}),
+        _doc("youtube", "yt-and-mit", "CC-BY-4.0 AND MIT", extra={"video_id": "vmit", "per_video_license_verified": True}, evidence={"video_id": "vmit", "license": "CC-BY-4.0 AND MIT"}),
+        _doc("arxiv_abstracts", "arx-and-unlic", "CC0-1.0 AND Unlicense", pd_prov="cc0_dedication", extra={"oai_identifier": "oai:arXiv.org:2501.00001"}, evidence={"oai_identifier": "oai:arXiv.org:2501.00001", "license": "CC0-1.0"}),
+        _doc("usgpo", "gov-no-lic-ev", "PDM-1.0", pd_prov="us_gov_work", source_url="https://www.govinfo.gov/app/g4", extra={"gov_agency": "US GPO"}, evidence={"agency": "US GPO", "us_gov_work": True}),
+        _doc("usgpo", "gov-and-mit", "PDM-1.0 AND MIT", pd_prov="us_gov_work", source_url="https://www.govinfo.gov/app/g5", extra={"gov_agency": "US GPO"}, evidence={"agency": "US GPO", "us_gov_work": True, "license": "PDM-1.0 AND MIT"}),
+        _doc("pre_1929_books", "exp-no-lic-ev", "PDM-1.0", pd_prov="copyright_expired", extra={"publication_year": 1922}, evidence={"publication_year": 1922}),
+        _doc("pre_1929_books", "exp-and-mit", "PDM-1.0 AND MIT", pd_prov="copyright_expired", extra={"publication_year": 1922}, evidence={"publication_year": 1922, "license": "PDM-1.0 AND MIT"}),
+        _doc("peS2o", "prose-arr", "MIT", evidence={"source": "peS2o", "license": "MIT", "note": "all rights reserved"}),
+        _doc("peS2o", "prose-gnu-full", "MIT", evidence={"source": "peS2o", "license": "MIT", "note": "GNU General Public License v3"}),
+        _doc("peS2o", "sec-bync-url", "CC-BY-4.0", evidence={"license": "CC-BY-4.0", "license_url": "https://creativecommons.org/licenses/by-nc/4.0/"}),
+        _doc("peS2o", "sec-status-yt", "CC-BY-4.0", evidence={"license": "CC-BY-4.0", "status": {"license": "Standard YouTube License"}}),
+        _doc("peS2o", "sec-nested-gpl", "MIT", evidence={"license": "MIT", "nested": {"license": "GPL-3.0-only"}}),
+        _doc("peS2o", "sec-det-gpl", "MIT", evidence={"license": "MIT", "detected_licenses": ["GPL-3.0-only"]}),
+        _doc("peS2o", "sec-conflict-url", "MIT", evidence={"license": "MIT", "license_url": "Apache-2.0"}),
         _doc("peS2o", "case-c", "Apache-2.0", extra={"conflict_quarantine": True}),
         _doc("peS2o", "secret-pem", "Apache-2.0", text="-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"),
         _doc("peS2o", "secret-ghp", "Apache-2.0", text="token ghp_1234567890abcdefghijklmno leaked"),
@@ -278,6 +315,34 @@ def test_llama3_pretok_6tuple_shards_license_pkg_revisions_and_symlink_hardlink(
         build_permissive_dataset(docs, output_dir=hl_dir, project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_300_000_000)
     assert victim.read_bytes() == b"precious-untouched-bytes"
 
+    # Verify end-to-end conjunctive AND provenance preservation (CC0-1.0 AND CC-BY-4.0) through DatasetManifest + ATTRIBUTIONS.jsonl + NOTICE + tamper fail-closed!
+    and_doc = _doc("peS2o", p1_p[0], "CC0-1.0 AND CC-BY-4.0", pd_prov="cc0_dedication", copyright_notice="Copyright (c) Dual Lic", text="Dual conjunct sample " * 5)
+    res_and = build_permissive_dataset([and_doc], output_dir=tmp_path / "ds_and", project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_400_000_000, tokenizer_max_merges=16)
+    sh_and = res_and["manifest"]["shards"][0]["provenance"]
+    assert sh_and["public_domain_provenance"] == "cc0_dedication" and sh_and["attribution_file_path"] == "meta/ATTRIBUTIONS.jsonl"
+    assert sh_and["license_spdx_leaves"] == ["CC-BY-4.0", "CC0-1.0"] and sh_and["license_expression"] == "CC-BY-4.0 AND CC0-1.0"
+    assert "CC-BY-4.0 AND CC0-1.0" in sh_and["copyright_notice"]
+    assert "Included expressions: CC-BY-4.0 AND CC0-1.0=1" in (tmp_path / "ds_and" / "NOTICE").read_text(encoding="utf-8")
+    attr_row_and = loads_strict_ijson((tmp_path / "ds_and" / "meta" / "ATTRIBUTIONS.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert attr_row_and["license_spdx_leaves"] == ["CC-BY-4.0", "CC0-1.0"] and attr_row_and["license_expression"] == "CC-BY-4.0 AND CC0-1.0" and attr_row_and["public_domain_provenance"] == "cc0_dedication"
+    # Tampered leaves, OR/WITH/parens, unsorted, duplicates, or missing PD fail verify_dataset_manifest_authority!
+    for mut_lic, mut_expr, mut_leaves, drop_pd in (
+        ("CC-BY-4.0", "CC-BY-4.0 AND CC0-1.0", ["CC-BY-4.0"], False),
+        ("CC-BY-4.0", "CC-BY-4.0 AND CC0-1.0", ["CC-BY-4.0", "CC0-1.0"], True),
+        ("MIT", "MIT OR GPL-3.0-only", ["MIT"], True),
+        ("Apache-2.0", "Apache-2.0 WITH LLVM-exception", ["Apache-2.0"], True),
+        ("MIT", "((MIT))", ["MIT"], True),
+        ("MIT", "MIT AND Apache-2.0", ["Apache-2.0", "MIT"], True),
+        ("MIT", "MIT AND MIT", ["MIT", "MIT"], True),
+    ):
+        bm = copy.deepcopy(res_and["manifest"])
+        pv = bm["shards"][0]["provenance"]
+        pv["license_spdx"], pv["license_expression"], pv["license_spdx_leaves"] = mut_lic, mut_expr, mut_leaves
+        if drop_pd: pv.pop("public_domain_provenance", None)
+        bm = sign_public_record(bm, bm["signature"]["canonical_storage_path"], COORD_SEED)
+        with pytest.raises(CryptoContractError):
+            verify_dataset_manifest_authority(bm, expected_curator_pubkey=coord_pk)
+
     # CLI check-doc with --evidence-json/--evidence-sha256 & build via --curator-seed-file.
     ev_j, ev_s = _ev({"source": "peS2o", "license": "Apache-2.0"})
     assert ck_cli_main(["spdx-gate", "check-doc", "--source", "peS2o", "--license", "Apache-2.0", "--evidence-json", json.dumps(ev_j), "--evidence-sha256", ev_s]) == 0
@@ -380,3 +445,70 @@ def test_canonical_150m_200_tensor_codec_warmup_dense_bf16_and_atomic_outer_ef(t
         with pytest.raises(CodecValidationError):
             decode_safetensors_dict(struct.pack("<Q", len(bh)) + bh + pad33, fast_bf16_large=True)
     assert ck_cli_main(["diloco", "arch-info"]) == 0
+
+
+def test_vectorized_sparseloco_bit_exact_and_150m_wire_codec() -> None:
+    import numpy as np
+    from ck_diloco.codec import encode_tensor_2d_blob
+    from ck_diloco.sparseloco import (
+        decode_dense_bf16_wire_arrays_fast, decode_tensor_2d_blob_fast, decode_wire_arrays_fast,
+        encode_blocks_topk_q2_fast, encode_dense_bf16_wire_fast, encode_tensor_2d_blob_fast, encode_wire_fast,
+    )
+
+    # Bit-exact parity across codec.py, Torch fast path, forced-NumPy path, and non-64x64 compress_2d_delta_fast
+    # on signed zeros (-0.0 / mixed +0.0/-0.0), near-1e-12 sigma, ties, constants, and negative-stride arrays.
+    rng = np.random.default_rng(7)
+    tied_blk = np.zeros(BLOCK_SIZE, dtype=np.float32)
+    for pos in (10, 5, 200, 3, 99):
+        tied_blk[pos] = 2.0
+    const_blk = np.full(BLOCK_SIZE, -0.375, dtype=np.float32)
+    rand_blk = rng.normal(0.0, 0.25, size=BLOCK_SIZE).astype(np.float32)
+    neg_zero_blk = np.full(BLOCK_SIZE, -0.0, dtype=np.float32)
+    mixed_zero_blk = np.where((np.arange(BLOCK_SIZE) % 2) == 0, -0.0, 0.0).astype(np.float32)
+    near_eps_blk = np.full(BLOCK_SIZE, 1.0, dtype=np.float32)
+    near_eps_blk[0] = np.float32(1.0 + 1e-7)
+    blocks = np.stack([tied_blk, const_blk, rand_blk, neg_zero_blk, mixed_zero_blk, near_eps_blk], axis=0)
+    blocks_64 = np.vstack([blocks, rng.normal(0.0, 0.25, size=(58, BLOCK_SIZE)).astype(np.float32)])
+    for k in (128, 82, 41):
+        for test_blks in (blocks, blocks_64, blocks_64[::-1, ::-1]):
+            vi_t, vc_t, vl_t = encode_blocks_topk_q2_fast(test_blks, k, _force_numpy=False)
+            vi_n, vc_n, vl_n = encode_blocks_topk_q2_fast(test_blks, k, _force_numpy=True)
+            assert np.array_equal(vi_t, vi_n) and np.array_equal(vc_t, vc_n) and vl_t.tobytes() == vl_n.tobytes()
+            for bi in range(min(6, test_blks.shape[0])):
+                ref_i, ref_c, ref_l = encode_block_topk_q2(test_blks[bi].tolist(), k)
+                assert vi_t[bi].tolist() == ref_i
+                assert vc_t[bi].tolist() == ref_c
+                assert vl_t[bi].tobytes() == struct.pack("<4e", *ref_l)
+            # Specifically verify all -0.0 block produces +0.0 F16 LUT bytes (0x0000), never -0.0 (0x8000).
+            if test_blks is blocks:
+                assert vl_t[3].tobytes() == b"\x00" * 8 and vl_t[4].tobytes() == b"\x00" * 8
+
+    arr2d = rng.normal(0.0, 0.1, size=(128, 128)).astype(np.float32)
+    for k in (128, 82, 41):
+        fast_blob = encode_tensor_2d_blob_fast(arr2d, (128, 128), k)
+        ref_blob = encode_tensor_2d_blob(arr2d.reshape(-1).tolist(), (128, 128), k)
+        assert fast_blob == ref_blob
+        assert encode_tensor_2d_blob_fast(arr2d[::-1, ::-1], (128, 128), k) == encode_tensor_2d_blob(arr2d[::-1, ::-1].reshape(-1).tolist(), (128, 128), k)
+        dec = decode_tensor_2d_blob_fast(fast_blob, (128, 128), k)
+        assert dec.shape == (128, 128) and np.isfinite(dec).all()
+
+    from ck_diloco.sparseloco import compress_2d_delta_fast
+    non_blk = np.full((8, 12), -0.0, dtype=np.float32)
+    comp_nb = compress_2d_delta_fast(non_blk, (8, 12), 41)
+    assert comp_nb.shape == (8, 12) and comp_nb.tobytes() == b"\x00" * (8 * 12 * 4)
+
+    bad = arr2d.copy(); bad[0, 0] = np.nan
+    with pytest.raises(CodecValidationError, match="non-finite"):
+        encode_tensor_2d_blob_fast(bad, (128, 128), 41)
+
+    mini_arch = ModelArchSpec("mini-64", vocab_size=64, d_model=64, n_layers=1, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
+    mini_codec = SparseLoCoCodec(mini_arch, fixed_header_json_bytes=2048)
+    mini_np = {sp.name: rng.normal(0.0, 0.1, size=sp.shape).astype(np.float32) for sp in mini_arch.tensor_specs()}
+    mini_py = {k: v.reshape(-1).tolist() for k, v in mini_np.items()}
+    for k in (128, 82, 41):
+        assert encode_wire_fast(mini_codec, mini_np, k=k) == mini_codec.encode_wire(mini_py, k=k)
+        dec_arrs = decode_wire_arrays_fast(mini_codec, encode_wire_fast(mini_codec, mini_np, k=k), expected_k=k)
+        assert set(dec_arrs.keys()) == set(mini_np.keys())
+    assert encode_dense_bf16_wire_fast(mini_codec, mini_np) == mini_codec.encode_dense_bf16_wire(mini_py)
+    dec_bf = decode_dense_bf16_wire_arrays_fast(mini_codec, encode_dense_bf16_wire_fast(mini_codec, mini_np))
+    assert set(dec_bf.keys()) == set(mini_np.keys())

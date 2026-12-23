@@ -18,7 +18,7 @@ urls = { Homepage = "https://github.com/BitcoinErrorLog/common-knowledge", Repos
 dependencies = [
     "blake3>=1.0.0",
     "jsonschema>=4.23.0",
-    "numpy>=1.26.0",
+    "numpy>=1.26.0,<2.4",
 ]
 
 [project.optional-dependencies]

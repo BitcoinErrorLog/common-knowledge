@@ -459,6 +459,33 @@ def verify_dataset_manifest_authority(
         raise CryptoContractError("DatasetManifest dataset_urn mismatch (cross-curator URN rejected)")
     if manifest["signature"]["canonical_storage_path"] != build_dataset_path(slug, expected_id):
         raise CryptoContractError("DatasetManifest canonical_storage_path mismatch")
+    from ck_core.constants import PUBLIC_DOMAIN_SPDX
+    from ck_core.spdx import SpdxError, evaluate_spdx, evaluate_spdx_with_leaves
+    attr_spdx = frozenset({"CC-BY-3.0", "CC-BY-4.0", "ODC-By-1.0"})
+    for sh in manifest.get("shards", ()):
+        pv = sh.get("provenance") if isinstance(sh, Mapping) else None
+        if not isinstance(pv, Mapping):
+            raise CryptoContractError("DatasetManifest shard missing provenance")
+        lic, pd = pv.get("license_spdx"), pv.get("public_domain_provenance")
+        expr, leaves = pv.get("license_expression"), pv.get("license_spdx_leaves")
+        try:
+            if expr is not None or leaves is not None:
+                if not isinstance(expr, str) or not isinstance(leaves, list) or not leaves or not all(isinstance(x, str) for x in leaves):
+                    raise CryptoContractError("DatasetManifest shard requires both license_expression and non-empty string license_spdx_leaves")
+                sorted_u = sorted(set(leaves))
+                if leaves != sorted_u or lic not in sorted_u or expr != " AND ".join(sorted_u):
+                    raise CryptoContractError("DatasetManifest shard license_spdx_leaves / license_expression must be sorted unique canonical AND")
+                _, parsed_leaves = evaluate_spdx_with_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=pd)
+                if parsed_leaves != frozenset(sorted_u):
+                    raise CryptoContractError("DatasetManifest shard license_spdx_leaves inconsistent with parsed expression")
+                if bool(parsed_leaves & attr_spdx) and (not isinstance(pv.get("attribution_file_path"), str) or not isinstance(pv.get("copyright_notice"), str)):
+                    raise CryptoContractError("DatasetManifest conjunctive attribution shard missing attribution_file_path or copyright_notice")
+                if bool(parsed_leaves & PUBLIC_DOMAIN_SPDX) and pd is None:
+                    raise CryptoContractError("DatasetManifest conjunctive public-domain shard missing public_domain_provenance")
+            else:
+                evaluate_spdx(str(lic or ""), category="dataset_and_base_weights", public_domain_provenance=pd)
+        except SpdxError as exc:
+            raise CryptoContractError(f"DatasetManifest shard provenance SPDX check failed: {exc}") from exc
     if revision_record is not None:
         if parent_dataset is None:
             raise CryptoContractError("parent_dataset required to verify DatasetRevisionRecord")

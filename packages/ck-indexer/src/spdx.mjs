@@ -112,7 +112,7 @@ function checkProvenance(leaves, category, prov) {
   return null;
 }
 
-export function evaluateSpdx(expr, category = "third_party_code", publicDomainProvenance = null) {
+export function evaluateSpdxWithLeaves(expr, category = "third_party_code", publicDomainProvenance = null) {
   const allowset = ALLOWLISTS[category];
   assertX(Boolean(allowset), `unknown OL9 category '${category}'`);
   if (publicDomainProvenance != null) {
@@ -123,10 +123,14 @@ export function evaluateSpdx(expr, category = "third_party_code", publicDomainPr
   let lastErr = "no branch satisfied provenance rules";
   for (const [chosen, leaves] of cands) {
     const err = checkProvenance(leaves, category, publicDomainProvenance);
-    if (err === null) return chosen;
+    if (err === null) return { chosen, leaves };
     lastErr = err;
   }
   throw new SpdxError(lastErr);
+}
+
+export function evaluateSpdx(expr, category = "third_party_code", publicDomainProvenance = null) {
+  return evaluateSpdxWithLeaves(expr, category, publicDomainProvenance).chosen;
 }
 
 const evalDsSummary = (expr) => { try { return evaluateSpdx(expr, "dataset_and_base_weights", null); } catch { return evaluateSpdx(expr, "dataset_and_base_weights", "us_gov_work"); } };
@@ -184,8 +188,24 @@ export function validateRecordSpdx(rec) {
       evalDsSummary(rec.tokenizer?.license_spdx);
       assertX(Array.isArray(rec.shards) && rec.shards.length > 0, "DatasetManifest shards must be non-empty");
       for (const sh of rec.shards) {
-        assertX(sh?.provenance && typeof sh.provenance === "object", "DatasetManifest shard missing provenance");
-        evaluateSpdx(sh.provenance.license_spdx, "dataset_and_base_weights", sh.provenance.public_domain_provenance ?? null);
+        const pv = sh?.provenance;
+        assertX(pv && typeof pv === "object", "DatasetManifest shard missing provenance");
+        const expr = pv.license_expression ?? null;
+        const leaves = pv.license_spdx_leaves ?? null;
+        const pd = pv.public_domain_provenance ?? null;
+        if (expr != null || leaves != null) {
+          assertX(typeof expr === "string" && Array.isArray(leaves) && leaves.length > 0 && leaves.every((x) => typeof x === "string"), "DatasetManifest shard requires both license_expression and non-empty string license_spdx_leaves");
+          for (let i = 1; i < leaves.length; i++) assertX(leaves[i - 1] < leaves[i], "DatasetManifest shard license_spdx_leaves must be strictly sorted with no duplicates");
+          assertX(expr === leaves.join(" AND ") && leaves.includes(pv.license_spdx), "DatasetManifest shard license_expression must equal canonical sorted AND join of license_spdx_leaves containing license_spdx");
+          const { leaves: parsed } = evaluateSpdxWithLeaves(expr, "dataset_and_base_weights", pd);
+          assertX(parsed.size === leaves.length && leaves.every((x) => parsed.has(x)), "DatasetManifest shard license_spdx_leaves inconsistent with parsed expression");
+          const needsAttr = leaves.some((x) => x === "CC-BY-3.0" || x === "CC-BY-4.0" || x === "ODC-By-1.0");
+          const needsPd = leaves.some((x) => PUBLIC_DOMAIN_SPDX.has(x));
+          if (needsAttr) assertX(typeof pv.attribution_file_path === "string" && typeof pv.copyright_notice === "string", "DatasetManifest conjunctive attribution shard missing attribution fields");
+          if (needsPd) assertX(pd != null, "DatasetManifest conjunctive PD shard missing public_domain_provenance");
+        } else {
+          evaluateSpdx(pv.license_spdx, "dataset_and_base_weights", pd);
+        }
       }
       return;
     case "common-knowledge.checkpoint.v1":

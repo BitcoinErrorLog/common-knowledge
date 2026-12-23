@@ -355,11 +355,11 @@ fn provenance_matches(
     Ok(())
 }
 
-pub fn evaluate_spdx(
+pub fn evaluate_spdx_with_leaves(
     expr: &str,
     category: LicenseCategory,
     public_domain_provenance: Option<&str>,
-) -> Result<String, SpdxError> {
+) -> Result<(String, HashSet<String>), SpdxError> {
     if let Some(p) = public_domain_provenance {
         if category != LicenseCategory::DatasetAndBaseWeights
             || !is_valid_public_domain_provenance(p)
@@ -377,11 +377,22 @@ pub fn evaluate_spdx(
     let mut last_err = "no branch satisfied provenance rules";
     for (chosen, leaves) in candidates {
         match provenance_matches(&leaves, category, public_domain_provenance) {
-            Ok(()) => return Ok(chosen),
+            Ok(()) => {
+                let owned: HashSet<String> = leaves.into_iter().map(str::to_string).collect();
+                return Ok((chosen, owned));
+            }
             Err(reason) => last_err = reason,
         }
     }
     Err(SpdxError::new(last_err))
+}
+
+pub fn evaluate_spdx(
+    expr: &str,
+    category: LicenseCategory,
+    public_domain_provenance: Option<&str>,
+) -> Result<String, SpdxError> {
+    evaluate_spdx_with_leaves(expr, category, public_domain_provenance).map(|(c, _)| c)
 }
 
 pub fn validate_spdx_expression(

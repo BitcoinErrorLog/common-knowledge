@@ -8,7 +8,7 @@ from collections.abc import Iterator, Mapping as MappingABC, Sequence as Sequenc
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-import blake3
+import blake3, numpy as np
 from jsonschema import ValidationError
 
 from ck_core.constants import BANNED_ARTIFACT_EXTENSIONS, SAFETENSORS_HEADER_HARD_CAP
@@ -16,11 +16,11 @@ from ck_core.crypto import CryptoContractError, record_canonical_blake3, verify_
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import _sha256_merkle_root, build_checkpoint_path, compute_bundle_merkle_blake3, step_bucket, validate_relative_path
 from ck_core.validators import ArtifactValidationError, MAX_TENSOR_NUMEL, SAFETENSORS_DTYPE_BYTES, _max_json_depth, reject_banned_magic_and_polyglots, validate_safetensors_bytes, validate_unpacked_source_tree
-from ck_diloco.codec import _check_bf16_bytes_finite, decode_safetensors_dict, encode_safetensors_dict, pack_f32_bytes, unpack_f32_bytes
+from ck_diloco.codec import CodecValidationError, _check_bf16_bytes_finite, decode_safetensors_dict, encode_safetensors_dict, pack_f32_bytes, unpack_f32_bytes
 from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_dict, build_canonical_locators, crockford_encode_timestamp_id, file_digests, pubkey_z32_from_seed, read_apache_license_bytes, read_file_bounded_nofollow, serialize_records_bundle_jsonl, sign_public_record, validate_against_v1_schema, validate_records_bundle_acyclic, verify_public_record_strict, write_file_nofollow
 
 _PKG_DIR = Path(__file__).resolve().parent
-_CK_DILOCO_MODULES = ("__init__.py", "checkpoint.py", "cli.py", "codec.py", "parity.py", "records.py", "runner.py", "spdx_gate.py", "transport.py")
+_CK_DILOCO_MODULES = ("__init__.py", "checkpoint.py", "cli.py", "codec.py", "parity.py", "records.py", "runner.py", "sparseloco.py", "spdx_gate.py", "transport.py")
 DEFAULT_MAX_CKPT_FILE_BYTES, DEFAULT_MAX_TENSOR_BYTES, DEFAULT_MAX_MATERIALIZE_BYTES = 16_777_216, 2_147_483_648, 67_108_864
 _FLOAT_DTYPES, _ZERO32 = frozenset({"F32", "BF16", "F16", "F64", "F8_E5M2", "F8_E4M3"}), b"\x00" * 32
 
@@ -33,7 +33,7 @@ class CheckpointError(ValueError):
 
 
 class _F32MmapView(SequenceABC):
-    """Read-only zero-copy F32 Sequence[float] backed by a verified mmap safetensors slice."""
+    """Read-only F32 Sequence[float] backed by a verified mmap safetensors slice without pinning live memoryviews."""
     def __init__(self, mm: mmap.mmap, start: int, end: int) -> None:
         self._mm, self._start, self._end, self._n = mm, start, end, (end - start) // 4
     def __len__(self) -> int: return self._n
@@ -42,8 +42,16 @@ class _F32MmapView(SequenceABC):
         i = idx + self._n if idx < 0 else idx
         if not (0 <= i < self._n): raise IndexError(idx)
         return struct.unpack_from("<f", self._mm, self._start + i * 4)[0]
-    def __iter__(self) -> Iterator[float]: return (v for (v,) in struct.iter_unpack("<f", memoryview(self._mm)[self._start : self._end]))
-    def to_list(self) -> list[float]: return [v for (v,) in struct.iter_unpack("<f", memoryview(self._mm)[self._start : self._end])]
+    def __iter__(self) -> Iterator[float]:
+        pos = self._start
+        while pos < self._end:
+            nxt = min(self._end, pos + 16_384)
+            chunk = self._mm[pos:nxt]
+            for (v,) in struct.iter_unpack("<f", chunk):
+                yield v
+            pos = nxt
+    def to_list(self) -> list[float]:
+        return [v for (v,) in struct.iter_unpack("<f", self._mm[self._start : self._end])]
     def __deepcopy__(self, memo: dict[int, Any]) -> list[float]: return self.to_list()
 
 
@@ -67,6 +75,8 @@ class MmapSafetensorsDict(MappingABC):
                 self.close(); raise CheckpointError(f"expected F32 checkpoint tensor for {k!r}, got {v['dtype']!r}")
             out_k = k[len(strip_prefix) :] if (strip_prefix and k.startswith(strip_prefix)) else k
             self._entries[out_k] = (list(v["shape"]), base + int(v["data_offsets"][0]), base + int(v["data_offsets"][1]))
+    def __enter__(self) -> MmapSafetensorsDict: return self
+    def __exit__(self, *_: Any) -> None: self.close()
     def __getitem__(self, key: str) -> tuple[list[int], _F32MmapView]:
         sh, s0, s1 = self._entries[key]; return list(sh), _F32MmapView(self._mm, s0, s1)
     def __iter__(self) -> Iterator[str]: return iter(self._entries)
@@ -74,8 +84,13 @@ class MmapSafetensorsDict(MappingABC):
     def __deepcopy__(self, memo: dict[int, Any]) -> dict[str, tuple[list[int], list[float]]]:
         return {k: (list(sh), _F32MmapView(self._mm, s0, s1).to_list()) for k, (sh, s0, s1) in self._entries.items()}
     def close(self) -> None:
-        if getattr(self, "_mm", None) is not None and not self._mm.closed: self._mm.close()
-    def __del__(self) -> None: self.close()
+        if getattr(self, "_mm", None) is not None and not self._mm.closed:
+            self._mm.close()
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class StreamingBep52Hasher:
@@ -215,9 +230,71 @@ def _fsync_tree_dirs(root: Path) -> None:
     for cur, _, _ in os.walk(root, topdown=False, followlinks=False): _fsync_dir(Path(cur))
 
 
-def _pack_f32_state_dict(tensors: Mapping[str, tuple[Sequence[int], Sequence[float]]], metadata: Mapping[str, str]) -> tuple[bytes, int]:
-    packed = {n: ("F32", [int(d) for d in sh], pack_f32_bytes(v)) for n, (sh, v) in tensors.items()} or {"_empty_sentinel": ("F32", [1], pack_f32_bytes([0.0]))}
-    return encode_safetensors_dict(packed, metadata=metadata), len(packed)
+def _tensor_to_contiguous_f32_bytes(val: Any, shape: Sequence[int] | None = None) -> tuple[list[int], bytes]:
+    if hasattr(val, "detach") and callable(val.detach) and hasattr(val, "cpu"):
+        arr_le = np.ascontiguousarray(val.detach().cpu().float().contiguous().numpy(), dtype="<f4")
+        out_shape = [int(d) for d in (shape if shape is not None else arr_le.shape)]
+    elif isinstance(val, np.ndarray):
+        arr_le = np.ascontiguousarray(val, dtype="<f4"); out_shape = [int(d) for d in (shape if shape is not None else arr_le.shape)]
+    elif isinstance(val, _F32MmapView):
+        arr_le = np.frombuffer(bytes(memoryview(val._mm)[val._start : val._end]), dtype="<f4"); out_shape = [int(d) for d in (shape if shape is not None else (len(val),))]
+    else:
+        arr_le = np.ascontiguousarray(np.asarray(val, dtype="<f4"), dtype="<f4"); out_shape = [int(d) for d in (shape if shape is not None else arr_le.shape)]
+    expected_numel = math.prod(out_shape) if out_shape else 1
+    if arr_le.size != expected_numel: raise CodecValidationError(f"F32 tensor element count {arr_le.size} != shape product {expected_numel}")
+    if not np.isfinite(arr_le).all(): raise CodecValidationError("non-finite F32 value encountered")
+    return out_shape, arr_le.tobytes()
+
+
+def _canonical_f32_header_and_chunks(tensors: Mapping[str, Any], metadata: Mapping[str, str]) -> tuple[bytes, list[bytes], int]:
+    hdr: dict[str, Any] = {"__metadata__": {str(k): str(v) for k, v in sorted(metadata.items())}}
+    items = tensors if tensors else {"_empty_sentinel": ([1], [0.0])}
+    chunks: list[bytes] = []; offset = 0
+    for name in sorted(items.keys(), key=lambda s: s.encode("utf-8")):
+        entry = items[name]
+        sh, raw = _tensor_to_contiguous_f32_bytes(entry[1], entry[0]) if (isinstance(entry, tuple) and len(entry) == 2) else _tensor_to_contiguous_f32_bytes(entry, None)
+        hdr[name] = {"dtype": "F32", "shape": sh, "data_offsets": [offset, offset + len(raw)]}; chunks.append(raw); offset += len(raw)
+    hdr_raw = json.dumps(hdr, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return struct.pack("<Q", len(hdr_raw)) + hdr_raw, chunks, len(items)
+
+
+def _pack_f32_state_dict(tensors: Mapping[str, Any], metadata: Mapping[str, str]) -> tuple[bytes, int]:
+    prefix, chunks, tc = _canonical_f32_header_and_chunks(tensors, metadata); out = prefix + b"".join(chunks)
+    if len(out) <= 32_000_000: validate_safetensors_bytes(out)
+    else:
+        reject_banned_magic_and_polyglots(out[:65_536])
+        if b"PK\x05\x06" in out[max(0, len(out) - 65_557) :]: raise ArtifactValidationError("rejected trailing ZIP EOCD polyglot marker")
+    return out, tc
+
+
+def save_canonical_fp32_safetensors(root: Path, rel_path: str, tensors: Mapping[str, Any], metadata: Mapping[str, str], *, piece_length: int = 262_144) -> tuple[dict[str, Any], int]:
+    """Crash-atomically stream deterministic sorted-header FP32 safetensors via O_EXCL sibling temp + verify + os.replace."""
+    validate_relative_path(rel_path, safe_only=True)
+    target = assert_no_symlink_components(root, rel_path); target.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(target):
+        st_ex = os.lstat(target)
+        if stat.S_ISLNK(st_ex.st_mode) or not stat.S_ISREG(st_ex.st_mode) or st_ex.st_nlink > 1:
+            raise CheckpointError(f"refused overwriting non-regular, symlinked, or hardlinked target: {target}")
+    prefix, chunks, tc = _canonical_f32_header_and_chunks(tensors, metadata)
+    tmp_path = target.parent / f".{target.name}.{uuid.uuid4().hex[:12]}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        try:
+            for buf in (prefix, *chunks):
+                mv, written = memoryview(buf), 0
+                while written < len(mv):
+                    n = os.write(fd, mv[written:])
+                    if n <= 0: raise OSError("short os.write returned 0 bytes")
+                    written += n
+            os.fsync(fd)
+        finally: os.close(fd)
+        dig, hinfo = _verify_safetensors_file_streaming(tmp_path, max_bytes=DEFAULT_MAX_TENSOR_BYTES, piece_length=piece_length)
+        if hinfo["tensor_count"] != tc: raise CheckpointError(f"written tensor count {hinfo['tensor_count']} != expected {tc}")
+        os.replace(tmp_path, target); _fsync_dir(target.parent); return dig, tc
+    except Exception:
+        try: tmp_path.unlink(missing_ok=True)
+        except OSError: pass
+        raise
 
 
 def _unpack_f32_state_dict(raw: bytes) -> dict[str, tuple[list[int], list[float]]]:
@@ -232,14 +309,73 @@ def _encode_rng_and_schedule_safetensors(rng_state: Mapping[str, Any], global_st
     return encode_safetensors_dict(packed, metadata={"format": "ck-rng-schedule-v1"}), len(packed)
 
 
+def _eval_sbom_dep_marker(dep: str, extras: set[str]) -> tuple[bool, str, set[str]]:
+    from ck_core.spdx import eval_pep508_requirement
+    try:
+        return eval_pep508_requirement(dep, extras)
+    except Exception as exc:
+        raise CheckpointError(f"unparseable PEP 508 dependency marker {dep!r}: {exc}") from exc
+
+
+def _strict_dist_spdx(dist: importlib_metadata.Distribution, pkg_name: str) -> str:
+    from ck_core.spdx import SpdxError, resolve_python_dist_spdx
+    try:
+        return resolve_python_dist_spdx(dist, pkg_name)
+    except SpdxError as exc:
+        raise CheckpointError(f"runtime dependency {pkg_name!r} SPDX rejected: {exc}") from exc
+
+
 def _default_cyclonedx_sbom() -> bytes:
-    comps = []
-    for pkg_name, spdx_expr in (("blake3", "CC0-1.0 OR Apache-2.0"), ("jsonschema", "MIT")):
-        dist, h = importlib_metadata.distribution(pkg_name), hashlib.sha256()
-        for f in sorted(list(dist.files or []), key=lambda p: p.as_posix()):
-            if f.name != "RECORD" and (loc := Path(str(dist.locate_file(f)))).is_file() and not loc.is_symlink():
-                h.update(f.as_posix().encode("utf-8") + b"\x00" + loc.read_bytes())
-        comps.append({"type": "library", "name": pkg_name, "version": dist.version, "purl": f"pkg:pypi/{pkg_name}@{dist.version}", "licenses": [{"expression": spdx_expr}], "hashes": [{"alg": "SHA-256", "content": h.hexdigest()}]})
+    import sys
+    from ck_core.constants import BANNED_PACKAGE_EXACT, BANNED_PACKAGE_PREFIXES
+    from ck_core.spdx import canonicalize_pep503
+
+    roots = ["blake3", "jsonschema", "numpy", *(["torch"] if sys.modules.get("torch") is not None else [])]
+    queue: list[tuple[str, set[str]]] = [(r, set()) for r in roots]
+    visited: dict[str, set[str]] = {}
+    emitted: set[str] = set()
+    comps: list[dict[str, Any]] = []
+    while queue:
+        pkg_raw, extras = queue.pop(0)
+        norm = canonicalize_pep503(pkg_raw)
+        if norm in BANNED_PACKAGE_EXACT or any(norm.startswith(p) for p in BANNED_PACKAGE_PREFIXES):
+            raise CheckpointError(f"banned third-party runtime dependency in SBOM closure: {pkg_raw!r}")
+        if (prev := visited.get(norm)) is not None and extras.issubset(prev):
+            continue
+        visited[norm] = (prev or set()) | extras
+        try:
+            dist = importlib_metadata.distribution(pkg_raw)
+        except importlib_metadata.PackageNotFoundError as exc:
+            raise CheckpointError(f"required runtime dependency {pkg_raw!r} metadata missing") from exc
+        if norm not in emitted:
+            emitted.add(norm)
+            spdx_expr = _strict_dist_spdx(dist, pkg_raw)
+            h, hashed = hashlib.sha256(), 0
+            for f in sorted(list(dist.files or []), key=lambda p: p.as_posix()):
+                if f.name == "RECORD":
+                    continue
+                loc = Path(str(dist.locate_file(f)))
+                if loc.is_symlink() or not loc.is_file():
+                    raise CheckpointError(f"runtime dependency {pkg_raw!r} declared payload file missing or symlinked: {f.as_posix()!r}")
+                try:
+                    h.update(f.as_posix().encode("utf-8") + b"\x00" + loc.read_bytes())
+                except OSError as exc:
+                    raise CheckpointError(f"runtime dependency {pkg_raw!r} payload file unreadable: {f.as_posix()!r}") from exc
+                hashed += 1
+            if hashed == 0:
+                raise CheckpointError(f"runtime dependency {pkg_raw!r} has no hashable payload files for SBOM")
+            dist_name = str(dist.metadata["Name"])
+            comps.append({
+                "type": "library", "name": dist_name, "version": dist.version,
+                "purl": f"pkg:pypi/{norm}@{dist.version}",
+                "licenses": [{"expression": spdx_expr}],
+                "hashes": [{"alg": "SHA-256", "content": h.hexdigest()}],
+            })
+        for dep in dist.requires or []:
+            ok, dn, dex = _eval_sbom_dep_marker(dep, extras)
+            if ok and dn:
+                queue.append((dn, dex))
+    comps.sort(key=lambda c: (c["purl"], c["name"], c["version"]))
     seed = hashlib.sha256(json.dumps(comps, sort_keys=True, separators=(",", ":")).encode("utf-8")).digest()
     return json.dumps({"$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json", "bomFormat": "CycloneDX", "specVersion": "1.6", "serialNumber": f"urn:uuid:{uuid.UUID(bytes=seed[:16], version=4)}", "version": 1, "metadata": {"component": {"type": "application", "name": "common-knowledge", "version": "0.1.0", "licenses": [{"expression": "Apache-2.0"}]}}, "components": comps}, indent=2, sort_keys=True).encode("utf-8") + b"\n"
 
@@ -340,23 +476,26 @@ def save_four_slot_checkpoint(
     all_prior = {str(r["signature"]["canonical_storage_path"]): r for r in (project_record, experiment_record, *([parent_checkpoint_record] if parent_checkpoint_record is not None else []), *prior_records)}
     committed_wal = False
     try:
-        m_b, m_tc = _pack_f32_state_dict(model_weights, {"role": "model_weights", "step": str(global_step)})
-        o_b, o_tc = _pack_f32_state_dict(outer_opt_state, {"role": "outer_optimizer_state", "step": str(global_step)})
-        files_to_write: list[tuple[str, str, str, bytes, int | None]] = [("model_weights", "model.safetensors", "safetensors", m_b, m_tc), ("outer_optimizer_state", "outer_state.safetensors", "safetensors", o_b, o_tc)]
+        file_entries: list[dict[str, Any]] = []
+        streamed_st: list[tuple[str, str, Mapping[str, Any], Mapping[str, str]]] = [
+            ("model_weights", "model.safetensors", model_weights, {"role": "model_weights", "step": str(global_step)}),
+            ("outer_optimizer_state", "outer_state.safetensors", outer_opt_state, {"role": "outer_optimizer_state", "step": str(global_step)}),
+        ]
         for s_idx in sorted(inner_optim_slots.keys()):
             sc = {**inner_optim_slots[s_idx], **({f"slot_weight.{pn}": pv for pn, pv in slot_weights_slots[s_idx].items()} if (slot_weights_slots and s_idx in slot_weights_slots) else {})}
-            sb, stc = _pack_f32_state_dict(sc, {"role": "inner_optimizer_state", "slot": str(s_idx)})
-            files_to_write.append(("inner_optimizer_state", f"inner_optim_slot_{s_idx}.safetensors", "safetensors", sb, stc))
+            streamed_st.append(("inner_optimizer_state", f"inner_optim_slot_{s_idx}.safetensors", sc, {"role": "inner_optimizer_state", "slot": str(s_idx)}))
         for s_idx in sorted(ef_residuals_slots.keys()):
-            ef_b, ef_tc = _pack_f32_state_dict(ef_residuals_slots[s_idx], {"role": "error_feedback_residuals", "slot": str(s_idx)})
-            files_to_write.append(("error_feedback_residuals", f"sparseloco_ef_slot_{s_idx}.safetensors", "safetensors", ef_b, ef_tc))
+            streamed_st.append(("error_feedback_residuals", f"sparseloco_ef_slot_{s_idx}.safetensors", ef_residuals_slots[s_idx], {"role": "error_feedback_residuals", "slot": str(s_idx)}))
+        for role, rel_path, t_map, t_meta in streamed_st:
+            dig, tc = save_canonical_fp32_safetensors(stage_dir, rel_path, t_map, t_meta, piece_length=262_144)
+            file_entries.append({"role": role, "relative_path": rel_path, "format": "safetensors", **dig, "license_spdx": "Apache-2.0", "tensor_count": tc})
 
         rs_b, rs_tc = _encode_rng_and_schedule_safetensors(rng_state, global_step, outer_round, float(metrics["inner_lr"]), float(metrics["outer_lr"]))
         tok_raw = tokenizer_bytes if tokenizer_bytes is not None else json.dumps({"schema_version": "ck-bpe-32k-cp01.v1", "name": "ck-bpe-32k-cp01", "vocab_size": int(config.get("vocab_size", 32_768)), "license_spdx": "Apache-2.0"}, sort_keys=True).encode("utf-8") + b"\n"
         records_bytes = serialize_records_bundle_jsonl(list(all_prior.values()), forbidden_storage_path=storage_path)
         sbom_raw = sbom_bytes if sbom_bytes is not None else _default_cyclonedx_sbom(); sbom_b3 = blake3.blake3(sbom_raw).hexdigest()
         attr_raw = attributions_bytes if attributions_bytes is not None else (json.dumps({"license_spdx": "Apache-2.0", "source": "common-knowledge", "step": global_step}, sort_keys=True) + "\n").encode("utf-8")
-        files_to_write.extend([
+        files_to_write: list[tuple[str, str, str, bytes, int | None]] = [
             ("rng_state", "rng_and_schedule.safetensors", "safetensors", rs_b, rs_tc), ("rng_state", "rng_state.json", "json", canonicalize_jcs(dict(rng_state)) + b"\n", None),
             ("data_stream_cursor", "data_stream_cursor.json", "json", canonicalize_jcs(dict(data_stream_cursor)) + b"\n", None), ("config", "trainer_state.json", "json", canonicalize_jcs(dict(trainer_state)) + b"\n", None),
             ("config", "config.json", "json", canonicalize_jcs(dict(config)) + b"\n", None), ("tokenizer", "tokenizer.json", "json", tok_raw, None),
@@ -364,12 +503,13 @@ def save_four_slot_checkpoint(
             ("license_text", "meta/LICENSE", "utf8", read_apache_license_bytes(), None), ("attribution_notice", "meta/NOTICE", "utf8", f"Common Knowledge Checkpoint Bundle NOTICE (step {global_step}, SPDX: Apache-2.0)\n".encode("utf-8"), None),
             ("attribution_notice", "meta/ATTRIBUTIONS.jsonl", "jsonl", attr_raw, None),
             *(("source_file", rs, "utf8", cnt.encode("utf-8"), None) for rs, cnt in sorted((dict(source_files) if source_files else _default_ck_diloco_source_map()).items())),
-        ])
-        file_entries: list[dict[str, Any]] = []
+        ]
         for role, rel_path, fmt, raw, tc in files_to_write:
             validate_relative_path(rel_path, safe_only=True); write_file_nofollow(stage_dir, rel_path, raw)
-            if fmt == "safetensors": validate_safetensors_bytes(raw)
-            entry: dict[str, Any] = {"role": role, "relative_path": rel_path, "format": fmt, **file_digests(raw, piece_length=262_144), "license_spdx": "Apache-2.0"}
+            if fmt == "safetensors":
+                validate_safetensors_bytes(raw)
+            dig = file_digests(raw, piece_length=262_144)
+            entry: dict[str, Any] = {"role": role, "relative_path": rel_path, "format": fmt, **dig, "license_spdx": "Apache-2.0"}
             if tc is not None: entry["tensor_count"] = tc
             file_entries.append(entry)
         if (stage_dir / "src").is_dir(): validate_unpacked_source_tree(stage_dir / "src", allow_executables=False)
@@ -472,9 +612,34 @@ def load_and_verify_checkpoint(
         if sched_step != int(manifest["global_step"]) or sched_round != int(manifest["outer_round"]) or sched_step != int(cursor["global_step"]):
             raise CheckpointError("rng_and_schedule.safetensors counters disagree with manifest/cursor", stages=stages)
         rng_json, trainer_state, config = loads_strict_ijson(loaded_raw["rng_state.json"]), loads_strict_ijson(loaded_raw["trainer_state.json"]), loads_strict_ijson(loaded_raw["config.json"])
+        if not isinstance(trainer_state, dict) or not isinstance(config, dict) or not isinstance(rng_json, dict):
+            raise CheckpointError("checkpoint JSON state files must be objects", stages=stages)
+        ts_step, ts_round = trainer_state.get("global_step"), trainer_state.get("outer_round")
+        if (isinstance(ts_step, bool) or not isinstance(ts_step, int) or ts_step < 0 or ts_step != sched_step
+                or isinstance(ts_round, bool) or not isinstance(ts_round, int) or ts_round < 0 or ts_round != sched_round):
+            raise CheckpointError(f"trainer_state step/outer_round ({ts_step}, {ts_round}) disagrees with manifest/schedule ({sched_step}, {sched_round})", stages=stages)
         expected_slots = set(range(int(config.get("logical_worker_slots", 4))))
         if not expected_slots.issubset(inner_rels.keys()) or not expected_slots.issubset(ef_rels.keys()):
             raise CheckpointError(f"missing logical worker state slots (inner={sorted(inner_rels)}, ef={sorted(ef_rels)})", stages=stages)
+        m_hdr = st_headers["model.safetensors"]["tensors"]
+        if not m_hdr or any(dt != "F32" for dt, _ in m_hdr.values()): raise CheckpointError("model.safetensors missing or contains non-F32 tensors", stages=stages)
+        m_shapes = {k: tuple(sh) for k, (_, sh) in m_hdr.items()}
+        for k, (dt, sh) in st_headers[outer_rel]["tensors"].items():
+            if k != "_empty_sentinel" and (dt != "F32" or k not in m_shapes or tuple(sh) != m_shapes[k]):
+                raise CheckpointError(f"outer optimizer tensor {k!r} shape/dtype mismatch against model", stages=stages)
+        for s_idx, rel in sorted(inner_rels.items()):
+            for k, (dt, sh) in st_headers[rel]["tensors"].items():
+                if dt != "F32": raise CheckpointError(f"inner_optim slot {s_idx} tensor {k!r} has non-F32 dtype {dt!r}", stages=stages)
+                if k == "adamw.step":
+                    if tuple(sh) != (1,): raise CheckpointError(f"inner_optim slot {s_idx} adamw.step bad shape {sh}", stages=stages)
+                elif k.startswith(("m.", "v.", "slot_weight.")):
+                    pname = k[12:] if k.startswith("slot_weight.") else k[2:]
+                    if pname not in m_shapes or tuple(sh) != m_shapes[pname]: raise CheckpointError(f"inner_optim slot {s_idx} tensor {k!r} key/shape mismatch against model", stages=stages)
+                elif k != "_empty_sentinel": raise CheckpointError(f"inner_optim slot {s_idx} unexpected tensor key {k!r}", stages=stages)
+        for s_idx, rel in sorted(ef_rels.items()):
+            for k, (dt, sh) in st_headers[rel]["tensors"].items():
+                if k != "_empty_sentinel" and (dt != "F32" or k not in m_shapes or len(m_shapes[k]) != 2 or tuple(sh) != m_shapes[k]):
+                    raise CheckpointError(f"sparseloco_ef slot {s_idx} tensor {k!r} key/shape/dtype mismatch against 2D model weights", stages=stages)
 
         storage_mode, model_weights, outer_opt, inner_slots, slot_weights, ef_slots = "none", {}, {}, {}, {}, {}
         if materialize_tensors:
