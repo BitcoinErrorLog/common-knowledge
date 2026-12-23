@@ -267,7 +267,7 @@ article p { margin-top: .65rem; }
 }
 @media (max-width: 365px) {
   .brand-link { font-size: .86rem; }
-  .brand-link img { width: 26px; height: 26px; }
+  .brand-link svg, .brand-link img { width: 26px; height: 26px; }
   .btn { gap: .5rem; padding-inline: .85rem; }
   .cli-tab { font-size: .76rem; }
 }

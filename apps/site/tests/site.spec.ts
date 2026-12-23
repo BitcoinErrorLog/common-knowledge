@@ -445,6 +445,17 @@ test("prerendered HTML, AIO endpoints, SEO metadata, JSON-LD, and strict style-s
   const styles = await page.evaluate(() => Array.from(document.styleSheets)
     .flatMap((sheet) => Array.from(sheet.cssRules, (rule) => rule.cssText)).join("\n"));
   const favicon = await (await page.request.get("/favicon.svg")).text();
+  expect(favicon).toContain('<rect width="32" height="32" rx="6" fill="#09090b"/>');
+  expect(favicon).toContain('d="M2 14V10A8 8 0 0 1 10 2H14A12 12 0 0 1 2 14Z"');
+  expect(favicon).toContain('fill="#d97745" d="M16 10l6 6-6 6-6-6Z"');
+
+  for (const selector of [".site-header .brand-link svg", ".site-footer .brand-link svg"]) {
+    const mark = page.locator(selector);
+    await expect(mark).toHaveAttribute("viewBox", "0 0 32 32");
+    await expect(mark.locator("path")).toHaveCount(5);
+    await expect(mark.locator('path[fill="#d97745"]')).toHaveAttribute("d", "M16 10l6 6-6 6-6-6Z");
+  }
+
   const faq = await (await page.request.get("/faq")).text();
   const manifest = await (await page.request.get("/manifest.json")).text();
   expect([rawHtml, faq, styles, favicon, manifest].join("\n")).not.toMatch(
