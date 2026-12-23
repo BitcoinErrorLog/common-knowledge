@@ -20,6 +20,8 @@ function resolveChromiumExecutable(): string | undefined {
 }
 
 const executablePath = resolveChromiumExecutable();
+const port = Number(process.env.CK_SITE_TEST_PORT ?? 4173);
+const baseURL = `http://127.0.0.1:${port}`;
 
 export default defineConfig({
   testDir: "./tests",
@@ -29,15 +31,15 @@ export default defineConfig({
   workers: 1,
   reporter: "list",
   use: {
-    baseURL: "http://127.0.0.1:4173",
+    baseURL,
     browserName: "chromium",
     headless: true,
     launchOptions: executablePath ? { executablePath } : undefined,
   },
   webServer: {
-    command: "npm run preview -- --host 127.0.0.1 --port 4173",
-    url: "http://127.0.0.1:4173",
-    reuseExistingServer: !process.env.CI,
+    command: `npm run preview -- --host 127.0.0.1 --port ${port}`,
+    url: baseURL,
+    reuseExistingServer: false,
     timeout: 30_000,
   },
 });

@@ -1,53 +1,18 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-
 :root {
-  --bg-canvas: #070b14;
-  --bg-surface: #0c1322;
-  --bg-elevated: #111a2e;
-  --bg-interactive: #16223b;
-  --bg-terminal: #080d18;
-  --bg-footer: #050810;
-
-  --border-subtle: rgba(148, 163, 184, 0.16);
-  --border-strong: rgba(148, 163, 184, 0.28);
-  --border-cobalt: rgba(79, 140, 255, 0.48);
-  --border-amber: rgba(255, 176, 32, 0.48);
-  --border-violet: rgba(167, 139, 250, 0.42);
-
-  --ink-primary: #f4f7fb;
-  --ink-secondary: #b7c4da;
-  --ink-muted: #8f9fba;
-  --ink-on-cobalt: #ffffff;
-  --ink-on-amber: #070b14;
-
-  --accent-cobalt: #4f8cff;
-  --accent-cobalt-deep: #2563eb;
-  --accent-cobalt-hover: #1d4ed8;
-  --accent-cobalt-bright: #7cb0ff;
-  --accent-cobalt-soft: rgba(79, 140, 255, 0.14);
-
-  --accent-amber: #ffb020;
-  --accent-amber-deep: #f59e0b;
-  --accent-amber-bright: #fcd34d;
-  --accent-amber-soft: rgba(255, 176, 32, 0.14);
-
-  --accent-sky: #7dd3fc;
-  --accent-violet: #a78bfa;
-  --accent-violet-soft: rgba(167, 139, 250, 0.13);
-  --accent-rose: #fb7185;
-  --accent-rose-soft: rgba(251, 113, 133, 0.13);
-
-  --font-sans: "Inter", "SF Pro Display", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, "Cascadia Code", Menlo, Monaco, Consolas, monospace;
-
-  --radius-sm: 8px;
-  --radius-md: 14px;
-  --radius-lg: 20px;
-  --radius-pill: 999px;
-
-  --container-max: 1180px;
-  --gutter: clamp(1.125rem, 3vw, 2.25rem);
-  --shadow-panel: 0 24px 52px -24px rgba(2, 6, 18, 0.85);
-  --transition-fast: 170ms cubic-bezier(0.22, 1, 0.36, 1);
-  --transition-med: 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  color-scheme: dark;
+  --paper: #09090b;
+  --surface: #0e0e11;
+  --raised: #141418;
+  --ink: #f5f4f0;
+  --body: #b5b5ba;
+  --muted: #99999f;
+  --copper: #f07d49;
+  --line: rgb(255 255 255 / 14%);
+  --fine: rgb(255 255 255 / 8%);
+  --sans: "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
+  --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  --serif: Georgia, "Times New Roman", serif;
+  --gutter: clamp(1.25rem, 6.4vw, 7rem);
+  --section-space: clamp(3.75rem, 7vw, 7rem);
 }

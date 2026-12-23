@@ -12,7 +12,7 @@ function attachRuntimeMonitors(page: Page) {
   const externalRequests: string[] = [];
 
   page.on("console", (msg) => {
-    if (msg.type() === "error") consoleErrors.push(msg.text());
+    if (msg.type() === "error" || msg.type() === "warning") consoleErrors.push(msg.text());
   });
   page.on("pageerror", (err) => pageErrors.push(err.message));
   page.on("request", (req) => {
@@ -84,14 +84,15 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   expect(ogTitle.toLowerCase()).toContain("free knowledge");
   expect(ogTitle.toLowerCase()).not.toContain("pubky");
 
-  await expect(page.getByRole("heading", { level: 1 })).toContainText("Free Knowledge Through Distributed Open-Source AI");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Open-source AI, built together.");
   const headerAndHeroText = await page.evaluate(() => {
     const h = document.querySelector("header")?.textContent ?? "";
     const hero = document.querySelector(".hero-section")?.textContent ?? "";
     return `${h}\n${hero}`.toLowerCase();
   });
   expect(headerAndHeroText).toContain("distributed");
-  expect(headerAndHeroText).toContain("collaboratively");
+  expect(headerAndHeroText).toContain("knowledge should be free");
+  expect(headerAndHeroText).toContain("built together");
   expect(headerAndHeroText).not.toContain("pubky");
 
   // Verify Pubky and companion open primitives live cleanly in the lower architecture substrate.
@@ -109,10 +110,10 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   await expect(archSvg).toHaveAttribute("role", "group");
   await expect(archSvg.getByRole("button")).toHaveCount(5);
 
-  const swarmNode = archSvg.getByRole("button", { name: "Inspect Peer-to-Peer Distribution" });
+  const swarmNode = archSvg.getByRole("button", { name: "Inspect Peer-to-peer distribution" });
   await swarmNode.focus();
   await page.keyboard.press("Enter");
-  await expect(page.locator(".arch-caption-name")).toHaveText("Peer-to-Peer Distribution");
+  await expect(page.locator(".arch-caption-name")).toHaveText("Peer-to-peer distribution");
   const focusIndicator = await swarmNode.evaluate((el) => {
     const cs = window.getComputedStyle(el);
     return { outlineStyle: cs.outlineStyle, filter: cs.filter };
@@ -123,9 +124,9 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   const commandCode = page.getByTestId("cli-command-code");
   await expect(commandCode).toContainText("ck fit");
   for (const [tabLabel, expectedSnippet] of [
-    ["ck p2p", "ck p2p fetch https://mirrors.ck.tools/releases/qwen3-4b-open.json"],
-    ["ck lora", "ck lora train"],
-    ["ck merge", "ck merge --adapters skills-a.safetensors,skills-b.safetensors --method dare_ties --output-kind adapter --min-energy 0.95"],
+    ["ck-p2p", "ck-p2p p2p fetch bundle.json --store ./models"],
+    ["ck lora", "ck lora train --engine gguf-native --base qwen3-4b-q4_0.gguf --ctx 4096 --rank 16 --plan-only"],
+    ["ck merge", "ck merge --adapters skills-a.safetensors,skills-b.safetensors --method dare_ties --output-kind adapter --min-energy 0.95 --out merged.safetensors"],
     ["ck serve", "ck serve --model"],
     ["ck fit", "ck fit qwen3-4b"],
   ] as const) {
@@ -137,7 +138,7 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   const fitTab = page.getByRole("tab", { name: "ck fit" });
   await fitTab.focus();
   await page.keyboard.press("ArrowRight");
-  await expect(page.getByRole("tab", { name: "ck p2p" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "ck-p2p" })).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("End");
   await expect(page.getByRole("tab", { name: "ck serve" })).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("Home");
@@ -150,16 +151,16 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   const exitDiagram = page.getByTestId("credible-exit-diagram");
   const exitStatus = page.getByTestId("credible-exit-status");
   await expect(exitDiagram).toHaveAttribute("data-mode", "normal");
-  await expect(exitStatus).toContainText("Coordinator Online");
+  await expect(exitStatus).toContainText("Coordinator online");
 
-  await page.getByRole("button", { name: "Coordinator Offline (Credible Exit)" }).click();
+  await page.getByRole("button", { name: "Offline", exact: true }).click();
   await expect(exitDiagram).toHaveAttribute("data-mode", "credible-exit");
-  await expect(exitStatus).toContainText("Coordinator Offline | Sovereign Fork Active");
+  await expect(exitStatus).toContainText("Coordinator offline");
   await expect(page.getByTestId("credible-exit-note")).toContainText("fresh fork");
   await assertCleanCopyAndLayout(page);
 
-  await page.getByRole("button", { name: "Normal Operation" }).click();
-  await page.getByRole("button", { name: "Inspect Open Datasets and Curation" }).click();
+  await page.getByRole("button", { name: "Online", exact: true }).click();
+  await page.getByRole("button", { name: "Inspect Open datasets" }).click();
   await page.evaluate(() => window.scrollTo(0, 0));
 
   if (MEDIA_DIR) {
@@ -206,13 +207,13 @@ test("mobile 390x844 renders with zero horizontal overflow, zero external reques
 
   await page.getByRole("tab", { name: "ck serve" }).click();
   await expect(page.getByTestId("cli-command-code")).toContainText("ck serve --model");
-  await expect(page.getByTestId("cli-terminal-output")).toContainText("open-skills pack");
+  await expect(page.getByTestId("cli-terminal-output")).toContainText("http://127.0.0.1:8787/v1/chat/completions");
   await page.getByRole("button", { name: "Copy command" }).click();
   await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();
 
-  await page.getByRole("button", { name: "Coordinator Offline (Credible Exit)" }).click();
+  await page.getByRole("button", { name: "Offline", exact: true }).click();
   await expect(page.getByTestId("credible-exit-diagram")).toHaveAttribute("data-mode", "credible-exit");
-  await expect(page.getByTestId("credible-exit-status")).toContainText("Sovereign Fork Active");
+  await expect(page.getByTestId("credible-exit-status")).toContainText("Coordinator offline");
   await assertCleanCopyAndLayout(page);
 
   await page.evaluate(() => window.scrollTo(0, 0));
@@ -319,7 +320,7 @@ test("tablet 768x1024 and intermediate widths render header cleanly with zero ov
   await page.goto("/", { waitUntil: "networkidle" });
   await assertCleanCopyAndLayout(page);
 
-  await expect(page.locator(".ecosystem-badge")).toBeHidden();
+  await expect(page.locator(".brand-group")).toHaveText("Common Knowledge");
   await expect(page.locator(".desktop-nav")).toBeHidden();
   await expect(page.locator(".mobile-menu-btn")).toBeVisible();
 
@@ -375,7 +376,7 @@ test("prerendered HTML, AIO endpoints, SEO metadata, JSON-LD, and strict style-s
   const rawRes = await page.request.get("/");
   expect(rawRes.status()).toBe(200);
   const rawHtml = await rawRes.text();
-  for (const marker of ["<header", "<main", "<h1", "<footer", "Free Knowledge Through", "ck fit", "Credible Exit", "Apache-2.0"]) {
+  for (const marker of ["<header", "<main", "<h1", "<footer", "Knowledge should be free.", "ck fit", "Credible Exit", "Apache-2.0"]) {
     expect(rawHtml).toContain(marker);
   }
   expect(rawHtml).not.toContain('<div id="root"></div>');
@@ -437,9 +438,18 @@ test("prerendered HTML, AIO endpoints, SEO metadata, JSON-LD, and strict style-s
   );
   expect(capturedViolations).toEqual([]);
 
-  const primaryBg = await page.locator(".btn-primary").first().evaluate((el) => window.getComputedStyle(el).backgroundImage);
-  expect(primaryBg).toContain("37, 99, 235");
-  expect(primaryBg).not.toContain("45, 212, 191");
+  await expect(page.locator(".hero-section .btn-primary")).toHaveCSS("background-color", "rgb(245, 244, 240)");
+  await expect(page.locator(".hero-section .btn-primary")).toHaveCSS("color", "rgb(9, 9, 11)");
+  await expect(page.locator("html")).toHaveCSS("background-color", "rgb(9, 9, 11)");
+  await expect(page.locator(".arch-node[aria-pressed=true]")).toHaveCSS("color", "rgb(240, 125, 73)");
+  const styles = await page.evaluate(() => Array.from(document.styleSheets)
+    .flatMap((sheet) => Array.from(sheet.cssRules, (rule) => rule.cssText)).join("\n"));
+  const favicon = await (await page.request.get("/favicon.svg")).text();
+  const faq = await (await page.request.get("/faq")).text();
+  const manifest = await (await page.request.get("/manifest.json")).text();
+  expect([rawHtml, faq, styles, favicon, manifest].join("\n")).not.toMatch(
+    /#(?:2dd4bf|4f8cff|ffb020)|(?:45,\s*212,\s*191|79,\s*140,\s*255|255,\s*176,\s*32)/i
+  );
 
   expect(monitors.consoleErrors).toEqual([]);
   expect(monitors.pageErrors).toEqual([]);
@@ -527,7 +537,7 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
   await expect(page).toHaveTitle("FAQ | Common Knowledge (ck)");
   await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", "https://ck.tools/faq");
   await expect(page.locator('meta[property="og:url"]')).toHaveAttribute("content", "https://ck.tools/faq");
-  await expect(page.getByRole("heading", { level: 1 })).toContainText("How Common Knowledge Works Under the Hood");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Questions & answers.");
 
   const faqJsonLd = await page.evaluate(() => {
     const node = document.querySelector('script[type="application/ld+json"]');
@@ -538,42 +548,48 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
     (entry: { "@type"?: string }) => entry["@type"] === "FAQPage"
   );
   expect(faqNode).toBeTruthy();
-  expect(faqNode.mainEntity).toHaveLength(16);
+  expect(faqNode.mainEntity).toHaveLength(20);
   for (const q of faqNode.mainEntity) {
     expect(q["@type"]).toBe("Question");
     expect(q.acceptedAnswer?.["@type"]).toBe("Answer");
     expect(typeof q.acceptedAnswer?.text).toBe("string");
     expect(q.acceptedAnswer.text.length).toBeGreaterThan(40);
+    expect(llmsFull).toContain(q.name);
+    expect(llmsFull).toContain(q["@id"]);
   }
 
-  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 16 of 16 questions");
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 20 of 20 questions");
 
   // Category filtering
   await page.getByTestId("faq-filter-discovery-p2p").click();
-  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 3 of 16 questions");
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 5 of 20 questions");
   await expect(page.getByTestId("faq-item-how-do-i-discover-peers")).toBeVisible();
   await expect(page.getByTestId("faq-item-how-do-peers-discover-projects")).toBeVisible();
 
   await page.getByTestId("faq-filter-pubky-sovereignty").click();
-  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 3 of 16 questions");
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 4 of 20 questions");
   await expect(page.getByTestId("faq-item-how-does-ck-use-pubky-and-pkarr")).toBeVisible();
 
   await page.getByTestId("faq-filter-all").click();
-  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 16 of 16 questions");
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 20 of 20 questions");
 
   // Search filtering and empty state reset
   const searchInput = page.getByTestId("faq-search-input");
   await searchInput.fill("Paykit");
-  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 1 of 16 questions");
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 1 of 20 questions");
   await expect(page.getByTestId("faq-item-why-no-native-token-or-blockchain")).toBeVisible();
 
   await searchInput.fill("xyznonexistentterm");
   await expect(page.getByTestId("faq-empty-state")).toBeVisible();
   await page.getByRole("button", { name: "Clear search and filters" }).click();
-  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 16 of 16 questions");
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 20 of 20 questions");
 
   // Collapse all / Expand all and anchor link copy
   const toggleAllBtn = page.getByTestId("faq-toggle-all");
+  await expect(page.locator("details[open]")).toHaveCount(1);
+  await expect(toggleAllBtn).toHaveText("Expand all");
+  await toggleAllBtn.click();
+  await expect(page.locator("details[open]")).toHaveCount(20);
   await expect(toggleAllBtn).toHaveText("Collapse all");
   await toggleAllBtn.click();
   await expect(toggleAllBtn).toHaveText("Expand all");
@@ -618,6 +634,31 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
   expect(monitors.externalRequests).toEqual([]);
 });
 
+test("shared FAQ links reveal the requested answer, even after a search hides it", async ({ page, context }) => {
+  const monitors = attachRuntimeMonitors(page);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const [id, expected] of [
+    ["how-do-ai-agents-participate", "documentation_bundle"],
+    ["what-network-metadata-is-visible", "--ack-ip-exposure"],
+    ["what-if-a-signing-key-is-compromised", "PublisherDelegation"],
+    ["can-i-trust-search-results", "Case C"],
+  ]) {
+    await page.goto(`/faq#${id}`);
+    const answer = page.getByTestId(`faq-item-${id}`);
+    await expect(answer).toHaveAttribute("open", "");
+    await expect(answer.locator("summary")).toBeInViewport();
+    await expect(answer).toContainText(expected);
+    await page.getByTestId(`faq-copy-${id}`).click();
+    await expect(page.getByTestId(`faq-copy-${id}`)).toContainText("Link copied");
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`https://ck.tools/faq#${id}`);
+    await page.getByTestId("faq-search-input").fill("Paykit");
+    await expect(answer).toHaveCount(0);
+  }
+  await assertCleanFaqCopyAndLayout(page);
+  expect(monitors).toEqual({ consoleErrors: [], pageErrors: [], externalRequests: [] });
+});
+
 test("client navigation transitions cleanly between / and /faq on desktop and 390x844 mobile", async ({ page }) => {
   const monitors = attachRuntimeMonitors(page);
 
@@ -628,14 +669,14 @@ test("client navigation transitions cleanly between / and /faq on desktop and 39
   await page.getByTestId("home-faq-cta").click();
   await expect(page).toHaveURL(/\/faq$/);
   await expect(page).toHaveTitle("FAQ | Common Knowledge (ck)");
-  await expect(page.getByRole("heading", { level: 1 })).toContainText("How Common Knowledge Works Under the Hood");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Questions & answers.");
   await assertCleanFaqCopyAndLayout(page);
 
   // Navigate FAQ back to Home via brand link
   await page.locator(".site-header .brand-link").click();
   await expect(page).toHaveURL(/\/$/);
   await expect(page).toHaveTitle("Common Knowledge | Free Knowledge with Open-Source AI");
-  await expect(page.getByRole("heading", { level: 1 })).toContainText("Free Knowledge Through Distributed Open-Source AI");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Open-source AI, built together.");
   await assertCleanCopyAndLayout(page);
 
   // Navigate Home to FAQ via header nav, test browser history popstate, then back to /#pillars
@@ -677,7 +718,7 @@ test("client navigation transitions cleanly between / and /faq on desktop and 39
   await page.locator('#mobile-nav-drawer a[href="/#quickstart"]').click();
   await expect(page.locator("#mobile-nav-drawer")).toBeHidden();
   await expect(page).toHaveURL(/\/#quickstart$/);
-  await expect(page.getByRole("heading", { level: 1 })).toContainText("Free Knowledge Through Distributed Open-Source AI");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Open-source AI, built together.");
 
   expect(monitors.consoleErrors).toEqual([]);
   expect(monitors.pageErrors).toEqual([]);

@@ -1,251 +1,110 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useState, type KeyboardEvent } from "react";
-import { ARCHITECTURE_NODES, type ArchitectureNode } from "../data/siteContent";
-import { StageGlyph } from "./Icons";
+import { useState } from "react";
+import { ARCHITECTURE_NODES } from "../data/siteContent";
+import { ArrowIcon } from "./Icons";
 
-interface CurvedEdge {
-  from: ArchitectureNode["id"];
-  to: ArchitectureNode["id"];
-  cx: number;
-  cy: number;
-  accent: "cobalt" | "amber";
+// Project an evenly sampled surface into the same axonometric frame as the plates.
+// Integer coordinates keep server output and browser hydration identical.
+function project(u: number, v: number) {
+  const hill = (x: number, y: number, spread: number) =>
+    Math.exp(-spread * ((u - x) ** 2 + (v - y) ** 2));
+  const relief = 140 * hill(0.53, 0.39, 22) + 66 * hill(0.24, 0.69, 42)
+    + 46 * hill(0.84, 0.58, 54) + 12 * Math.sin(u * 13 + v * 10);
+  const rim = Math.sin(Math.PI * u) * Math.sin(Math.PI * v);
+  return `${Math.round(260 + 216 * (u - v))},${Math.round(84 + 88 * (u + v) - rim * relief)}`;
 }
 
-const EDGES: CurvedEdge[] = [
-  { from: "datasets", to: "training", cx: 146, cy: 90, accent: "cobalt" },
-  { from: "datasets", to: "evals", cx: 374, cy: 90, accent: "amber" },
-  { from: "training", to: "swarm", cx: 94, cy: 252, accent: "cobalt" },
-  { from: "evals", to: "local", cx: 426, cy: 252, accent: "amber" },
-  { from: "swarm", to: "local", cx: 260, cy: 334, accent: "amber" },
-  { from: "evals", to: "swarm", cx: 266, cy: 234, accent: "cobalt" },
-];
+const samples = Array.from({ length: 41 }, (_, i) => i / 40);
+const mesh = samples.map((u) => samples.map((v) => project(u, v)));
+// Each ribbon covers the lines behind it on the far side of a peak.
+const ribbons = mesh.slice(1).map((row, i) => {
+  const previous = mesh[i];
+  return {
+    face: `M${previous.join(" ")}L${[...row].reverse().join(" ")}Z`,
+    ribs: row.map((point, j) => `M${point}L${previous[j]}`).join(""),
+  };
+});
 
-const HUB_X = 260;
-const HUB_Y = 186;
+function Plates({ active }: { active: number }) {
+  return (
+    <g aria-hidden="true" fill="none" strokeLinejoin="round">
+      <defs>
+        <pattern id="lattice" width="24" height="10" patternUnits="userSpaceOnUse">
+          <path d="M0 5 12 0l12 5-12 5Z" stroke="#77777c" strokeWidth=".55" />
+        </pattern>
+        <pattern id="pins" width="18" height="8" patternUnits="userSpaceOnUse">
+          <circle cx="4" cy="4" r="1.1" fill="#a4a3a1" />
+          <circle cx="13" r="1.1" fill="#a4a3a1" />
+        </pattern>
+        <pattern id="bus" width="12" height="5" patternUnits="userSpaceOnUse">
+          <path d="M0 5 12 0" stroke="#858483" strokeWidth=".75" />
+        </pattern>
+      </defs>
+      <path d="M20 172H500M260 24V474M44 140V390M476 140V390M20 380H500"
+        stroke="#55555b" strokeDasharray="2 5" />
+      {[4, 3, 2, 1].map((i) => (
+        <g key={i} transform={`translate(0 ${52 * i})`}>
+          <path d="M44 172v6l216 88 216-88v-6" fill="#1b1b21" stroke="#5c5c60" />
+          <path d="M44 172 260 84l216 88-216 88Z" fill="#111113" />
+          <path d="M44 172 260 84l216 88-216 88Z" fill={`url(#${i === 2 ? "pins" : i === 3 ? "bus" : "lattice"})`}
+            stroke={active === i ? "var(--copper)" : "#b3b1ad"} strokeWidth={active === i ? 2 : 1} />
+          <path d="m76 172 184 75 184-75M260 196v64" stroke="#ceccc7" strokeOpacity=".55" />
+        </g>
+      ))}
+      <path d="M44 172 260 84l216 88-216 88Z" fill="#111113" stroke="#f5f4f0" />
+      {ribbons.map(({ face, ribs }, i) => (
+        <g key={i}>
+          <path d={face} fill="#111113" stroke="#eae9e2" strokeWidth=".9" />
+          <path d={ribs} stroke="#afaea9" strokeWidth=".65" />
+        </g>
+      ))}
+      <path d="M44 172 260 260l216-88" stroke={active === 0 ? "var(--copper)" : "#eae9e2"} strokeWidth="1.8" />
+      {[8, 14, 18, 23, 29, 34].map((i) => (
+        <circle key={i} cx={mesh[i][40 - i].split(",")[0]} cy={mesh[i][40 - i].split(",")[1]}
+          r="3.7" fill="var(--copper)" stroke="#09090b" strokeWidth="1.5" />
+      ))}
+      <path d="M44 172V380M260 260V468M476 172V380" stroke="#adadae" strokeDasharray="2 5" />
+    </g>
+  );
+}
 
 export function HeroArchitecture() {
-  const [selectedId, setSelectedId] = useState<ArchitectureNode["id"]>("datasets");
-
-  const nodeMap = new Map(ARCHITECTURE_NODES.map((node) => [node.id, node]));
-  const activeIndex = Math.max(0, ARCHITECTURE_NODES.findIndex((n) => n.id === selectedId));
-  const activeNode = ARCHITECTURE_NODES[activeIndex] ?? ARCHITECTURE_NODES[0];
-
-  function handleNodeKeyDown(event: KeyboardEvent<SVGGElement>, id: ArchitectureNode["id"]) {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      setSelectedId(id);
-    }
-  }
-
+  const [active, setActive] = useState(0);
+  const stage = ARCHITECTURE_NODES[active];
+  const count = ARCHITECTURE_NODES.length;
   return (
-    <div className="arch-card" aria-label="Common Knowledge collaborative open-source AI network diagram">
-      <div className="arch-card-header">
-        <span className="arch-card-title">COLLABORATIVE OPEN-AI NETWORK</span>
-        <span className="arch-stage-count">{`0${activeIndex + 1} / 0${ARCHITECTURE_NODES.length}`}</span>
-      </div>
-
-      <div className="arch-svg-wrap">
-        <svg
-          className="arch-svg"
-          viewBox="0 0 520 364"
-          role="group"
-          data-testid="hero-arch-svg"
-          aria-label="Interactive diagram connecting Open Datasets, Distributed GPUs, Merging and Evals, BitTorrent v2 Swarm, and Local Execution"
-        >
-          <defs>
-            <pattern id="ck-grid" width="24" height="24" patternUnits="userSpaceOnUse">
-              <circle cx="1.5" cy="1.5" r="1" fill="rgba(148, 163, 184, 0.18)" />
-            </pattern>
-            <radialGradient id="ck-core-cobalt" cx="62%" cy="38%" r="54%">
-              <stop offset="0%" stopColor="rgba(79, 140, 255, 0.30)" />
-              <stop offset="100%" stopColor="rgba(79, 140, 255, 0)" />
-            </radialGradient>
-            <radialGradient id="ck-core-amber" cx="38%" cy="68%" r="50%">
-              <stop offset="0%" stopColor="rgba(255, 176, 32, 0.22)" />
-              <stop offset="100%" stopColor="rgba(255, 176, 32, 0)" />
-            </radialGradient>
-            <linearGradient id="ck-hub-grad" x1="234" y1="158" x2="286" y2="214" gradientUnits="userSpaceOnUse">
-              <stop offset="0%" stopColor="#4f8cff" />
-              <stop offset="100%" stopColor="#ffb020" />
-            </linearGradient>
-          </defs>
-
-          <rect x="8" y="8" width="504" height="348" rx="14" fill="url(#ck-grid)" />
-          <circle cx="260" cy="186" r="150" fill="url(#ck-core-cobalt)" />
-          <circle cx="260" cy="186" r="134" fill="url(#ck-core-amber)" />
-
-          <g aria-hidden="true">
-            {ARCHITECTURE_NODES.map((node) => {
-              const isSelected = node.id === selectedId;
-              return (
-                <line
-                  key={`spoke-${node.id}`}
-                  x1={HUB_X}
-                  y1={HUB_Y}
-                  x2={node.x}
-                  y2={node.y}
-                  stroke={isSelected ? "rgba(255, 176, 32, 0.55)" : "rgba(148, 163, 184, 0.16)"}
-                  strokeWidth={isSelected ? 1.6 : 1}
-                  strokeDasharray="3 4"
-                />
-              );
-            })}
+    <figure className="architecture">
+      <svg className="arch-svg" viewBox="0 0 620 490" role="group" data-testid="hero-arch-svg"
+        aria-label="Explore the five stages of building an open model">
+        <Plates active={active} />
+        {ARCHITECTURE_NODES.map((node, i) => (
+          <g key={node.short} transform={`translate(476 ${172 + i * 52})`} className="arch-node"
+            role="button" tabIndex={0} aria-pressed={active === i} aria-label={`Inspect ${node.label}`}
+            onClick={() => setActive(i)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                setActive(i);
+              }
+            }}>
+            <rect x="-14" y="-25" width="156" height="50" fill="transparent" />
+            <path className="arch-flow-line" d="M0 0H47" stroke="currentColor" />
+            <circle r={active === i ? 6 : 4} fill="currentColor" stroke="var(--paper)" strokeWidth="1.6" />
+            <text x="59" y="5" fill="currentColor">{node.short}</text>
           </g>
-
-          <g>
-            {EDGES.map((edge) => {
-              const from = nodeMap.get(edge.from);
-              const to = nodeMap.get(edge.to);
-              if (!from || !to) return null;
-              const isActive = edge.from === selectedId || edge.to === selectedId;
-              const d = `M ${from.x} ${from.y} Q ${edge.cx} ${edge.cy} ${to.x} ${to.y}`;
-              const activeStroke = edge.accent === "amber" ? "#ffb020" : "#4f8cff";
-              const flowStroke = edge.accent === "amber" ? "#fcd34d" : "#93c5fd";
-              const midX = 0.25 * from.x + 0.5 * edge.cx + 0.25 * to.x;
-              const midY = 0.25 * from.y + 0.5 * edge.cy + 0.25 * to.y;
-              return (
-                <g key={`${edge.from}-${edge.to}`}>
-                  <path
-                    d={d}
-                    fill="none"
-                    stroke={isActive ? activeStroke : "rgba(148, 163, 184, 0.26)"}
-                    strokeWidth={isActive ? 2.2 : 1.3}
-                  />
-                  {isActive && (
-                    <>
-                      <path
-                        d={d}
-                        fill="none"
-                        stroke={flowStroke}
-                        strokeWidth="2.4"
-                        className="arch-flow-line"
-                      />
-                      <circle cx={midX} cy={midY} r="3.4" fill={flowStroke} className="arch-flow-dot" />
-                    </>
-                  )}
-                </g>
-              );
-            })}
-          </g>
-
-          <g aria-hidden="true">
-            <polygon
-              points="260,158 285,172 285,200 260,214 235,200 235,172"
-              fill="#0c1528"
-              stroke="url(#ck-hub-grad)"
-              strokeWidth="2"
-            />
-            <text
-              x={HUB_X}
-              y={HUB_Y - 2}
-              textAnchor="middle"
-              fill="#fcd34d"
-              fontSize="11.5"
-              fontWeight="700"
-              fontFamily="var(--font-mono)"
-            >
-              ck
-            </text>
-            <text
-              x={HUB_X}
-              y={HUB_Y + 12}
-              textAnchor="middle"
-              fill="#93c5fd"
-              fontSize="8.5"
-              fontWeight="600"
-              fontFamily="var(--font-mono)"
-            >
-              MERKLE
-            </text>
-          </g>
-
-          <g>
-            {ARCHITECTURE_NODES.map((node) => {
-              const isSelected = node.id === selectedId;
-              const pillWidth = 172;
-              const pillHeight = 46;
-              const leftX = node.x - pillWidth / 2;
-              const topY = node.y - pillHeight / 2;
-              const isAmberNode = node.id === "datasets" || node.id === "evals" || node.id === "local";
-              const idleStroke = isAmberNode ? "rgba(255, 176, 32, 0.42)" : "rgba(79, 140, 255, 0.45)";
-              const glyphColor = isSelected ? "#ffb020" : isAmberNode ? "#fcd34d" : "#7cb0ff";
-              return (
-                <g
-                  key={node.id}
-                  className={`arch-node-btn ${isSelected ? "arch-node-btn-active" : ""}`}
-                  role="button"
-                  tabIndex={0}
-                  aria-pressed={isSelected}
-                  aria-label={`Inspect ${node.label}`}
-                  onClick={() => setSelectedId(node.id)}
-                  onMouseEnter={() => setSelectedId(node.id)}
-                  onKeyDown={(event) => handleNodeKeyDown(event, node.id)}
-                >
-                  {isSelected && (
-                    <rect
-                      x={leftX - 4}
-                      y={topY - 4}
-                      width={pillWidth + 8}
-                      height={pillHeight + 8}
-                      rx="14"
-                      fill="none"
-                      stroke="rgba(255, 176, 32, 0.55)"
-                      strokeWidth="1.6"
-                    />
-                  )}
-                  <rect
-                    x={leftX}
-                    y={topY}
-                    width={pillWidth}
-                    height={pillHeight}
-                    rx="11"
-                    fill={isSelected ? "#162646" : "#0e172a"}
-                    stroke={isSelected ? "#4f8cff" : idleStroke}
-                    strokeWidth={isSelected ? 1.9 : 1.35}
-                  />
-                  <StageGlyph id={node.id} x={leftX + 12} y={node.y - 7} color={glyphColor} />
-                  <text
-                    x={leftX + 33}
-                    y={node.y + 4}
-                    fill={isSelected ? "#ffffff" : "#e2e8f0"}
-                    fontSize="12"
-                    fontWeight="600"
-                    fontFamily="var(--font-sans)"
-                  >
-                    {node.shortLabel}
-                  </text>
-                </g>
-              );
-            })}
-          </g>
-        </svg>
-      </div>
-
-      <div className="arch-mobile-pills" role="group" aria-label="Select network stage">
-        {ARCHITECTURE_NODES.map((node, index) => {
-          const isSelected = node.id === selectedId;
-          return (
-            <button
-              key={`pill-${node.id}`}
-              type="button"
-              className={`arch-mobile-pill ${isSelected ? "arch-mobile-pill-active" : ""}`}
-              aria-pressed={isSelected}
-              onClick={() => setSelectedId(node.id)}
-            >
-              <span className="arch-pill-index" aria-hidden="true">{`0${index + 1}`}</span>
-              <span>{node.shortLabel}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="arch-caption" aria-live="polite">
-        <div className="arch-caption-meta">
-          <span className="arch-caption-name">{activeNode.label}</span>
-          <span className="arch-caption-tag">{activeNode.stage}</span>
+        ))}
+      </svg>
+      <figcaption className="arch-caption">
+        <div aria-live="polite">
+          <span className="index">0{active + 1} / 0{count}</span>
+          <strong className="arch-caption-name">{stage.label}</strong>
+          <p>{stage.summary}</p>
         </div>
-        <p className="arch-caption-text">{activeNode.summary}</p>
-      </div>
-    </div>
+        <div className="steps">
+          <button aria-label="Previous stage" onClick={() => setActive((active + count - 1) % count)}><ArrowIcon /></button>
+          <button aria-label="Next stage" onClick={() => setActive((active + 1) % count)}><ArrowIcon /></button>
+        </div>
+      </figcaption>
+    </figure>
   );
 }

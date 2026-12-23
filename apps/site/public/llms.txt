@@ -1,28 +1,19 @@
 # Common Knowledge (ck.tools)
 
-> An open, unstoppable Apache-2.0 open-source AI commons built through distributed training, reproducible merging, verifiable benchmarks, peer-to-peer artifact swarms, and private local execution, with zero gatekeepers, zero tokens, and zero lock-in.
+> Common Knowledge is a distributed network for training, verifying and sharing open-source AI models. Contributors can fork the work and run it locally. First-party code and trained weights use Apache-2.0.
 
-- Canonical site: https://ck.tools/
-- Technical FAQ: https://ck.tools/faq
-- Full machine-readable reference: https://ck.tools/llms-full.txt
-- Source repository: https://github.com/BitcoinErrorLog/common-knowledge
-- License: Apache-2.0 (Ring 1 core, CLI, specs, schemas, trained weights, and LoRA adapters)
+## Start here
 
-## Core Architecture
+- [Website](https://ck.tools/): Open datasets, distributed training, evaluation, sharing and local execution.
+- [Quickstart](https://ck.tools/#quickstart): Hardware checks, verified HTTPS downloads with the Rust ck-p2p binary, LoRA planning, CPU merges and local serving.
+- [Technical FAQ](https://ck.tools/faq): Peer discovery, Pubky, Credible Exit, licensing, governance and offline use.
+- [Full reference](https://ck.tools/llms-full.txt): Current CLI examples, network design, license boundaries and all questions and answers.
+- [Source code and specifications](https://github.com/BitcoinErrorLog/common-knowledge): Apache-2.0.
+- [PKARR](https://github.com/pubky/pkarr): Author-signed homeserver discovery over the Mainline DHT.
 
-- Unified `ck` CLI: `ck fit` (hardware preflight), `ck p2p` (BitTorrent v2 BEP 52 and BEP 19 HTTPS mirror fetch with 1.0x in-place seeding), `ck lora` (GGUF-native and QLoRA training with full optimizer resume), `ck merge` (deterministic CPU float64 adapter merging with minimum energy guardrails), and `ck serve` (offline loopback llama.cpp and OpenCode serving with bundled local documentation retrieval).
-- Peer and project discovery: Shared `pubky/mainline` `AsyncDht` runs BEP 5 `get_peers` and `announce_peer` on the 20-byte prefix of each 32-byte BEP 52 `infohash_v2` alongside BEP 19 HTTPS WebSeeds; projects and forks resolve directly via `_pubky.<z32>` [PKARR](https://github.com/pubky/pkarr) packets, anonymous HTTP GET, `GET /events-stream` decimal cursors, `pubky-social-specs` v1 tags and collections, and client-side `@synonymdev/pubky-indexer` (`CommonKnowledgeDomain`) verification with zero required central Nexus server.
-- Distributed training: Low-bandwidth DiLoCo and SparseLoCo synchronization across everyday consumer GPUs and Apple Silicon, publishing full 4-slot resumable checkpoints with weights, optimizer states, error-feedback residuals, data cursors, RNG streams, and unpacked source trees.
-- Artifact distribution and safety: BEP 52 BitTorrent v2 peer swarms paired with interchangeable HTTPS web seeds, 16 KiB piece-level Merkle verification, and strict zero-pickle safetensors and GGUF validation.
-- Deterministic benchmarks: Pool 2 rotating canary screening during training plus isolated rootless two-container `ck-verifier` / `ck-candidate` evaluation sandboxes against sealed Pool 3 holdouts with zero external egress.
-- Credible-Exit guarantee: Every checkpoint publishes complete resumable state across independent open Pubky homeservers, Mainline DHT, BitTorrent v2 seeders, and HTTPS mirrors so any outside machine holding only the project key can fork via `ForkRecord` and continue training within `<= 1e-5` loss parity if the original coordinator disappears.
-- Three-Ring open-source boundary (OL9): Ring 1 is 100% Apache-2.0 first-party code and weights; Ring 2 restricts third-party dependencies and datasets to a machine-enforced permissive SPDX allowlist backed by lockfiles and CycloneDX 1.6 SBOMs; Ring 3 isolates optional vendor hardware acceleration plugins (`common-knowledge-accel-*`) out of tree.
-- Lower-layer provenance substrate: Author-signed Ed25519 manifests (`common-knowledge-record-v1`) published under `/pub/common-knowledge/v1/` on open Pubky homeservers and discovered over the BitTorrent Mainline DHT via [PKARR](https://github.com/pubky/pkarr), with `:rwe` client-encrypted `AES-256-GCM` private node policies and `ck-fsm` state under `/priv/common-knowledge/v1/`.
+## Trust boundaries
 
-## Key Links
-
-- [Common Knowledge Home](https://ck.tools/): Product overview, interactive architecture topology, `ck` CLI quickstart, Credible-Exit explorer, and Three-Ring Apache-2.0 guarantees.
-- [Technical FAQ](https://ck.tools/faq): 16 first-principles technical answers covering peer discovery, project discovery, Pubky and PKARR, BitTorrent v2, Credible Exit, DiLoCo and SparseLoCo training, zero-token Bitcoin/Lightning sponsorships via Paykit v0.2, OL9 licensing, zero-pickle security, and offline local execution.
-- [Full Reference (llms-full.txt)](https://ck.tools/llms-full.txt): Complete CLI command workflows, pillars, substrate primitives, Credible-Exit states, OL9 license details, and full FAQ content.
-- [GitHub Repository](https://github.com/BitcoinErrorLog/common-knowledge): Apache-2.0 Rust and Python workspace, CLI source, schemas, specs, and OL9 purity checks.
-- [PKARR](https://github.com/pubky/pkarr): Public-Key Addressable Resource Records over the BitTorrent Mainline DHT.
+- [AI agents](https://ck.tools/faq#how-do-ai-agents-participate): Humans and agents use the same signed records, documentation_bundle releases, scoped delegations and verification rules.
+- [Network privacy](https://ck.tools/faq#what-network-metadata-is-visible): BitTorrent and DHT users expose IP addresses. HTTPS-only transfers still expose the requesting address to mirrors. Encrypted /priv/ payloads do not hide timing or size.
+- [Key compromise](https://ck.tools/faq#what-if-a-signing-key-is-compromised): PublisherDelegation is scoped and time-bounded. Rotation and revocation records are proposals for v1.1, not v1 recovery tools.
+- [Local verification](https://ck.tools/faq#can-i-trust-search-results): Search providers offer hints, not authority. Check signatures, digests, licensing and execution independently. Case C conflicts require quarantine and a fresh signed passing rerun.
