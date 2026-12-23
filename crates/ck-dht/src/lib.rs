@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Sole Mainline DHT owner (`ck-dht`) bridging BEP 5 (`find_node`/`get_peers`/`announce_peer` on
-//! `btih_v2[0..20]`), BEP 32 (`nodes6`), BEP 43 (`ro=1`), and BEP 44 mutable PKARR signed DNS
-//! packets on a single UDP socket and actor thread with bounded XOR-distance Kademlia routing.
+//! `btih_v2[0..20]`), BEP 32 (`nodes6` and IPv6 peers), BEP 42 (node-ID verification), BEP 43
+//! (`ro=1`), and BEP 44 mutable PKARR signed DNS packets on a single UDP socket and actor thread
+//! with ping-before-evict Kademlia routing and optional persisted state.
 
 #![forbid(unsafe_code)]
 
@@ -11,9 +12,14 @@ pub mod pkarr;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs, UdpSocket,
 };
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -33,7 +39,6 @@ pub const DEFAULT_BOOTSTRAP_NODES: &[&str] = &[
     "router.bittorrent.com:6881",
     "dht.transmissionbt.com:6881",
     "dht.libtorrent.org:25401",
-    "relay.pkarr.org:6881",
 ];
 pub const DEFAULT_KRPC_TIMEOUT: Duration = Duration::from_secs(2);
 pub const TOKEN_ROTATION_INTERVAL: Duration = Duration::from_secs(300);
@@ -42,10 +47,14 @@ pub const KADEMLIA_ALPHA: usize = 3;
 pub const MAX_ITERATIVE_HOPS: usize = 16;
 pub const MAX_ITERATIVE_QUERIES: usize = 64;
 pub const MAX_PENDING_QUERIES: usize = 4_096;
+pub const MAX_EVICTION_PROBES: usize = 64;
 pub const MAX_PEER_INFO_HASHES: usize = 1_024;
 pub const MAX_PEERS_PER_INFO_HASH: usize = 256;
 pub const MAX_MUTABLE_ITEMS: usize = 1_024;
 const MAX_HIGHEST_SEEN_KEYS: usize = 4_096;
+const MAX_PERSISTED_NODES: usize = 160 * KADEMLIA_K;
+const MAX_PERSISTED_STATE_BYTES: u64 = 4 * 1024 * 1024;
+pub const PERSISTED_STATE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DhtError {
@@ -83,14 +92,152 @@ pub struct CompactNodeInfo {
     pub addr: SocketAddr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOutcome {
+    Inserted,
+    Refreshed,
+    Rejected,
+    BucketFull { incumbent: CompactNodeInfo },
+}
+
 pub fn xor_distance(a: &[u8; 20], b: &[u8; 20]) -> [u8; 20] {
     std::array::from_fn(|i| a[i] ^ b[i])
+}
+
+pub fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
+            None => SocketAddr::V6(SocketAddrV6::new(*v6.ip(), v6.port(), 0, 0)),
+        },
+        SocketAddr::V4(_) => addr,
+    }
+}
+
+pub fn is_public_routable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            let blocked = matches!(a, 0 | 10 | 127 | 224..=255)
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && (b == 168 || (b == 0 && matches!(c, 0 | 2))))
+                || (a == 198 && (matches!(b, 18 | 19) || (b == 51 && c == 100)))
+                || (a == 203 && b == 0 && c == 113);
+            !blocked
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_routable_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            let special = (s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0DB8))
+                || s[0] == 0x2002
+                || (s[0] == 0x3FFF && s[1] < 0x1000);
+            (s[0] & 0xE000) == 0x2000 && !special
+        }
+    }
+}
+
+pub fn is_routable_dht_addr_with_policy(addr: SocketAddr, allow_private_addrs: bool) -> bool {
+    let addr = normalize_socket_addr(addr);
+    if addr.port() == 0 {
+        return false;
+    }
+    let basic_ok = match addr.ip() {
+        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast(),
+        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast(),
+    };
+    if !basic_ok {
+        return false;
+    }
+    allow_private_addrs || is_public_routable_ip(addr.ip())
+}
+
+pub fn is_routable_dht_addr(addr: SocketAddr) -> bool {
+    is_routable_dht_addr_with_policy(addr, false)
+}
+
+fn same_pub_subnet(a: IpAddr, b: IpAddr) -> bool {
+    if !is_public_routable_ip(a) || !is_public_routable_ip(b) {
+        return false;
+    }
+    let na = match a {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(a, IpAddr::V4),
+        IpAddr::V4(_) => a,
+    };
+    let nb = match b {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(b, IpAddr::V4),
+        IpAddr::V4(_) => b,
+    };
+    match (na, nb) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => x.octets()[..3] == y.octets()[..3],
+        (IpAddr::V6(x), IpAddr::V6(y)) => x.octets()[..6] == y.octets()[..6],
+        _ => false,
+    }
+}
+
+fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    !crc
+}
+
+fn bep42_crc(ip: IpAddr, rand_byte: u8) -> u32 {
+    const V4_MASK: [u8; 4] = [0x03, 0x0f, 0x3f, 0xff];
+    const V6_MASK: [u8; 8] = [0x01, 0x03, 0x07, 0x0f, 0x1f, 0x3f, 0x7f, 0xff];
+    let r = rand_byte & 0x07;
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let mut m = v4.octets();
+            for i in 0..4 {
+                m[i] &= V4_MASK[i];
+            }
+            m[0] |= r << 5;
+            crc32c(&m)
+        }
+        IpAddr::V6(v6) => {
+            let o = v6.octets();
+            let mut m = [0u8; 8];
+            for i in 0..8 {
+                m[i] = o[i] & V6_MASK[i];
+            }
+            m[0] |= r << 5;
+            crc32c(&m)
+        }
+    }
+}
+
+pub fn generate_bep42_node_id(ip: IpAddr, mut entropy: [u8; 20]) -> [u8; 20] {
+    let crc = bep42_crc(ip, entropy[19]);
+    entropy[0] = ((crc >> 24) & 0xff) as u8;
+    entropy[1] = ((crc >> 16) & 0xff) as u8;
+    entropy[2] = (((crc >> 8) & 0xf8) as u8) | (entropy[2] & 0x07);
+    entropy
+}
+
+pub fn is_valid_bep42_node_id(id: &[u8; 20], ip: IpAddr) -> bool {
+    let crc = bep42_crc(ip, id[19]);
+    id[0] == ((crc >> 24) & 0xff) as u8
+        && id[1] == ((crc >> 16) & 0xff) as u8
+        && (id[2] & 0xf8) == (((crc >> 8) & 0xf8) as u8)
 }
 
 pub fn encode_compact_nodes(nodes: &[CompactNodeInfo]) -> (Vec<u8>, Vec<u8>) {
     let (mut v4, mut v6) = (Vec::new(), Vec::new());
     for n in nodes {
-        match n.addr {
+        match normalize_socket_addr(n.addr) {
             SocketAddr::V4(a) if a.port() > 0 => {
                 v4.extend_from_slice(&n.id);
                 v4.extend_from_slice(&a.ip().octets());
@@ -107,28 +254,10 @@ pub fn encode_compact_nodes(nodes: &[CompactNodeInfo]) -> (Vec<u8>, Vec<u8>) {
     (v4, v6)
 }
 
-pub fn is_routable_dht_addr(addr: SocketAddr) -> bool {
-    if addr.port() == 0 {
-        return false;
-    }
-    match addr.ip() {
-        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast(),
-        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast(),
-    }
-}
-
-fn same_pub_subnet(a: IpAddr, b: IpAddr) -> bool {
-    if a.is_loopback() || b.is_loopback() {
-        return false;
-    }
-    match (a, b) {
-        (IpAddr::V4(x), IpAddr::V4(y)) => x.octets()[..3] == y.octets()[..3],
-        (IpAddr::V6(x), IpAddr::V6(y)) => x.octets()[..6] == y.octets()[..6],
-        _ => false,
-    }
-}
-
-pub fn decode_compact_nodes_v4(raw: &[u8]) -> Vec<CompactNodeInfo> {
+pub fn decode_compact_nodes_v4_with_policy(
+    raw: &[u8],
+    allow_private_addrs: bool,
+) -> Vec<CompactNodeInfo> {
     if raw.len() % 26 != 0 {
         return Vec::new();
     }
@@ -138,7 +267,36 @@ pub fn decode_compact_nodes_v4(raw: &[u8]) -> Vec<CompactNodeInfo> {
                 Ipv4Addr::new(c[20], c[21], c[22], c[23]),
                 u16::from_be_bytes([c[24], c[25]]),
             ));
-            is_routable_dht_addr(addr).then(|| CompactNodeInfo {
+            is_routable_dht_addr_with_policy(addr, allow_private_addrs).then(|| CompactNodeInfo {
+                id: c[..20].try_into().unwrap(),
+                addr,
+            })
+        })
+        .collect()
+}
+
+pub fn decode_compact_nodes_v4(raw: &[u8]) -> Vec<CompactNodeInfo> {
+    decode_compact_nodes_v4_with_policy(raw, false)
+}
+
+pub fn decode_compact_nodes_v6_with_policy(
+    raw: &[u8],
+    allow_private_addrs: bool,
+) -> Vec<CompactNodeInfo> {
+    if raw.len() % 38 != 0 {
+        return Vec::new();
+    }
+    raw.chunks_exact(38)
+        .filter_map(|c| {
+            let oct: [u8; 16] = c[20..36].try_into().unwrap();
+            let p = u16::from_be_bytes([c[36], c[37]]);
+            let addr = normalize_socket_addr(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(oct),
+                p,
+                0,
+                0,
+            )));
+            is_routable_dht_addr_with_policy(addr, allow_private_addrs).then(|| CompactNodeInfo {
                 id: c[..20].try_into().unwrap(),
                 addr,
             })
@@ -147,32 +305,67 @@ pub fn decode_compact_nodes_v4(raw: &[u8]) -> Vec<CompactNodeInfo> {
 }
 
 pub fn decode_compact_nodes_v6(raw: &[u8]) -> Vec<CompactNodeInfo> {
-    if raw.len() % 38 != 0 {
-        return Vec::new();
+    decode_compact_nodes_v6_with_policy(raw, false)
+}
+
+fn encode_compact_peer(addr: SocketAddr) -> Option<Vec<u8>> {
+    match normalize_socket_addr(addr) {
+        SocketAddr::V4(p) if p.port() > 0 => {
+            let (o, b) = (p.ip().octets(), p.port().to_be_bytes());
+            Some(vec![o[0], o[1], o[2], o[3], b[0], b[1]])
+        }
+        SocketAddr::V6(p) if p.port() > 0 => {
+            let mut out = Vec::with_capacity(18);
+            out.extend_from_slice(&p.ip().octets());
+            out.extend_from_slice(&p.port().to_be_bytes());
+            Some(out)
+        }
+        _ => None,
     }
-    raw.chunks_exact(38)
-        .filter_map(|c| {
-            let oct: [u8; 16] = c[20..36].try_into().unwrap();
-            let p = u16::from_be_bytes([c[36], c[37]]);
-            let addr = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(oct), p, 0, 0));
-            is_routable_dht_addr(addr).then(|| CompactNodeInfo {
-                id: c[..20].try_into().unwrap(),
-                addr,
-            })
-        })
-        .collect()
+}
+
+fn decode_compact_peer(raw: &[u8], allow_private_addrs: bool) -> Option<SocketAddr> {
+    let addr = match raw.len() {
+        6 => SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]),
+            u16::from_be_bytes([raw[4], raw[5]]),
+        )),
+        18 => {
+            let oct: [u8; 16] = raw[..16].try_into().ok()?;
+            let port = u16::from_be_bytes([raw[16], raw[17]]);
+            normalize_socket_addr(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(oct),
+                port,
+                0,
+                0,
+            )))
+        }
+        _ => return None,
+    };
+    is_routable_dht_addr_with_policy(addr, allow_private_addrs).then_some(addr)
 }
 
 #[derive(Debug, Clone)]
 pub struct RoutingTable {
     self_id: [u8; 20],
     buckets: Vec<VecDeque<CompactNodeInfo>>,
+    allow_private_addrs: bool,
+    enforce_bep42: bool,
 }
 impl RoutingTable {
     pub fn new(self_id: [u8; 20]) -> Self {
+        Self::new_with_policy(self_id, false, true)
+    }
+    pub fn new_with_policy(
+        self_id: [u8; 20],
+        allow_private_addrs: bool,
+        enforce_bep42: bool,
+    ) -> Self {
         Self {
             self_id,
             buckets: vec![VecDeque::new(); 160],
+            allow_private_addrs,
+            enforce_bep42,
         }
     }
     fn bucket_idx(&self, id: &[u8; 20]) -> Option<usize> {
@@ -181,12 +374,26 @@ impl RoutingTable {
             .enumerate()
             .find_map(|(i, &b)| (b != 0).then_some(i * 8 + b.leading_zeros() as usize))
     }
-    pub fn insert(&mut self, node: CompactNodeInfo) {
-        let Some(bi) = is_routable_dht_addr(node.addr)
-            .then(|| self.bucket_idx(&node.id))
-            .flatten()
-        else {
-            return;
+    fn node_policy_ok(&self, node: &CompactNodeInfo) -> bool {
+        let addr = normalize_socket_addr(node.addr);
+        if !is_routable_dht_addr_with_policy(addr, self.allow_private_addrs) {
+            return false;
+        }
+        if self.enforce_bep42
+            && is_public_routable_ip(addr.ip())
+            && !is_valid_bep42_node_id(&node.id, addr.ip())
+        {
+            return false;
+        }
+        true
+    }
+    pub fn insert_checked(&mut self, mut node: CompactNodeInfo) -> InsertOutcome {
+        node.addr = normalize_socket_addr(node.addr);
+        if !self.node_policy_ok(&node) {
+            return InsertOutcome::Rejected;
+        }
+        let Some(bi) = self.bucket_idx(&node.id) else {
+            return InsertOutcome::Rejected;
         };
         if let Some(p) = self.buckets[bi]
             .iter()
@@ -194,21 +401,86 @@ impl RoutingTable {
         {
             self.buckets[bi].remove(p);
             self.buckets[bi].push_back(node);
-            return;
-        }
-        if self.buckets[bi].len() >= KADEMLIA_K {
-            return;
+            return InsertOutcome::Refreshed;
         }
         let sub_clash = self.buckets[bi]
             .iter()
             .any(|n| n.addr != node.addr && same_pub_subnet(n.addr.ip(), node.addr.ip()));
         if sub_clash {
-            return;
+            return InsertOutcome::Rejected;
+        }
+        if self.buckets[bi].len() >= KADEMLIA_K {
+            let incumbent = self.buckets[bi][0];
+            return InsertOutcome::BucketFull { incumbent };
         }
         for bk in &mut self.buckets {
             bk.retain(|n| n.id != node.id && n.addr != node.addr);
         }
         self.buckets[bi].push_back(node);
+        InsertOutcome::Inserted
+    }
+    pub fn insert(&mut self, node: CompactNodeInfo) -> bool {
+        matches!(
+            self.insert_checked(node),
+            InsertOutcome::Inserted | InsertOutcome::Refreshed
+        )
+    }
+    pub fn keep_incumbent(&mut self, mut incumbent: CompactNodeInfo) {
+        incumbent.addr = normalize_socket_addr(incumbent.addr);
+        let Some(bi) = self.bucket_idx(&incumbent.id) else {
+            return;
+        };
+        if let Some(p) = self.buckets[bi]
+            .iter()
+            .position(|n| n.id == incumbent.id && n.addr == incumbent.addr)
+        {
+            self.buckets[bi].remove(p);
+            self.buckets[bi].push_back(incumbent);
+        }
+    }
+    pub fn replace_dead_incumbent(
+        &mut self,
+        mut dead_incumbent: CompactNodeInfo,
+        mut candidate: CompactNodeInfo,
+    ) -> bool {
+        dead_incumbent.addr = normalize_socket_addr(dead_incumbent.addr);
+        candidate.addr = normalize_socket_addr(candidate.addr);
+        if !self.node_policy_ok(&candidate) {
+            return false;
+        }
+        let Some(bi) = self.bucket_idx(&dead_incumbent.id) else {
+            return false;
+        };
+        if self.bucket_idx(&candidate.id) != Some(bi) {
+            return false;
+        }
+        let Some(pos) = self.buckets[bi]
+            .iter()
+            .position(|n| n.id == dead_incumbent.id && n.addr == dead_incumbent.addr)
+        else {
+            return false;
+        };
+        if pos != 0 {
+            return false;
+        }
+        let sub_clash = self.buckets[bi].iter().enumerate().any(|(i, n)| {
+            i != pos
+                && n.addr != candidate.addr
+                && same_pub_subnet(n.addr.ip(), candidate.addr.ip())
+        });
+        if sub_clash {
+            return false;
+        }
+        self.buckets[bi].remove(pos);
+        for bk in &mut self.buckets {
+            bk.retain(|n| n.id != candidate.id && n.addr != candidate.addr);
+        }
+        if self.buckets[bi].len() < KADEMLIA_K {
+            self.buckets[bi].push_back(candidate);
+            true
+        } else {
+            false
+        }
     }
     pub fn closest(&self, target: &[u8; 20], limit: usize) -> Vec<CompactNodeInfo> {
         let mut all: Vec<_> = self
@@ -219,6 +491,12 @@ impl RoutingTable {
         all.sort_by_key(|n| (xor_distance(&n.id, target), n.id));
         all.truncate(limit);
         all
+    }
+    pub fn all_nodes(&self) -> Vec<CompactNodeInfo> {
+        self.buckets
+            .iter()
+            .flat_map(|b| b.iter().copied())
+            .collect()
     }
     pub fn len(&self) -> usize {
         self.buckets.iter().map(VecDeque::len).sum()
@@ -233,6 +511,50 @@ pub struct DhtPrivacyConfig {
     pub serve_dht: bool,
     pub announce_peer: bool,
     pub publish_pkarr: bool,
+    #[serde(default)]
+    pub allow_private_addrs: bool,
+}
+impl DhtPrivacyConfig {
+    pub fn public(serve_dht: bool, announce_peer: bool, publish_pkarr: bool) -> Self {
+        Self {
+            serve_dht,
+            announce_peer,
+            publish_pkarr,
+            allow_private_addrs: false,
+        }
+    }
+    pub fn local_testnet(serve_dht: bool, announce_peer: bool, publish_pkarr: bool) -> Self {
+        Self {
+            serve_dht,
+            announce_peer,
+            publish_pkarr,
+            allow_private_addrs: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedNodeEntry {
+    pub id_hex: String,
+    pub addr: SocketAddr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedHighWater {
+    pub pubkey_hex: String,
+    pub seq: u64,
+    pub encoded_dns_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersistedDhtState {
+    pub version: u32,
+    pub node_id_hex: String,
+    pub routing_nodes: Vec<PersistedNodeEntry>,
+    pub highest_seen: Vec<PersistedHighWater>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +575,15 @@ impl LibtorrentDhtBridgeConfig {
         peers: &[SocketAddrV4],
         ws: Vec<String>,
     ) -> Result<Self, DhtError> {
+        let addrs: Vec<SocketAddr> = peers.iter().copied().map(SocketAddr::V4).collect();
+        Self::new_with_addrs(btih, listen, &addrs, ws)
+    }
+    pub fn new_with_addrs(
+        btih: &str,
+        listen: impl Into<String>,
+        peers: &[SocketAddr],
+        ws: Vec<String>,
+    ) -> Result<Self, DhtError> {
         let cfg = Self {
             enable_dht: false,
             enable_upnp: false,
@@ -260,7 +591,10 @@ impl LibtorrentDhtBridgeConfig {
             enable_lsd: false,
             listen_interfaces: listen.into(),
             dht_info_hash_hex: hex::encode(btih_v2_to_dht_id(btih)?),
-            injected_peers: peers.iter().map(ToString::to_string).collect(),
+            injected_peers: peers
+                .iter()
+                .map(|a| normalize_socket_addr(*a).to_string())
+                .collect(),
             web_seeds: ws,
         };
         cfg.validate()?;
@@ -303,6 +637,9 @@ pub fn project_dht_topic_id(project_uri: &str) -> [u8; 20] {
 type PendingTx = mpsc::Sender<(SocketAddr, BVal)>;
 type BatchQuery = (SocketAddr, &'static str, BTreeMap<Vec<u8>, BVal>);
 type BatchResp = (SocketAddr, Result<BVal, DhtError>);
+type EvictionProbe = (CompactNodeInfo, CompactNodeInfo, Instant);
+type EvictionPing = (SocketAddr, Vec<u8>);
+type InflightLookup = (Vec<u8>, Option<[u8; 20]>, Instant);
 
 #[derive(Debug, Clone)]
 struct HighWater {
@@ -333,13 +670,16 @@ struct ActorState {
     token_secret_prev: [u8; 32],
     token_rotated_at: Instant,
     privacy: DhtPrivacyConfig,
-    peers: HashMap<[u8; 20], BTreeSet<SocketAddrV4>>,
+    peers: HashMap<[u8; 20], BTreeSet<SocketAddr>>,
     peer_order: VecDeque<[u8; 20]>,
     max_peer_hashes: usize,
     mutable_store: HashMap<[u8; 20], MutableItem>,
     mutable_order: VecDeque<[u8; 20]>,
     max_mutable_items: usize,
     pending: HashMap<(Vec<u8>, SocketAddr), PendingTx>,
+    eviction_probes: HashMap<(Vec<u8>, SocketAddr), EvictionProbe>,
+    probing_incumbents: HashSet<SocketAddr>,
+    probe_timeout: Duration,
     pkarr_cache: PkarrLruCache,
     highest_seen: HashMap<[u8; 32], HighWater>,
     highest_seen_order: VecDeque<[u8; 32]>,
@@ -371,7 +711,7 @@ impl ActorState {
     fn compute_token(secret: &[u8; 32], addr: SocketAddr) -> [u8; 8] {
         let mut h = blake3::Hasher::new();
         h.update(secret);
-        match addr.ip() {
+        match normalize_socket_addr(addr).ip() {
             IpAddr::V4(v) => h.update(&v.octets()),
             IpAddr::V6(v) => h.update(&v.octets()),
         };
@@ -398,7 +738,8 @@ impl ActorState {
             }
         }
     }
-    fn insert_peer(&mut self, ih: [u8; 20], peer: SocketAddrV4) {
+    fn insert_peer(&mut self, ih: [u8; 20], peer: SocketAddr) {
+        let peer = normalize_socket_addr(peer);
         Self::cap_evict(
             &mut self.peers,
             &mut self.peer_order,
@@ -428,28 +769,25 @@ impl ActorState {
         self.mutable_store.insert(tgt, item);
         lru_touch(&mut self.mutable_order, tgt);
     }
-    fn record_highest_valid(&mut self, pk: [u8; 32], pkt: &SignedPacket) {
+    fn merge_high_water(&mut self, pk: [u8; 32], seq: u64, encoded_dns: Option<Vec<u8>>) {
         Self::cap_evict(
             &mut self.highest_seen,
             &mut self.highest_seen_order,
             MAX_HIGHEST_SEEN_KEYS,
             &pk,
         );
-        let cand = (pkt.timestamp_us, Some(pkt.encoded_dns.as_slice()));
-        if self
-            .highest_seen
-            .get(&pk)
-            .is_none_or(|c| cand > (c.seq, c.encoded_dns.as_deref()))
-        {
-            self.highest_seen.insert(
-                pk,
-                HighWater {
-                    seq: pkt.timestamp_us,
-                    encoded_dns: Some(pkt.encoded_dns.clone()),
-                },
-            );
+        let cand = (seq, encoded_dns.as_deref());
+        let should_update = self.highest_seen.get(&pk).is_none_or(|c| {
+            let cur = (c.seq, c.encoded_dns.as_deref());
+            cand.0 > cur.0 || (cand.0 == cur.0 && cand.1 > cur.1)
+        });
+        if should_update {
+            self.highest_seen.insert(pk, HighWater { seq, encoded_dns });
         }
         lru_touch(&mut self.highest_seen_order, pk);
+    }
+    fn record_highest_valid(&mut self, pk: [u8; 32], pkt: &SignedPacket) {
+        self.merge_high_water(pk, pkt.timestamp_us, Some(pkt.encoded_dns.clone()));
     }
     fn record_highest_invalid(&mut self, pk: [u8; 32], seq: u64) {
         Self::cap_evict(
@@ -469,6 +807,137 @@ impl ActorState {
         }
         lru_touch(&mut self.highest_seen_order, pk);
     }
+    fn prepare_eviction_ping(
+        &mut self,
+        incumbent: CompactNodeInfo,
+        candidate: CompactNodeInfo,
+    ) -> Option<(SocketAddr, Vec<u8>)> {
+        let inc_addr = normalize_socket_addr(incumbent.addr);
+        if self.eviction_probes.len() >= MAX_EVICTION_PROBES
+            || !self.probing_incumbents.insert(inc_addr)
+        {
+            return None;
+        }
+        let Ok(tx) = csprng_bytes::<8>() else {
+            self.probing_incumbents.remove(&inc_addr);
+            return None;
+        };
+        let tx_vec = tx.to_vec();
+        let wire = build_krpc_query(
+            &tx_vec,
+            self.node_id,
+            !self.privacy.serve_dht,
+            "ping",
+            BTreeMap::new(),
+        );
+        self.eviction_probes
+            .insert((tx_vec, inc_addr), (incumbent, candidate, Instant::now()));
+        Some((inc_addr, wire))
+    }
+    fn reap_expired_eviction_probes(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<(Vec<u8>, SocketAddr)> = self
+            .eviction_probes
+            .iter()
+            .filter(|(_, (_, _, sent_at))| {
+                now.saturating_duration_since(*sent_at) >= self.probe_timeout
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired {
+            if let Some((incumbent, candidate, _)) = self.eviction_probes.remove(&key) {
+                self.probing_incumbents.remove(&key.1);
+                self.routing.replace_dead_incumbent(incumbent, candidate);
+            }
+        }
+    }
+}
+
+fn build_krpc_query(
+    tx: &[u8],
+    nid: [u8; 20],
+    ro: bool,
+    q: &str,
+    mut args: BTreeMap<Vec<u8>, BVal>,
+) -> Vec<u8> {
+    args.insert(b"id".to_vec(), BVal::bytes(nid));
+    let mut msg = BTreeMap::from([
+        (b"t".to_vec(), BVal::bytes(tx)),
+        (b"y".to_vec(), BVal::str("q")),
+        (b"q".to_vec(), BVal::str(q)),
+        (b"a".to_vec(), BVal::Dict(args)),
+    ]);
+    if ro {
+        msg.insert(b"ro".to_vec(), BVal::Int(1));
+    }
+    encode(&BVal::Dict(msg))
+}
+
+fn parse_krpc_response(resp: BVal) -> Result<BVal, DhtError> {
+    if resp.get_str(b"y") == Some("e") {
+        let el = resp.dict_get(b"e").and_then(BVal::as_list);
+        let code = el
+            .and_then(|l| l.first())
+            .and_then(BVal::as_int)
+            .unwrap_or(201);
+        let message = el
+            .and_then(|l| l.get(1))
+            .and_then(BVal::as_str)
+            .unwrap_or("err")
+            .into();
+        Err(DhtError::KrpcError { code, message })
+    } else {
+        Ok(resp)
+    }
+}
+
+fn schedule_or_insert_node(
+    sock: &UdpSocket,
+    state: &Arc<Mutex<ActorState>>,
+    candidate: CompactNodeInfo,
+) {
+    let ping_req = {
+        let mut g = state.lock().unwrap();
+        match g.routing.insert_checked(candidate) {
+            InsertOutcome::BucketFull { incumbent } => {
+                g.prepare_eviction_ping(incumbent, candidate)
+            }
+            _ => None,
+        }
+    };
+    if let Some((addr, wire)) = ping_req {
+        let _ = sock.send_to(&wire, addr);
+    }
+}
+
+fn atomic_write_state_file(path: &Path, bytes: &[u8]) -> Result<(), DhtError> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if dir != Path::new(".") {
+        fs::create_dir_all(dir).map_err(ioe)?;
+    }
+    let tag = hex::encode(csprng_bytes::<16>()?);
+    let tmp = PathBuf::from(format!("{}.{tag}.tmp", path.display()));
+    let res = (|| -> Result<(), DhtError> {
+        let mut oo = OpenOptions::new();
+        oo.create_new(true).write(true);
+        #[cfg(unix)]
+        oo.mode(0o600);
+        let mut f = oo.open(&tmp).map_err(ioe)?;
+        #[cfg(unix)]
+        f.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(ioe)?;
+        f.write_all(bytes).map_err(ioe)?;
+        f.sync_all().map_err(ioe)?;
+        fs::rename(&tmp, path).map_err(ioe)?;
+        File::open(dir).map_err(ioe)?.sync_all().map_err(ioe)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 #[derive(Clone, Copy)]
@@ -480,7 +949,7 @@ enum LookupKind {
 
 struct LookupResult {
     responded: Vec<(CompactNodeInfo, Option<Vec<u8>>)>,
-    peers: BTreeSet<SocketAddrV4>,
+    peers: BTreeSet<SocketAddr>,
     items: Vec<MutableItem>,
 }
 
@@ -490,6 +959,7 @@ pub struct CkDhtNode {
     state: Arc<Mutex<ActorState>>,
     running: Arc<AtomicBool>,
     timeout: Duration,
+    state_path: Option<PathBuf>,
     actor: Option<JoinHandle<()>>,
 }
 
@@ -510,7 +980,13 @@ impl CkDhtNode {
         mm: usize,
         to: Duration,
     ) -> Result<Self, DhtError> {
-        Self::bind_with_node_id(a, p, csprng_bytes::<20>()?, mp, mm, to)
+        let raw_id = csprng_bytes::<20>()?;
+        let id = if is_public_routable_ip(a.ip()) {
+            generate_bep42_node_id(a.ip(), raw_id)
+        } else {
+            raw_id
+        };
+        Self::bind_with_node_id(a, p, id, mp, mm, to)
     }
     pub fn bind_with_node_id(
         a: SocketAddr,
@@ -520,14 +996,57 @@ impl CkDhtNode {
         mm: usize,
         timeout: Duration,
     ) -> Result<Self, DhtError> {
+        Self::bind_internal(a, p, id, mp, mm, timeout, None)
+    }
+    pub fn bind_with_persisted_state(
+        bind_addr: SocketAddr,
+        privacy: DhtPrivacyConfig,
+        state_path: &Path,
+        timeout: Duration,
+    ) -> Result<Self, DhtError> {
+        let loaded = Self::load_persisted_state(state_path)?;
+        let id = match &loaded {
+            Some(ps) => decode_hex_fixed::<20>(&ps.node_id_hex)?,
+            None => {
+                let raw = csprng_bytes::<20>()?;
+                if is_public_routable_ip(bind_addr.ip()) {
+                    generate_bep42_node_id(bind_addr.ip(), raw)
+                } else {
+                    raw
+                }
+            }
+        };
+        let node = Self::bind_internal(
+            bind_addr,
+            privacy,
+            id,
+            MAX_PEER_INFO_HASHES,
+            MAX_MUTABLE_ITEMS,
+            timeout,
+            Some(state_path.to_path_buf()),
+        )?;
+        if let Some(ps) = loaded {
+            node.import_persisted_state(&ps)?;
+        }
+        Ok(node)
+    }
+    fn bind_internal(
+        a: SocketAddr,
+        p: DhtPrivacyConfig,
+        id: [u8; 20],
+        mp: usize,
+        mm: usize,
+        timeout: Duration,
+        state_path: Option<PathBuf>,
+    ) -> Result<Self, DhtError> {
         let socket = UdpSocket::bind(a).map_err(ioe)?;
-        let local_addr = socket.local_addr().map_err(ioe)?;
+        let local_addr = normalize_socket_addr(socket.local_addr().map_err(ioe)?);
         socket
             .set_read_timeout(Some(Duration::from_millis(20)))
             .map_err(ioe)?;
         let state = Arc::new(Mutex::new(ActorState {
             node_id: id,
-            routing: RoutingTable::new(id),
+            routing: RoutingTable::new_with_policy(id, p.allow_private_addrs, true),
             token_secret_cur: csprng_bytes::<32>()?,
             token_secret_prev: csprng_bytes::<32>()?,
             token_rotated_at: Instant::now(),
@@ -539,6 +1058,9 @@ impl CkDhtNode {
             mutable_order: VecDeque::new(),
             max_mutable_items: mm.max(1),
             pending: HashMap::new(),
+            eviction_probes: HashMap::new(),
+            probing_incumbents: HashSet::new(),
+            probe_timeout: timeout,
             pkarr_cache: PkarrLruCache::new(DEFAULT_CACHE_SIZE),
             highest_seen: HashMap::new(),
             highest_seen_order: VecDeque::new(),
@@ -562,6 +1084,7 @@ impl CkDhtNode {
             state,
             running,
             timeout,
+            state_path,
             actor: Some(actor),
         })
     }
@@ -578,8 +1101,54 @@ impl CkDhtNode {
     pub fn routing_table_len(&self) -> usize {
         self.state.lock().unwrap().routing.len()
     }
-    pub fn insert_routing_node(&self, node: CompactNodeInfo) {
-        self.state.lock().unwrap().routing.insert(node);
+    pub fn routing_nodes(&self) -> Vec<CompactNodeInfo> {
+        self.state.lock().unwrap().routing.all_nodes()
+    }
+    pub fn insert_routing_node(&self, node: CompactNodeInfo) -> bool {
+        self.state.lock().unwrap().routing.insert(node)
+    }
+    pub fn observe_or_insert_node(&self, candidate: CompactNodeInfo) -> bool {
+        let incumbent = {
+            let mut g = self.state.lock().unwrap();
+            match g.routing.insert_checked(candidate) {
+                InsertOutcome::Inserted | InsertOutcome::Refreshed => return true,
+                InsertOutcome::Rejected => return false,
+                InsertOutcome::BucketFull { incumbent } => {
+                    let inc_addr = normalize_socket_addr(incumbent.addr);
+                    if g.probing_incumbents.len() >= MAX_EVICTION_PROBES
+                        || !g.probing_incumbents.insert(inc_addr)
+                    {
+                        return false;
+                    }
+                    incumbent
+                }
+            }
+        };
+        let inc_addr = normalize_socket_addr(incumbent.addr);
+        let alive = matches!(self.ping(inc_addr), Ok(id) if id == incumbent.id);
+        let mut g = self.state.lock().unwrap();
+        g.probing_incumbents.remove(&inc_addr);
+        if alive {
+            g.routing.keep_incumbent(incumbent);
+            false
+        } else {
+            g.routing.replace_dead_incumbent(incumbent, candidate)
+        }
+    }
+    pub fn ping(&self, addr: SocketAddr) -> Result<[u8; 20], DhtError> {
+        let addr = normalize_socket_addr(addr);
+        let allow_priv = self.privacy_config().allow_private_addrs;
+        if !is_routable_dht_addr_with_policy(addr, allow_priv) {
+            return Err(DhtError::PolicyDenied("unroutable ping target".into()));
+        }
+        let res = self.send_batch_queries(vec![(addr, "ping", BTreeMap::new())])?;
+        let (_, r) = res.into_iter().next().ok_or(DhtError::Timeout)?;
+        let resp = r?;
+        let id = resp
+            .dict_get(b"r")
+            .and_then(|d| id20(d, b"id"))
+            .ok_or_else(|| DhtError::Bencode("missing ping id".into()))?;
+        Ok(id)
     }
     pub fn rotate_token_secret_now(&self) {
         self.state.lock().unwrap().rotate_token_secret_now();
@@ -608,43 +1177,136 @@ impl CkDhtNode {
         Ok(g.pkarr_cache.peek_last_known_good(&pk).cloned())
     }
 
+    pub fn export_persisted_state(&self) -> PersistedDhtState {
+        let g = self.state.lock().unwrap();
+        let routing_nodes = g
+            .routing
+            .all_nodes()
+            .into_iter()
+            .take(MAX_PERSISTED_NODES)
+            .map(|n| PersistedNodeEntry {
+                id_hex: hex::encode(n.id),
+                addr: n.addr,
+            })
+            .collect();
+        let mut highest_seen: Vec<PersistedHighWater> = g
+            .highest_seen
+            .iter()
+            .take(MAX_HIGHEST_SEEN_KEYS)
+            .map(|(pk, hw)| PersistedHighWater {
+                pubkey_hex: hex::encode(pk),
+                seq: hw.seq,
+                encoded_dns_hex: hw.encoded_dns.as_ref().map(hex::encode),
+            })
+            .collect();
+        highest_seen.sort_by(|a, b| a.pubkey_hex.cmp(&b.pubkey_hex));
+        PersistedDhtState {
+            version: PERSISTED_STATE_VERSION,
+            node_id_hex: hex::encode(g.node_id),
+            routing_nodes,
+            highest_seen,
+        }
+    }
+    pub fn save_state(&self, path: &Path) -> Result<(), DhtError> {
+        let snap = self.export_persisted_state();
+        let bytes = serde_json::to_vec(&snap).map_err(ioe)?;
+        atomic_write_state_file(path, &bytes)
+    }
+    fn validate_persisted_state(ps: &PersistedDhtState) -> Result<(), DhtError> {
+        if ps.version != PERSISTED_STATE_VERSION {
+            return Err(DhtError::InvalidArg("unsupported state version".into()));
+        }
+        if ps.routing_nodes.len() > MAX_PERSISTED_NODES
+            || ps.highest_seen.len() > MAX_HIGHEST_SEEN_KEYS
+        {
+            return Err(DhtError::PolicyDenied(
+                "persisted state cap exceeded".into(),
+            ));
+        }
+        let _ = decode_hex_fixed::<20>(&ps.node_id_hex)?;
+        for n in &ps.routing_nodes {
+            let _ = decode_hex_fixed::<20>(&n.id_hex)?;
+        }
+        for hw in &ps.highest_seen {
+            let _ = decode_hex_fixed::<32>(&hw.pubkey_hex)?;
+            if let Some(ref h) = hw.encoded_dns_hex {
+                let d = hex::decode(h).map_err(|e| DhtError::InvalidArg(e.to_string()))?;
+                if d.len() > MAX_DNS_PACKET_BYTES {
+                    return Err(DhtError::InvalidArg("persisted DNS exceeds 1000 B".into()));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn load_persisted_state(path: &Path) -> Result<Option<PersistedDhtState>, DhtError> {
+        let md = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(ioe(e)),
+        };
+        if md.file_type().is_symlink() || !md.file_type().is_file() {
+            return Err(DhtError::PolicyDenied("state must be regular file".into()));
+        }
+        if md.len() > MAX_PERSISTED_STATE_BYTES {
+            return Err(DhtError::PolicyDenied("state exceeds byte cap".into()));
+        }
+        let ps: PersistedDhtState = serde_json::from_slice(&fs::read(path).map_err(ioe)?)
+            .map_err(|e| DhtError::InvalidArg(e.to_string()))?;
+        Self::validate_persisted_state(&ps)?;
+        Ok(Some(ps))
+    }
+    pub fn import_persisted_state(&self, ps: &PersistedDhtState) -> Result<usize, DhtError> {
+        Self::validate_persisted_state(ps)?;
+        let mut g = self.state.lock().unwrap();
+        let mut loaded = 0usize;
+        for entry in &ps.routing_nodes {
+            let id = decode_hex_fixed::<20>(&entry.id_hex)?;
+            if g.routing.insert(CompactNodeInfo {
+                id,
+                addr: entry.addr,
+            }) {
+                loaded += 1;
+            }
+        }
+        for hw in &ps.highest_seen {
+            let pk = decode_hex_fixed::<32>(&hw.pubkey_hex)?;
+            let dns = hw
+                .encoded_dns_hex
+                .as_deref()
+                .map(hex::decode)
+                .transpose()
+                .map_err(|e| DhtError::InvalidArg(e.to_string()))?;
+            g.merge_high_water(pk, hw.seq, dns);
+        }
+        Ok(loaded)
+    }
+
     fn send_batch_queries(&self, batch: Vec<BatchQuery>) -> Result<Vec<BatchResp>, DhtError> {
         if batch.is_empty() {
             return Ok(Vec::new());
         }
         let (stx, srx) = mpsc::channel();
-        let order: Vec<SocketAddr> = batch.iter().map(|(a, _, _)| *a).collect();
-        let mut prep = Vec::with_capacity(batch.len());
-        for (target, q, args) in batch {
-            prep.push((target, q, args, csprng_bytes::<8>()?.to_vec()));
-        }
-        let (nid, ro) = {
-            let mut s = self.state.lock().unwrap();
-            if s.pending.len().saturating_add(prep.len()) > MAX_PENDING_QUERIES {
-                return Err(DhtError::PolicyDenied("pending query cap exceeded".into()));
-            }
-            for (target, _, _, tx) in &prep {
-                s.pending.insert((tx.clone(), *target), stx.clone());
-            }
-            (s.node_id, !s.privacy.serve_dht)
-        };
+        let order: Vec<SocketAddr> = batch
+            .iter()
+            .map(|(a, _, _)| normalize_socket_addr(*a))
+            .collect();
         let (mut inflight, mut out) = (HashMap::new(), HashMap::new());
-        for (target, q, mut args, tx) in prep {
-            args.insert(b"id".to_vec(), BVal::bytes(nid));
-            let mut msg = BTreeMap::from([
-                (b"t".to_vec(), BVal::bytes(tx.clone())),
-                (b"y".to_vec(), BVal::str("q")),
-                (b"q".to_vec(), BVal::str(q)),
-                (b"a".to_vec(), BVal::Dict(args)),
-            ]);
-            if ro {
-                msg.insert(b"ro".to_vec(), BVal::Int(1));
-            }
-            if let Err(e) = self.socket.send_to(&encode(&BVal::Dict(msg)), target) {
-                self.state.lock().unwrap().pending.remove(&(tx, target));
-                out.insert(target, Err(ioe(e)));
-            } else {
-                inflight.insert(target, tx);
+        for (raw_target, q, args) in batch {
+            let target = normalize_socket_addr(raw_target);
+            match self.dispatch_single_query(target, q, args, &stx) {
+                Ok(tx) => {
+                    inflight.insert(target, tx);
+                }
+                Err(DhtError::PolicyDenied(m)) => {
+                    let mut g = self.state.lock().unwrap();
+                    for (t, tx) in inflight {
+                        g.pending.remove(&(tx, t));
+                    }
+                    return Err(DhtError::PolicyDenied(m));
+                }
+                Err(e) => {
+                    out.insert(target, Err(e));
+                }
             }
         }
         let dl = Instant::now() + self.timeout;
@@ -655,23 +1317,9 @@ impl CkDhtNode {
             let Ok((src, resp)) = srx.recv_timeout(rem) else {
                 break;
             };
+            let src = normalize_socket_addr(src);
             inflight.remove(&src);
-            let res = if resp.get_str(b"y") == Some("e") {
-                let el = resp.dict_get(b"e").and_then(BVal::as_list);
-                let code = el
-                    .and_then(|l| l.first())
-                    .and_then(BVal::as_int)
-                    .unwrap_or(201);
-                let message = el
-                    .and_then(|l| l.get(1))
-                    .and_then(BVal::as_str)
-                    .unwrap_or("err")
-                    .into();
-                Err(DhtError::KrpcError { code, message })
-            } else {
-                Ok(resp)
-            };
-            out.insert(src, res);
+            out.insert(src, parse_krpc_response(resp));
         }
         if !inflight.is_empty() {
             let mut g = self.state.lock().unwrap();
@@ -686,17 +1334,44 @@ impl CkDhtNode {
             .collect())
     }
 
+    fn dispatch_single_query(
+        &self,
+        target: SocketAddr,
+        q: &'static str,
+        args: BTreeMap<Vec<u8>, BVal>,
+        stx: &PendingTx,
+    ) -> Result<Vec<u8>, DhtError> {
+        let target = normalize_socket_addr(target);
+        let tx = csprng_bytes::<8>()?.to_vec();
+        let (nid, ro) = {
+            let mut s = self.state.lock().unwrap();
+            if s.pending.len().saturating_add(1) > MAX_PENDING_QUERIES {
+                return Err(DhtError::PolicyDenied("pending query cap exceeded".into()));
+            }
+            s.pending.insert((tx.clone(), target), stx.clone());
+            (s.node_id, !s.privacy.serve_dht)
+        };
+        let wire = build_krpc_query(&tx, nid, ro, q, args);
+        if let Err(e) = self.socket.send_to(&wire, target) {
+            self.state.lock().unwrap().pending.remove(&(tx, target));
+            return Err(ioe(e));
+        }
+        Ok(tx)
+    }
+
     fn iterative_lookup(
         &self,
         target: [u8; 20],
         seeds: &[SocketAddr],
         kind: LookupKind,
     ) -> Result<LookupResult, DhtError> {
+        let allow_priv = self.privacy_config().allow_private_addrs;
         let mut cands: Vec<(Option<[u8; 20]>, SocketAddr)> = Vec::new();
         let mut seen = HashSet::from([self.local_addr]);
         if !seeds.is_empty() {
-            for &a in seeds {
-                if is_routable_dht_addr(a) && seen.insert(a) {
+            for &raw_a in seeds {
+                let a = normalize_socket_addr(raw_a);
+                if is_routable_dht_addr_with_policy(a, allow_priv) && seen.insert(a) {
                     cands.push((None, a));
                 }
             }
@@ -708,122 +1383,184 @@ impl CkDhtNode {
                 .routing
                 .closest(&target, KADEMLIA_K)
             {
-                if seen.insert(n.addr) {
-                    cands.push((Some(n.id), n.addr));
+                let a = normalize_socket_addr(n.addr);
+                if is_routable_dht_addr_with_policy(a, allow_priv) && seen.insert(a) {
+                    cands.push((Some(n.id), a));
                 }
             }
         }
         if cands.is_empty() {
             return Err(DhtError::InvalidArg("nodes must not be empty".into()));
         }
+        let (stx, srx) = mpsc::channel();
         let (mut queried, mut responded) = (HashSet::new(), BTreeMap::new());
         let (mut peers, mut items) = (BTreeSet::new(), Vec::new());
-        let (mut ok_r, mut total_q, mut hops, mut last_err) = (0usize, 0usize, 0usize, None);
+        let mut inflight: HashMap<SocketAddr, InflightLookup> = HashMap::new();
+        let (mut ok_r, mut total_q, mut last_err) = (0usize, 0usize, None);
         let (qname, akey): (&'static str, &[u8]) = match kind {
             LookupKind::FindNode => ("find_node", b"target"),
             LookupKind::GetPeers => ("get_peers", b"info_hash"),
             LookupKind::GetMutable => ("get", b"target"),
         };
+        let lookup_deadline =
+            Instant::now() + self.timeout.saturating_mul(MAX_ITERATIVE_HOPS as u32);
 
-        while hops < MAX_ITERATIVE_HOPS && total_q < MAX_ITERATIVE_QUERIES {
-            cands.sort_by_key(|(id, a)| {
-                (
-                    id.is_some(),
-                    id.map_or([0xFF; 20], |i| xor_distance(&i, &target)),
-                    *a,
-                )
-            });
-            let mut batch = Vec::new();
-            for &(_, a) in &cands {
-                if batch.len() >= KADEMLIA_ALPHA || total_q + batch.len() >= MAX_ITERATIVE_QUERIES {
-                    break;
-                }
-                if queried.insert(a) {
-                    batch.push((
-                        a,
-                        qname,
-                        BTreeMap::from([(akey.to_vec(), BVal::bytes(target))]),
-                    ));
+        loop {
+            let now = Instant::now();
+            let expired: Vec<(SocketAddr, Vec<u8>)> = inflight
+                .iter()
+                .filter(|(_, (_, _, sent_at))| {
+                    now.saturating_duration_since(*sent_at) >= self.timeout
+                })
+                .map(|(&a, (tx, _, _))| (a, tx.clone()))
+                .collect();
+            if !expired.is_empty() {
+                let mut g = self.state.lock().unwrap();
+                for (a, tx) in expired {
+                    inflight.remove(&a);
+                    g.pending.remove(&(tx, a));
+                    last_err = Some(DhtError::Timeout);
                 }
             }
-            if batch.is_empty() {
-                break;
-            }
-            total_q += batch.len();
-            hops += 1;
-            for (src, res) in self.send_batch_queries(batch)? {
-                let Ok(resp) = res else {
-                    last_err = res.err();
-                    continue;
-                };
-                ok_r += 1;
-                let Some(r) = resp.dict_get(b"r") else {
-                    continue;
-                };
-                if let Some(id) = id20(r, b"id") {
-                    self.state
-                        .lock()
-                        .unwrap()
-                        .routing
-                        .insert(CompactNodeInfo { id, addr: src });
-                    let tok = r.get_bytes(b"token").map(ToOwned::to_owned);
-                    responded
-                        .entry(src)
-                        .and_modify(|(eid, etok)| {
-                            if *eid == id && tok.is_some() {
-                                *etok = tok.clone();
-                            }
-                        })
-                        .or_insert((id, tok));
-                }
-                let mut found_nodes = r
-                    .get_bytes(b"nodes")
-                    .map(decode_compact_nodes_v4)
-                    .unwrap_or_default();
-                found_nodes.extend(
-                    r.get_bytes(b"nodes6")
-                        .map(decode_compact_nodes_v6)
-                        .unwrap_or_default(),
-                );
-                for n in found_nodes {
-                    if seen.insert(n.addr) {
-                        cands.push((Some(n.id), n.addr));
-                    }
-                }
-                if matches!(kind, LookupKind::GetPeers) {
-                    if let Some(vs) = r.dict_get(b"values").and_then(BVal::as_list) {
-                        for b in vs
-                            .iter()
-                            .filter_map(BVal::as_bytes)
-                            .filter(|b| b.len() == 6)
-                        {
-                            let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
-                            let sa = SocketAddrV4::new(ip, u16::from_be_bytes([b[4], b[5]]));
-                            if is_routable_dht_addr(SocketAddr::V4(sa)) {
-                                peers.insert(sa);
-                            }
-                        }
-                    }
-                }
-                if matches!(kind, LookupKind::GetMutable) {
-                    if let Some(it) = parse_item_from_dict(r, MAX_UDP_MUTABLE_VALUE_BYTES) {
-                        items.push(it);
-                    }
-                }
-            }
-            cands.retain(|(_, a)| !queried.contains(a));
-            if responded.len() >= KADEMLIA_K {
+
+            let kth_dist = if responded.len() >= KADEMLIA_K {
                 let mut d: Vec<_> = responded
                     .values()
                     .map(|(id, _)| xor_distance(id, &target))
                     .collect();
                 d.sort();
-                if !cands
+                Some(d[KADEMLIA_K - 1])
+            } else {
+                None
+            };
+            let has_closer_cand = kth_dist.is_none_or(|kth| {
+                cands
                     .iter()
-                    .any(|(id, _)| id.is_none_or(|i| xor_distance(&i, &target) < d[KADEMLIA_K - 1]))
-                {
-                    break;
+                    .any(|(id, _)| id.is_none_or(|i| xor_distance(&i, &target) < kth))
+            });
+
+            if has_closer_cand && now < lookup_deadline {
+                cands.sort_by_key(|(id, a)| {
+                    (
+                        id.is_some(),
+                        id.map_or([0xFF; 20], |i| xor_distance(&i, &target)),
+                        *a,
+                    )
+                });
+                while inflight.len() < KADEMLIA_ALPHA && total_q < MAX_ITERATIVE_QUERIES {
+                    let Some(pos) = cands.iter().position(|(_, a)| !queried.contains(a)) else {
+                        break;
+                    };
+                    let (cand_id, addr) = cands.remove(pos);
+                    if let Some(kth) = kth_dist {
+                        if cand_id.is_some_and(|i| xor_distance(&i, &target) >= kth) {
+                            break;
+                        }
+                    }
+                    queried.insert(addr);
+                    total_q += 1;
+                    let args = BTreeMap::from([(akey.to_vec(), BVal::bytes(target))]);
+                    match self.dispatch_single_query(addr, qname, args, &stx) {
+                        Ok(tx) => {
+                            inflight.insert(addr, (tx, cand_id, Instant::now()));
+                        }
+                        Err(e) => {
+                            last_err = Some(e);
+                        }
+                    }
                 }
+            }
+
+            let has_useful_inflight = kth_dist.is_none_or(|kth| {
+                inflight
+                    .values()
+                    .any(|(_, id, _)| id.is_none_or(|i| xor_distance(&i, &target) < kth))
+            });
+            if inflight.is_empty()
+                || (!has_closer_cand && !has_useful_inflight)
+                || now >= lookup_deadline
+            {
+                break;
+            }
+
+            let next_expiry = inflight
+                .values()
+                .map(|(_, _, sent_at)| *sent_at + self.timeout)
+                .min()
+                .unwrap()
+                .min(lookup_deadline);
+            let wait = next_expiry.saturating_duration_since(Instant::now());
+            match srx.recv_timeout(wait) {
+                Ok((raw_src, msg)) => {
+                    let src = normalize_socket_addr(raw_src);
+                    if inflight.remove(&src).is_none() {
+                        continue;
+                    }
+                    let resp = match parse_krpc_response(msg) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            last_err = Some(e);
+                            continue;
+                        }
+                    };
+                    ok_r += 1;
+                    let Some(r) = resp.dict_get(b"r") else {
+                        continue;
+                    };
+                    if let Some(id) = id20(r, b"id") {
+                        schedule_or_insert_node(
+                            &self.socket,
+                            &self.state,
+                            CompactNodeInfo { id, addr: src },
+                        );
+                        let tok = r.get_bytes(b"token").map(ToOwned::to_owned);
+                        responded
+                            .entry(src)
+                            .and_modify(|(eid, etok)| {
+                                if *eid == id && tok.is_some() {
+                                    *etok = tok.clone();
+                                }
+                            })
+                            .or_insert((id, tok));
+                    }
+                    let mut found_nodes = r
+                        .get_bytes(b"nodes")
+                        .map(|raw| decode_compact_nodes_v4_with_policy(raw, allow_priv))
+                        .unwrap_or_default();
+                    found_nodes.extend(
+                        r.get_bytes(b"nodes6")
+                            .map(|raw| decode_compact_nodes_v6_with_policy(raw, allow_priv))
+                            .unwrap_or_default(),
+                    );
+                    for n in found_nodes {
+                        if seen.insert(n.addr) {
+                            cands.push((Some(n.id), n.addr));
+                        }
+                    }
+                    if matches!(kind, LookupKind::GetPeers) {
+                        if let Some(vs) = r.dict_get(b"values").and_then(BVal::as_list) {
+                            for raw in vs.iter().filter_map(BVal::as_bytes) {
+                                if let Some(sa) = decode_compact_peer(raw, allow_priv) {
+                                    peers.insert(sa);
+                                }
+                            }
+                        }
+                    }
+                    if matches!(kind, LookupKind::GetMutable) {
+                        if let Some(it) = parse_item_from_dict(r, MAX_UDP_MUTABLE_VALUE_BYTES) {
+                            items.push(it);
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        if !inflight.is_empty() {
+            let mut g = self.state.lock().unwrap();
+            for (addr, (tx, _, _)) in inflight {
+                g.pending.remove(&(tx, addr));
             }
         }
         if ok_r == 0 {
@@ -851,15 +1588,29 @@ impl CkDhtNode {
         Ok(lr.responded.into_iter().map(|(n, _)| n).collect())
     }
 
-    pub fn bootstrap(&self, seeds: &[SocketAddr]) -> Result<usize, DhtError> {
-        let addrs: Vec<SocketAddr> = if !seeds.is_empty() {
-            seeds.to_vec()
-        } else {
-            DEFAULT_BOOTSTRAP_NODES
-                .iter()
-                .flat_map(|h| h.to_socket_addrs().into_iter().flatten())
-                .collect()
-        };
+    pub fn resolve_bootstrap_hostnames(&self, hosts: &[&str]) -> Vec<SocketAddr> {
+        let allow_priv = self.privacy_config().allow_private_addrs;
+        let is_v4 = self.local_addr.is_ipv4();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for h in hosts {
+            if let Ok(iter) = h.to_socket_addrs() {
+                for raw in iter {
+                    let a = normalize_socket_addr(raw);
+                    if a.is_ipv4() == is_v4
+                        && is_routable_dht_addr_with_policy(a, allow_priv)
+                        && seen.insert(a)
+                    {
+                        out.push(a);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn bootstrap_hostnames(&self, hosts: &[&str]) -> Result<usize, DhtError> {
+        let addrs = self.resolve_bootstrap_hostnames(hosts);
         if addrs.is_empty() {
             return Err(DhtError::InvalidArg(
                 "no bootstrap addresses resolved".into(),
@@ -869,11 +1620,15 @@ impl CkDhtNode {
         Ok(self.routing_table_len())
     }
 
-    pub fn get_peers(
-        &self,
-        btih: &str,
-        nodes: &[SocketAddr],
-    ) -> Result<Vec<SocketAddrV4>, DhtError> {
+    pub fn bootstrap(&self, seeds: &[SocketAddr]) -> Result<usize, DhtError> {
+        if !seeds.is_empty() {
+            self.find_node(self.node_id(), seeds)?;
+            return Ok(self.routing_table_len());
+        }
+        self.bootstrap_hostnames(DEFAULT_BOOTSTRAP_NODES)
+    }
+
+    pub fn get_peers(&self, btih: &str, nodes: &[SocketAddr]) -> Result<Vec<SocketAddr>, DhtError> {
         let ih = btih_v2_to_dht_id(btih)?;
         Ok(self
             .iterative_lookup(ih, nodes, LookupKind::GetPeers)?
@@ -939,7 +1694,24 @@ impl CkDhtNode {
         let ci = cas
             .map(|c| i64::try_from(c).map_err(|_| DhtError::InvalidArg("cas > i64::MAX".into())))
             .transpose()?;
-        let lr = self.iterative_lookup(item.target_id(), nodes, LookupKind::GetMutable)?;
+        let tgt = item.target_id();
+        let lr = self.iterative_lookup(tgt, nodes, LookupKind::GetMutable)?;
+
+        let mut verified_best: Option<MutableItem> = None;
+        let absorb_verified = |cand: &MutableItem, best: &mut Option<MutableItem>| {
+            if cand.public_key == item.public_key && cand.verify_ed25519_only().is_ok() {
+                let newer = best
+                    .as_ref()
+                    .is_none_or(|b| (cand.seq, &cand.value) > (b.seq, &b.value));
+                if newer {
+                    *best = Some(cand.clone());
+                }
+            }
+        };
+        for it in &lr.items {
+            absorb_verified(it, &mut verified_best);
+        }
+
         let batch: Vec<_> = lr
             .responded
             .into_iter()
@@ -960,36 +1732,106 @@ impl CkDhtNode {
         if batch.is_empty() {
             return Err(DhtError::Bencode("no write tokens".into()));
         }
-        let (mut stored, mut rb, mut cm, mut last) = (0usize, None::<u64>, None::<u64>, None);
-        for (_, r) in self.send_batch_queries(batch)? {
+
+        let (mut stored, mut rb_peers, mut cm_peers, mut last) =
+            (0usize, Vec::new(), Vec::new(), None);
+        for (addr, r) in self.send_batch_queries(batch)? {
             match r {
                 Ok(_) => stored += 1,
                 Err(DhtError::KrpcError { code: 302, message }) => {
-                    let c = parse_current_seq(&message).unwrap_or(item.seq);
-                    rb = Some(rb.map_or(c, |x| x.max(c)));
+                    rb_peers.push((addr, message));
                 }
                 Err(DhtError::KrpcError { code: 301, message }) => {
-                    let c = parse_current_seq(&message).unwrap_or(0);
-                    cm = Some(cm.map_or(c, |x| x.max(c)));
+                    cm_peers.push((addr, message));
                 }
                 Err(e) => last = Some(e),
             }
         }
-        if let Some(current) = rb {
-            return Err(DhtError::SequenceRollback {
-                current,
-                offered: item.seq,
+
+        // If peers reported 301/302 without a cryptographically verified conflict already in hand,
+        // probe the dissenting peers once with `get` to check for an authentic author-signed item.
+        let already_proved_rb = verified_best
+            .as_ref()
+            .is_some_and(|v| v.seq > item.seq || (v.seq == item.seq && v != item));
+        let already_proved_cm = cas.is_some_and(|exp| {
+            !cm_peers.is_empty() && verified_best.as_ref().is_some_and(|v| v.seq != exp)
+        });
+        if (!rb_peers.is_empty() || !cm_peers.is_empty())
+            && !already_proved_rb
+            && !already_proved_cm
+        {
+            let probe_batch: Vec<BatchQuery> = rb_peers
+                .iter()
+                .chain(cm_peers.iter())
+                .map(|(a, _)| {
+                    (
+                        *a,
+                        "get",
+                        BTreeMap::from([(b"target".to_vec(), BVal::bytes(tgt))]),
+                    )
+                })
+                .collect();
+            for (_, pr) in self.send_batch_queries(probe_batch)? {
+                if let Ok(resp) = pr {
+                    if let Some(it) = resp
+                        .dict_get(b"r")
+                        .and_then(|d| parse_item_from_dict(d, MAX_UDP_MUTABLE_VALUE_BYTES))
+                    {
+                        absorb_verified(&it, &mut verified_best);
+                    }
+                }
+            }
+        }
+
+        if let Some(ref v) = verified_best {
+            if v.seq > item.seq || (v.seq == item.seq && v != item && !rb_peers.is_empty()) {
+                return Err(DhtError::SequenceRollback {
+                    current: v.seq,
+                    offered: item.seq,
+                });
+            }
+            if let Some(exp) = cas {
+                if !cm_peers.is_empty()
+                    && (v.seq > exp || (v.seq != exp && (stored == 0 || cm_peers.len() > stored)))
+                {
+                    return Err(DhtError::CasMismatch {
+                        current: v.seq,
+                        expected: exp,
+                    });
+                }
+            }
+        }
+
+        // Single-node or minority unverified 301/302 errors never abort a publish that succeeded on
+        // honest peers; only a strict unverified majority (>= 2 and > stored) or zero stores fails.
+        if stored > 0 {
+            if rb_peers.len() > stored && rb_peers.len() >= 2 {
+                return Err(DhtError::KrpcError {
+                    code: 302,
+                    message: rb_peers[0].1.clone(),
+                });
+            }
+            if cm_peers.len() > stored && cm_peers.len() >= 2 {
+                return Err(DhtError::KrpcError {
+                    code: 301,
+                    message: cm_peers[0].1.clone(),
+                });
+            }
+            return Ok(stored);
+        }
+        if let Some((_, msg)) = rb_peers.into_iter().next() {
+            return Err(DhtError::KrpcError {
+                code: 302,
+                message: msg,
             });
         }
-        if let Some(current) = cm {
-            return Err(DhtError::CasMismatch {
-                current,
-                expected: cas.unwrap_or(0),
+        if let Some((_, msg)) = cm_peers.into_iter().next() {
+            return Err(DhtError::KrpcError {
+                code: 301,
+                message: msg,
             });
         }
-        (stored > 0)
-            .then_some(stored)
-            .ok_or_else(|| last.unwrap_or(DhtError::Timeout))
+        Err(last.unwrap_or(DhtError::Timeout))
     }
 
     pub fn put_pkarr(
@@ -1068,7 +1910,7 @@ impl CkDhtNode {
         ws: Vec<String>,
         listen: impl Into<String>,
     ) -> Result<LibtorrentDhtBridgeConfig, DhtError> {
-        LibtorrentDhtBridgeConfig::new(btih, listen, &self.get_peers(btih, nodes)?, ws)
+        LibtorrentDhtBridgeConfig::new_with_addrs(btih, listen, &self.get_peers(btih, nodes)?, ws)
     }
 
     pub fn shutdown(&mut self) {
@@ -1076,12 +1918,24 @@ impl CkDhtNode {
         if let Some(h) = self.actor.take() {
             let _ = h.join();
         }
+        if let Some(ref p) = self.state_path {
+            let _ = self.save_state(p);
+        }
     }
 }
 impl Drop for CkDhtNode {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn decode_hex_fixed<const N: usize>(s: &str) -> Result<[u8; N], DhtError> {
+    if s.len() != N * 2 {
+        return Err(DhtError::InvalidArg("unexpected hex length".into()));
+    }
+    let raw = hex::decode(s).map_err(|e| DhtError::InvalidArg(e.to_string()))?;
+    raw.try_into()
+        .map_err(|_| DhtError::InvalidArg("unexpected decoded length".into()))
 }
 
 fn id20(v: &BVal, k: &[u8]) -> Option<[u8; 20]> {
@@ -1100,14 +1954,6 @@ fn parse_item_from_dict(d: &BVal, max_v: usize) -> Option<MutableItem> {
         seq: sq as u64,
         value: v.to_vec(),
     })
-}
-fn parse_current_seq(msg: &str) -> Option<u64> {
-    msg.split("current_seq=")
-        .nth(1)?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
 }
 fn attach_nodes(r: &mut BTreeMap<Vec<u8>, BVal>, rt: &RoutingTable, tgt: &[u8; 20]) {
     let (v4, v6) = encode_compact_nodes(&rt.closest(tgt, KADEMLIA_K));
@@ -1138,9 +1984,13 @@ fn kerr(tx: Vec<u8>, code: i64, m: &str) -> Vec<u8> {
 fn run_actor(sock: UdpSocket, st: Arc<Mutex<ActorState>>, run: Arc<AtomicBool>) {
     let mut buf = [0u8; MAX_UDP_MUTABLE_VALUE_BYTES + 1_024];
     while run.load(Ordering::Relaxed) {
-        let Ok((n, src)) = sock.recv_from(&mut buf) else {
+        {
+            st.lock().unwrap().reap_expired_eviction_probes();
+        }
+        let Ok((n, raw_src)) = sock.recv_from(&mut buf) else {
             continue;
         };
+        let src = normalize_socket_addr(raw_src);
         let Ok(msg) = decode(&buf[..n]) else { continue };
         let (Some(tx), Some(y)) = (
             msg.get_bytes(b"t").map(ToOwned::to_owned),
@@ -1150,14 +2000,30 @@ fn run_actor(sock: UdpSocket, st: Arc<Mutex<ActorState>>, run: Arc<AtomicBool>) 
         };
         if matches!(y, "r" | "e") {
             let mut g = st.lock().unwrap();
-            if let Some(ch) = g.pending.remove(&(tx, src)) {
+            if let Some(ch) = g.pending.remove(&(tx.clone(), src)) {
                 let _ = ch.send((src, msg));
+            } else if let Some((incumbent, candidate, _)) = g.eviction_probes.remove(&(tx, src)) {
+                g.probing_incumbents.remove(&src);
+                let alive = y == "r"
+                    && msg
+                        .dict_get(b"r")
+                        .and_then(|d| id20(d, b"id"))
+                        .is_some_and(|id| id == incumbent.id);
+                if alive {
+                    g.routing.keep_incumbent(incumbent);
+                } else {
+                    g.routing.replace_dead_incumbent(incumbent, candidate);
+                }
             } else {
                 g.spoofed_responses_dropped += 1;
             }
         } else if y == "q" {
-            if let Some(w) = handle_query(&st, tx, src, &msg) {
+            let (resp_wire, eviction_ping) = handle_query(&st, tx, src, &msg);
+            if let Some(w) = resp_wire {
                 let _ = sock.send_to(&w, src);
+            }
+            if let Some((inc_addr, ping_wire)) = eviction_ping {
+                let _ = sock.send_to(&ping_wire, inc_addr);
             }
         }
     }
@@ -1168,7 +2034,7 @@ fn handle_query(
     tx: Vec<u8>,
     src: SocketAddr,
     msg: &BVal,
-) -> Option<Vec<u8>> {
+) -> (Option<Vec<u8>>, Option<EvictionPing>) {
     let mut st = state.lock().unwrap();
     let is_ro = msg.get_int(b"ro") == Some(1);
     if is_ro {
@@ -1176,18 +2042,26 @@ fn handle_query(
     }
     if !st.privacy.serve_dht {
         st.dropped += 1;
-        return None;
+        return (None, None);
     }
-    let (q, a, nid) = (msg.get_str(b"q")?, msg.dict_get(b"a")?, st.node_id);
+    let (Some(q), Some(a)) = (msg.get_str(b"q"), msg.dict_get(b"a")) else {
+        return (None, None);
+    };
+    let nid = st.node_id;
+    let mut eviction_ping = None;
     if !is_ro {
         if let Some(id) = id20(a, b"id") {
-            st.routing.insert(CompactNodeInfo { id, addr: src });
+            let cand = CompactNodeInfo { id, addr: src };
+            if let InsertOutcome::BucketFull { incumbent } = st.routing.insert_checked(cand) {
+                eviction_ping = st.prepare_eviction_ping(incumbent, cand);
+            }
         }
     }
-    match dispatch_query(&mut st, src, q, a) {
+    let resp = match dispatch_query(&mut st, src, q, a) {
         Ok(r) => Some(reply(tx, nid, r)),
         Err((code, m)) => Some(kerr(tx, code, &m)),
-    }
+    };
+    (resp, eviction_ping)
 }
 
 fn dispatch_query(
@@ -1210,14 +2084,13 @@ fn dispatch_query(
             let tok = st.token_for(src);
             let mut r = BTreeMap::from([(b"token".to_vec(), BVal::bytes(tok))]);
             if let Some(ps) = st.peers.get(&ih) {
-                let vals = ps
+                let vals: Vec<BVal> = ps
                     .iter()
-                    .map(|p| {
-                        let (o, b) = (p.ip().octets(), p.port().to_be_bytes());
-                        BVal::bytes([o[0], o[1], o[2], o[3], b[0], b[1]])
-                    })
+                    .filter_map(|&p| encode_compact_peer(p).map(BVal::bytes))
                     .collect();
-                r.insert(b"values".to_vec(), BVal::List(vals));
+                if !vals.is_empty() {
+                    r.insert(b"values".to_vec(), BVal::List(vals));
+                }
             }
             attach_nodes(&mut r, &st.routing, &ih);
             Ok(r)
@@ -1235,12 +2108,11 @@ fn dispatch_query(
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|&p| p > 0)
                 .ok_or_else(|| ke(203, "bad port"))?;
-            if let IpAddr::V4(v4) = src.ip() {
-                let sa = SocketAddrV4::new(v4, port);
-                if is_routable_dht_addr(SocketAddr::V4(sa)) {
-                    st.insert_peer(ih, sa);
-                }
+            let sa = normalize_socket_addr(SocketAddr::new(src.ip(), port));
+            if !is_routable_dht_addr_with_policy(sa, st.privacy.allow_private_addrs) {
+                return Err(ke(203, "unroutable peer addr"));
             }
+            st.insert_peer(ih, sa);
             Ok(BTreeMap::new())
         }
         "get" => {
@@ -1279,8 +2151,11 @@ fn dispatch_query(
                 if bad_cas {
                     return Err((301, format!("CAS mismatch current_seq={}", ex.seq)));
                 }
-                if item.seq <= ex.seq {
+                if item.seq < ex.seq {
                     return Err((302, format!("seq rollback current_seq={}", ex.seq)));
+                }
+                if item.seq == ex.seq && item != *ex {
+                    return Err((302, format!("seq conflict current_seq={}", ex.seq)));
                 }
             }
             st.insert_mutable(tgt, item);

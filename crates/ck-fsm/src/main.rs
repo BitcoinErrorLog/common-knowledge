@@ -35,20 +35,22 @@ fn vf(r: &[String], k: &str, fk: &str) -> Result<String, String> {
         Err(_) => rf(r, k).map(str::to_owned),
     }
 }
-fn load_key(r: &[String], path: &str) -> Result<[u8; 32], String> {
+fn load_key(r: &[String], path: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
     if r.iter().any(|x| x == "--secret-hex") {
         return Err("--secret-hex forbidden".into());
     }
-    let raw = match rf(r, "--secret-file").ok() {
+    let raw = zeroize::Zeroizing::new(match rf(r, "--secret-file").ok() {
         Some("-") => io::read_to_string(io::stdin()).map_err(es)?,
         Some(p) => fs::read_to_string(p).map_err(es)?,
         None => env::var("CK_IDENTITY_SECRET_HEX").map_err(|_| "secret")?,
-    };
-    let dec = hex::decode(raw.trim()).map_err(es)?;
-    let sec: [u8; 32] = dec.try_into().map_err(|_| "32B")?;
+    });
+    let dec = zeroize::Zeroizing::new(hex::decode(raw.trim()).map_err(es)?);
+    let sec = zeroize::Zeroizing::new(<[u8; 32]>::try_from(dec.as_slice()).map_err(|_| "32B")?);
     let sc = ["/priv/common-knowledge/v1/"];
     let b = ScopedEncryptionKeyBundle::from_identity_secret(&sec, &sc).map_err(es)?;
-    b.derive_for_path(path).map_err(es)
+    Ok(zeroize::Zeroizing::new(
+        b.derive_for_path(path).map_err(es)?,
+    ))
 }
 fn run(a: &[String]) -> Result<(), String> {
     let r = if a.len() >= 2 { &a[2..] } else { &[] };
@@ -116,7 +118,8 @@ fn run(a: &[String]) -> Result<(), String> {
         (Some("fsm"), Some("open")) => {
             let (ow, path) = (rf(r, "--owner")?, rf(r, "--path")?);
             let wire = fs::read(a.get(2).ok_or("file")?).map_err(es)?;
-            let pt = open_private_binary(&load_key(r, path)?, ow, path, &wire).map_err(es)?;
+            let k = load_key(r, path)?;
+            let pt = open_private_binary(&k, ow, path, &wire).map_err(es)?;
             println!("{}", String::from_utf8_lossy(&pt));
         }
         (Some("fsm"), Some("check-grant")) => {
@@ -155,7 +158,7 @@ fn run(a: &[String]) -> Result<(), String> {
                 let f = |rt: &mut GrantAuthRuntime| {
                     let s = rt.exchange_session(&gr, &pop, aud, now)?;
                     Ok((
-                        s.owner_z32,
+                        s.owner_z32.clone(),
                         rt.authorize_request(&s.bearer_token, m, ow, p, now),
                     ))
                 };

@@ -313,9 +313,13 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
     let q0 = (st0.state_seq, st0.local_checkpoint_seq, false);
     let pst = mk_s(&st0, q0, "PAUSED", None);
     let (furi, fb3) = (u_of(fr), rb3(fr).unwrap());
+    let (np_uri, nc_uri, nc_b3) = (u_of(fp), u_of(fc_r), rb3(fc_r).unwrap());
+    let nc_bmk = jg(fc_r, "bundle_merkle_blake3");
     let tp = [
-        ("target_uri", furi.as_str()),
-        ("target_record_blake3", &fb3),
+        ("project_uri", np_uri.as_str()),
+        ("target_uri", nc_uri.as_str()),
+        ("target_record_blake3", nc_b3.as_str()),
+        ("target_bundle_merkle_blake3", nc_bmk),
     ];
     let (glr, glp) = golden_loss_series();
     let [e1, e2, e3] = [0x71, 0x72, 0x73].map(|s| rs(att, s, &tp).0);
@@ -587,8 +591,9 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
             && fsm.state.hard_violation_locked
     );
     assert!(fsm.reauthorize_allowance(tv + 1_000, None).is_err());
+    // Hard violation honors the 5-minute EMERGENCY_ALLOWANCE_END_MS grace window before latching allowance_ended.
     assert!(
-        CredibleExitFsm::new(fsm.state.clone(), FsmConfig::default())
+        !CredibleExitFsm::new(fsm.state.clone(), FsmConfig::default())
             .unwrap()
             .allowance_ended()
     );
@@ -912,7 +917,7 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
     (p_lk.device_id, p_lk.allowance_end_deadline_unix_ms) =
         ("1111111111111111".into(), Some(bms + 300_000));
     let m = |x: &PrivateFsmState, y: &PrivateFsmState| merge_peer_states(x, y).unwrap();
-    assert!(m(&p_fl, &p_hi).fsm_state == "HEALTHY" && m(&p_fh, &p_hi).fsm_state == "FORKED");
+    assert!(m(&p_fl, &p_hi).fsm_state == "FORKED" && m(&p_fh, &p_hi).fsm_state == "FORKED");
     assert!(m(&p_lk, &p_hi).fsm_state == "PAUSED");
     let ps = [s5, p_hi, p_fl, p_fh, p_lk];
     for x in &ps {
@@ -925,5 +930,564 @@ fn rwe_hpke_sessions_cli_and_fsm_round3_suite() {
             }
         }
     }
+    let _ = fs::remove_dir_all(&td);
+}
+
+fn load_golden() -> JV {
+    let gpath =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../vectors/v1/golden-vectors.v1.json");
+    pijson(&fs::read(gpath).unwrap()).unwrap()
+}
+
+fn hi_tick(now: u64) -> TickInputs {
+    TickInputs {
+        now_unix_ms: now,
+        elapsed_since_last_tick_ms: 10_000,
+        latest_checkpoint_created_at_sec: Some(now / 1_000),
+        latest_checkpoint_step: 500,
+        license_clean: true,
+        format_safe: true,
+        independent_mirrors: 3,
+        wot_attestations: 2,
+        ..TickInputs::default()
+    }
+}
+
+#[test]
+fn sticky_forked_multi_device_merge_and_wal_truth_table() {
+    let td = std::env::temp_dir().join(format!("ck-fsm-fork-merge-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&td);
+    fs::create_dir_all(&td).unwrap();
+    let g = load_golden();
+    let st0: PrivateFsmState = serde_json::from_slice(
+        &jcs(&g.get("private_records").unwrap().as_array().unwrap()[2]).unwrap(),
+    )
+    .unwrap();
+    let pr = g.get("public_records").unwrap().as_array().unwrap();
+    let (furi1, furi2, bms) = (u_of(&pr[15]), u_of(&pr[12]), 1_797_773_400_000u64);
+
+    let with_dev = |mut s: PrivateFsmState, d: &str| {
+        s.device_id = d.into();
+        s
+    };
+    let s_healthy_hi = with_dev(
+        mk_s(&st0, (5, 9, false), "HEALTHY", None),
+        "2222222222222222",
+    );
+    let mut s_warn_hi = with_dev(
+        mk_s(&st0, (6, 9, false), "WARNING", None),
+        "3333333333333333",
+    );
+    s_warn_hi.warning_deadline_unix_ms = Some(bms + 600_000);
+    let s_paused_hi = with_dev(
+        mk_s(&st0, (7, 9, false), "PAUSED", None),
+        "4444444444444444",
+    );
+    let s_locked_hi = with_dev(mk_s(&st0, (8, 9, true), "PAUSED", None), "5555555555555555");
+    let s_fork_lo = mk_s(&st0, (5, 1, false), "FORKED", Some(&furi1));
+    let s_fork_hi = mk_s(&st0, (9, 9, false), "FORKED", Some(&furi1));
+    let s_fork_alt = with_dev(
+        mk_s(&st0, (7, 5, false), "FORKED", Some(&furi2)),
+        "6666666666666666",
+    );
+
+    let m = |x: &PrivateFsmState, y: &PrivateFsmState| merge_peer_states(x, y).unwrap();
+    for other in [&s_healthy_hi, &s_warn_hi, &s_paused_hi] {
+        let merged = m(&s_fork_lo, other);
+        assert!(
+            merged.fsm_state == "FORKED"
+                && merged.fork_target_uri.as_deref() == Some(furi1.as_str())
+        );
+        assert!(
+            !merged.hard_violation_locked
+                && merged.warning_deadline_unix_ms.is_none()
+                && merged.healthy_since_unix_ms.is_none()
+        );
+        assert_eq!(merged, m(other, &s_fork_lo));
+    }
+    let fk_locked = m(&s_fork_lo, &s_locked_hi);
+    assert!(
+        fk_locked.fsm_state == "FORKED"
+            && fk_locked.hard_violation_locked
+            && fk_locked == m(&s_locked_hi, &s_fork_lo)
+    );
+    assert_eq!(
+        m(&s_fork_lo, &s_fork_alt).fork_target_uri.as_deref(),
+        Some(furi1.as_str().min(furi2.as_str()))
+    );
+    let mut new_lineage = s_healthy_hi.clone();
+    new_lineage.project_uri = furi2;
+    assert!(matches!(
+        merge_peer_states(&s_fork_lo, &new_lineage),
+        Err(FsmError::Schema(_))
+    ));
+
+    let all = [
+        s_healthy_hi.clone(),
+        s_warn_hi,
+        s_paused_hi,
+        s_locked_hi,
+        s_fork_lo.clone(),
+        s_fork_hi,
+        s_fork_alt,
+    ];
+    for x in &all {
+        assert_eq!(m(x, x), *x);
+        for y in &all {
+            let xy = m(x, y);
+            assert_eq!(xy, m(y, x));
+            for z in &all {
+                assert_eq!(m(&xy, z), m(x, &m(y, z)));
+            }
+        }
+    }
+
+    let wal = LocalStateWal(td.join("wal_sticky"));
+    let a1 = wal.commit(&s_healthy_hi).unwrap();
+    let mut h_next = s_healthy_hi.clone();
+    (h_next.state_seq, h_next.prev_state_blake3) = (a1.state.state_seq + 1, Some(a1.state_blake3));
+    assert_eq!(wal.commit(&h_next).unwrap().state.fsm_state, "HEALTHY");
+    let a3 = wal.commit(&s_fork_lo).unwrap();
+    assert!(
+        a3.state.fsm_state == "FORKED"
+            && a3.state.fork_target_uri.as_deref() == Some(furi1.as_str())
+            && a3.allowance_ended
+    );
+    let mut revert = s_healthy_hi;
+    (revert.state_seq, revert.prev_state_blake3) = (a3.state.state_seq + 1, Some(a3.state_blake3));
+    assert!(matches!(
+        wal.commit(&revert),
+        Err(FsmError::RollbackDetected(_))
+    ));
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn tick_checkpoint_progression_emergency_grace_and_zero_delay_pause() {
+    use ComputeAction::*;
+    use PaykitAction::*;
+    let td = std::env::temp_dir().join(format!("ck-fsm-tick-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&td);
+    fs::create_dir_all(&td).unwrap();
+    let g = load_golden();
+    let st0: PrivateFsmState = serde_json::from_slice(
+        &jcs(&g.get("private_records").unwrap().as_array().unwrap()[2]).unwrap(),
+    )
+    .unwrap();
+    let pr = g.get("public_records").unwrap().as_array().unwrap();
+    let bms = 1_797_773_400_000u64;
+
+    // 1. Verified checkpoint progression via CredibleExitFsm::tick.
+    let mut fsm = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
+    let next_cp = VerifiedCheckpointProgress {
+        checkpoint_seq: st0.local_checkpoint_seq + 1,
+        global_step: st0.local_step + 500,
+        checkpoint_uri: u_of(&pr[14]),
+        checkpoint_blake3: "1".repeat(64),
+        bundle_merkle_blake3: "2".repeat(64),
+    };
+    let mut t1 = hi_tick(bms + 10_000);
+    (t1.latest_checkpoint_step, t1.verified_checkpoint) =
+        (next_cp.global_step, Some(next_cp.clone()));
+    assert_eq!(fsm.tick(&t1).unwrap().0, Continue);
+    assert_eq!(
+        (
+            fsm.state.local_checkpoint_seq,
+            fsm.state.local_step,
+            fsm.state.last_verified_checkpoint_uri.as_str(),
+            fsm.state.last_verified_checkpoint_blake3.as_str(),
+            fsm.state.last_verified_bundle_merkle_blake3.as_str(),
+        ),
+        (
+            next_cp.checkpoint_seq,
+            next_cp.global_step,
+            next_cp.checkpoint_uri.as_str(),
+            next_cp.checkpoint_blake3.as_str(),
+            next_cp.bundle_merkle_blake3.as_str(),
+        )
+    );
+    let mut t2 = hi_tick(bms + 20_000);
+    (t2.latest_checkpoint_step, t2.verified_checkpoint) =
+        (next_cp.global_step, Some(next_cp.clone()));
+    assert_eq!(fsm.tick(&t2).unwrap().0, Continue);
+    let snap = fsm.state.clone();
+    let mut bad_rb = next_cp.clone();
+    bad_rb.checkpoint_seq = st0.local_checkpoint_seq;
+    let mut bad_inv = next_cp.clone();
+    bad_inv.checkpoint_seq += 1;
+    let mut bad_eq = next_cp.clone();
+    bad_eq.checkpoint_blake3 = "9".repeat(64);
+    for bad in [bad_rb, bad_inv, bad_eq] {
+        let mut tb = hi_tick(bms + 30_000);
+        (tb.latest_checkpoint_step, tb.verified_checkpoint) = (next_cp.global_step, Some(bad));
+        assert!(matches!(fsm.tick(&tb), Err(FsmError::RollbackDetected(_))) && fsm.state == snap);
+    }
+    let mut t_unclean = hi_tick(bms + 40_000);
+    t_unclean.license_clean = false;
+    t_unclean.verified_checkpoint = Some(VerifiedCheckpointProgress {
+        checkpoint_seq: next_cp.checkpoint_seq + 1,
+        global_step: next_cp.global_step + 500,
+        checkpoint_uri: u_of(&pr[14]),
+        checkpoint_blake3: "3".repeat(64),
+        bundle_merkle_blake3: "4".repeat(64),
+    });
+    assert!(
+        fsm.tick(&t_unclean).unwrap().0 == FinishStepHaltPublish
+            && fsm.state.local_checkpoint_seq == next_cp.checkpoint_seq
+    );
+    let parsed_cp = VerifiedCheckpointProgress::from_record(&pr[5]).unwrap();
+    assert_eq!((parsed_cp.checkpoint_seq, parsed_cp.global_step), (1, 500));
+
+    // 2. EMERGENCY_ALLOWANCE_END_MS 5-minute grace window across WAL commit and restart.
+    let wal_hv = LocalStateWal(td.join("wal_hv_grace"));
+    let mut fsm_hv = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
+    let tv = bms + 100_000;
+    let mut hv_in = hi_tick(tv);
+    hv_in.authorized_hard_violation_blake3 = Some("a".repeat(64));
+    let (act0, anc0) = fsm_hv.tick_and_commit(&hv_in, &wal_hv).unwrap();
+    assert!(
+        act0.0 == Halt && act0.1 == Suspend && !fsm_hv.allowance_ended() && !anc0.allowance_ended
+    );
+    assert_eq!(
+        fsm_hv.state.allowance_end_deadline_unix_ms,
+        Some(tv + EMERGENCY_ALLOWANCE_END_MS)
+    );
+    let mut fsm_hv_re = CredibleExitFsm::from_wal(&wal_hv, FsmConfig::default())
+        .unwrap()
+        .unwrap();
+    assert!(
+        !fsm_hv_re.allowance_ended()
+            && !CredibleExitFsm::new(fsm_hv_re.state.clone(), FsmConfig::default())
+                .unwrap()
+                .allowance_ended()
+    );
+    let (act1, anc1) = fsm_hv_re
+        .tick_and_commit(&hi_tick(tv + EMERGENCY_ALLOWANCE_END_MS - 1), &wal_hv)
+        .unwrap();
+    assert!(act1.1 == Suspend && !anc1.allowance_ended);
+    let (act2, anc2) = fsm_hv_re
+        .tick_and_commit(&hi_tick(tv + EMERGENCY_ALLOWANCE_END_MS), &wal_hv)
+        .unwrap();
+    assert!(act2.1 == EmitAllowanceEnd && anc2.allowance_ended);
+    assert!(CredibleExitFsm::from_wal(&wal_hv, FsmConfig::default())
+        .unwrap()
+        .unwrap()
+        .allowance_ended());
+
+    // 3. Zero-delay pause allowance end (allowance_end_after_pause_sec == 0).
+    let mut fsm_z = CredibleExitFsm::new(
+        st0,
+        FsmConfig {
+            allowance_end_after_pause_sec: 0,
+            grace_sec: 60,
+            ..FsmConfig::default()
+        },
+    )
+    .unwrap();
+    let mut stale = hi_tick(bms + 10_000);
+    stale.latest_checkpoint_created_at_sec = Some((bms / 1_000) - 5_000);
+    assert!(fsm_z.tick(&stale).unwrap().1 == Defer && fsm_z.state.fsm_state == "WARNING");
+    let mut expire = hi_tick(fsm_z.state.warning_deadline_unix_ms.unwrap());
+    expire.latest_checkpoint_created_at_sec = stale.latest_checkpoint_created_at_sec;
+    let act_z = fsm_z.tick(&expire).unwrap();
+    assert!(
+        fsm_z.state.fsm_state == "PAUSED"
+            && act_z.0 == Halt
+            && act_z.1 == EmitAllowanceEnd
+            && fsm_z.allowance_ended()
+    );
+    let _ = fs::remove_dir_all(&td);
+}
+
+#[test]
+fn auto_follow_quorum_binds_new_checkpoint_and_honors_case_c() {
+    let g = load_golden();
+    let st0: PrivateFsmState = serde_json::from_slice(
+        &jcs(&g.get("private_records").unwrap().as_array().unwrap()[2]).unwrap(),
+    )
+    .unwrap();
+    let pr = g.get("public_records").unwrap().as_array().unwrap();
+    let (proj, exp, ck1, att) = (&pr[0], &pr[2], &pr[5], &pr[8]);
+    let (fp, fe_r, fc_r, fr) = (&pr[12], &pr[13], &pr[14], &pr[15]);
+    let pst = mk_s(
+        &st0,
+        (st0.state_seq, st0.local_checkpoint_seq, false),
+        "PAUSED",
+        None,
+    );
+    let (glr, glp) = golden_loss_series();
+    let (furi, fb3, np_uri, nc_uri, nc_b3, nc_bmk) = (
+        u_of(fr),
+        rb3(fr).unwrap(),
+        u_of(fp),
+        u_of(fc_r),
+        rb3(fc_r).unwrap(),
+        jg(fc_r, "bundle_merkle_blake3"),
+    );
+    let (es, afm) = (HashSet::new(), ("auto_follow_quorum", 4, None));
+    let mk_cand = |tp: &[(&str, &str)]| [0x71, 0x72, 0x73].map(|s| rs(att, s, tp).0);
+    let run_cand = |recs: &[JV; 3], extra: Option<&JV>| {
+        let mut ends = vec![
+            ai_loss(&recs[0], "h1.org", 1, &glr, &glp),
+            ai_loss(&recs[1], "h2.org", 2, &glr, &glp),
+            ai_loss(&recs[2], "h3.org", 2, &glr, &glp),
+        ];
+        if let Some(ex) = extra {
+            ends.push(ai(ex, "h4.org", 2));
+        }
+        let fc = ForkCandidate {
+            fork_record: fr,
+            fork_fetched_uri: None,
+            parent: (proj, exp, ck1),
+            next: (fp, fe_r, fc_r),
+            endorsements: ends,
+        };
+        select_auto_fork_candidate(&pst, afm, &[fc], &es)
+    };
+    // Old buggy target (fork_uri / fork_blake3) and wrong target_bundle_merkle_blake3 are rejected.
+    let bad_bmk = "f".repeat(64);
+    assert!(run_cand(
+        &mk_cand(&[
+            ("project_uri", &np_uri),
+            ("target_uri", &furi),
+            ("target_record_blake3", &fb3),
+            ("target_bundle_merkle_blake3", nc_bmk)
+        ]),
+        None
+    )
+    .is_none());
+    assert!(run_cand(
+        &mk_cand(&[
+            ("project_uri", &np_uri),
+            ("target_uri", &nc_uri),
+            ("target_record_blake3", &nc_b3),
+            ("target_bundle_merkle_blake3", &bad_bmk)
+        ]),
+        None
+    )
+    .is_none());
+
+    // Valid new_checkpoint binding succeeds; Case C hard_fail attestation disqualifies it.
+    let tp_ok = [
+        ("project_uri", np_uri.as_str()),
+        ("target_uri", nc_uri.as_str()),
+        ("target_record_blake3", nc_b3.as_str()),
+        ("target_bundle_merkle_blake3", nc_bmk),
+    ];
+    let ok_recs = mk_cand(&tp_ok);
+    let vt = run_cand(&ok_recs, None).unwrap();
+    assert_eq!(
+        (
+            vt.fork_uri(),
+            vt.new_checkpoint_uri(),
+            vt.new_checkpoint_blake3(),
+            vt.new_checkpoint_bundle_merkle_blake3()
+        ),
+        (furi.as_str(), nc_uri.as_str(), nc_b3.as_str(), nc_bmk)
+    );
+    let hf_att = rj(
+        &rs(att, 0x74, &tp_ok).0,
+        0x74,
+        &[
+            ("verdict", js("hard_fail")),
+            ("failure_reasons", JV::Array(vec![js("loss_divergence")])),
+        ],
+    );
+    assert!(run_cand(&ok_recs, Some(&hf_att)).is_none());
+}
+
+#[test]
+fn schema_ipv6_urls_and_if_then_else_evaluation() {
+    let g = load_golden();
+    let pr = g.get("public_records").unwrap().as_array().unwrap();
+    let fr = &pr[15];
+
+    // Bracketed IPv6 HTTPS mirror URL and udp:// IPv6 tracker URL pass Stage-2 schema validation.
+    for good_url in [
+        "https://[2606:4700:4700::1111]/ck/",
+        "https://[2606:4700:4700::1111]:443/ck/",
+        "https://[2001:4860:4860::8888]:8443/ck/path",
+    ] {
+        let loc = ma(fr, "inherited_checkpoint_locators", 1, |l| {
+            sk(l, "url", js(good_url))
+        });
+        let fr_v6 = rj(fr, 0x22, &[("inherited_checkpoint_locators", loc)]);
+        assert!(
+            stage2_validate_authorized_content(&fr_v6, None).is_ok(),
+            "expected schema to accept {good_url}"
+        );
+    }
+    let loc_tr = ma(fr, "inherited_checkpoint_locators", 0, |l| {
+        sk(
+            l,
+            "trackers",
+            JV::Array(vec![js("udp://[2606:4700:4700::1111]:6881/announce")]),
+        )
+    });
+    assert!(stage2_validate_authorized_content(
+        &rj(fr, 0x22, &[("inherited_checkpoint_locators", loc_tr)]),
+        None
+    )
+    .is_ok());
+
+    for bad_url in [
+        "https://[not-ipv6]/ck/",
+        "https://[2606:4700:4700::1111]:0/ck/",
+        "https://[2606:4700:4700::1111]:65536/ck/",
+        "https://[2606:4700:4700::1111]extra/ck/",
+        "https://user@[2606:4700:4700::1111]/ck/",
+        "https://[2606:4700:4700::1111]/ck/#frag",
+        "https://2606:4700:4700::1111/ck/",
+    ] {
+        let loc = ma(fr, "inherited_checkpoint_locators", 1, |l| {
+            sk(l, "url", js(bad_url))
+        });
+        let fr_bad = rj(fr, 0x22, &[("inherited_checkpoint_locators", loc)]);
+        assert!(
+            stage2_validate_authorized_content(&fr_bad, None).is_err(),
+            "expected schema to reject {bad_url}"
+        );
+    }
+
+    // JSON Schema Draft 2020-12 if / then / else truth table.
+    let empty_defs = pijson(b"{}").unwrap();
+    let sc_ite = pijson(
+        br#"{
+            "type": "object",
+            "if": { "properties": { "kind": { "const": "a" } }, "required": ["kind"] },
+            "then": { "required": ["alpha"] },
+            "else": { "required": ["beta"] }
+        }"#,
+    )
+    .unwrap();
+    assert!(ck_fsm::eval_schema_with_defs(
+        &pijson(br#"{"kind":"a","alpha":1}"#).unwrap(),
+        &sc_ite,
+        &empty_defs
+    ));
+    assert!(!ck_fsm::eval_schema_with_defs(
+        &pijson(br#"{"kind":"a","beta":1}"#).unwrap(),
+        &sc_ite,
+        &empty_defs
+    ));
+    assert!(ck_fsm::eval_schema_with_defs(
+        &pijson(br#"{"kind":"b","beta":1}"#).unwrap(),
+        &sc_ite,
+        &empty_defs
+    ));
+    assert!(!ck_fsm::eval_schema_with_defs(
+        &pijson(br#"{"kind":"b","alpha":1}"#).unwrap(),
+        &sc_ite,
+        &empty_defs
+    ));
+    let sc_else_only = pijson(
+        br#"{
+            "type": "object",
+            "if": { "properties": { "kind": { "const": "a" } }, "required": ["kind"] },
+            "else": { "required": ["beta"] }
+        }"#,
+    )
+    .unwrap();
+    assert!(ck_fsm::eval_schema_with_defs(
+        &pijson(br#"{"kind":"a"}"#).unwrap(),
+        &sc_else_only,
+        &empty_defs
+    ));
+    assert!(!ck_fsm::eval_schema_with_defs(
+        &pijson(br#"{"kind":"b"}"#).unwrap(),
+        &sc_else_only,
+        &empty_defs
+    ));
+}
+
+#[test]
+fn audited_hpke_ikm_kat_and_os_flock_crash_recovery() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Audited hpke::single_shot_seal (via hpke_seal_base_with_ikm) matches RFC 9180 A.1.1 byte-for-byte.
+    let ie: [u8; 32] = hx("4270e54ffd08d79d5928020af4686d8f6b7d35dbe470265f1f5aa22816ce860e")
+        .try_into()
+        .unwrap();
+    let ir = hx("668b37171f1072f3cf12ea8a236a45df23fc13b82af3609ad1e354f6ef817550");
+    let (skr, pkr) = hpke_derive_keypair(&ir);
+    let inf = hx("4f6465206f6e2061204772656369616e2055726e");
+    let aad = hx("436f756e742d30");
+    let pt = hx("4265617574792069732074727574682c20747275746820626561757479");
+    let (enc, ct) = hpke_seal_base_with_ikm(&pkr, &inf, &aad, &pt, &ie).unwrap();
+    assert_eq!(
+        hex::encode(enc),
+        "70d38d79781fecc84e9cd20c48dd3e1029f26d46f329dc98130462f06f2d541b"
+    );
+    assert_eq!(
+        hex::encode(&ct),
+        "b09c2de7992b3617039b7e9d0700d5e9b071748611f58d7be831f04afd8188be600b4ed076e5b4bd4ef907cc4a"
+    );
+    assert_eq!(hpke_open_base(&enc, &skr, &inf, &aad, &ct).unwrap(), pt);
+
+    // Random OS CSPRNG single_shot_seal round-trips cleanly and rejects all-zero low-order peer keys.
+    let (enc2, ct2) = hpke_seal_base(&pkr, &inf, &aad, &pt).unwrap();
+    assert_eq!(hpke_open_base(&enc2, &skr, &inf, &aad, &ct2).unwrap(), pt);
+    assert!(hpke_seal_base(&[0u8; 32], &inf, &aad, &pt).is_err());
+    assert!(hpke_open_base(&[0u8; 32], &skr, &inf, &aad, &ct2).is_err());
+
+    // OS advisory flock: pre-existing stale .lock file from a SIGKILL crash does NOT deadlock acquisition.
+    let td = std::env::temp_dir().join(format!("ck-fsm-flock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&td);
+    fs::create_dir_all(&td).unwrap();
+    let target = td.join("state.json");
+    let lock_path = PathBuf::from(format!("{}.lock", target.display()));
+    fs::write(&lock_path, b"stale-crashed-pid-99999").unwrap();
+    {
+        let _g = acquire_file_lock(&target).unwrap();
+        // A second independent handle sees OS flock contention immediately.
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+    }
+    // Lockfile inode stays intact after drop (no unlink race) and lock is released immediately.
+    assert!(lock_path.exists());
+    {
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&probe).unwrap();
+        fs2::FileExt::unlock(&probe).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let sym_target = td.join("sym_state.json");
+        let sym_lock = PathBuf::from(format!("{}.lock", sym_target.display()));
+        std::os::unix::fs::symlink(&lock_path, &sym_lock).unwrap();
+        assert!(acquire_file_lock(&sym_target).is_err());
+    }
+
+    // Concurrent threads contending on acquire_file_lock maintain strict mutual exclusion.
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let mut joins = Vec::new();
+    for _ in 0..8 {
+        let p = target.clone();
+        let act = Arc::clone(&active);
+        let mx = Arc::clone(&max_active);
+        joins.push(thread::spawn(move || {
+            for _ in 0..15 {
+                let _g = acquire_file_lock(&p).unwrap();
+                let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                mx.fetch_max(cur, Ordering::SeqCst);
+                thread::yield_now();
+                act.fetch_sub(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    for j in joins {
+        j.join().unwrap();
+    }
+    assert_eq!(max_active.load(Ordering::SeqCst), 1);
+
     let _ = fs::remove_dir_all(&td);
 }

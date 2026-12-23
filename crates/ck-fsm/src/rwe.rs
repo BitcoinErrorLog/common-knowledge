@@ -8,20 +8,27 @@ use std::fs::{self, File, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::{fmt, io::Write as _, thread, time::Duration};
+use std::{fmt, io::Write as _};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce};
 use ck_core::crypto::{ed25519_verify_strict, z32_decode, z32_encode};
 use ck_core::jcs::{parse_strict_ijson, JsonValue as Jv};
 use ck_core::paths::{is_valid_pubky_id as is_pk, is_valid_slug_id as is_slug};
-use curve25519_dalek::{constants::X25519_BASEPOINT, montgomery::MontgomeryPoint};
 use ed25519_dalek::{Signer as _, SigningKey};
+use fs2::FileExt;
 use hkdf::Hkdf;
+use hpke::aead::ChaCha20Poly1305 as HpkeChaCha;
+use hpke::kdf::HkdfSha256;
+use hpke::kem::X25519HkdfSha256;
+use hpke::{Deserializable as _, Kem as _, OpModeR, OpModeS, Serializable as _};
+use rand_core::{CryptoRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use subtle::ConstantTimeEq as _;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::FsmError::{self, *};
 use crate::{closed, ga, hex_s, js, ju, validate_schema_v1};
@@ -39,10 +46,6 @@ pub const INDEXER_EXEMPT_PREFIX: &str = "/priv/common-knowledge/v1/index/8/";
 pub const HPKE_RELAY_MAX_BYTES: usize = 2_048;
 pub const MAX_BEARER_TTL_SEC: u64 = 3_600;
 pub const STANDARD_5_SCOPE_GRANT: &str = "/pub/common-knowledge/v1/:rw,/priv/common-knowledge/v1/:rwe,/pub/social/v1/tags/:rw,/pub/social/v1/posts/:rw,/priv/social/v1/mutes/:rwe";
-const QR: [usize; 32] = [
-    0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 5, 10, 15, 1, 6, 11, 12, 2, 7, 8, 13,
-    3, 4, 9, 14,
-];
 
 fn rnd<const N: usize>() -> Res<[u8; N]> {
     let mut b = [0u8; N];
@@ -90,18 +93,19 @@ pub fn validate_storage_path(p: &str, dir: bool) -> Res<Vec<&str>> {
     Ok(segs)
 }
 
-fn hkdf32(prk: &K32, pfx: &[u8], seg: &str) -> K32 {
-    let (mut out, info) = ([0u8; 32], [pfx, b"\0", seg.as_bytes()].concat());
+fn hkdf32(prk: &K32, pfx: &[u8], seg: &str) -> Zeroizing<K32> {
+    let mut out = Zeroizing::new([0u8; 32]);
+    let info = [pfx, b"\0", seg.as_bytes()].concat();
     Hkdf::<Sha256>::from_prk(prk)
         .unwrap()
-        .expand(&info, &mut out)
+        .expand(&info, &mut *out)
         .unwrap();
     out
 }
 
 #[derive(Clone)]
 pub struct ScopedEncryptionKeyBundle {
-    scopes: BTreeMap<String, K32>,
+    scopes: BTreeMap<String, Zeroizing<K32>>,
 }
 impl fmt::Debug for ScopedEncryptionKeyBundle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -111,25 +115,26 @@ impl fmt::Debug for ScopedEncryptionKeyBundle {
 }
 impl ScopedEncryptionKeyBundle {
     pub fn from_identity_secret(sec: &K32, es: &[&str]) -> Res<Self> {
-        let (mut root, hk) = ([0u8; 32], Hkdf::<Sha256>::new(None, sec));
-        hk.expand(b"pubky/hierarchical-keys/v1/root", &mut root)
+        let mut root = Zeroizing::new([0u8; 32]);
+        let hk = Hkdf::<Sha256>::new(None, sec);
+        hk.expand(b"pubky/hierarchical-keys/v1/root", &mut *root)
             .unwrap();
         let (mut scopes, dp) = (BTreeMap::new(), b"pubky/hierarchical-keys/v1/directory");
         for &sc in es {
             let sg = validate_storage_path(sc, true)?;
-            scopes.insert(
-                sc.into(),
-                sg.into_iter().fold(root, |a, s| hkdf32(&a, dp, s)),
-            );
+            let derived = sg.into_iter().fold(root.clone(), |a, s| hkdf32(&a, dp, s));
+            scopes.insert(sc.into(), *derived);
         }
         Self::from_scope_seeds(scopes)
     }
     pub fn from_scope_seeds(scopes: BTreeMap<String, K32>) -> Res<Self> {
-        for sc in scopes.keys() {
-            chk!(sc.ends_with('/') && sc != "/", ScopeDenied(sc.into()));
-            validate_storage_path(sc, true)?;
+        let mut wrapped = BTreeMap::new();
+        for (sc, raw) in scopes {
+            chk!(sc.ends_with('/') && sc != "/", ScopeDenied(sc));
+            validate_storage_path(&sc, true)?;
+            wrapped.insert(sc, Zeroizing::new(raw));
         }
-        Ok(Self { scopes })
+        Ok(Self { scopes: wrapped })
     }
     pub fn derive_for_path(&self, p: &str) -> Res<K32> {
         let segs = validate_storage_path(p, false)?;
@@ -137,15 +142,15 @@ impl ScopedEncryptionKeyBundle {
             .scopes
             .iter()
             .filter(|(s, _)| p.starts_with(s.as_str()));
-        let (sc, &sr) = hit
+        let (sc, sr) = hit
             .max_by_key(|(s, _)| s.len())
             .ok_or(ScopeDenied("out".into()))?;
         let n = validate_storage_path(sc, true)?.len();
         let (fseg, dirs) = segs[n..].split_last().ok_or(InvalidPath("dir".into()))?;
         let dp = b"pubky/hierarchical-keys/v1/directory";
         let fp = b"pubky/hierarchical-keys/v1/file-content";
-        let dk = dirs.iter().fold(sr, |a, d| hkdf32(&a, dp, d));
-        Ok(hkdf32(&dk, fp, fseg))
+        let dk = dirs.iter().fold(sr.clone(), |a, d| hkdf32(&a, dp, d));
+        Ok(*hkdf32(&dk, fp, fseg))
     }
 }
 
@@ -160,26 +165,30 @@ pub fn parent_sync_dir(target: &Path) -> &Path {
     let p = target.parent().filter(|p| !p.as_os_str().is_empty());
     p.unwrap_or(Path::new("."))
 }
-pub struct FileLockGuard(PathBuf);
+pub struct FileLockGuard(File);
 impl Drop for FileLockGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = FileExt::unlock(&self.0);
     }
 }
 pub fn acquire_file_lock(target: &Path) -> Res<FileLockGuard> {
     prep_dir(target)?;
     let lp = PathBuf::from(format!("{}.lock", target.display()));
-    let oo = priv_oo();
-    for _ in 0..400 {
-        match oo.open(&lp) {
-            Ok(_) => return Ok(FileLockGuard(lp)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                thread::sleep(Duration::from_millis(5))
-            }
-            Err(e) => return Err(ioe(e)),
-        }
+    if let Ok(md) = fs::symlink_metadata(&lp) {
+        chk!(
+            !md.file_type().is_symlink(),
+            ioe("lockfile symlink disallowed")
+        );
     }
-    Err(ioe("lock"))
+    let mut oo = OpenOptions::new();
+    oo.create(true).read(true).write(true);
+    #[cfg(unix)]
+    oo.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let file = oo.open(&lp).map_err(ioe)?;
+    let fmd = file.metadata().map_err(ioe)?;
+    chk!(fmd.is_file(), ioe("lockfile must be a regular file"));
+    FileExt::lock_exclusive(&file).map_err(ioe)?;
+    Ok(FileLockGuard(file))
 }
 pub fn atomic_write_synced(target: &Path, bytes: &[u8]) -> Res<()> {
     let (dir, tag) = (prep_dir(target)?, hex::encode(rnd::<16>()?));
@@ -264,143 +273,122 @@ impl IndexSealer {
         s.map(str::as_bytes).ok_or(IndexSealerBoundary("p".into()))
     }
     pub fn seal(b: &ScopedEncryptionKeyBundle, p: &str, pt: &[u8]) -> Res<Vec<u8>> {
-        let (rel, k, nb) = (Self::rel(p)?, b.derive_for_path(p)?, rnd::<12>()?);
+        let rel = Self::rel(p)?;
+        let k = Zeroizing::new(b.derive_for_path(p)?);
+        let nb = rnd::<12>()?;
         Ok([&nb[..], &gcm(true, &k, &nb, pt, rel)?].concat())
     }
     pub fn open(b: &ScopedEncryptionKeyBundle, p: &str, w: &[u8]) -> Res<Vec<u8>> {
         let rel = Self::rel(p)?;
         let ok = w.len() >= 28 && !w.starts_with(PRIV_HEADER);
         chk!(ok, IndexSealerBoundary("blob".into()));
-        gcm(false, &b.derive_for_path(p)?, &w[..12], &w[12..], rel)
+        let k = Zeroizing::new(b.derive_for_path(p)?);
+        gcm(false, &k, &w[..12], &w[12..], rel)
     }
 }
 
-fn cc_blk(k: &K32, ctr: u32, n: &[u8; 12]) -> [u8; 64] {
-    let u4 = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
-    let mut s = [0u32; 16];
-    s[0..4].copy_from_slice(&[0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
-    k.chunks_exact(4)
-        .enumerate()
-        .for_each(|(i, c)| s[4 + i] = u4(c));
-    s[12] = ctr;
-    n.chunks_exact(4)
-        .enumerate()
-        .for_each(|(i, c)| s[13 + i] = u4(c));
-    let mut w = s;
-    for _ in 0..10 {
-        for q in QR.chunks_exact(4) {
-            for (r1, r2) in [(16, 12), (8, 7)] {
-                w[q[0]] = w[q[0]].wrapping_add(w[q[1]]);
-                w[q[3]] = (w[q[3]] ^ w[q[0]]).rotate_left(r1);
-                w[q[2]] = w[q[2]].wrapping_add(w[q[3]]);
-                w[q[1]] = (w[q[1]] ^ w[q[2]]).rotate_left(r2);
-            }
-        }
-    }
-    let mut out = [0u8; 64];
-    for i in 0..16 {
-        out[i * 4..i * 4 + 4].copy_from_slice(&w[i].wrapping_add(s[i]).to_le_bytes());
-    }
-    out
-}
-fn p1305(otk: &K32, msg: &[u8]) -> [u8; 16] {
-    const M44: u128 = (1 << 44) - 1;
-    const M42: u128 = (1 << 42) - 1;
-    let u16l = |b: &[u8]| u128::from_le_bytes(b.try_into().unwrap());
-    let rv = u16l(&otk[..16]) & 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
-    let (r0, r1, r2) = (rv & M44, (rv >> 44) & M44, (rv >> 88) & M42);
-    let (s1, s2, mut h0, mut h1, mut h2) = (r1 * 20, r2 * 20, 0u128, 0u128, 0u128);
-    for ch in msg.chunks(16) {
-        let mut b = [0u8; 17];
-        b[..ch.len()].copy_from_slice(ch);
-        b[ch.len()] = 1;
-        let lo = u16l(&b[..16]);
-        (h0, h1) = (h0 + (lo & M44), h1 + ((lo >> 44) & M44));
-        h2 += (lo >> 88) + (u128::from(b[16]) << 40);
-        let d0 = h0 * r0 + h1 * s2 + h2 * s1;
-        let d1 = h0 * r1 + h1 * r0 + h2 * s2 + (d0 >> 44);
-        let d2 = h0 * r2 + h1 * r1 + h2 * r0 + (d1 >> 44);
-        let t0 = (d0 & M44) + (d2 >> 42) * 5;
-        (h0, h1, h2) = (t0 & M44, (d1 & M44) + (t0 >> 44), d2 & M42);
-    }
-    let t1 = h2 + (h1 >> 44);
-    let t0 = h0 + (t1 >> 42) * 5;
-    let (h0, h1, h2) = (t0 & M44, (h1 & M44) + (t0 >> 44), t1 & M42);
-    let (g0, g1) = (h0 + 5, h1 + ((h0 + 5) >> 44));
-    let g2 = h2 + (g1 >> 44);
-    let hi = (g0 & M44) | ((g1 & M44) << 44) | (g2.wrapping_sub(1 << 42) << 88);
-    let a = if g2 >= (1 << 42) {
-        hi
-    } else {
-        h0 | (h1 << 44) | (h2 << 88)
-    };
-    a.wrapping_add(u16l(&otk[16..32])).to_le_bytes()
-}
-fn cc_aead(seal: bool, k: &K32, n: &[u8; 12], aad: &[u8], data: &[u8]) -> Res<Vec<u8>> {
-    let xor = |src: &[u8]| {
-        let mut o = src.to_vec();
-        for (i, ch) in o.chunks_mut(64).enumerate() {
-            let blk = cc_blk(k, i as u32 + 1, n);
-            ch.iter_mut().zip(blk).for_each(|(a, b)| *a ^= b);
-        }
-        o
-    };
-    let tag = |ct: &[u8]| {
-        let otk: K32 = cc_blk(k, 0, n)[..32].try_into().unwrap();
-        let mut m = Vec::with_capacity(aad.len() + ct.len() + 48);
-        for s in [aad, ct] {
-            m.extend_from_slice(s);
-            m.resize(m.len() + (16 - s.len() % 16) % 16, 0);
-        }
-        m.extend_from_slice(&(aad.len() as u64).to_le_bytes());
-        m.extend_from_slice(&(ct.len() as u64).to_le_bytes());
-        p1305(&otk, &m)
-    };
-    if seal {
-        let mut ct = xor(data);
-        ct.extend_from_slice(&tag(&ct));
-        return Ok(ct);
-    }
-    chk!(data.len() >= 16, Crypto("ct".into()));
-    let (ct, tg) = data.split_at(data.len() - 16);
-    chk!(bool::from(tag(ct).ct_eq(tg)), Crypto("aead".into()));
-    Ok(xor(ct))
-}
 pub fn chacha20poly1305_seal(k: &K32, n: &[u8; 12], aad: &[u8], pt: &[u8]) -> Vec<u8> {
-    cc_aead(true, k, n, aad, pt).unwrap()
+    ChaCha20Poly1305::new(k.into())
+        .encrypt(ChaChaNonce::from_slice(n), Payload { msg: pt, aad })
+        .expect("chacha20poly1305 seal")
 }
 pub fn chacha20poly1305_open(k: &K32, n: &[u8; 12], aad: &[u8], ctt: &[u8]) -> Res<Vec<u8>> {
-    cc_aead(false, k, n, aad, ctt)
+    chk!(ctt.len() >= 16, Crypto("ct".into()));
+    ChaCha20Poly1305::new(k.into())
+        .decrypt(ChaChaNonce::from_slice(n), Payload { msg: ctt, aad })
+        .map_err(|_| Crypto("aead".into()))
 }
 
-fn hex_ex(su: &[u8], slt: &[u8], lb: &[u8], ikm: &[u8]) -> K32 {
-    let m = [b"HPKE-v1".as_slice(), su, lb, ikm].concat();
-    Hkdf::<Sha256>::extract(Some(slt), &m).0.into()
+struct OneShotIkmRng {
+    seed: Zeroizing<K32>,
+    offset: usize,
 }
-fn hex_xp<const L: usize>(su: &[u8], prk: &K32, lb: &[u8], inf: &[u8]) -> [u8; L] {
-    let (b2, mut out) = ((L as u16).to_be_bytes(), [0u8; L]);
+impl OneShotIkmRng {
+    fn new(seed: K32) -> Self {
+        Self {
+            seed: Zeroizing::new(seed),
+            offset: 0,
+        }
+    }
+}
+impl RngCore for OneShotIkmRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        self.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+    fn fill_bytes(&mut self, dst: &mut [u8]) {
+        let end = self
+            .offset
+            .checked_add(dst.len())
+            .expect("OneShotIkmRng overflow");
+        assert!(end <= self.seed.len(), "OneShotIkmRng exhausted");
+        dst.copy_from_slice(&self.seed[self.offset..end]);
+        self.offset = end;
+    }
+}
+impl CryptoRng for OneShotIkmRng {}
+
+pub fn hpke_derive_keypair(ikm: &[u8]) -> (K32, K32) {
+    let (sk, pk) = X25519HkdfSha256::derive_keypair(ikm);
+    let mut sk_raw = sk.to_bytes();
+    let sk_arr: K32 = sk_raw.as_slice().try_into().unwrap();
+    sk_raw.as_mut_slice().zeroize();
+    let pk_arr: K32 = pk.to_bytes().as_slice().try_into().unwrap();
+    (sk_arr, pk_arr)
+}
+pub fn hpke_seal_base(pkr: &K32, inf: &[u8], aad: &[u8], pt: &[u8]) -> Res<(K32, Vec<u8>)> {
+    let ikm = Zeroizing::new(rnd::<32>()?);
+    hpke_seal_base_with_ikm(pkr, inf, aad, pt, &ikm)
+}
+pub fn hpke_seal_base_with_ikm(
+    pkr: &K32,
+    inf: &[u8],
+    aad: &[u8],
+    pt: &[u8],
+    ikm_e: &K32,
+) -> Res<(K32, Vec<u8>)> {
+    let pk_r = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(pkr)
+        .map_err(|_| Crypto("hpke pk".into()))?;
+    let mut rng = OneShotIkmRng::new(*ikm_e);
+    let (enc, ct) = hpke::single_shot_seal::<HpkeChaCha, HkdfSha256, X25519HkdfSha256, _>(
+        &OpModeS::Base,
+        &pk_r,
+        inf,
+        pt,
+        aad,
+        &mut rng,
+    )
+    .map_err(|_| Crypto("hpke seal".into()))?;
+    let enc_arr: K32 = enc
+        .to_bytes()
+        .as_slice()
+        .try_into()
+        .map_err(|_| Crypto("hpke enc".into()))?;
+    Ok((enc_arr, ct))
+}
+fn hpke_labeled_extract(su: &[u8], slt: &[u8], lb: &[u8], ikm: &[u8]) -> Zeroizing<K32> {
+    let m = Zeroizing::new([b"HPKE-v1".as_slice(), su, lb, ikm].concat());
+    let (prk, _) = Hkdf::<Sha256>::extract(Some(slt), &m);
+    Zeroizing::new(prk.into())
+}
+fn hpke_labeled_expand<const L: usize>(
+    su: &[u8],
+    prk: &K32,
+    lb: &[u8],
+    inf: &[u8],
+) -> Zeroizing<[u8; L]> {
+    let b2 = (L as u16).to_be_bytes();
+    let mut out = Zeroizing::new([0u8; L]);
     let li = [&b2[..], b"HPKE-v1", su, lb, inf].concat();
     let hk = Hkdf::<Sha256>::from_prk(prk).unwrap();
-    hk.expand(&li, &mut out).unwrap();
+    hk.expand(&li, &mut *out).unwrap();
     out
-}
-pub fn hpke_derive_keypair(ikm: &[u8]) -> (K32, K32) {
-    let ks = b"KEM\x00\x20";
-    let sk: K32 = hex_xp(ks, &hex_ex(ks, b"", b"dkp_prk", ikm), b"sk", b"");
-    (sk, X25519_BASEPOINT.mul_clamped(sk).to_bytes())
-}
-fn hpke_ks(sk: &K32, pk: &K32, enc: &K32, pkr: &K32, inf: &[u8]) -> Res<(K32, [u8; 12])> {
-    let (ks, hs) = (b"KEM\x00\x20", b"HPKE\x00\x20\x00\x01\x00\x03");
-    let dh = MontgomeryPoint(*pk).mul_clamped(*sk).to_bytes();
-    chk!(!bool::from(dh.ct_eq(&[0u8; 32])), Crypto("x25519".into()));
-    let prk = hex_ex(ks, b"", b"eae_prk", &dh);
-    let ss: K32 = hex_xp(ks, &prk, b"shared_secret", &[&enc[..], &pkr[..]].concat());
-    let ph = hex_ex(hs, b"", b"psk_id_hash", b"");
-    let ih = hex_ex(hs, b"", b"info_hash", inf);
-    let ctx = [&[0u8][..], &ph, &ih].concat();
-    let sec = hex_ex(hs, &ss, b"secret", b"");
-    let k = hex_xp(hs, &sec, b"key", &ctx);
-    Ok((k, hex_xp(hs, &sec, b"base_nonce", &ctx)))
 }
 pub fn hpke_seal_base_with_ephemeral(
     pkr: &K32,
@@ -409,14 +397,36 @@ pub fn hpke_seal_base_with_ephemeral(
     pt: &[u8],
     ske: &K32,
 ) -> Res<(K32, Vec<u8>)> {
-    let enc = X25519_BASEPOINT.mul_clamped(*ske).to_bytes();
-    let (k, n) = hpke_ks(ske, pkr, &enc, pkr, inf)?;
-    Ok((enc, cc_aead(true, &k, &n, aad, pt)?))
+    let eph_sk = X25519StaticSecret::from(*ske);
+    let enc = X25519PublicKey::from(&eph_sk).to_bytes();
+    let dh = eph_sk.diffie_hellman(&X25519PublicKey::from(*pkr));
+    chk!(dh.was_contributory(), Crypto("x25519".into()));
+    let (ks, hs) = (b"KEM\x00\x20", b"HPKE\x00\x20\x00\x01\x00\x03");
+    let prk = hpke_labeled_extract(ks, b"", b"eae_prk", dh.as_bytes());
+    let ss: Zeroizing<K32> =
+        hpke_labeled_expand(ks, &prk, b"shared_secret", &[&enc[..], &pkr[..]].concat());
+    let ph = hpke_labeled_extract(hs, b"", b"psk_id_hash", b"");
+    let ih = hpke_labeled_extract(hs, b"", b"info_hash", inf);
+    let ctx = [&[0u8][..], &ph[..], &ih[..]].concat();
+    let sec = hpke_labeled_extract(hs, &ss[..], b"secret", b"");
+    let key: Zeroizing<K32> = hpke_labeled_expand(hs, &sec, b"key", &ctx);
+    let nonce: Zeroizing<[u8; 12]> = hpke_labeled_expand(hs, &sec, b"base_nonce", &ctx);
+    Ok((enc, chacha20poly1305_seal(&key, &nonce, aad, pt)))
 }
 pub fn hpke_open_base(enc: &K32, skr: &K32, inf: &[u8], aad: &[u8], ct: &[u8]) -> Res<Vec<u8>> {
-    let pkr = X25519_BASEPOINT.mul_clamped(*skr).to_bytes();
-    let (k, n) = hpke_ks(skr, enc, enc, &pkr, inf)?;
-    cc_aead(false, &k, &n, aad, ct)
+    let sk_r = <X25519HkdfSha256 as hpke::Kem>::PrivateKey::from_bytes(skr)
+        .map_err(|_| Crypto("hpke sk".into()))?;
+    let enc_k = <X25519HkdfSha256 as hpke::Kem>::EncappedKey::from_bytes(enc)
+        .map_err(|_| Crypto("hpke enc".into()))?;
+    hpke::single_shot_open::<HpkeChaCha, HkdfSha256, X25519HkdfSha256>(
+        &OpModeR::Base,
+        &sk_r,
+        &enc_k,
+        inf,
+        ct,
+        aad,
+    )
+    .map_err(|_| Crypto("hpke open".into()))
 }
 
 pub fn fsm_state_path(slug: &str, dev: &str) -> Res<String> {
@@ -496,6 +506,11 @@ pub struct GrantSession {
     pub grant_jti: String,
     pub scopes: Vec<(String, String)>,
     pub expires_at_sec: u64,
+}
+impl Drop for GrantSession {
+    fn drop(&mut self) {
+        self.bearer_token.zeroize();
+    }
 }
 impl fmt::Debug for GrantSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -598,14 +613,14 @@ pub fn seal_grant_approval_v1(
     let cl = serde_json::json!({"iss": iss, "client_id": cid, "caps": parts, "cnf": cnf, "jti": jti, "iat": now, "exp": now + ttl});
     let gjws = sign_jws(usk, "pubky-grant", cl.to_string().as_bytes());
     let er: Vec<&str> = es.iter().map(String::as_str).collect();
-    let bun = ScopedEncryptionKeyBundle::from_identity_secret(&usk.to_bytes(), &er)?;
-    let fk = |s: &String| serde_json::json!({"scope": s, "secret": B64.encode(bun.scopes[s])});
+    let usk_bytes = Zeroizing::new(usk.to_bytes());
+    let bun = ScopedEncryptionKeyBundle::from_identity_secret(&usk_bytes, &er)?;
+    let fk = |s: &String| serde_json::json!({"scope": s, "secret": B64.encode(*bun.scopes[s])});
     let ks: Vec<_> = es.iter().map(fk).collect();
     let env = serde_json::json!({"version": "v1", "grant": gjws, "encryption_keys": {"version": "v1", "keys": ks}});
-    let out = sign_jws(usk, "pubky-grant-approval", env.to_string().as_bytes());
-    let ske = rnd::<32>()?;
-    let (enc, ct) =
-        hpke_seal_base_with_ephemeral(rx_pk, HPKE_GRANT_INFO, b"", out.as_bytes(), &ske)?;
+    let env_str = Zeroizing::new(env.to_string());
+    let out = Zeroizing::new(sign_jws(usk, "pubky-grant-approval", env_str.as_bytes()));
+    let (enc, ct) = hpke_seal_base(rx_pk, HPKE_GRANT_INFO, b"", out.as_bytes())?;
     let w = [HPKE_WIRE_PREFIX, &enc[..], &ct].concat();
     chk!(w.len() <= HPKE_RELAY_MAX_BYTES, ge("hpke>2048"));
     Ok(w)
@@ -668,7 +683,7 @@ impl GrantAuthRuntime {
     ) -> Res<VerifiedGrantApproval> {
         chk!(w.len() >= 62 && w.starts_with(HPKE_WIRE_PREFIX), ge("hpke"));
         let enc: K32 = w[14..46].try_into().unwrap();
-        let ob = hpke_open_base(&enc, rx_sk, HPKE_GRANT_INFO, b"", &w[46..])?;
+        let ob = Zeroizing::new(hpke_open_base(&enc, rx_sk, HPKE_GRANT_INFO, b"", &w[46..])?);
         let os = std::str::from_utf8(&ob).map_err(|_| ge("utf8"))?;
         let ev = verify_jws(os, "pubky-grant-approval", iss)?;
         let ek = ev.get("encryption_keys").ok_or(ge("ek"))?;
@@ -686,9 +701,10 @@ impl GrantAuthRuntime {
         for it in ga(ek, "keys").ok_or(ge("keys"))? {
             let sc = js(it, "scope").ok_or(ge("sc"))?;
             let sec = js(it, "secret").ok_or(ge("sec"))?;
-            let raw: K32 = b64d(sec)?.try_into().map_err(|_| ge("len"))?;
+            let raw_vec = Zeroizing::new(b64d(sec)?);
+            let raw = Zeroizing::new(K32::try_from(raw_vec.as_slice()).map_err(|_| ge("len"))?);
             let ok = closed(it, "scope secret") && exp_e.contains(sc);
-            chk!(ok && seeds.insert(sc.into(), raw).is_none(), ge("ks"));
+            chk!(ok && seeds.insert(sc.into(), *raw).is_none(), ge("ks"));
         }
         chk!(seeds.len() == exp_e.len(), ge("missing"));
         let keys = ScopedEncryptionKeyBundle::from_scope_seeds(seeds)?;
