@@ -300,7 +300,7 @@ def test_sandbox_podman_tmpfs_u_flag_and_security_invariants(tmp_path: Path) -> 
     net_plan = build_sandbox_plan(SandboxConfig("net-parity-1", "pubky_testnet", "rust", od), oracle_manifest_path=mp, staged_patch_dir=pd)
     assert net_plan.network_create_cmd and "--internal" in net_plan.network_create_cmd and net_plan.verifier_cmd is not None
     ver_tmpfs, cand_tmpfs = _tmpfs_args(net_plan.verifier_cmd), _tmpfs_args(net_plan.candidate_cmd)
-    assert len(ver_tmpfs) == 4 and len(cand_tmpfs) == 3
+    assert len(ver_tmpfs) == 5 and len(cand_tmpfs) == 3
 
     for mount in (*ver_tmpfs, *cand_tmpfs):
         assert "uid=" not in mount and "gid=" not in mount and ":rw," in mount and "nosuid" in mount and "nodev" in mount and "size=" in mount
@@ -308,6 +308,8 @@ def test_sandbox_podman_tmpfs_u_flag_and_security_invariants(tmp_path: Path) -> 
     assert not any("/var/lib/postgresql/data" in m for m in ver_tmpfs)
     assert any(m.startswith("/run/postgresql:") and "noexec" in m and m.endswith(",U") for m in ver_tmpfs)
     assert any(m.startswith("/var/lib/pubky-testnet:") and "noexec" in m and m.endswith(",U") for m in ver_tmpfs)
+    assert any(m.startswith("/run/ck-verdict:") and "noexec" in m and "mode=0700" in m and m.endswith(",U") for m in ver_tmpfs)
+    assert not any("/run/ck-verdict" in m for m in cand_tmpfs)
     assert any(m.startswith("/workspace/work:") and m.endswith(",U") for m in cand_tmpfs)
     assert any(m.startswith("/workspace/target:") and m.endswith(",U") for m in cand_tmpfs)
     for cmd, uid in ((net_plan.verifier_cmd, VERIFIER_UID), (net_plan.candidate_cmd, CANDIDATE_UID)):
@@ -323,7 +325,11 @@ def test_sandbox_podman_tmpfs_u_flag_and_security_invariants(tmp_path: Path) -> 
     rec = execute_sandbox_plan(
         SandboxConfig("net-parity-2", "pubky_testnet", "typescript", od),
         example_id="ex-parity-1", patch_bytes=b"export const x = 1;\n", verifier_signing_seed_hex=VERIFIER_SEED, runner=_sim,
-        verifier_verdict_fn=lambda sec, _pl, _rc: {"ck_verifier_v1": True, "task_id": "net-parity-2", "passed": True, "assertions_run": 2, "verdict_hmac": compute_verdict_hmac(sec, task_id="net-parity-2", passed=True, assertions_run=2)},
+        verifier_verdict_fn=lambda sec, pl, _rc: {
+            "ck_verifier_v1": True, "task_id": "net-parity-2", "run_nonce": pl.run_nonce,
+            "candidate_patch_sha256": pl.candidate_patch_sha256, "passed": True, "assertions_run": 2,
+            "verdict_hmac": compute_verdict_hmac(sec, task_id="net-parity-2", run_nonce=pl.run_nonce, candidate_patch_sha256=pl.candidate_patch_sha256, passed=True, assertions_run=2),
+        },
         readiness_delay_sec=0.0,
     )
     assert rec.passed is True and rec.oracle_tamper is False and rec.admin_port_isolated is True

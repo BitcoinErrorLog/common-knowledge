@@ -15,8 +15,9 @@ from ck_core.crypto import b64url_encode_nopad, ed25519_pubkey_from_seed, ed2551
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_eval.drill import (
     ALL_BLOCKED_DOMAINS, REQUIRED_BLOCKED_PORTS, REQUIRED_COLD_CACHE_DIRS, REQUIRED_GATES,
-    DrillConfig, build_signed_fork_record, build_signed_host_isolation_attestation,
-    build_signed_operator_fork_approval, generate_step0_script, parse_nft_json_counters,
+    DrillConfig, bind_drill_receipts, build_signed_fork_record,
+    build_signed_host_isolation_attestation, build_signed_operator_fork_approval,
+    generate_step0_script, parse_nft_json_counters,
     verify_drill_receipts, verify_host_isolation_attestation,
 )
 
@@ -155,15 +156,18 @@ def _valid_full_receipts(cfg: DrillConfig) -> tuple[dict[str, Any], str]:
     cold_cache = {"cache_dirs": {d: {"empty": True, "file_count": 0} for d in REQUIRED_COLD_CACHE_DIRS}, "baked_weights_present": False, "baked_eval_fixtures_present": False, "synonym_tokens_present": False, "hf_tokens_present": False, "proxy_env_cleared": True, "container_image_digests": ["sha256:" + "a" * 64]}
     host_iso = build_signed_host_isolation_attestation(runner_seed_hex=RUNNER_SEED, captured_at=1_797_778_900_000_000, step0_dns_snapshot=dns_snap, sysctl_disable_ipv6=0, nft_drop_proof=nft_proof, cold_cache_attestation=cold_cache)
 
-    receipts = {
-        "C-01": {"dnsmasq_sinkhole_verified": True, "blocked_ports_enforced": list(REQUIRED_BLOCKED_PORTS), "host_isolation_attestation": host_iso},
-        "C-02": {"indexer_crawl_verified": True, "cold_start_manifest_verified": True, "strict_ed25519_jcs_verified": True, "libtorrent_enable_dht": False, "hermetic_dht_seeder_count": 2, "public_mainline_seeder_count": 2, "synonym_relays_contacted": 0},
-        "C-03": {"bt_v2_retrieved": True, "https_bep19_mirror_retrieved": True, "bt_https_byte_identical": True, "one_byte_corruption_rejected": True, "exp1_bundle_complete": True, "exp2_bundle_complete": True},
-        "C-04": {"pieces_root_verified": True, "sha256_blake3_verified": True, "bundle_merkle_verified": True, "zero_pickle_verified": True, "banned_extensions_count": 0, "ol9_spdx_violations": 0, "sbom_verified": True},
-        "C-05": {"a_v3_passed": True, "a_v4_passed": True, "a_v4_neg_prev_shift": 0.04, "a_v4_neg_next_shift": 0.05, "resumed_steps": 20, "lr_rel_diff": 0.0, "max_loss_spike": 0.001, "nan_or_inf_count": 0, "hardware_parity_profile": "same_arch_deterministic", "step1_rel": 1e-6, "step1_abs": 2e-6, "mean_rel": 5e-5, "mean_abs": 1e-4, "max_rel": 2e-4, "max_abs": 5e-4},
-        "C-06": {"open_reg_signup_without_synonym": True, "pkarr_published_via_ck_dht": True, "fork_record": fork_rec, "observer_approval": approval, "record_chain": chain},
-        "C-07": {"air_gapped_network_none": True, "internal_bridge_isolated": True, "zero_external_sockets": True, "zero_account_login_prompts": True, "bundled_bm25_prompt_reconstructed": True, "context_lengths_verified": [2048, 4096, 8192], "agent_skills_smoke_task_count": 20, "smoke_pass_count": 15, "published_pass_count": 15, "admin_port_6288_unreachable_from_candidate": True, "postgres_5432_unreachable_from_candidate": True},
-    }
+    receipts = bind_drill_receipts(
+        {
+            "C-01": {"dnsmasq_sinkhole_verified": True, "blocked_ports_enforced": list(REQUIRED_BLOCKED_PORTS), "host_isolation_attestation": host_iso},
+            "C-02": {"indexer_crawl_verified": True, "cold_start_manifest_verified": True, "strict_ed25519_jcs_verified": True, "libtorrent_enable_dht": False, "hermetic_dht_seeder_count": 2, "public_mainline_seeder_count": 2, "synonym_relays_contacted": 0},
+            "C-03": {"bt_v2_retrieved": True, "https_bep19_mirror_retrieved": True, "bt_https_byte_identical": True, "one_byte_corruption_rejected": True, "exp1_bundle_complete": True, "exp2_bundle_complete": True},
+            "C-04": {"pieces_root_verified": True, "sha256_blake3_verified": True, "bundle_merkle_verified": True, "zero_pickle_verified": True, "banned_extensions_count": 0, "ol9_spdx_violations": 0, "sbom_verified": True},
+            "C-05": {"a_v3_passed": True, "a_v4_passed": True, "a_v4_neg_prev_shift": 0.04, "a_v4_neg_next_shift": 0.05, "resumed_steps": 20, "lr_rel_diff": 0.0, "max_loss_spike": 0.001, "nan_or_inf_count": 0, "hardware_parity_profile": "same_arch_deterministic", "step1_rel": 1e-6, "step1_abs": 2e-6, "mean_rel": 5e-5, "mean_abs": 1e-4, "max_rel": 2e-4, "max_abs": 5e-4},
+            "C-06": {"open_reg_signup_without_synonym": True, "pkarr_published_via_ck_dht": True, "fork_record": fork_rec, "observer_approval": approval, "record_chain": chain},
+            "C-07": {"air_gapped_network_none": True, "internal_bridge_isolated": True, "zero_external_sockets": True, "zero_account_login_prompts": True, "bundled_bm25_prompt_reconstructed": True, "context_lengths_verified": [2048, 4096, 8192], "agent_skills_smoke_task_count": 20, "smoke_pass_count": 15, "published_pass_count": 15, "admin_port_6288_unreachable_from_candidate": True, "postgres_5432_unreachable_from_candidate": True},
+        },
+        runner_seed_hex=RUNNER_SEED,
+    )
     return receipts, obs_pk
 
 

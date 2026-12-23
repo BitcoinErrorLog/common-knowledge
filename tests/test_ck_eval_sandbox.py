@@ -91,7 +91,7 @@ def test_secret_hmac_verdict_rejects_forged_candidate_stdout_and_resolves_image_
             p_arg = next(a for a in cmd if ":/workspace/patch:ro" in a)
             assert (Path(p_arg.split(":", 1)[0]) / "candidate.patch").read_bytes() == patch
             return 0, forged_stdout, b"stderr-ok"
-        if cmd[:3] == ["podman", "exec"] and "cat" in cmd:
+        if cmd[:3] == ["podman", "exec"] and ("/run/ck-verdict/verdict.json" in cmd or "cat" in cmd):
             return 1, b"", b"no verifier verdict"
         return 0, b"", b""
 
@@ -103,7 +103,7 @@ def test_secret_hmac_verdict_rejects_forged_candidate_stdout_and_resolves_image_
     # 2. Forged HMAC in verifier channel also fails closed!
     rec_bad_mac = execute_sandbox_plan(
         cfg, example_id="ex-badmac", patch_bytes=patch, verifier_signing_seed_hex=VERIFIER_SEED, runner=_podman_sim,
-        verifier_verdict_fn=lambda _sec, _pl, _rc: {"ck_verifier_v1": True, "task_id": "life-001", "passed": True, "assertions_run": 5, "verdict_hmac": "0" * 64},
+        verifier_verdict_fn=lambda _sec, pl, _rc: {"ck_verifier_v1": True, "task_id": "life-001", "run_nonce": pl.run_nonce, "candidate_patch_sha256": pl.candidate_patch_sha256, "passed": True, "assertions_run": 5, "verdict_hmac": "0" * 64},
         readiness_delay_sec=0.0,
     )
     assert rec_bad_mac.passed is False and rec_bad_mac.verdict == "hard_fail"
@@ -111,7 +111,11 @@ def test_secret_hmac_verdict_rejects_forged_candidate_stdout_and_resolves_image_
     # 3. Valid verifier-only HMAC passes cleanly & verifies closed-world receipt!
     rec_ok = execute_sandbox_plan(
         cfg, example_id="ex-ok", patch_bytes=patch, verifier_signing_seed_hex=VERIFIER_SEED, runner=_podman_sim,
-        verifier_verdict_fn=lambda sec, _pl, _rc: {"ck_verifier_v1": True, "task_id": "life-001", "passed": True, "assertions_run": 4, "verdict_hmac": compute_verdict_hmac(sec, task_id="life-001", passed=True, assertions_run=4)},
+        verifier_verdict_fn=lambda sec, pl, _rc: {
+            "ck_verifier_v1": True, "task_id": "life-001", "run_nonce": pl.run_nonce,
+            "candidate_patch_sha256": pl.candidate_patch_sha256, "passed": True, "assertions_run": 4,
+            "verdict_hmac": compute_verdict_hmac(sec, task_id="life-001", run_nonce=pl.run_nonce, candidate_patch_sha256=pl.candidate_patch_sha256, passed=True, assertions_run=4),
+        },
         readiness_delay_sec=0.0,
     )
     assert rec_ok.passed is True and rec_ok.assertions_run == 4 and rec_ok.cleanup_ok is True

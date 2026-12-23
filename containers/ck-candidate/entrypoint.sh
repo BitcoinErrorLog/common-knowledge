@@ -5,6 +5,8 @@
 set -eu
 
 [ "$(id -u)" -eq 65532 ] || { echo "FATAL: ck-candidate must run as UID 65532" >&2; exit 64; }
+[ -z "${CK_VERDICT_KEY_FILE:-}" ] || { echo "FATAL: ck-candidate must never receive CK_VERDICT_KEY_FILE" >&2; exit 64; }
+[ ! -e /run/ck-verdict ] && [ ! -e /run/ck-verdict-key ] || { echo "FATAL: ck-candidate must never mount /run/ck-verdict" >&2; exit 64; }
 for ro_dir in "${CK_ORACLE_DIR:-/opt/ck/oracle}" /workspace/patch /opt/ck/node_modules /opt/ck/cargo-cache; do
   [ -d "${ro_dir}" ] && [ -w "${ro_dir}" ] && { echo "FATAL: ${ro_dir} must be read-only" >&2; exit 64; }
 done

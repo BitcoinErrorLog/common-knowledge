@@ -8,6 +8,13 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from ck_core.validators import ArtifactValidationError, validate_gguf_bytes
+from ck_runtime.chat_template import (
+    ChatTemplateIntegrityError,
+    PINNED_QWEN3_CHAT_TEMPLATE,
+    QWEN3_CK_V1_TEMPLATE_PATH as _BUNDLED_QWEN3_TEMPLATE_PATH,
+    QWEN3_CK_V1_TEMPLATE_SHA256,
+    load_qwen3_ck_v1_template,
+)
 from ck_runtime.fit import VALID_QWEN3_CONTEXTS
 from ck_runtime.tensor_io import assert_no_symlink_components, atomic_write_bytes, parse_gguf_header, read_regular_nofollow
 
@@ -17,62 +24,8 @@ _SEATBELT_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 MAX_SUN_PATH_BYTES = 100
 _VALID_EGRESS_KINDS = frozenset({"bwrap", "unshare", "sandbox-exec"})
 
-PINNED_QWEN3_CHAT_TEMPLATE = (
-    "{%- for message in messages %}\n"
-    "    {%- set content = '' %}\n"
-    "    {%- if message['content'] is defined and message['content'] is not none %}\n"
-    "        {%- if message['content'] is string %}\n"
-    "            {%- set content = message['content'] %}\n"
-    "        {%- else %}\n"
-    "            {%- set content = message['content'] | tojson %}\n"
-    "        {%- endif %}\n"
-    "    {%- endif %}\n"
-    "    {%- if message['role'] == 'tool' %}\n"
-    "        {%- if loop.first or messages[loop.index0 - 1]['role'] != 'tool' %}\n"
-    "            {{- '<|im_start|>user' }}\n"
-    "        {%- endif %}\n"
-    "        {{- '\\n<tool_response>\\n' }}{{- content }}{{- '\\n</tool_response>' }}\n"
-    "        {%- if loop.last or messages[loop.index0 + 1]['role'] != 'tool' %}\n"
-    "            {{- '<|im_end|>\\n' }}\n"
-    "        {%- endif %}\n"
-    "    {%- elif message['role'] == 'assistant' %}\n"
-    "        {{- '<|im_start|>assistant\\n' }}{{- content }}\n"
-    "        {%- if message['tool_calls'] is defined and message['tool_calls'] %}\n"
-    "            {%- for tool_call in message['tool_calls'] %}\n"
-    "                {%- if (loop.first and content) or (not loop.first) %}\n"
-    "                    {{- '\\n' }}\n"
-    "                {%- endif %}\n"
-    "                {%- if tool_call['function'] is defined and tool_call['function'] %}\n"
-    "                    {%- set tool_call = tool_call['function'] %}\n"
-    "                {%- endif %}\n"
-    "                {{- '<tool_call>\\n{\"name\": ' }}{{- tool_call['name'] | tojson }}{{- ', \"arguments\": ' }}\n"
-    "                {%- if tool_call['arguments'] is defined and tool_call['arguments'] is not none %}\n"
-    "                    {%- if tool_call['arguments'] is string %}\n"
-    "                        {{- tool_call['arguments'] }}\n"
-    "                    {%- else %}\n"
-    "                        {{- tool_call['arguments'] | tojson }}\n"
-    "                    {%- endif %}\n"
-    "                {%- else %}\n"
-    "                    {{- '{}' }}\n"
-    "                {%- endif %}\n"
-    "                {{- '}\\n</tool_call>' }}\n"
-    "            {%- endfor %}\n"
-    "        {%- endif %}\n"
-    "        {{- '<|im_end|>\\n' }}\n"
-    "    {%- else %}\n"
-    "        {{- '<|im_start|>' }}{{- message['role'] }}{{- '\\n' }}{{- content }}{{- '<|im_end|>\\n' }}\n"
-    "    {%- endif %}\n"
-    "{%- endfor %}\n"
-    "{%- if add_generation_prompt %}\n"
-    "    {{- '<|im_start|>assistant\\n' }}\n"
-    "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
-    "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
-    "    {%- endif %}\n"
-    "{%- endif -%}\n"
-)
-# Hardcoded literal SHA-256 pin (never derived dynamically at runtime).
-PINNED_QWEN3_TEMPLATE_SHA256 = "ffde5de800fda830bd60bd8bb0173bfca009bc31a51ebf46adcf926c698b6ad3"
-_BUNDLED_QWEN3_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "qwen3-ck-v1.jinja"
+# Canonical alias pointing to the single shared qwen3-ck-v1.jinja SHA-256 pin.
+PINNED_QWEN3_TEMPLATE_SHA256 = QWEN3_CK_V1_TEMPLATE_SHA256
 MACOS_SANDBOX_PROFILE = "(version 1)(allow default)(deny network-outbound)"
 _BWRAP_MINIMAL_RO = ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d")
 _FORBIDDEN_RO_DIRS = frozenset({Path("/"), Path("/home"), Path("/Users"), Path("/etc"), Path("/var"), Path("/run"), Path("/tmp"), Path("/proc"), Path("/dev")})
@@ -215,19 +168,15 @@ def ensure_server_api_token(ck_home: Path) -> tuple[str, Path]:
     return tok, token_path
 
 
-def ensure_pinned_chat_template(ck_home: Path, *, expected_sha256: str = PINNED_QWEN3_TEMPLATE_SHA256) -> tuple[Path, str]:
+def ensure_pinned_chat_template(ck_home: Path, *, expected_sha256: str = QWEN3_CK_V1_TEMPLATE_SHA256) -> tuple[Path, str]:
     """Verify and atomically materialize Common Knowledge's hardcoded SHA-256-pinned Qwen3 chat template."""
-    raw = PINNED_QWEN3_CHAT_TEMPLATE.encode("utf-8")
-    if _BUNDLED_QWEN3_TEMPLATE_PATH.exists() or _BUNDLED_QWEN3_TEMPLATE_PATH.is_symlink():
-        try:
-            bundled = read_regular_nofollow(_BUNDLED_QWEN3_TEMPLATE_PATH, check_hardlink=True)
-        except ArtifactValidationError as exc:
-            raise ServeSecurityError(str(exc)) from exc
-        if bundled != raw or hashlib.sha256(bundled).hexdigest() != expected_sha256:
-            raise ServeSecurityError(f"bundled chat template SHA-256 {hashlib.sha256(bundled).hexdigest()} != pinned {expected_sha256}")
-    mem_digest = hashlib.sha256(raw).hexdigest()
-    if mem_digest != expected_sha256:
-        raise ServeSecurityError(f"in-memory chat template SHA-256 {mem_digest} != pinned {expected_sha256}")
+    try:
+        tpl_text, bundled_digest = load_qwen3_ck_v1_template(_BUNDLED_QWEN3_TEMPLATE_PATH, expected_sha256=expected_sha256)
+    except (ChatTemplateIntegrityError, ArtifactValidationError) as exc:
+        raise ServeSecurityError(str(exc)) from exc
+    raw = tpl_text.encode("utf-8")
+    if hashlib.sha256(raw).hexdigest() != bundled_digest:
+        raise ServeSecurityError(f"in-memory chat template SHA-256 mismatch != pinned {expected_sha256}")
     tpl_dir = _ensure_owner_only_dir(_ensure_owner_only_dir(ck_home / "runtime") / "templates")
     tpl_path = tpl_dir / "qwen3-ck-v1.jinja"
     try:
