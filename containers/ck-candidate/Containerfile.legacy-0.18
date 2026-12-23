@@ -93,11 +93,48 @@ RUN set -eu; apk add --no-cache ca-certificates lld python3; \
       '    n = 2 if tail and tail[0].startswith("@") else 1' \
       '    return rel[:idx + 1 + n] + ("package.json",) if len(tail) >= n + 2 else None' \
       'shim_keys = {"type", "main", "module", "browser", "react-native", "types", "//", "version"}' \
-      'def is_subpath_shim(rel, d, pjs_rel):' \
+      'path_keys = {"main", "module", "types"}' \
+      'map_keys = {"browser", "react-native"}' \
+      'def check_shim_path(base_dir, pkg_dir, pkg_real, raw_p):' \
+      '    if not isinstance(raw_p, str) or not raw_p or raw_p.endswith("/") or chr(0) in raw_p or chr(92) in raw_p or raw_p.startswith("/") or os.path.isabs(raw_p): return False' \
+      '    cur = base_dir' \
+      '    for seg in raw_p.split("/"):' \
+      '        if seg in ("", "."): continue' \
+      '        if seg == "..":' \
+      '            cur = cur.parent' \
+      '            if cur != pkg_dir and not cur.is_relative_to(pkg_dir): return False' \
+      '        else: cur = cur / seg' \
+      '    if cur == pkg_dir or not cur.is_relative_to(pkg_dir) or "node_modules" in cur.relative_to(pkg_dir).parts: return False' \
+      '    for ext in ("", ".js", ".cjs", ".mjs", ".d.ts", ".json"):' \
+      '        cand = Path(str(cur) + ext) if ext else cur' \
+      '        w, sym = pkg_dir, False' \
+      '        for part in cand.relative_to(pkg_dir).parts:' \
+      '            w = w / part' \
+      '            if w.is_symlink(): sym = True; break' \
+      '        if sym or not os.path.lexists(cand) or not stat.S_ISREG(os.lstat(cand).st_mode): continue' \
+      '        try: res = cand.resolve(strict=True)' \
+      '        except OSError: continue' \
+      '        if res != pkg_real and res.is_relative_to(pkg_real) and "node_modules" not in res.relative_to(pkg_real).parts: return True' \
+      '    return False' \
+      'def is_subpath_shim(pj, rel, d, pjs_rel):' \
       '    root_rel = pkg_root_rel(rel)' \
       '    if root_rel is None or root_rel not in pjs_rel or not d or not (set(d.keys()) <= shim_keys): return False' \
       '    if "type" in d and d["type"] not in ("commonjs", "module"): return False' \
-      '    return all(isinstance(v, str) or (k in ("browser", "react-native") and isinstance(v, dict) and all(isinstance(sk, str) and (isinstance(sv, str) or sv is False) for sk, sv in v.items())) for k, v in d.items())' \
+      '    if "//" in d and not isinstance(d["//"], str): return False' \
+      '    if "version" in d and d["version"] != "0.0.0": return False' \
+      '    pkg_dir = nm.joinpath(*root_rel[:-1])' \
+      '    pkg_real = pkg_dir.resolve()' \
+      '    if pkg_dir.is_symlink() or not pkg_real.is_relative_to(nm_real): return False' \
+      '    for k, v in d.items():' \
+      '        if k in path_keys:' \
+      '            if not check_shim_path(pj.parent, pkg_dir, pkg_real, v): return False' \
+      '        elif k in map_keys:' \
+      '            if isinstance(v, str):' \
+      '                if not check_shim_path(pj.parent, pkg_dir, pkg_real, v): return False' \
+      '            elif isinstance(v, dict) and v:' \
+      '                if not all(check_shim_path(pj.parent, pkg_dir, pkg_real, sk) and (sv is False or (isinstance(sv, str) and check_shim_path(pj.parent, pkg_dir, pkg_real, sv))) for sk, sv in v.items()): return False' \
+      '            else: return False' \
+      '    return True' \
       'def check_bin_link(fp):' \
       '    parent = fp.parent' \
       '    if parent.name != ".bin" or (parent.parent != nm and parent.parent.name != "node_modules") or fp.name == "package.json": return False' \
@@ -127,7 +164,7 @@ RUN set -eu; apk add --no-cache ca-certificates lld python3; \
       '    raw = pj.read_bytes()' \
       '    d = json.loads(raw.decode("utf-8"))' \
       '    if not isinstance(d, dict): raise SystemExit("guest-sdk fail: non-object " + str(pj))' \
-      '    if is_subpath_shim(rel, d, pjs_rel): continue' \
+      '    if is_subpath_shim(pj, rel, d, pjs_rel): continue' \
       '    if "licenses" in d: raise SystemExit("guest-sdk fail: legacy licenses field " + str(pj))' \
       '    name, ver, lic = d.get("name"), d.get("version"), d.get("license")' \
       '    if not isinstance(name, str) or not name.strip() or not isinstance(ver, str) or not ver.strip(): raise SystemExit("guest-sdk fail: missing name/version " + str(pj))' \

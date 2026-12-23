@@ -58,7 +58,7 @@ def test_ol17_pinned_containerfiles_locked_sdks_sbom_and_posix_sh() -> None:
     assert "postgres:18-alpine3.21@sha256:" in v_cf and "python:3.12-alpine3.21@sha256:" in v_cf and "a6ec75b47a7f7a6b53901c61db0826375a8bc70a" in v_cf
     assert "f29ff737f9e94ea1fe99cb14a9e7fb1a62f282ad83099d2e00d425a8e9d0b7bb" in v_cf and "ring1_ring2_app_sdk" in v_cf
     assert v_ep.startswith("#!/bin/sh\n") and v_sm.startswith("#!/bin/sh\n") and c_ep.startswith("#!/bin/sh\n")
-    assert "io_method = 'sync'" in v_ep
+    assert "io_method = 'sync'" in v_ep and '-o "-c io_method=sync"' in v_ep
     assert "node:24-alpine3.21@sha256:" in c_cf and "rust:1.91-alpine3.21@sha256:" in c_cf and "npm ci --prefix /opt/ck --ignore-scripts" in c_cf and "cargo fetch --locked" in c_cf
 
 

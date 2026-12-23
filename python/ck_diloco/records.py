@@ -511,38 +511,50 @@ def _check_checkpoint_lineage_dag(records: Sequence[Mapping[str, Any]]) -> None:
                 break
             if record_canonical_blake3(parent) != pb3:
                 raise CryptoContractError("parent_checkpoint_uri disagrees with parent_checkpoint_blake3 in records_bundle")
-            if int(parent["checkpoint_seq"]) >= int(cur["checkpoint_seq"]) or int(parent["global_step"]) >= int(cur["global_step"]):
-                raise CryptoContractError("non-monotonic checkpoint_seq or global_step in records_bundle parent lineage")
+            if str(cur.get("project_uri")) == str(parent.get("project_uri")):
+                if int(parent["checkpoint_seq"]) >= int(cur["checkpoint_seq"]) or int(parent["global_step"]) >= int(cur["global_step"]):
+                    raise CryptoContractError("non-monotonic checkpoint_seq or global_step in records_bundle parent lineage")
+            else:
+                if (
+                    int(cur["checkpoint_seq"]) != 1
+                    or int(cur["global_step"]) < int(parent["global_step"])
+                    or str(cur.get("experiment_uri")) == str(parent.get("experiment_uri"))
+                ):
+                    raise CryptoContractError("invalid cross-project fork anchor in records_bundle parent lineage")
             visited.add(pb3)
             cur = parent
 
 
 def serialize_records_bundle_jsonl(
     records: Sequence[Mapping[str, Any]], *, forbidden_storage_path: str | None = None,
+    forbidden_author_pubkey: str | None = None,
     forbidden_record_blake3: str | None = None, schemas_dir: Path | None = None,
 ) -> bytes:
-    verified: list[tuple[bytes, bytes]] = []
-    seen_paths: set[str] = set()
+    verified: list[tuple[tuple[bytes, bytes], bytes]] = []
+    seen_keys: set[tuple[str, str]] = set()
     for rec in records:
         rec_b3 = verify_public_record_strict(rec)
         if rec.get("schema_version") == "common-knowledge.dataset.v1":
             verify_dataset_manifest_authority(rec, schemas_dir=schemas_dir)
-        spath = str(rec["signature"]["canonical_storage_path"])
-        if forbidden_storage_path is not None and spath == forbidden_storage_path:
+        spath, author = str(rec["signature"]["canonical_storage_path"]), str(rec["author_pubkey"])
+        if forbidden_storage_path is not None and spath == forbidden_storage_path and (forbidden_author_pubkey is None or author == forbidden_author_pubkey):
             raise CryptoContractError("meta/records_bundle.jsonl must NEVER contain the current CheckpointManifest")
         if forbidden_record_blake3 is not None and rec_b3 == forbidden_record_blake3:
             raise CryptoContractError("meta/records_bundle.jsonl self-hash cycle detected")
-        if spath in seen_paths:
-            raise CryptoContractError(f"duplicate canonical_storage_path in records_bundle: {spath!r}")
-        seen_paths.add(spath)
-        verified.append((spath.encode("utf-8"), canonicalize_jcs(dict(rec))))
+        key = (spath, author)
+        if key in seen_keys:
+            raise CryptoContractError(f"duplicate canonical record URI in records_bundle: pubky://{author}{spath}")
+        seen_keys.add(key)
+        verified.append(((spath.encode("utf-8"), author.encode("utf-8")), canonicalize_jcs(dict(rec))))
     _check_checkpoint_lineage_dag(records)
     verified.sort(key=lambda item: item[0])
     return b"".join(line + b"\n" for _, line in verified)
 
 
 def validate_records_bundle_acyclic(
-    raw: bytes, *, forbidden_storage_path: str | None = None, forbidden_record_blake3: str | None = None,
+    raw: bytes, *, forbidden_storage_path: str | None = None,
+    forbidden_author_pubkey: str | None = None,
+    forbidden_record_blake3: str | None = None,
     forbidden_checkpoint_id: str | None = None, max_bytes: int = DEFAULT_MAX_JSON_BYTES, schemas_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
     if len(raw) > max_bytes:
@@ -552,7 +564,7 @@ def validate_records_bundle_acyclic(
     except UnicodeDecodeError as exc:
         raise CryptoContractError(f"records_bundle.jsonl invalid UTF-8: {exc}") from exc
     parsed: list[dict[str, Any]] = []
-    prev_path: bytes | None = None
+    prev_key: tuple[bytes, bytes] | None = None
     for idx, line in enumerate(ln for ln in text.splitlines() if ln.strip()):
         if len(line.encode("utf-8")) > 4_194_304:
             raise CryptoContractError(f"records_bundle.jsonl line {idx} exceeds 4 MiB")
@@ -562,16 +574,16 @@ def validate_records_bundle_acyclic(
         rec_b3 = verify_public_record_strict(rec)
         if rec.get("schema_version") == "common-knowledge.dataset.v1":
             verify_dataset_manifest_authority(rec, schemas_dir=schemas_dir)
-        spath = str(rec["signature"]["canonical_storage_path"])
-        spath_b = spath.encode("utf-8")
-        if prev_path is not None and spath_b <= prev_path:
-            raise CryptoContractError("records_bundle.jsonl paths must be strictly ascending unique UTF-8 bytes")
-        prev_path = spath_b
-        if forbidden_storage_path is not None and spath == forbidden_storage_path:
+        spath, author = str(rec["signature"]["canonical_storage_path"]), str(rec["author_pubkey"])
+        key_b = (spath.encode("utf-8"), author.encode("utf-8"))
+        if prev_key is not None and key_b <= prev_key:
+            raise CryptoContractError("records_bundle.jsonl (canonical_storage_path, author_pubkey) keys must be strictly ascending unique UTF-8 bytes")
+        prev_key = key_b
+        if forbidden_storage_path is not None and spath == forbidden_storage_path and (forbidden_author_pubkey is None or author == forbidden_author_pubkey):
             raise CryptoContractError("records_bundle.jsonl contains current CheckpointManifest path (cycle)")
         if forbidden_record_blake3 is not None and rec_b3 == forbidden_record_blake3:
             raise CryptoContractError("records_bundle.jsonl contains current CheckpointManifest digest (cycle)")
-        if forbidden_checkpoint_id is not None and rec.get("schema_version") == "common-knowledge.checkpoint.v1" and rec.get("checkpoint_id") == forbidden_checkpoint_id:
+        if forbidden_checkpoint_id is not None and rec.get("schema_version") == "common-knowledge.checkpoint.v1" and rec.get("checkpoint_id") == forbidden_checkpoint_id and (forbidden_author_pubkey is None or author == forbidden_author_pubkey):
             raise CryptoContractError("records_bundle.jsonl contains current checkpoint_id (cycle)")
         parsed.append(rec)
     _check_checkpoint_lineage_dag(parsed)

@@ -422,14 +422,40 @@ fn mk_gguf_custom(
     license: Option<&str>,
     bad_license_type: bool,
 ) -> Vec<u8> {
+    mk_gguf_opts(
+        arch,
+        false,
+        file_type,
+        false,
+        license,
+        bad_license_type,
+        None,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mk_gguf_opts(
+    arch: Option<&str>,
+    bad_arch_type: bool,
+    file_type: Option<u32>,
+    bad_ft_type: bool,
+    license: Option<&str>,
+    bad_license_type: bool,
+    align: Option<u32>,
+    tensor_dt: u32,
+) -> Vec<u8> {
     let mut kvc = 0u64;
-    if arch.is_some() {
+    if arch.is_some() || bad_arch_type {
         kvc += 1;
     }
-    if file_type.is_some() {
+    if file_type.is_some() || bad_ft_type {
         kvc += 1;
     }
     if license.is_some() || bad_license_type {
+        kvc += 1;
+    }
+    if align.is_some() {
         kvc += 1;
     }
     let mut b = Vec::new();
@@ -441,12 +467,20 @@ fn mk_gguf_custom(
         out.extend((s.len() as u64).to_le_bytes());
         out.extend(s.as_bytes());
     };
-    if let Some(a) = arch {
+    if bad_arch_type {
+        push_s(&mut b, "general.architecture");
+        b.extend(4u32.to_le_bytes());
+        b.extend(7u32.to_le_bytes());
+    } else if let Some(a) = arch {
         push_s(&mut b, "general.architecture");
         b.extend(8u32.to_le_bytes());
         push_s(&mut b, a);
     }
-    if let Some(ft) = file_type {
+    if bad_ft_type {
+        push_s(&mut b, "general.file_type");
+        b.extend(8u32.to_le_bytes());
+        push_s(&mut b, "q4_0");
+    } else if let Some(ft) = file_type {
         push_s(&mut b, "general.file_type");
         b.extend(4u32.to_le_bytes());
         b.extend(ft.to_le_bytes());
@@ -460,13 +494,24 @@ fn mk_gguf_custom(
         b.extend(8u32.to_le_bytes());
         push_s(&mut b, lic);
     }
+    if let Some(al) = align {
+        push_s(&mut b, "general.alignment");
+        b.extend(4u32.to_le_bytes());
+        b.extend(al.to_le_bytes());
+    }
     push_s(&mut b, "w");
     b.extend(1u32.to_le_bytes());
-    b.extend(2u64.to_le_bytes());
-    b.extend(0u32.to_le_bytes());
+    let n_elem: u64 = if tensor_dt == 8 { 32 } else { 2 };
+    b.extend(n_elem.to_le_bytes());
+    b.extend(tensor_dt.to_le_bytes());
     b.extend(0u64.to_le_bytes());
-    b.resize(b.len().div_ceil(32) * 32, 0);
-    b.extend([1.0f32, 2.0f32].iter().flat_map(|v| v.to_le_bytes()));
+    let eff_align = usize::try_from(align.unwrap_or(32).clamp(1, 8192)).unwrap();
+    b.resize(b.len().div_ceil(eff_align) * eff_align, 0);
+    if tensor_dt == 8 {
+        b.extend(vec![0u8; 34]);
+    } else {
+        b.extend([1.0f32, 2.0f32].iter().flat_map(|v| v.to_le_bytes()));
+    }
     b
 }
 
@@ -523,6 +568,52 @@ fn gguf_optional_license_spdx_enforcement_and_large_json_cap() {
             "no-ft.gguf",
             mk_gguf_custom(Some("qwen3"), None, Some("Apache-2.0"), false),
         ),
+        (
+            "empty-arch.gguf",
+            mk_gguf_opts(Some(""), false, Some(2), false, None, false, None, 0),
+        ),
+        (
+            "bad-arch-type.gguf",
+            mk_gguf_opts(None, true, Some(2), false, None, false, None, 0),
+        ),
+        (
+            "bad-ft-type.gguf",
+            mk_gguf_opts(Some("qwen3"), false, None, true, None, false, None, 0),
+        ),
+        (
+            "unsupported-ft.gguf",
+            mk_gguf_opts(Some("qwen3"), false, Some(999), false, None, false, None, 0),
+        ),
+        (
+            "incompat-dt.gguf",
+            mk_gguf_opts(Some("qwen3"), false, Some(0), false, None, false, None, 8),
+        ),
+        (
+            "align-16.gguf",
+            mk_gguf_opts(
+                Some("qwen3"),
+                false,
+                Some(0),
+                false,
+                None,
+                false,
+                Some(16),
+                0,
+            ),
+        ),
+        (
+            "align-8192.gguf",
+            mk_gguf_opts(
+                Some("qwen3"),
+                false,
+                Some(0),
+                false,
+                None,
+                false,
+                Some(8192),
+                0,
+            ),
+        ),
     ] {
         let p = dir.join(name);
         fs::write(&p, &raw).unwrap();
@@ -531,6 +622,32 @@ fn gguf_optional_license_spdx_enforcement_and_large_json_cap() {
             "{name} should be rejected"
         );
     }
+
+    // Valid 4 MiB JSONL line (per spec) passes; >4 MiB JSONL line fails closed.
+    let jl_prefix = br#"{"pad":""#;
+    let jl_suffix = b"\"}\n";
+    let exact_pad = 4_194_304 - jl_prefix.len() - jl_suffix.len();
+    let mut jl_ok = Vec::with_capacity(4_194_304);
+    jl_ok.extend_from_slice(jl_prefix);
+    jl_ok.resize(jl_prefix.len() + exact_pad, b'x');
+    jl_ok.extend_from_slice(jl_suffix);
+    assert_eq!(jl_ok.len(), 4_194_304);
+    let p_jl_ok = dir.join("exact-4m.jsonl");
+    fs::write(&p_jl_ok, &jl_ok).unwrap();
+    verify_artifact_file_streaming(&p_jl_ok, &ent_for("exact-4m.jsonl", jl_ok.len() as u64))
+        .unwrap();
+
+    let mut jl_over = Vec::with_capacity(4_194_305);
+    jl_over.extend_from_slice(jl_prefix);
+    jl_over.resize(jl_prefix.len() + exact_pad + 1, b'x');
+    jl_over.extend_from_slice(jl_suffix);
+    let p_jl_over = dir.join("over-4m.jsonl");
+    fs::write(&p_jl_over, &jl_over).unwrap();
+    assert!(verify_artifact_file_streaming(
+        &p_jl_over,
+        &ent_for("over-4m.jsonl", jl_over.len() as u64)
+    )
+    .is_err());
 
     // Large JSON (1.5 MiB, modeling tokenizer.json / bm25 index) passes; >32 MiB JSON fails closed.
     let pad = "a".repeat(1_500_000);

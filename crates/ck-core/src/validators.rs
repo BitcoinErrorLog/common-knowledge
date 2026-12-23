@@ -280,7 +280,7 @@ fn ggml_info(t: u32) -> Option<(&'static str, u64, u64)> {
     }
 }
 
-fn gguf_file_type_profile(ft: u64) -> Option<(u32, &'static [u32])> {
+pub fn gguf_file_type_profile(ft: u64) -> Option<(u32, &'static [u32])> {
     match ft {
         0 => Some((0, &[0])),
         1 => Some((1, &[0, 1])),

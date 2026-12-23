@@ -853,15 +853,63 @@ def test_calibrated_transport_budgets_eviction_prethread_singleflight_sbom_and_t
             assert tr_ok2[-1]["outer_synced"] is True and tr_ok2[-1]["rolled_back"] is False and tx_r.metrics_snapshot().rounds_completed == 1
 
 
-def _serve_standard_bep52_bt_peer(root_dir: Path, manifest: dict, *, tamper_rel: str | None = None) -> tuple[socket.socket, threading.Event, str]:
-    """Serve a standard BEP 52 BitTorrent v2 TCP peer (68B handshake, Unchoke, Request(6)/Piece(7))."""
+def _decode_bencode(buf: bytes, pos: int = 0) -> tuple[Any, int]:
+    ch = buf[pos : pos + 1]
+    if ch == b"i":
+        end = buf.index(b"e", pos + 1)
+        return int(buf[pos + 1 : end]), end + 1
+    if ch == b"l":
+        out, pos = [], pos + 1
+        while buf[pos : pos + 1] != b"e":
+            val, pos = _decode_bencode(buf, pos)
+            out.append(val)
+        return out, pos + 1
+    if ch == b"d":
+        out_d, pos = {}, pos + 1
+        while buf[pos : pos + 1] != b"e":
+            k, pos = _decode_bencode(buf, pos)
+            v, pos = _decode_bencode(buf, pos)
+            out_d[k] = v
+        return out_d, pos + 1
+    col = buf.index(b":", pos)
+    n = int(buf[pos:col])
+    return buf[col + 1 : col + 1 + n], col + 1 + n
+
+
+def _bencoded_file_tree_order(tree: dict[bytes, Any], prefix: tuple[str, ...] = ()) -> list[tuple[str, int]]:
+    out: list[tuple[str, int]] = []
+    for k, v in tree.items():
+        if k == b"":
+            out.append(("/".join(prefix), int(v[b"length"])))
+        else:
+            out.extend(_bencoded_file_tree_order(v, prefix + (k.decode("utf-8"),)))
+    return out
+
+
+def _serve_standard_bep52_bt_peer(
+    root_dir: Path,
+    manifest: dict,
+    *,
+    tamper_rel: str | None = None,
+    early_close_on_tail: bool = False,
+    flood_keepalives: int = 0,
+) -> tuple[socket.socket, threading.Event, str, list[int]]:
+    """Serve a standard BEP 52 BitTorrent v2 TCP peer deriving piece order independently from the bencoded file tree."""
+    from ck_diloco.records import bencode, build_bep52_v2_info_dict
+
     bt_loc = next(l for l in manifest["bundle_locators"] if l["scheme"] == "btih-v2")
-    ih, piece_len = str(bt_loc["infohash_v2"]), int(bt_loc["piece_length"])
-    ordered = sorted(manifest["files"], key=lambda e: tuple(seg.encode("utf-8") for seg in str(e["relative_path"]).split("/")))
+    ih, tname, piece_len = str(bt_loc["infohash_v2"]), str(bt_loc["torrent_name"]), int(bt_loc["piece_length"])
+    info_obj, _ = build_bep52_v2_info_dict(
+        tname,
+        [(e["relative_path"], int(e["byte_length"]), e["pieces_root"]) for e in manifest["files"]],
+        piece_len,
+        is_multi_file=bool(bt_loc.get("is_multi_file", True)),
+    )
+    info_d, _ = _decode_bencode(bencode(info_obj))
+    ft_order = _bencoded_file_tree_order(info_d[b"file tree"])
     piece_map: dict[int, tuple[str, int]] = {}
     p_cur = 0
-    for entry in ordered:
-        rel, exp_len = str(entry["relative_path"]), int(entry["byte_length"])
+    for rel, exp_len in ft_order:
         if exp_len > 0:
             n_pcs = (exp_len + piece_len - 1) // piece_len
             for k in range(n_pcs):
@@ -875,6 +923,7 @@ def _serve_standard_bep52_bt_peer(root_dir: Path, manifest: dict, *, tamper_rel:
     srv.settimeout(0.1)
     stop_ev = threading.Event()
     ih_trunc = bytes.fromhex(ih)[:20]
+    conn_count = [0]
 
     def _recv_exact(conn: socket.socket, n: int) -> bytes:
         out = bytearray()
@@ -886,27 +935,31 @@ def _serve_standard_bep52_bt_peer(root_dir: Path, manifest: dict, *, tamper_rel:
         return bytes(out)
 
     def _handle(conn: socket.socket) -> None:
+        conn_count[0] += 1
         try:
             conn.settimeout(3.0)
             hs = _recv_exact(conn, 68)
             if len(hs) != 68 or hs[:20] != b"\x13BitTorrent protocol" or hs[28:48] != ih_trunc:
                 return
-            conn.sendall(b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x04" + ih_trunc + b"-LT20A0-123456789012")
-            # If the client sent the custom urn:btmh tail right after 68B, close immediately like real libtorrent!
             conn.settimeout(0.05)
             try:
                 peek = conn.recv(4, socket.MSG_PEEK)
             except socket.timeout:
                 peek = b""
             conn.settimeout(3.0)
+            if early_close_on_tail and peek:
+                return
+            conn.sendall(b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x04" + ih_trunc + b"-LT20A0-123456789012")
             if peek.startswith(b"urn:"):
                 return
-            # Read Interested (id=2), reply HaveAll (id=14) + Unchoke (id=1), then serve Request (id=6) with Piece (id=7).
             mlen_b = _recv_exact(conn, 4)
             if len(mlen_b) != 4:
                 return
             mlen = struct.unpack(">I", mlen_b)[0]
             _ = _recv_exact(conn, mlen)
+            if flood_keepalives > 0:
+                conn.sendall(b"\x00\x00\x00\x00" * flood_keepalives)
+                return
             conn.sendall(struct.pack(">IB", 1, 14) + struct.pack(">IB", 1, 1))
             while True:
                 lb = _recv_exact(conn, 4)
@@ -940,28 +993,34 @@ def _serve_standard_bep52_bt_peer(root_dir: Path, manifest: dict, *, tamper_rel:
                 break
 
     threading.Thread(target=_loop, daemon=True).start()
-    return srv, stop_ev, f"127.0.0.1:{srv.getsockname()[1]}"
+    return srv, stop_ev, f"127.0.0.1:{srv.getsockname()[1]}", conn_count
 
 
-def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_path: Path) -> None:
+def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import time as _time
+    from ck_core.cli import main as ck_main
     from ck_core.crypto import CryptoContractError, verify_publisher_authorization
-    from ck_diloco.parity import _verify_bep52_peer
+    from ck_diloco import parity as parity_mod
+    from ck_diloco.parity import _resolve_and_pin_host, _verify_bep52_peer
     from ck_diloco.records import crockford_encode_timestamp_id
 
     proj_a, exp_a = _make_project_and_experiment(COORD_SEED)
+    proj_a_uri = f"pubky://{proj_a['author_pubkey']}{proj_a['signature']['canonical_storage_path']}"
+    coord_pk = str(proj_a["author_pubkey"])
     fork_seed = bytes.fromhex("77" * 32)
     fork_pk = pubkey_z32_from_seed(fork_seed)
-    proj_b_path = "/pub/common-knowledge/v1/projects/forked-olmicro-150m.json"
+    # Intentionally reuse the EXACT SAME project_slug and experiment_id under a different owner key!
+    same_slug = str(proj_a["project_slug"])
+    same_exp_id = str(exp_a["experiment_id"])
+    proj_b_path = f"/pub/common-knowledge/v1/projects/{same_slug}.json"
     proj_b = sign_public_record(
-        {**{k: v for k, v in proj_a.items() if k != "signature"}, "project_slug": "forked-olmicro-150m", "author_pubkey": fork_pk},
+        {**{k: v for k, v in proj_a.items() if k != "signature"}, "project_slug": same_slug, "author_pubkey": fork_pk},
         proj_b_path, fork_seed,
     )
     proj_b_uri, proj_b_b3 = f"pubky://{fork_pk}{proj_b_path}", blake3.blake3(canonicalize_jcs(proj_b)).hexdigest()
-    exp_b_ts = 1_797_768_600_000_001
-    exp_b_id = crockford_encode_timestamp_id(exp_b_ts)
-    exp_b_path = f"/pub/common-knowledge/v1/experiments/forked-olmicro-150m/{exp_b_id}.json"
+    exp_b_path = f"/pub/common-knowledge/v1/experiments/{same_slug}/{same_exp_id}.json"
     exp_b = sign_public_record(
-        {**{k: v for k, v in exp_a.items() if k != "signature"}, "experiment_id": exp_b_id, "created_at": exp_b_ts, "project_slug": "forked-olmicro-150m", "project_uri": proj_b_uri, "project_record_blake3": proj_b_b3, "author_pubkey": fork_pk, "coordinator_pubkey": fork_pk},
+        {**{k: v for k, v in exp_a.items() if k != "signature"}, "experiment_id": same_exp_id, "project_slug": same_slug, "project_uri": proj_b_uri, "project_record_blake3": proj_b_b3, "author_pubkey": fork_pk, "coordinator_pubkey": fork_pk},
         exp_b_path, fork_seed,
     )
 
@@ -974,7 +1033,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
     gen_m, _ = runner.save_checkpoint(checkpoint_dir=tmp_path / "gen", project_record=proj_a, experiment_record=exp_a, seed_32b=COORD_SEED, created_at_micros=1_797_770_000_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
     runner.run_steps(4)
     parent_m, _ = runner.save_checkpoint(checkpoint_dir=tmp_path / "parent_s4", project_record=proj_a, experiment_record=exp_a, parent_checkpoint_record=gen_m, seed_32b=COORD_SEED, created_at_micros=1_797_771_000_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40)
-    runner.run_steps(4)
+    parent_b3 = blake3.blake3(canonicalize_jcs(parent_m)).hexdigest()
 
     # 1. Default allow_cross_project_fork_anchor=False MUST reject cross-project anchor!
     with pytest.raises(CryptoContractError, match="different project"):
@@ -985,9 +1044,9 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
     with pytest.raises(CryptoContractError, match="parent_project and parent_experiment"):
         runner.save_checkpoint(checkpoint_dir=tmp_path / "fork_no_ctx", project_record=proj_b, experiment_record=exp_b, parent_checkpoint_record=parent_m, allow_cross_project_fork_anchor=True, seed_32b=fork_seed, created_at_micros=1_797_772_050_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40)
 
-    # 3. allow_cross_project_fork_anchor=True with valid signed parent anchor records succeeds!
+    # 3. Same-slug cross-owner fork anchor at equal step (seq=1, step=4) succeeds and passes external parent pins!
     fork_dir = tmp_path / "fork_ok"
-    fork_m, _ = runner.save_checkpoint(
+    fork_m, fork_m_path = runner.save_checkpoint(
         checkpoint_dir=fork_dir, project_record=proj_b, experiment_record=exp_b,
         parent_checkpoint_record=parent_m, allow_cross_project_fork_anchor=True,
         parent_project_record=proj_a, parent_experiment_record=exp_a,
@@ -996,17 +1055,129 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
     verify_publisher_authorization(fork_m, proj_b, exp_b, parent_checkpoint=parent_m, allow_cross_project_fork_anchor=True, parent_project=proj_a, parent_experiment=exp_a)
     with pytest.raises(CheckpointError, match="different project"):
         load_and_verify_checkpoint(fork_dir, fork_m, expected_coordinator_pubkey=fork_pk)
-    loaded_fork = load_and_verify_checkpoint(fork_dir, fork_m, expected_coordinator_pubkey=fork_pk, allow_cross_project_fork_anchor=True)
+    loaded_fork = load_and_verify_checkpoint(
+        fork_dir, fork_m, expected_coordinator_pubkey=fork_pk, allow_cross_project_fork_anchor=True,
+        expected_parent_project_uri=proj_a_uri, expected_parent_checkpoint_blake3=parent_b3,
+        expected_parent_coordinator_pubkey=coord_pk,
+    )
     assert loaded_fork["publisher_authorized"] is True
+    with pytest.raises(CheckpointError, match="external parent trust anchor pin mismatch"):
+        load_and_verify_checkpoint(fork_dir, fork_m, expected_coordinator_pubkey=fork_pk, allow_cross_project_fork_anchor=True, expected_parent_checkpoint_blake3="0" * 64)
 
-    # 4. Standard BEP 52 BitTorrent v2 wire peer (libtorrent-compatible Request/Piece) verifies cleanly and rejects tampering!
-    bt_ok, stop_ok, addr_ok = _serve_standard_bep52_bt_peer(fork_dir, fork_m)
-    bt_bad, stop_bad, addr_bad = _serve_standard_bep52_bt_peer(fork_dir, fork_m, tamper_rel="model.safetensors")
+    # 4. Successor checkpoint (seq=2, step=8) carrying parent A (seq=1, step=4) + fork B (seq=1, step=4) passes DAG and provenance closure!
+    ref_trace = runner.run_steps(5)
+    child_dir = tmp_path / "fork_child_s9"
+    child_m, _ = runner.save_checkpoint(
+        checkpoint_dir=child_dir, project_record=proj_b, experiment_record=exp_b,
+        parent_checkpoint_record=fork_m, prior_records=[parent_m, proj_a, exp_a],
+        seed_32b=fork_seed, created_at_micros=1_797_772_200_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+    )
+    assert load_and_verify_checkpoint(child_dir, child_m, expected_coordinator_pubkey=fork_pk)["publisher_authorized"] is True
+
+    # 5. Unreferenced self-signed record in meta/records_bundle.jsonl and conflicting duplicate URI fail closed!
+    rogue_seed = bytes.fromhex("99" * 32)
+    rogue_pk = pubkey_z32_from_seed(rogue_seed)
+    rogue_proj = sign_public_record(
+        {**{k: v for k, v in proj_a.items() if k != "signature"}, "project_slug": "rogue-unreferenced", "author_pubkey": rogue_pk},
+        "/pub/common-knowledge/v1/projects/rogue-unreferenced.json", rogue_seed,
+    )
+    uncorr_dir = tmp_path / "fork_unreferenced"
+    uncorr_m, _ = runner.save_checkpoint(
+        checkpoint_dir=uncorr_dir, project_record=proj_b, experiment_record=exp_b,
+        parent_checkpoint_record=fork_m, prior_records=[rogue_proj],
+        seed_32b=fork_seed, created_at_micros=1_797_772_250_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+    )
+    with pytest.raises(CheckpointError, match="unreferenced record"):
+        load_and_verify_checkpoint(uncorr_dir, uncorr_m, expected_coordinator_pubkey=fork_pk)
+
+    conflict_proj = sign_public_record(
+        {**{k: v for k, v in proj_b.items() if k != "signature"}, "name": "Conflicting Duplicate"},
+        proj_b_path, fork_seed,
+    )
+    with pytest.raises(CheckpointError, match="conflicting duplicate record URI"):
+        runner.save_checkpoint(
+            checkpoint_dir=tmp_path / "fork_dup_conflict", project_record=proj_b, experiment_record=exp_b,
+            parent_checkpoint_record=fork_m, prior_records=[conflict_proj],
+            seed_32b=fork_seed, created_at_micros=1_797_772_260_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+        )
+
+    # 5b. Bundled DatasetManifest binding: matching exp dataset_manifest_ref and manifest dataset_manifest_blake3 passes; mismatch rejects.
+    from ck_diloco.spdx_gate import build_permissive_dataset
+    ds_docs = []
+    for i in range(12):
+        ev_obj = {"source": "peS2o", "license": "CC-BY-4.0"}
+        ev_sha = hashlib.sha256(canonicalize_jcs(ev_obj)).hexdigest()
+        ds_docs.append({
+            "source": "peS2o", "doc_id": f"ds-bind-{i}", "license": "CC-BY-4.0",
+            "source_commit_sha": COMMIT_40, "snapshot_identifier": "peS2o-2026-12",
+            "source_url": "https://data.example.org/common-pile-v0.1/peS2o",
+            "copyright_notice": "Copyright (c) Example Author", "title": f"Doc {i}", "author": "Example Author",
+            "provenance_evidence": ev_obj, "provenance_evidence_sha256": ev_sha,
+            "text": f"Open permissive sample {i} for Common Knowledge checkpoint binding.\n" * 6,
+        })
+    ds_res = build_permissive_dataset(ds_docs, output_dir=tmp_path / "ds_bind", project_slug=same_slug, seed_32b=fork_seed, created_at_micros=1_797_769_000_000_000, tokenizer_max_merges=8)
+    ds_m = ds_res["manifest"]
+    ds_b3 = blake3.blake3(canonicalize_jcs(ds_m)).hexdigest()
+    ds_uri = f"pubky://{ds_m['author_pubkey']}{ds_m['signature']['canonical_storage_path']}"
+    exp_ds_id = crockford_encode_timestamp_id(1_797_769_050_000_000)
+    exp_ds_path = f"/pub/common-knowledge/v1/experiments/{same_slug}/{exp_ds_id}.json"
+    exp_ds = sign_public_record(
+        {
+            **{k: v for k, v in exp_b.items() if k != "signature"},
+            "experiment_id": exp_ds_id, "created_at": 1_797_769_050_000_000,
+            "dataset_manifest_ref": {**exp_b["dataset_manifest_ref"], "manifest_uri": ds_uri, "dataset_urn": ds_m["dataset_urn"], "record_blake3": ds_b3, "blake3": ds_b3},
+        },
+        exp_ds_path, fork_seed,
+    )
+    st_ds_ok = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=ds_b3, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
+    r_ds_ok = DiLoCoRunner(cfg, st_ds_ok, probe_stream=st2)
+    ds_ok_dir = tmp_path / "ds_ckpt_ok"
+    ds_ok_m, _ = r_ds_ok.save_checkpoint(checkpoint_dir=ds_ok_dir, project_record=proj_b, experiment_record=exp_ds, prior_records=[ds_m], seed_32b=fork_seed, created_at_micros=1_797_772_300_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    assert load_and_verify_checkpoint(ds_ok_dir, ds_ok_m, expected_coordinator_pubkey=fork_pk)["publisher_authorized"] is True
+    # Mismatched manifest dataset_manifest_blake3 vs bundled DatasetManifest must fail closed!
+    st_ds_bad = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3="a" * 64, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
+    r_ds_bad = DiLoCoRunner(cfg, st_ds_bad, probe_stream=st2)
+    ds_bad_dir = tmp_path / "ds_ckpt_bad"
+    ds_bad_m, _ = r_ds_bad.save_checkpoint(checkpoint_dir=ds_bad_dir, project_record=proj_b, experiment_record=exp_ds, prior_records=[ds_m], seed_32b=fork_seed, created_at_micros=1_797_772_350_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    with pytest.raises(CheckpointError, match="disagrees with CheckpointManifest dataset_manifest_blake3"):
+        load_and_verify_checkpoint(ds_bad_dir, ds_bad_m, expected_coordinator_pubkey=fork_pk)
+
+    # 6 & 7. Standard BEP 52 BitTorrent v2 wire peer (normal, early TCP close before 68B reply, tampered block, control-message flood, CLI opt-in, DNS deadline)!
+    trace_p = tmp_path / "ref_trace.json"
+    trace_p.write_text(json.dumps(ref_trace), encoding="utf-8")
+    fork_tname = str(next(l for l in fork_m["bundle_locators"] if l["scheme"] == "btih-v2")["torrent_name"])
+    http_srv, http_url = _serve_bep19_range_mirror(fork_dir, fork_tname)
+    bt_ok, stop_ok, addr_ok, cnt_ok = _serve_standard_bep52_bt_peer(fork_dir, fork_m)
+    bt_early, stop_early, addr_early, cnt_early = _serve_standard_bep52_bt_peer(fork_dir, fork_m, early_close_on_tail=True)
+    bt_bad, stop_bad, addr_bad, _ = _serve_standard_bep52_bt_peer(fork_dir, fork_m, tamper_rel="model.safetensors")
+    bt_flood, stop_flood, addr_flood, _ = _serve_standard_bep52_bt_peer(fork_dir, fork_m, flood_keepalives=4_200)
     try:
+        exp_total = sum(int(f["byte_length"]) for f in fork_m["files"])
         ok_res, ok_bytes = _verify_bep52_peer(addr_ok, fork_m, allow_loopback=True, timeout_sec=10.0)
-        assert ok_res is True and ok_bytes == sum(int(f["byte_length"]) for f in fork_m["files"])
+        assert ok_res is True and ok_bytes == exp_total and cnt_ok[0] == 2
+        early_res, early_bytes = _verify_bep52_peer(addr_early, fork_m, allow_loopback=True, timeout_sec=10.0)
+        assert early_res is True and early_bytes == exp_total and cnt_early[0] == 2
         bad_res, bad_bytes = _verify_bep52_peer(addr_bad, fork_m, allow_loopback=True, timeout_sec=10.0)
         assert bad_res is False and bad_bytes == 0
+        flood_res, flood_bytes = _verify_bep52_peer(addr_flood, fork_m, allow_loopback=True, timeout_sec=10.0)
+        assert flood_res is False and flood_bytes == 0
+
+        assert ck_main(["diloco", "run", "--profile", "smoke", "--steps", "2", "--shard", str(s1), "--probe-shard", str(s2), "--checkpoint-in", str(fork_dir), "--manifest", str(fork_m_path), "--expected-coordinator-pubkey", fork_pk]) == 2
+        assert ck_main(["diloco", "run", "--profile", "smoke", "--steps", "2", "--shard", str(s1), "--probe-shard", str(s2), "--checkpoint-in", str(fork_dir), "--manifest", str(fork_m_path), "--expected-coordinator-pubkey", fork_pk, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3]) == 0
+        assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 1
+        assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3, "--expected-parent-coordinator-pubkey", coord_pk, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 0
+        assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--allow-cross-project-fork-anchor", "--expected-parent-checkpoint-blake3", "0" * 64, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 1
     finally:
-        stop_ok.set(); bt_ok.close()
-        stop_bad.set(); bt_bad.close()
+        http_srv.shutdown(); http_srv.server_close()
+        for ev, s in ((stop_ok, bt_ok), (stop_early, bt_early), (stop_bad, bt_bad), (stop_flood, bt_flood)):
+            ev.set(); s.close()
+
+    def _slow_dns(*_a: Any, **_kw: Any) -> list[Any]:
+        _time.sleep(2.0)
+        return []
+
+    monkeypatch.setattr(parity_mod.socket, "getaddrinfo", _slow_dns)
+    t0 = _time.monotonic()
+    with pytest.raises(TimeoutError):
+        _resolve_and_pin_host("slow-peer.example.invalid", 51413, scheme="bt", allow_loopback=False, deadline=_time.monotonic() + 0.15)
+    assert _time.monotonic() - t0 < 1.0

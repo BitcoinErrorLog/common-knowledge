@@ -67,7 +67,7 @@ if [ ! -f "${PGDATA}/PG_VERSION" ]; then
   printf "listen_addresses = '127.0.0.1'\nport = %s\nunix_socket_directories = '%s'\npassword_encryption = 'scram-sha-256'\nssl = off\nio_method = 'sync'\n" "${PG_PORT}" "${PGRUN}" >> "${PGDATA}/postgresql.conf"
 fi
 
-pg_ctl -D "${PGDATA}" -l "${TESTNET_DIR}/postgres.log" -w start >/dev/null
+pg_ctl -D "${PGDATA}" -l "${TESTNET_DIR}/postgres.log" -o "-c io_method=sync" -w start >/dev/null
 PGPASSWORD="${PG_PASS}" createdb -h 127.0.0.1 -p "${PG_PORT}" -U "${PG_USER}" pubky_testnet 2>/dev/null || true
 
 HOMESERVER_TOML="${TESTNET_DIR}/homeserver.toml"

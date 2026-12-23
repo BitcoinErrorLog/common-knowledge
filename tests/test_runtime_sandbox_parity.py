@@ -125,7 +125,7 @@ def test_candidate_container_paykit_git_pin_sbin_path_and_verbatim_license_gate(
             ("@synonymdev/pubky/package.json", {"name": "@synonymdev/pubky", "version": "0.20.0", "license": "(MIT OR Apache-2.0)"}),
             ("@synonymdev/pubky/dist/package.json", {"type": "module"}),
             ("nanoid/package.json", {"name": "nanoid", "version": "3.3.20", "license": "MIT"}),
-            ("nanoid/async/package.json", {"type": "module", "main": "index.cjs", "module": "index.js", "react-native": {"./index.js": "./index.native.js"}, "browser": {"./index.js": "./index.browser.js"}}),
+            ("nanoid/async/package.json", {"type": "module", "main": "index.cjs", "module": "index.js", "types": "index.d.ts", "react-native": {"./index.js": "./index.native.js"}, "browser": {"./index.js": "./index.browser.js", "./node-only.js": False}}),
             ("vite/package.json", {"name": "vite", "version": "6.4.6", "license": "MIT"}),
             ("vite/types/package.json", {"//": "node16 moduleResolution shim", "version": "0.0.0"}),
             ("pkg-a/package.json", {"name": "pkg-a", "version": "1.0.0", "license": "MIT AND Apache-2.0 WITH LLVM-exception"}),
@@ -133,6 +133,12 @@ def test_candidate_container_paykit_git_pin_sbin_path_and_verbatim_license_gate(
             ("pkg-a/node_modules/nested-ok/package.json", {"name": "nested-ok", "version": "1.0.0", "license": "MIT"}),
         ):
             p = nm / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(json.dumps(pkg), encoding="utf-8")
+        for ok_file in (
+            "nanoid/async/index.cjs", "nanoid/async/index.js", "nanoid/async/index.d.ts",
+            "nanoid/async/index.native.js", "nanoid/async/index.browser.js", "nanoid/async/node-only.js",
+            "pkg-a/sub/ok.js", "pkg-a/node_modules/nested-ok/index.js",
+        ):
+            fp = nm / ok_file; fp.parent.mkdir(parents=True, exist_ok=True); fp.write_text("export {};\n", encoding="utf-8")
         cli_js = nm / "pkg-a/cli.js"; cli_js.write_text("#!/usr/bin/env node\n", encoding="utf-8")
         (nm / ".bin").mkdir(parents=True, exist_ok=True)
         (nm / ".bin/pkg-a").symlink_to("../pkg-a/cli.js")
@@ -147,7 +153,7 @@ def test_candidate_container_paykit_git_pin_sbin_path_and_verbatim_license_gate(
         assert bom["specVersion"] == "1.6" and bom["metadata"]["component"]["name"] == exp_comp
         assert {"fetch-cookie", "cc0-leaf", "@synonymdev/pubky", "nanoid", "vite", "pkg-a", "nested-ok"}.issubset({c["name"] for c in bom["components"]})
 
-        # Negative manifest cases (dist/cjs real GPL, orphan/malicious shims, root/nested pure shims, malformed SPDX, legacy licenses, missing metadata).
+        # Negative manifest cases (dist/cjs real GPL, escaping/unresolved shims, orphan/malicious shims, root/nested pure shims, malformed SPDX, legacy licenses, missing metadata).
         neg_manifests = (
             ("pkg-a/dist/cjs/package.json", {"name": "bad-real", "version": "1.0.0", "main": "index.js", "license": "GPL-3.0-only"}),
             ("orphan-no-root/async/package.json", {"type": "module", "main": "index.cjs"}),
@@ -158,6 +164,23 @@ def test_candidate_container_paykit_git_pin_sbin_path_and_verbatim_license_gate(
             ("pkg-a/bad-shim-type/package.json", {"type": "invalid"}),
             ("pkg-a/bad-shim-empty/package.json", {}),
             ("pkg-a/bad-shim-browser/package.json", {"type": "module", "browser": ["not-str-or-dict"]}),
+            ("pkg-a/sub/package.json", {"type": "module", "main": "../../../outside.js"}),
+            ("pkg-a/sub/package.json", {"type": "module", "main": "../../nanoid/async/index.js"}),
+            ("pkg-a/sub/package.json", {"type": "module", "main": "/etc/passwd"}),
+            ("pkg-a/sub/package.json", {"type": "module", "module": "../../../outside.js"}),
+            ("pkg-a/sub/package.json", {"type": "module", "types": "../../../outside.js"}),
+            ("pkg-a/sub/package.json", {"type": "module", "browser": "../../../outside.js"}),
+            ("pkg-a/sub/package.json", {"type": "module", "browser": {"../../../outside.js": "./ok.js"}}),
+            ("pkg-a/sub/package.json", {"type": "module", "browser": {"./ok.js": "../../../outside.js"}}),
+            ("pkg-a/sub/package.json", {"type": "module", "browser": {"./ok.js": "copyleft-pkg"}}),
+            ("pkg-a/sub/package.json", {"type": "module", "browser": {"./ok.js": True}}),
+            ("pkg-a/sub/package.json", {"type": "module", "react-native": "../../../outside.js"}),
+            ("pkg-a/sub/package.json", {"type": "module", "react-native": {"./ok.js": "../../../outside.js"}}),
+            ("pkg-a/sub/package.json", {"type": "module", "main": "./missing.js"}),
+            ("pkg-a/sub/package.json", {"type": "module", "module": "./missing.js"}),
+            ("pkg-a/sub/package.json", {"type": "module", "types": "./missing.d.ts"}),
+            ("pkg-a/sub/package.json", {"type": "module", "main": "../node_modules/nested-ok/index.js"}),
+            ("pkg-a/sub/package.json", {"version": "1.2.3", "main": "./ok.js"}),
             ("shim-root/package.json", {"type": "commonjs"}),
             ("pkg-a/node_modules/shim-nested/package.json", {"type": "commonjs"}),
             ("pkg-a/node_modules/bad-gpl/package.json", {"name": "bad-gpl", "version": "1.0.0", "license": "GPL-3.0-only"}),
@@ -184,21 +207,27 @@ def test_candidate_container_paykit_git_pin_sbin_path_and_verbatim_license_gate(
                 else:
                     bp.unlink()
 
-        # Negative symlink cases (dir symlink, package.json symlink, non-.bin symlink, escaping/dangling/dir .bin symlink, .bin/package.json).
-        for rel, target in (
-            ("pkg-a/node_modules/bad-dir-link", outside_dir),
-            ("pkg-a/node_modules/sym-pkg/package.json", outside_file),
-            ("pkg-a/leak.js", outside_file),
-            (".bin/escape", outside_file),
-            (".bin/dangling", Path("../pkg-a/nonexistent.js")),
-            (".bin/dir-target", Path("../pkg-a")),
-            (".bin/package.json", Path("../pkg-a/package.json")),
-        ):
-            sp = nm / rel; sp.parent.mkdir(parents=True, exist_ok=True); sp.symlink_to(target)
-            try:
-                assert _run_gate().returncode != 0, (label, rel)
-            finally:
-                sp.unlink()
+        # Negative symlink cases (dir symlink, package.json symlink, shim target symlink, non-.bin symlink, escaping/dangling/dir .bin symlink, .bin/package.json).
+        shim_sym_pj = nm / "pkg-a/sub/package.json"
+        shim_sym_pj.write_text(json.dumps({"type": "module", "main": "./sym.js"}), encoding="utf-8")
+        try:
+            for rel, target in (
+                ("pkg-a/sub/sym.js", outside_file),
+                ("pkg-a/node_modules/bad-dir-link", outside_dir),
+                ("pkg-a/node_modules/sym-pkg/package.json", outside_file),
+                ("pkg-a/leak.js", outside_file),
+                (".bin/escape", outside_file),
+                (".bin/dangling", Path("../pkg-a/nonexistent.js")),
+                (".bin/dir-target", Path("../pkg-a")),
+                (".bin/package.json", Path("../pkg-a/package.json")),
+            ):
+                sp = nm / rel; sp.parent.mkdir(parents=True, exist_ok=True); sp.symlink_to(target)
+                try:
+                    assert _run_gate().returncode != 0, (label, rel)
+                finally:
+                    sp.unlink()
+        finally:
+            shim_sym_pj.unlink()
 
         # Empty node_modules, symlinked CK_NM_ROOT, and symlinked CK_SBOM_OUT all fail closed.
         empty_nm = base / "empty_nm"; empty_nm.mkdir()

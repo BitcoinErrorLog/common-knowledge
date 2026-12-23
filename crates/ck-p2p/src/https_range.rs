@@ -41,7 +41,7 @@ const MAX_GGUF_COUNTS: u64 = 65_536;
 const MAX_GGUF_META: u64 = 64 * 1024 * 1024;
 const MAX_GGUF_STR: u64 = 1_048_576;
 const MAX_JSON_FILE: u64 = 33_554_432;
-const MAX_JSONL_LINE: usize = 1_048_576;
+const MAX_JSONL_LINE: usize = 4_194_304;
 const STREAM_BUF: usize = 65_536;
 const UNIQ_HDRS: &str =
     "content-length content-range content-encoding transfer-encoding etag location";
@@ -772,7 +772,7 @@ fn validate_gguf_file(file: File, tot: u64) -> Result<(), P2pError> {
     let kvc = u64::from_le_bytes(h[16..24].try_into().unwrap());
     let hok = &h[..4] == b"GGUF" && matches!(ver, 2 | 3) && tc > 0 && tc <= MAX_GGUF_COUNTS;
     ok_e(hok && kvc <= MAX_GGUF_COUNTS, I, "GGUF hdr")?;
-    let (mut align, mut req, mut keys) = (32u64, 0u8, BTreeSet::new());
+    let (mut align, mut req, mut file_type, mut keys) = (32u64, 0u8, None, BTreeSet::new());
     let gcat = LicenseCategory::DatasetAndBaseWeights;
     for _ in 0..kvc {
         ok_e(r.stream_position()? <= MAX_GGUF_META, I, "GGUF meta")?;
@@ -785,7 +785,10 @@ fn validate_gguf_file(file: File, tot: u64) -> Result<(), P2pError> {
                 req |= 1;
             }
             ("general.architecture", _) => return Err(I("GGUF arch type".into())),
-            ("general.file_type", 4) => ru(&mut r, 4).map(|_| req |= 2)?,
+            ("general.file_type", 4) => {
+                file_type = Some(ru(&mut r, 4)?);
+                req |= 2;
+            }
             ("general.file_type", _) => return Err(I("GGUF file_type type".into())),
             ("general.license", 8) => {
                 validate_spdx_expression(&r_gstr(&mut r)?, gcat).map_err(|e| I(e.message))?;
@@ -794,14 +797,20 @@ fn validate_gguf_file(file: File, tot: u64) -> Result<(), P2pError> {
             ("general.license", _) => return Err(I("GGUF license type".into())),
             ("general.alignment", 4) => {
                 align = ru(&mut r, 4)?;
-                let aok = align > 0 && align.is_power_of_two() && align <= 65_536;
+                let aok = (32..=4096).contains(&align) && align.is_power_of_two();
                 ok_e(aok, I, "align")?;
             }
+            ("general.alignment", _) => return Err(I("GGUF align type".into())),
             _ => skip_gval(&mut r, vt, 0, MAX_GGUF_META.min(tot))?,
         }
     }
     let end_ok = (req & 3) == 3 && r.stream_position()? <= MAX_GGUF_META;
     ok_e(end_ok, I, "GGUF meta")?;
+    let (_, allowed_dts) = some_e(
+        file_type.and_then(ck_core::validators::gguf_file_type_profile),
+        I,
+        "GGUF file_type",
+    )?;
     let (mut spans, mut tnames) = (Vec::with_capacity(tc as usize), BTreeSet::new());
     for _ in 0..tc {
         let (nm, nd) = (r_gstr(&mut r)?, ru(&mut r, 4)?);
@@ -813,6 +822,11 @@ fn validate_gguf_file(file: File, tot: u64) -> Result<(), P2pError> {
             ne = some_e((d > 0).then(|| ne.checked_mul(d)).flatten(), I, "dim")?;
         }
         let (dt, off) = (ru(&mut r, 4)?, ru(&mut r, 8)?);
+        ok_e(
+            u32::try_from(dt).is_ok_and(|g| allowed_dts.contains(&g)),
+            I,
+            "GGUF ggml_type compat",
+        )?;
         let (bs, bb, fdt) = match dt {
             0 => (1, 4, "F32"),
             1 => (1, 2, "F16"),

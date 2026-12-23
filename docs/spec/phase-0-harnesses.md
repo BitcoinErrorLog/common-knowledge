@@ -341,12 +341,12 @@ Every model-generated code solution and every candidate synthetic training examp
 1. **Canonical `0.20.0` Pubky SDK Baseline (with Optional `0.18` Legacy Lane):** The primary sandbox pins **`pubky/pubky-homeserver` `v0.20.0` (`a6ec75b4`)**, `@synonymdev/pubky` `0.20.x`, `@synonymdev/pubky-indexer` `0.3.0`, `pubky-social-specs` `1.0.0`, and `paykit-rs` `0.2.0-rc1` (Rust MSRV `1.91+`, Node `24+`) uniformly across the prebuilt `pubky-testnet` binary, vendored offline Cargo crates (`cargo --offline --frozen`), and vendored offline `node_modules`. An explicit optional **`0.18` legacy lane** image is maintained solely to run unmigrated `pubky/agent-skills` `0.18.0` snippets until upstream `agent-skills` aligns with `0.20.0`.
 2. **Complete `--read-only` Boot Contract Inside `ck-verifier` (PostgreSQL 18 + `pubky-testnet`):**
    - **Mandatory Bounded `tmpfs` Mounts:**
-     - `/var/lib/postgresql/data`: `tmpfs,rw,nosuid,nodev,noexec,size=256m,uid=999,gid=999,mode=0700`
-     - `/run/postgresql`: `tmpfs,rw,nosuid,nodev,noexec,size=16m,uid=999,gid=999,mode=0775`
+     - `/var/lib/ck-pgdata`: `tmpfs,rw,nosuid,nodev,noexec,size=256m,uid=1001,gid=1001,mode=0700`
+     - `/run/postgresql`: `tmpfs,rw,nosuid,nodev,noexec,size=16m,uid=1001,gid=1001,mode=0775`
      - `/var/lib/pubky-testnet`: `tmpfs,rw,nosuid,nodev,noexec,size=256m,uid=1001,gid=1001,mode=0700`
      - `/tmp`: `tmpfs,rw,nosuid,nodev,noexec,size=512m`
      - `/workspace/target` (inside `ck-candidate`, Rust build artifacts only): `tmpfs,rw,nosuid,nodev,size=2g,uid=65532,gid=65532`
-   - **PostgreSQL 18 Hardened Auth (No `trust`):** Run `initdb -D /var/lib/postgresql/data -U postgres --auth-local=peer --auth-host=scram-sha-256` under UID `999`. Bind PostgreSQL strictly to `/run/postgresql` Unix socket (`peer` auth) and `127.0.0.1:5432` (`scram-sha-256` with a fresh per-run 256-bit CSPRNG password known only to the `pubky-testnet` process inside `ck-verifier`; NEVER `127.0.0.1/32 trust`, and pass strictly numeric IPv4 `127.0.0.1:5432` or Unix socket URI so `localhost` IPv6 `::1` mismatches cannot occur).
+   - **PostgreSQL 18 Hardened Auth (No `trust`):** Run `initdb -D /var/lib/ck-pgdata -U ckverifier --auth-local=peer --auth-host=scram-sha-256` under UID `1001` with `io_method = 'sync'` (configured in `postgresql.conf` and passed via `pg_ctl -o "-c io_method=sync"`). Bind PostgreSQL strictly to `/run/postgresql` Unix socket (`peer` auth) and `127.0.0.1:5432` (`scram-sha-256` with a fresh per-run 256-bit CSPRNG password known only to the `pubky-testnet` process inside `ck-verifier`; NEVER `127.0.0.1/32 trust`, and pass strictly numeric IPv4 `127.0.0.1:5432` or Unix socket URI so `localhost` IPv6 `::1` mismatches cannot occur).
    - **Isolated Mainline DHT and Port Binding:** Configure `pubky-testnet` inside `ck-verifier` with loopback-only Mainline DHT bootstrap (`127.0.0.1:6881`, zero public Mainline bootstrap nodes), local PKARR/HTTP relays (`15411`/`15412`), public homeserver ICANN HTTP `6286` and Pubky HTTPS `6287`, and **admin port `6288` bound strictly to `127.0.0.1:6288` inside `ck-verifier` with a fresh per-run 256-bit CSPRNG `X-Admin-Password`** (NEVER bound to or exposed on the `--internal` bridge interface).
    - **Mandatory Cold-Boot Smoke Test (All Service & Admin Ports):** Before accepting any task batch, `ck-verifier`'s startup check asserts live listening sockets and roundtrip responses on **every port**: PostgreSQL (`127.0.0.1:5432` / `/run/postgresql` Unix socket), Mainline DHT `127.0.0.1:6881`, PKARR relay `127.0.0.1:15411`, HTTP relay `127.0.0.1:15412`, ICANN HTTP `127.0.0.1:6286`, Pubky HTTPS `127.0.0.1:6287`, **and internal-only admin health probe on `127.0.0.1:6288` authenticated with the per-run CSPRNG token** (plus a negative probe from `ck-candidate` confirming ports `5432` and `6288` are unreachable across the `--internal` bridge), followed by JS (`@synonymdev/pubky`) and Rust (`pubky`) signup/put/get roundtrips against deterministic homeserver pubkey `8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo`.
 3. **True Evaluation Oracle and Admin Port `6288` Isolation (Anti-Tamper Split):**
@@ -550,9 +550,11 @@ export CK_PKARR_RELAYS="none"
 BLOCKED_DOMAINS=(
   "homeserver.pubky.app" "nexus.pubky.app" "nexus-scout.pubky.app"
   "pkarr.pubky.app" "pkarr.pubky.org" "relay.pkarr.org"
-  "synonym.to" "pubky.app" "staging.pubky.app" "dispatch.staging.pubky.app"
+  "pubky.app" "pubky.org" "pkarr.org" "synonym.to"
+  "staging.pubky.app" "dispatch.staging.pubky.app"
   "huggingface.co" "hf.co" "cdn-lfs.huggingface.co" "cdn-lfs-us-1.huggingface.co" "cdn-lfs.hf.co"
-  "qvac.tether.io" "registry.qvac.tether.io" "qv.ac" "www.qv.ac"
+  "tether.io" "qv.ac" "www.qv.ac" "qvac.tether.io" "registry.qvac.tether.io"
+  "pypi.org" "files.pythonhosted.org" "crates.io" "index.crates.io" "static.crates.io" "registry.npmjs.org"
 )
 
 # 1. Clear any prior drill table and resolve blocked A/AAAA records BEFORE switching host resolver to local sinkhole
@@ -588,6 +590,12 @@ address=/hf.co/
 address=/synonym.to/
 address=/qv.ac/
 address=/tether.io/
+address=/pypi.org/
+address=/files.pythonhosted.org/
+address=/crates.io/
+address=/index.crates.io/
+address=/static.crates.io/
+address=/registry.npmjs.org/
 EOF
 IFS=',' read -ra ALLOW_DOMS <<< "${ALLOWED_MIRROR_DOMAINS}"
 for ad in "${ALLOW_DOMS[@]}"; do
@@ -659,7 +667,7 @@ for ip4 in "${UNIQUE_V4[@]}"; do
 
   # Bridged container forward-chain probe (do NOT mask podman run startup errors; tolerate only inner nc drop exit)
   fb4="$(get_drops ck_forward_blocked_v4)"
-  podman run --rm --network bridge alpine:3.21 sh -c 'nc -n -z -w 1 "$1" 443; rc=$?; [ "$rc" -ne 0 ]' sh "${ip4}"
+  podman run --rm --pull=never --network bridge alpine:3.21 sh -c 'nc -n -z -w 1 "$1" 443; rc=$?; [ "$rc" -ne 0 ]' sh "${ip4}"
   fa4="$(get_drops ck_forward_blocked_v4)"
   [ "${fa4}" -gt "${fb4}" ] || { echo "FAIL: forward blocked_v4 delta=0 (${fb4} to ${fa4}) for ${ip4}" >&2; exit 1; }
 done
@@ -679,7 +687,7 @@ if [ "$(sysctl -n net.ipv6.conf.all.disable_ipv6)" != "1" ]; then
 
     # Matching IPv6 container-forward probe across EVERY blocked IPv6 endpoint (do NOT mask podman run errors)
     fb6="$(get_drops ck_forward_blocked_v6)"
-    podman run --rm --network ck-probe-v6 alpine:3.21 sh -c 'nc -n -z -w 1 "$1" 443; rc=$?; [ "$rc" -ne 0 ]' sh "${ip6}"
+    podman run --rm --pull=never --network ck-probe-v6 alpine:3.21 sh -c 'nc -n -z -w 1 "$1" 443; rc=$?; [ "$rc" -ne 0 ]' sh "${ip6}"
     fa6="$(get_drops ck_forward_blocked_v6)"
     [ "${fa6}" -gt "${fb6}" ] || { echo "FAIL: forward blocked_v6 delta=0 (${fb6} to ${fa6}) for ${ip6}" >&2; exit 1; }
   done

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import hashlib, http.client, ipaddress, math, re, socket, ssl, struct, time, urllib.parse
+import concurrent.futures, hashlib, http.client, ipaddress, math, re, socket, ssl, struct, time, urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -101,8 +101,31 @@ def _verify_spdx_and_sbom(manifest: Mapping[str, Any], loaded_raw: Mapping[str, 
     return spdx_ok and sbom_ok, sbom_ok
 
 
-def _resolve_and_pin_host(host: str, port: int, *, scheme: str, allow_loopback: bool) -> str:
-    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+def _resolve_and_pin_host(host: str, port: int, *, scheme: str, allow_loopback: bool, deadline: float | None = None) -> str:
+    try:
+        ip_lit = ipaddress.ip_address(host)
+    except ValueError:
+        ip_lit = None
+    if ip_lit is not None:
+        if not (allow_loopback and ip_lit.is_loopback) and (scheme == "http" or not ip_lit.is_global):
+            raise ValueError(f"IP {ip_lit} blocked by SSRF policy")
+        return str(ip_lit)
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("deadline exceeded before DNS resolution")
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        fut = ex.submit(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM)
+        try:
+            infos = fut.result(timeout=rem)
+        except concurrent.futures.TimeoutError as exc:
+            raise TimeoutError(f"DNS resolution timed out for {host!r}") from exc
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("deadline exceeded after DNS resolution")
+    else:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     if not infos: raise ValueError("hostname failed DNS resolution")
     pinned: str | None = None
     for _, _, _, _, sockaddr in infos:
@@ -112,12 +135,12 @@ def _resolve_and_pin_host(host: str, port: int, *, scheme: str, allow_loopback: 
     assert pinned is not None; return pinned
 
 
-def _check_mirror_url_safe(url: str, *, allow_loopback_http: bool) -> tuple[str, str, int, str, str]:
+def _check_mirror_url_safe(url: str, *, allow_loopback_http: bool, deadline: float | None = None) -> tuple[str, str, int, str, str]:
     parsed = urllib.parse.urlparse(url); scheme = parsed.scheme.lower()
     if parsed.username or parsed.password or not parsed.hostname or scheme not in {"https", "http"} or (scheme == "http" and not allow_loopback_http):
         raise ValueError(f"disallowed mirror URL: {url!r}")
     port = parsed.port or (443 if scheme == "https" else 80)
-    return scheme, parsed.hostname, port, _resolve_and_pin_host(parsed.hostname, port, scheme=scheme, allow_loopback=allow_loopback_http), parsed.path or "/"
+    return scheme, parsed.hostname, port, _resolve_and_pin_host(parsed.hostname, port, scheme=scheme, allow_loopback=allow_loopback_http, deadline=deadline), parsed.path or "/"
 
 
 class _PinnedHTTPConn(http.client.HTTPConnection):
@@ -137,15 +160,17 @@ def _verify_https_mirror(mirror_url: str, manifest: Mapping[str, Any], *, allow_
     """Verify BEP 19 mirror over single-DNS pinned socket using Range/206, Content-Range, strong ETag, and full digests."""
     conn: http.client.HTTPConnection | None = None
     try:
-        scheme, orig_host, port, pinned_ip, raw_path = _check_mirror_url_safe(mirror_url, allow_loopback_http=allow_loopback_http)
+        deadline = time.monotonic() + max(0.5, timeout_sec)
+        scheme, orig_host, port, pinned_ip, raw_path = _check_mirror_url_safe(mirror_url, allow_loopback_http=allow_loopback_http, deadline=deadline)
         files = manifest.get("files")
         if not isinstance(files, list) or not files: return False, 0
         bt_loc = next((l for l in manifest.get("bundle_locators", []) if isinstance(l, Mapping) and l.get("scheme") == "btih-v2"), None)
         piece_len, tname = (int(bt_loc["piece_length"]) if bt_loc and "piece_length" in bt_loc else 262_144), (str(bt_loc["torrent_name"]) if bt_loc and "torrent_name" in bt_loc else "")
         base_path = raw_path.rstrip("/") + ("/" if not tname or raw_path.rstrip("/").endswith(f"/{tname}") else f"/{tname}/")
         host_hdr = orig_host if port == (443 if scheme == "https" else 80) else f"{orig_host}:{port}"
-        deadline = time.monotonic() + max(0.5, timeout_sec)
-        conn = (_PinnedHTTPSConn if scheme == "https" else _PinnedHTTPConn)(pinned_ip, orig_host, port, min(timeout_sec, max(0.5, deadline - time.monotonic())))
+        rem = deadline - time.monotonic()
+        if rem <= 0: return False, 0
+        conn = (_PinnedHTTPSConn if scheme == "https" else _PinnedHTTPConn)(pinned_ip, orig_host, port, min(timeout_sec, max(0.5, rem)))
         verified_entries, total_bytes = [], 0
         for entry in files:
             rel, exp_len = str(entry["relative_path"]), int(entry["byte_length"]); validate_relative_path(rel, safe_only=True)
@@ -299,45 +324,54 @@ def _verify_bep52_peer(peer_addr: str, manifest: Mapping[str, Any], *, allow_loo
         parsed = urllib.parse.urlparse(peer_addr if "://" in peer_addr else f"bt://{peer_addr}")
         if not parsed.hostname or not parsed.port: return False, 0
         port = int(parsed.port)
-        pinned_ip = _resolve_and_pin_host(parsed.hostname, port, scheme="bt", allow_loopback=allow_loopback)
+        pinned_ip = _resolve_and_pin_host(parsed.hostname, port, scheme="bt", allow_loopback=allow_loopback, deadline=deadline)
         files, bt_loc = manifest.get("files"), next((l for l in manifest.get("bundle_locators", []) if isinstance(l, Mapping) and l.get("scheme") == "btih-v2"), None)
         if not isinstance(files, list) or not files or not isinstance(bt_loc, Mapping): return False, 0
         ih, tname, piece_len, magnet = str(bt_loc.get("infohash_v2") or ""), str(bt_loc.get("torrent_name") or ""), int(bt_loc.get("piece_length", 262_144)), str(bt_loc.get("magnet_uri") or "")
         is_multi = bool(bt_loc.get("is_multi_file", True))
         if len(ih) != 64 or not tname or f"urn:btmh:1220{ih}" not in magnet: return False, 0
-        sock = socket.create_connection((pinned_ip, port), timeout=max(0.5, deadline - time.monotonic()))
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False, 0
+        sock = socket.create_connection((pinned_ip, port), timeout=max(0.5, rem))
         ih_trunc, hs_tail = bytes.fromhex(ih)[:20], f"urn:btmh:1220:{ih}\n".encode("ascii")
         sock.sendall(_BEP52_PROTO + ih_trunc + b"-CK0100-000000000000" + hs_tail)
-        peer_hs68 = _recv_exact_sock(sock, 68, deadline)
-        if len(peer_hs68) != 68 or peer_hs68[:20] != b"\x13BitTorrent protocol" or peer_hs68[28:48] != ih_trunc:
-            return False, 0
         try:
-            peer_tail = _recv_exact_sock(sock, len(hs_tail), min(deadline, time.monotonic() + min(0.5, max(0.2, timeout_sec / 4.0))))
+            peer_hs68 = _recv_exact_sock(sock, 68, min(deadline, time.monotonic() + min(1.0, max(0.3, timeout_sec / 3.0))))
         except (OSError, TimeoutError):
-            peer_tail = b""
-        if peer_tail != hs_tail:
-            if peer_tail.startswith(b"urn:btmh:"):
-                return False, 0
+            peer_hs68 = b""
+        if len(peer_hs68) < 68:
             try_bt_wire = True
+        elif peer_hs68[:20] != b"\x13BitTorrent protocol" or peer_hs68[28:48] != ih_trunc:
+            return False, 0
         else:
-            verified_entries, total_bytes = [], 0
-            for entry in files:
-                rel, exp_len, exp_pr = str(entry["relative_path"]), int(entry["byte_length"]), str(entry["pieces_root"]); validate_relative_path(rel, safe_only=True)
-                hasher, off = StreamingBep52Hasher(piece_len), 0
-                while off < exp_len:
-                    blk_len = min(16_384, exp_len - off)
-                    sock.sendall(f"GET_BLOCK {rel} {off} {blk_len} urn:btmh:1220:{exp_pr}\n".encode("utf-8"))
-                    len_hdr = _recv_exact_sock(sock, 4, deadline)
-                    if len(len_hdr) != 4 or struct.unpack("<I", len_hdr)[0] != blk_len: return False, 0
-                    blk, blk_sha = _recv_exact_sock(sock, blk_len, deadline), _recv_exact_sock(sock, 32, deadline)
-                    if len(blk) != blk_len or len(blk_sha) != 32 or hashlib.sha256(blk).digest() != blk_sha: return False, 0
-                    hasher.update(blk); off += blk_len
-                dig = hasher.digests()
-                if any(dig[k] != entry[k] for k in ("byte_length", "sha256", "blake3", "pieces_root")): return False, 0
-                total_bytes += int(dig["byte_length"]); verified_entries.append(dict(entry))
-            if compute_bundle_merkle_blake3(verified_entries) != manifest["bundle_merkle_blake3"]: return False, 0
-            _, act_ih = build_bep52_v2_info_dict(tname, [(e["relative_path"], int(e["byte_length"]), e["pieces_root"]) for e in verified_entries], piece_len, is_multi_file=is_multi)
-            return (act_ih == ih, total_bytes)
+            try:
+                peer_tail = _recv_exact_sock(sock, len(hs_tail), min(deadline, time.monotonic() + min(0.5, max(0.2, timeout_sec / 4.0))))
+            except (OSError, TimeoutError):
+                peer_tail = b""
+            if peer_tail != hs_tail:
+                if peer_tail.startswith(b"urn:btmh:"):
+                    return False, 0
+                try_bt_wire = True
+            else:
+                verified_entries, total_bytes = [], 0
+                for entry in files:
+                    rel, exp_len, exp_pr = str(entry["relative_path"]), int(entry["byte_length"]), str(entry["pieces_root"]); validate_relative_path(rel, safe_only=True)
+                    hasher, off = StreamingBep52Hasher(piece_len), 0
+                    while off < exp_len:
+                        blk_len = min(16_384, exp_len - off)
+                        sock.sendall(f"GET_BLOCK {rel} {off} {blk_len} urn:btmh:1220:{exp_pr}\n".encode("utf-8"))
+                        len_hdr = _recv_exact_sock(sock, 4, deadline)
+                        if len(len_hdr) != 4 or struct.unpack("<I", len_hdr)[0] != blk_len: return False, 0
+                        blk, blk_sha = _recv_exact_sock(sock, blk_len, deadline), _recv_exact_sock(sock, 32, deadline)
+                        if len(blk) != blk_len or len(blk_sha) != 32 or hashlib.sha256(blk).digest() != blk_sha: return False, 0
+                        hasher.update(blk); off += blk_len
+                    dig = hasher.digests()
+                    if any(dig[k] != entry[k] for k in ("byte_length", "sha256", "blake3", "pieces_root")): return False, 0
+                    total_bytes += int(dig["byte_length"]); verified_entries.append(dict(entry))
+                if compute_bundle_merkle_blake3(verified_entries) != manifest["bundle_merkle_blake3"]: return False, 0
+                _, act_ih = build_bep52_v2_info_dict(tname, [(e["relative_path"], int(e["byte_length"]), e["pieces_root"]) for e in verified_entries], piece_len, is_multi_file=is_multi)
+                return (act_ih == ih, total_bytes)
     except (OSError, ValueError, KeyError, struct.error):
         return False, 0
     finally:
@@ -393,6 +427,8 @@ def verify_checkpoint_parity(
     parent_project_record: Mapping[str, Any] | None = None, parent_experiment_record: Mapping[str, Any] | None = None,
     expected_project_uri: str | None = None,
     expected_project_blake3: str | None = None, expected_coordinator_pubkey: str | None = None,
+    expected_parent_project_uri: str | None = None, expected_parent_checkpoint_blake3: str | None = None,
+    expected_parent_coordinator_pubkey: str | None = None,
     bt_peer_addr: str | None = None, bt_staging_dir: Path | None = None, https_mirror_url: str | None = None,
     https_staging_dir: Path | None = None, allow_loopback_http: bool = False, locator_timeout_sec: float = 15.0,
     locator_verifications: Sequence[Mapping[str, Any]] | None = None, permutation_seed_override: int | None = None,
@@ -407,7 +443,20 @@ def verify_checkpoint_parity(
     bounds, failure_reasons = PARITY_PROFILES[hardware_parity_profile], []
     loc_list, loc_ok = _verify_bundle_locators(checkpoint_manifest, bt_peer_addr=bt_peer_addr, bt_staging_dir=bt_staging_dir, https_mirror_url=https_mirror_url, https_staging_dir=https_staging_dir, allow_loopback_http=allow_loopback_http, timeout_sec=locator_timeout_sec, locator_verifications=locator_verifications)
     try:
-        loaded = load_and_verify_checkpoint(checkpoint_dir, checkpoint_manifest, expected_dataset_manifest_blake3=expected_dataset_manifest_blake3, project_record=project_record, experiment_record=experiment_record, parent_checkpoint_record=parent_checkpoint_record, allow_cross_project_fork_anchor=allow_cross_project_fork_anchor, parent_project_record=parent_project_record, parent_experiment_record=parent_experiment_record, expected_project_uri=expected_project_uri, expected_project_blake3=expected_project_blake3, expected_coordinator_pubkey=expected_coordinator_pubkey, materialize_tensors=True)
+        loaded = load_and_verify_checkpoint(
+            checkpoint_dir, checkpoint_manifest,
+            expected_dataset_manifest_blake3=expected_dataset_manifest_blake3,
+            project_record=project_record, experiment_record=experiment_record,
+            parent_checkpoint_record=parent_checkpoint_record,
+            allow_cross_project_fork_anchor=allow_cross_project_fork_anchor,
+            parent_project_record=parent_project_record, parent_experiment_record=parent_experiment_record,
+            expected_project_uri=expected_project_uri, expected_project_blake3=expected_project_blake3,
+            expected_coordinator_pubkey=expected_coordinator_pubkey,
+            expected_parent_project_uri=expected_parent_project_uri,
+            expected_parent_checkpoint_blake3=expected_parent_checkpoint_blake3,
+            expected_parent_coordinator_pubkey=expected_parent_coordinator_pubkey,
+            materialize_tensors=True,
+        )
         if not loaded["model_weights"]: raise CheckpointError("checkpoint model_weights failed to load")
     except CheckpointError as exc:
         st, dedup, att = exc.stages, list(dict.fromkeys([_classify_ckpt_error(exc), *([] if loc_ok else ["locator_unavailable"])])), None
