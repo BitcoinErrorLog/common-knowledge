@@ -227,3 +227,131 @@ test("honors prefers-reduced-motion cleanly", async ({ page }) => {
   expect(monitors.pageErrors).toEqual([]);
   expect(monitors.externalRequests).toEqual([]);
 });
+
+test("sticky header maintains invariant height and zero bounding-rect jitter after scrolling", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const monitors = attachRuntimeMonitors(page);
+
+  await page.goto("/", { waitUntil: "networkidle" });
+
+  const initial = await page.evaluate(() => {
+    const header = document.querySelector<HTMLElement>(".site-header");
+    if (!header) throw new Error("Missing .site-header");
+    const rect = header.getBoundingClientRect();
+    const cs = window.getComputedStyle(header);
+    const activeAnimations = document
+      .getAnimations()
+      .filter((anim) => anim.playState === "running")
+      .map((anim) => (anim instanceof CSSAnimation ? anim.animationName : anim.id || "unnamed"));
+    return {
+      top: rect.top,
+      height: rect.height,
+      transform: cs.transform,
+      backfaceVisibility: cs.backfaceVisibility,
+      isolation: cs.isolation,
+      backdropFilter: cs.backdropFilter,
+      activeAnimations,
+    };
+  });
+
+  expect(initial.top).toBe(0);
+  expect(initial.height).toBeCloseTo(69, 1);
+  expect(initial.transform).not.toBe("none");
+  expect(initial.backfaceVisibility).toBe("hidden");
+  expect(initial.isolation).toBe("isolate");
+  expect(initial.backdropFilter).toContain("blur(");
+  expect(initial.activeAnimations).toEqual([]);
+
+  for (const selector of ["#pillars", "#architecture"]) {
+    const samples = await page.evaluate(async (targetSelector) => {
+      const target = document.querySelector<HTMLElement>(targetSelector);
+      const header = document.querySelector<HTMLElement>(".site-header");
+      if (!target || !header) throw new Error(`Missing ${targetSelector} or .site-header`);
+      window.scrollTo({ top: Math.max(0, target.offsetTop - 24), behavior: "instant" });
+      const rects: { top: number; height: number; left: number; width: number }[] = [];
+      for (let i = 0; i < 36; i++) {
+        await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+        const r = header.getBoundingClientRect();
+        rects.push({ top: r.top, height: r.height, left: r.left, width: r.width });
+      }
+      const runningAnims = document.getAnimations().filter((a) => a.playState === "running").length;
+      return { rects, scrollY: window.scrollY, runningAnims };
+    }, selector);
+
+    expect(samples.scrollY).toBeGreaterThan(200);
+    expect(samples.runningAnims).toBe(0);
+    expect(samples.rects).toHaveLength(36);
+
+    const tops = samples.rects.map((r) => r.top);
+    const heights = samples.rects.map((r) => r.height);
+    const lefts = samples.rects.map((r) => r.left);
+    expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(0.01);
+    expect(Math.max(...heights) - Math.min(...heights)).toBeLessThanOrEqual(0.01);
+    expect(Math.max(...lefts) - Math.min(...lefts)).toBeLessThanOrEqual(0.01);
+    expect(tops[0]).toBeCloseTo(0, 2);
+    expect(heights[0]).toBeCloseTo(initial.height, 2);
+  }
+
+  expect(monitors.consoleErrors).toEqual([]);
+  expect(monitors.pageErrors).toEqual([]);
+  expect(monitors.externalRequests).toEqual([]);
+});
+
+test("tablet 768x1024 and intermediate widths render header cleanly with zero overlap and zero horizontal overflow", async ({ page }) => {
+  const monitors = attachRuntimeMonitors(page);
+
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await page.goto("/", { waitUntil: "networkidle" });
+  await assertCleanCopyAndLayout(page);
+
+  await expect(page.locator(".ecosystem-badge")).toBeHidden();
+  await expect(page.locator(".desktop-nav")).toBeHidden();
+  await expect(page.locator(".mobile-menu-btn")).toBeVisible();
+
+  const tabletMetrics = await page.evaluate(() => {
+    const header = document.querySelector<HTMLElement>(".site-header")!;
+    const brand = document.querySelector<HTMLElement>(".brand-link")!;
+    const actions = document.querySelector<HTMLElement>(".header-actions")!;
+    const menuBtn = document.querySelector<HTMLElement>(".mobile-menu-btn")!;
+    return {
+      headerHeight: header.getBoundingClientRect().height,
+      brandRight: brand.getBoundingClientRect().right,
+      actionsLeft: actions.getBoundingClientRect().left,
+      menuWidth: menuBtn.getBoundingClientRect().width,
+      menuHeight: menuBtn.getBoundingClientRect().height,
+    };
+  });
+  expect(tabletMetrics.brandRight).toBeLessThanOrEqual(tabletMetrics.actionsLeft - 8);
+  expect(tabletMetrics.menuWidth).toBeGreaterThanOrEqual(44);
+  expect(tabletMetrics.menuHeight).toBeGreaterThanOrEqual(44);
+
+  await page.getByRole("button", { name: "Open navigation menu" }).click();
+  await expect(page.locator("#mobile-nav-drawer")).toBeVisible();
+  const heightWithDrawer = await page.locator(".site-header").evaluate((el) => el.getBoundingClientRect().height);
+  expect(heightWithDrawer).toBeCloseTo(tabletMetrics.headerHeight, 1);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#mobile-nav-drawer")).toBeHidden();
+
+  for (const width of [901, 1024, 1140]) {
+    await page.setViewportSize({ width, height: 900 });
+    await assertCleanCopyAndLayout(page);
+    await expect(page.locator(".desktop-nav")).toBeVisible();
+
+    const layout = await page.evaluate(() => {
+      const brand = document.querySelector<HTMLElement>(".brand-group")!.getBoundingClientRect();
+      const nav = document.querySelector<HTMLElement>(".desktop-nav")!.getBoundingClientRect();
+      const actions = document.querySelector<HTMLElement>(".header-actions")!.getBoundingClientRect();
+      const navLinkHeights = Array.from(document.querySelectorAll<HTMLElement>(".nav-link")).map(
+        (el) => el.getBoundingClientRect().height
+      );
+      return { brand, nav, actions, maxNavLinkHeight: Math.max(...navLinkHeights) };
+    });
+    expect(layout.brand.right).toBeLessThanOrEqual(layout.nav.left - 8);
+    expect(layout.nav.right).toBeLessThanOrEqual(layout.actions.left - 8);
+    expect(layout.maxNavLinkHeight).toBeLessThanOrEqual(32);
+  }
+
+  expect(monitors.consoleErrors).toEqual([]);
+  expect(monitors.pageErrors).toEqual([]);
+  expect(monitors.externalRequests).toEqual([]);
+});
