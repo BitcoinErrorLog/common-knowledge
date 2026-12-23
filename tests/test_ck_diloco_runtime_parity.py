@@ -1216,6 +1216,105 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
     with pytest.raises(CheckpointError, match="artifact\\.blake3 disagrees"):
         load_and_verify_checkpoint(contrib_bad_dir, contrib_bad_m, expected_coordinator_pubkey=fork_pk)
 
+    # 5c-2. Missing included_contributions record fails closed on BOTH save and load!
+    with pytest.raises(CheckpointError, match="included_contributions record missing from prior_records"):
+        runner.save_checkpoint(
+            checkpoint_dir=tmp_path / "fork_missing_contrib_save", project_record=proj_b, experiment_record=exp_b,
+            parent_checkpoint_record=fork_m, prior_records=[],
+            included_contributions=[{"contribution_uri": contrib_uri, "contribution_record_blake3": contrib_b3, "contributor_pubkey": contrib_pk, "artifact_blake3": art_b3}],
+            seed_32b=fork_seed, created_at_micros=1_797_772_382_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+        )
+    # Signed manifest referencing an absent contribution record while meta/records_bundle.jsonl omits it must fail closed on load.
+    absent_contrib_dir = tmp_path / "fork_missing_contrib_load"
+    shutil.copytree(child_dir, absent_contrib_dir)
+    absent_m_body = {
+        **{k: v for k, v in child_m.items() if k != "signature"},
+        "included_contributions": [{"contribution_uri": contrib_uri, "contribution_record_blake3": contrib_b3, "contributor_pubkey": contrib_pk, "artifact_blake3": art_b3}],
+    }
+    absent_m = sign_public_record(absent_m_body, child_m["signature"]["canonical_storage_path"], fork_seed)
+    with pytest.raises(CheckpointError, match="required provenance record missing"):
+        load_and_verify_checkpoint(absent_contrib_dir, absent_m, expected_coordinator_pubkey=fork_pk)
+
+    # 5c-3. Valid mirror_receipt ContributionRecord (no artifact field) passes when target_bundle_merkle_blake3 matches and fails on mismatch!
+    mr_ts = 1_797_772_160_000_000
+    mr_tid = crockford_encode_timestamp_id(mr_ts)
+    mr_path = build_contribution_path(same_slug, same_exp_id, 9, mr_tid)
+    mr_sig_b64 = b64url_encode_nopad(ed25519_sign(fork_seed, b"test-mirror-challenge"))
+    mr_rec = sign_public_record(
+        {
+            "schema_version": "common-knowledge.contribution.v1",
+            "timestamp_id": mr_tid,
+            "author_pubkey": contrib_pk,
+            "project_slug": same_slug,
+            "project_uri": proj_b_uri,
+            "experiment_id": same_exp_id,
+            "experiment_uri": f"pubky://{fork_pk}{exp_b_path}",
+            "created_at": mr_ts,
+            "step_bucket": step_bucket(9),
+            "target_step": 9,
+            "kind": "mirror_receipt",
+            "license_spdx": "Apache-2.0",
+            "target_uri": f"pubky://{fork_pk}{fork_m['signature']['canonical_storage_path']}",
+            "target_record_blake3": blake3.blake3(canonicalize_jcs(fork_m)).hexdigest(),
+            "target_bundle_merkle_blake3": fork_m["bundle_merkle_blake3"],
+            "mirror_operator": contrib_pk,
+            "served_locators": fork_m["bundle_locators"],
+            "total_bytes_hosted": 4096,
+            "bep52_challenge_proof": {
+                "challenger_pubkey": fork_pk,
+                "challenge_nonce": "1" * 64,
+                "target_record_blake3": blake3.blake3(canonicalize_jcs(fork_m)).hexdigest(),
+                "endpoint_uri": "https://mirror.example.org/ck/checkpoints/",
+                "issued_at": mr_ts - 10_000,
+                "expires_at": mr_ts + 60_000_000,
+                "challenger_signature": {"alg": "Ed25519", "signer": fork_pk, "canonicalization": "JCS-RFC8785", "sig": mr_sig_b64},
+                "challenged_file_path": "model.safetensors",
+                "block_index": 0,
+                "block_byte_length": 16384,
+                "block_sha256": "2" * 64,
+                "block_blake3": "3" * 64,
+                "merkle_audit_path": ["4" * 64],
+                "verified_at": mr_ts,
+            },
+        },
+        mr_path, contrib_seed,
+    )
+    mr_uri = f"pubky://{contrib_pk}{mr_path}"
+    mr_b3 = blake3.blake3(canonicalize_jcs(mr_rec)).hexdigest()
+    mr_ok_dir = tmp_path / "fork_with_mirror_ok"
+    mr_ok_m, _ = runner.save_checkpoint(
+        checkpoint_dir=mr_ok_dir, project_record=proj_b, experiment_record=exp_b,
+        parent_checkpoint_record=fork_m, prior_records=[mr_rec],
+        included_contributions=[{"contribution_uri": mr_uri, "contribution_record_blake3": mr_b3, "contributor_pubkey": contrib_pk, "artifact_blake3": fork_m["bundle_merkle_blake3"]}],
+        seed_32b=fork_seed, created_at_micros=1_797_772_384_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+    )
+    assert load_and_verify_checkpoint(mr_ok_dir, mr_ok_m, expected_coordinator_pubkey=fork_pk)["publisher_authorized"] is True
+    mr_bad_dir = tmp_path / "fork_with_mirror_bad"
+    mr_bad_m, _ = runner.save_checkpoint(
+        checkpoint_dir=mr_bad_dir, project_record=proj_b, experiment_record=exp_b,
+        parent_checkpoint_record=fork_m, prior_records=[mr_rec],
+        included_contributions=[{"contribution_uri": mr_uri, "contribution_record_blake3": mr_b3, "contributor_pubkey": contrib_pk, "artifact_blake3": "f" * 64}],
+        seed_32b=fork_seed, created_at_micros=1_797_772_385_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+    )
+    with pytest.raises(CheckpointError, match="target_bundle_merkle_blake3 disagrees"):
+        load_and_verify_checkpoint(mr_bad_dir, mr_bad_m, expected_coordinator_pubkey=fork_pk)
+
+    # 5c-4. Signed ExperimentRecord omitting dataset_manifest_ref fails v1 schema validation in bundle AND loader; empty/malformed expected_dataset_manifest_blake3 fails closed!
+    from ck_diloco.records import serialize_records_bundle_jsonl, validate_records_bundle_acyclic
+    bad_exp_nods = sign_public_record(
+        {k: v for k, v in exp_b.items() if k not in ("signature", "dataset_manifest_ref")},
+        exp_b_path, fork_seed,
+    )
+    with pytest.raises(CryptoContractError, match="failed v1 schema validation"):
+        serialize_records_bundle_jsonl([proj_b, bad_exp_nods])
+    with pytest.raises(CryptoContractError, match="failed v1 schema validation"):
+        validate_records_bundle_acyclic(canonicalize_jcs(bad_exp_nods) + b"\n")
+    with pytest.raises(CheckpointError, match="dataset_manifest_ref"):
+        load_and_verify_checkpoint(fork_dir, fork_m, project_record=proj_b, experiment_record=bad_exp_nods, allow_cross_project_fork_anchor=True)
+    for bad_ds_pin in ("", "not-hex", "D" * 64):
+        with pytest.raises(CheckpointError, match="invalid expected_dataset_manifest_blake3"):
+            load_and_verify_checkpoint(fork_dir, fork_m, expected_coordinator_pubkey=fork_pk, allow_cross_project_fork_anchor=True, expected_dataset_manifest_blake3=bad_ds_pin)
+
     # 5d. Project-only trust anchors accept expected_project_uri for project-authored experiment and reject attacker-authored bundled ExperimentRecord!
     assert load_and_verify_checkpoint(fork_dir, fork_m, expected_project_uri=proj_b_uri, allow_cross_project_fork_anchor=True)["publisher_authorized"] is True
     evil_seed = bytes.fromhex("88" * 32)
@@ -1273,9 +1372,11 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
         assert ck_main(["diloco", "run", "--profile", "smoke", "--steps", "2", "--shard", str(s1), "--probe-shard", str(s2), "--checkpoint-in", str(fork_dir), "--manifest", str(fork_m_path), "--expected-coordinator-pubkey", fork_pk]) == 2
         assert ck_main(["diloco", "run", "--profile", "smoke", "--steps", "2", "--shard", str(s1), "--probe-shard", str(s2), "--checkpoint-in", str(fork_dir), "--manifest", str(fork_m_path), "--expected-coordinator-pubkey", fork_pk, "--expected-dataset-manifest-blake3", "d" * 64, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3]) == 0
         assert ck_main(["diloco", "run", "--profile", "smoke", "--steps", "2", "--shard", str(s1), "--probe-shard", str(s2), "--checkpoint-in", str(fork_dir), "--manifest", str(fork_m_path), "--expected-coordinator-pubkey", fork_pk, "--expected-dataset-manifest-blake3", "0" * 64, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3]) == 2
+        assert ck_main(["diloco", "run", "--profile", "smoke", "--steps", "2", "--shard", str(s1), "--probe-shard", str(s2), "--checkpoint-in", str(fork_dir), "--manifest", str(fork_m_path), "--expected-coordinator-pubkey", fork_pk, "--expected-dataset-manifest-blake3", "", "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3]) == 2
         assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 1
         assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--expected-dataset-manifest-blake3", "d" * 64, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3, "--expected-parent-coordinator-pubkey", coord_pk, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 0
         assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--expected-dataset-manifest-blake3", "0" * 64, "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3, "--expected-parent-coordinator-pubkey", coord_pk, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 1
+        assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--expected-dataset-manifest-blake3", "", "--allow-cross-project-fork-anchor", "--expected-parent-project-uri", proj_a_uri, "--expected-parent-checkpoint-blake3", parent_b3, "--expected-parent-coordinator-pubkey", coord_pk, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 1
         assert ck_main(["parity", "verify", "--checkpoint-dir", str(fork_dir), "--manifest", str(fork_m_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", fork_pk, "--allow-cross-project-fork-anchor", "--expected-parent-checkpoint-blake3", "0" * 64, "--bt-peer", addr_early, "--https-mirror-url", http_url, "--allow-loopback-http-mirror"]) == 1
     finally:
         http_srv.shutdown(); http_srv.server_close()

@@ -227,6 +227,7 @@ def _verify_https_mirror(mirror_url: str, manifest: Mapping[str, Any], *, allow_
             hasher, file_etag, start = StreamingBep52Hasher(piece_len), None, 0
             while start < exp_len:
                 if (rem := deadline - time.monotonic()) <= 0: return False, 0
+                conn.timeout = rem
                 if conn.sock is not None:
                     conn.sock.settimeout(rem)
                 end = min(exp_len - 1, start + range_chunk_bytes - 1)
@@ -246,6 +247,14 @@ def _verify_https_mirror(mirror_url: str, manifest: Mapping[str, Any], *, allow_
     except (OSError, ValueError, KeyError, http.client.HTTPException, ssl.SSLError): return False, 0
     finally:
         if conn is not None: conn.close()
+
+
+def _sendall_with_deadline(sock: socket.socket, data: bytes, deadline: float) -> None:
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("deadline exceeded before socket send")
+    sock.settimeout(rem)
+    sock.sendall(data)
 
 
 def _recv_exact_sock(sock: socket.socket, n: int, deadline: float) -> bytes:
@@ -290,11 +299,11 @@ def _verify_bep52_bt_wire_peer(
         sock = socket.create_connection((pinned_ip, port), timeout=rem)
         ih_trunc = bytes.fromhex(ih)[:20]
         hs = b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x04" + ih_trunc + b"-CK0100-000000000000"
-        sock.sendall(hs)
+        _sendall_with_deadline(sock, hs, deadline)
         peer_hs = _recv_exact_sock(sock, 68, deadline)
         if len(peer_hs) != 68 or peer_hs[:20] != b"\x13BitTorrent protocol" or peer_hs[28:48] != ih_trunc:
             return False, 0
-        sock.sendall(struct.pack(">IB", 1, 2))  # Interested
+        _sendall_with_deadline(sock, struct.pack(">IB", 1, 2), deadline)  # Interested
         unchoked, ctrl_seen = False, 0
         while not unchoked:
             if ctrl_seen >= _MAX_BT_CTRL_MSGS:
@@ -321,7 +330,7 @@ def _verify_bep52_bt_wire_peer(
                 p_idx = p_cursor + (off // piece_len)
                 p_off = off % piece_len
                 blk_len = min(16_384, exp_len - off, piece_len - p_off)
-                sock.sendall(struct.pack(">IBIII", 13, 6, p_idx, p_off, blk_len))
+                _sendall_with_deadline(sock, struct.pack(">IBIII", 13, 6, p_idx, p_off, blk_len), deadline)
                 got_blk: bytes | None = None
                 while got_blk is None:
                     mid, body = _recv_bt_msg(sock, deadline)
@@ -389,7 +398,7 @@ def _verify_bep52_peer(peer_addr: str, manifest: Mapping[str, Any], *, allow_loo
             return False, 0
         sock = socket.create_connection((pinned_ip, port), timeout=rem)
         ih_trunc, hs_tail = bytes.fromhex(ih)[:20], f"urn:btmh:1220:{ih}\n".encode("ascii")
-        sock.sendall(_BEP52_PROTO + ih_trunc + b"-CK0100-000000000000" + hs_tail)
+        _sendall_with_deadline(sock, _BEP52_PROTO + ih_trunc + b"-CK0100-000000000000" + hs_tail, deadline)
         try:
             peer_hs68 = _recv_exact_sock(sock, 68, min(deadline, time.monotonic() + min(1.0, max(0.3, timeout_sec / 3.0))))
         except (OSError, TimeoutError):
@@ -414,7 +423,7 @@ def _verify_bep52_peer(peer_addr: str, manifest: Mapping[str, Any], *, allow_loo
                     hasher, off = StreamingBep52Hasher(piece_len), 0
                     while off < exp_len:
                         blk_len = min(16_384, exp_len - off)
-                        sock.sendall(f"GET_BLOCK {rel} {off} {blk_len} urn:btmh:1220:{exp_pr}\n".encode("utf-8"))
+                        _sendall_with_deadline(sock, f"GET_BLOCK {rel} {off} {blk_len} urn:btmh:1220:{exp_pr}\n".encode("utf-8"), deadline)
                         len_hdr = _recv_exact_sock(sock, 4, deadline)
                         if len(len_hdr) != 4 or struct.unpack("<I", len_hdr)[0] != blk_len: return False, 0
                         blk, blk_sha = _recv_exact_sock(sock, blk_len, deadline), _recv_exact_sock(sock, 32, deadline)

@@ -525,6 +525,16 @@ def _check_checkpoint_lineage_dag(records: Sequence[Mapping[str, Any]]) -> None:
             cur = parent
 
 
+def _validate_bundled_record_schema(rec: Mapping[str, Any], *, schemas_dir: Path | None = None) -> None:
+    sv = rec.get("schema_version")
+    if not isinstance(sv, str) or not sv:
+        raise CryptoContractError("bundled record missing schema_version")
+    try:
+        validate_against_v1_schema(rec, sv, schemas_dir=schemas_dir)
+    except Exception as exc:
+        raise CryptoContractError(f"bundled record {sv!r} failed v1 schema validation: {exc}") from exc
+
+
 def serialize_records_bundle_jsonl(
     records: Sequence[Mapping[str, Any]], *, forbidden_storage_path: str | None = None,
     forbidden_author_pubkey: str | None = None,
@@ -536,6 +546,8 @@ def serialize_records_bundle_jsonl(
         rec_b3 = verify_public_record_strict(rec)
         if rec.get("schema_version") == "common-knowledge.dataset.v1":
             verify_dataset_manifest_authority(rec, schemas_dir=schemas_dir)
+        else:
+            _validate_bundled_record_schema(rec, schemas_dir=schemas_dir)
         spath, author = str(rec["signature"]["canonical_storage_path"]), str(rec["author_pubkey"])
         if forbidden_storage_path is not None and spath == forbidden_storage_path and (forbidden_author_pubkey is None or author == forbidden_author_pubkey):
             raise CryptoContractError("meta/records_bundle.jsonl must NEVER contain the current CheckpointManifest")
@@ -574,6 +586,8 @@ def validate_records_bundle_acyclic(
         rec_b3 = verify_public_record_strict(rec)
         if rec.get("schema_version") == "common-knowledge.dataset.v1":
             verify_dataset_manifest_authority(rec, schemas_dir=schemas_dir)
+        else:
+            _validate_bundled_record_schema(rec, schemas_dir=schemas_dir)
         spath, author = str(rec["signature"]["canonical_storage_path"]), str(rec["author_pubkey"])
         key_b = (spath.encode("utf-8"), author.encode("utf-8"))
         if prev_key is not None and key_b <= prev_key:

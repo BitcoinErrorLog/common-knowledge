@@ -164,6 +164,8 @@ RUN set -eu; apk add --no-cache ca-certificates lld python3; \
       'for dp, dns, fns in os.walk(nm, topdown=True, followlinks=False):' \
       '    dns.sort(); fns.sort(); cur = Path(dp)' \
       '    is_nm = (cur == nm or cur.name == "node_modules")' \
+      '    is_bin = (cur.name == ".bin" and (cur.parent == nm or cur.parent.name == "node_modules"))' \
+      '    if is_bin and dns: raise SystemExit("guest-sdk fail: subdir in .bin " + str(cur / dns[0]))' \
       '    for dn in dns:' \
       '        p = cur / dn' \
       '        if p.is_symlink(): raise SystemExit("guest-sdk fail: dir symlink " + str(p))' \
@@ -186,6 +188,7 @@ RUN set -eu; apk add --no-cache ca-certificates lld python3; \
       '        if p.is_symlink():' \
       '            if not check_bin_link(p): raise SystemExit("guest-sdk fail: symlink " + str(p))' \
       '            continue' \
+      '        if is_bin: raise SystemExit("guest-sdk fail: non-symlink in .bin " + str(p))' \
       '        if not stat.S_ISREG(os.lstat(p).st_mode): raise SystemExit("guest-sdk fail: non-regular " + str(p))' \
       '        if is_nm and not (cur == nm and fn == ".package-lock.json"): raise SystemExit("guest-sdk fail: stray file in node_modules " + str(p))' \
       '        if fn == "package.json": pjs.append(p)' \

@@ -232,13 +232,17 @@ def test_candidate_container_paykit_git_pin_sbin_path_and_verbatim_license_gate(
                         cd.rmdir()
         assert _run_gate().returncode == 0, (label, "clean teardown after neg_manifests")
 
-        # Negative unlicensed node_modules directory and stray file completeness cases.
+        # Negative unlicensed node_modules directory, .bin regular-file/subdir, and stray file completeness cases.
         for rel in (
             "unlicensed-root/index.js",
             "pkg-a/node_modules/unlicensed-nested/index.js",
             "@synonymdev/unlicensed-scoped/index.js",
             "stray.js",
             "@synonymdev/stray.js",
+            ".bin/payload.js",
+            ".bin/nested/payload.js",
+            "pkg-a/node_modules/.bin/payload.js",
+            "pkg-a/node_modules/.bin/nested/payload.js",
         ):
             up = nm / rel
             created_dirs = _created_ancestors(up)
