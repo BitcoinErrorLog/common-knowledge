@@ -320,6 +320,48 @@ pub fn verify_fetched_public_record(
     verify_public_record_signature(record, Some(fetched_uri), now_unix_us)
 }
 
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExperimentBinding<'a> {
+    Untrained,
+    Trained {
+        experiment_uri: &'a str,
+        experiment_record_blake3: &'a str,
+    },
+}
+
+pub fn extract_experiment_binding(val: &JsonValue) -> Result<ExperimentBinding<'_>, CryptoError> {
+    let opt_typed_str = |key: &str| -> Result<Option<&str>, CryptoError> {
+        match val.get(key) {
+            None | Some(JsonValue::Null) => Ok(None),
+            Some(JsonValue::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+            _ => Err(cerr(format!("{key} must be a non-empty string or null"))),
+        }
+    };
+    match (
+        opt_typed_str("experiment_uri")?,
+        opt_typed_str("experiment_record_blake3")?,
+    ) {
+        (None, None) => Ok(ExperimentBinding::Untrained),
+        (Some(experiment_uri), Some(experiment_record_blake3)) => {
+            ensure(
+                is_hex64(experiment_record_blake3),
+                "experiment_record_blake3 must be 64-char lowercase hex",
+            )?;
+            Ok(ExperimentBinding::Trained {
+                experiment_uri,
+                experiment_record_blake3,
+            })
+        }
+        _ => Err(cerr(
+            "experiment_uri and experiment_record_blake3 must both be present or both absent",
+        )),
+    }
+}
+
 pub fn verify_publisher_delegation(
     del: &JsonValue,
     expected_coord: &str,
@@ -340,12 +382,13 @@ pub fn verify_publisher_delegation(
         "PublisherDelegation failed closed-world schema check",
     )?;
 
+    let del_exp = extract_experiment_binding(del)?;
+    let rec_exp = extract_experiment_binding(record)?;
     let bound = req_str(del, "coordinator_pubkey")? == expected_coord
-        && del.get("delegate_pubkey") == record.get("author_pubkey")
-        && del.get("project_uri") == record.get("project_uri")
-        && del.get("project_record_blake3") == record.get("project_record_blake3")
-        && del.get("experiment_uri") == record.get("experiment_uri")
-        && del.get("experiment_record_blake3") == record.get("experiment_record_blake3");
+        && req_str(del, "delegate_pubkey")? == req_str(record, "author_pubkey")?
+        && req_str(del, "project_uri")? == req_str(record, "project_uri")?
+        && req_str(del, "project_record_blake3")? == req_str(record, "project_record_blake3")?
+        && del_exp == rec_exp;
     ensure(bound, "PublisherDelegation binding mismatch")?;
 
     let roles = req_val(del, "allowed_roles")?
@@ -416,9 +459,17 @@ fn verify_exp_binding(
     rec: &JsonValue,
     proj_uri: &str,
     proj_b3: &str,
+    proj_author: &str,
     exp_opt: Option<&JsonValue>,
     now_unix_us: Option<u64>,
 ) -> Result<String, CryptoError> {
+    let ExperimentBinding::Trained {
+        experiment_uri,
+        experiment_record_blake3,
+    } = extract_experiment_binding(rec)?
+    else {
+        return Err(cerr("trained experiment_uri binding required"));
+    };
     let exp = exp_opt.ok_or_else(|| cerr("ExperimentRecord required (fail-closed)"))?;
     ensure(
         req_str(exp, "schema_version")? == "common-knowledge.experiment.v1",
@@ -428,10 +479,11 @@ fn verify_exp_binding(
         verify_public_record_signature(exp, None, now_unix_us)?,
         record_uri(exp)?,
     );
-    let ok = req_str(exp, "project_uri")? == proj_uri
+    let ok = req_str(exp, "author_pubkey")? == proj_author
+        && req_str(exp, "project_uri")? == proj_uri
         && req_str(exp, "project_record_blake3")? == proj_b3
-        && req_str(rec, "experiment_uri")? == euri
-        && req_str(rec, "experiment_record_blake3")? == eb3;
+        && experiment_uri == euri
+        && experiment_record_blake3 == eb3;
     ensure(ok, "ExperimentRecord binding mismatch")?;
     Ok(req_str(exp, "coordinator_pubkey")?.to_owned())
 }
@@ -496,7 +548,7 @@ fn verify_auth_inner(
 
     match req_str(rec, "schema_version")? {
         "common-knowledge.checkpoint.v1" => {
-            let coord = verify_exp_binding(rec, &p_uri, &p_b3, exp, now)?;
+            let coord = verify_exp_binding(rec, &p_uri, &p_b3, &p_auth, exp, now)?;
             verify_checkpoint_signer(rec, &coord, explicit_del)?;
             let seq = req_u64(rec, "checkpoint_seq")?;
             let step = req_u64(rec, "global_step")?;
@@ -526,8 +578,8 @@ fn verify_auth_inner(
             let same = par.get("project_uri") == rec.get("project_uri")
                 && par.get("experiment_uri") == rec.get("experiment_uri");
             if same {
-                let (u, b, _) = verify_proj_binding(par, proj, now)?;
-                let pc = verify_exp_binding(par, &u, &b, exp, now)?;
+                let (u, b, pa) = verify_proj_binding(par, proj, now)?;
+                let pc = verify_exp_binding(par, &u, &b, &pa, exp, now)?;
                 verify_checkpoint_signer(par, &pc, pctx.delegation)?;
                 ensure(
                     ps.checked_add(1) == Some(seq) && step > pst,
@@ -539,8 +591,8 @@ fn verify_auth_inner(
                     "same project",
                 )?;
                 let pp = some_c(pctx.project, "fork anchor requires parent_project")?;
-                let (u, b, _) = verify_proj_binding(par, pp, now)?;
-                let pc = verify_exp_binding(par, &u, &b, pctx.experiment, now)?;
+                let (u, b, pa) = verify_proj_binding(par, pp, now)?;
+                let pc = verify_exp_binding(par, &u, &b, &pa, pctx.experiment, now)?;
                 verify_checkpoint_signer(par, &pc, pctx.delegation)?;
                 ensure(seq == 1 && step >= pst, "invalid fork anchor lineage")
             } else {
@@ -583,24 +635,21 @@ fn verify_auth_inner(
                 let ok = pru.is_none() && prb.is_none() && prs.is_none() && pctx.release.is_none();
                 ensure(ok, "orphaned parent_release fields")?;
             }
-            if nn("experiment_uri").is_some() {
-                let coord = verify_exp_binding(rec, &p_uri, &p_b3, exp, now)?;
-                let direct = author == p_auth.as_str() || author == coord.as_str();
-                match (direct, del) {
-                    (true, None) => Ok(()),
-                    (_, Some(d)) => verify_publisher_delegation(d, &coord, rec, "release"),
-                    _ => Err(cerr("unauthorized trained ReleaseRecord publisher")),
+            match extract_experiment_binding(rec)? {
+                ExperimentBinding::Trained { .. } => {
+                    let coord = verify_exp_binding(rec, &p_uri, &p_b3, &p_auth, exp, now)?;
+                    let direct = author == p_auth.as_str() || author == coord.as_str();
+                    match (direct, del) {
+                        (true, None) => Ok(()),
+                        (_, Some(d)) => verify_publisher_delegation(d, &coord, rec, "release"),
+                        _ => Err(cerr("unauthorized trained ReleaseRecord publisher")),
+                    }
                 }
-            } else {
-                ensure(
-                    nn("experiment_record_blake3").is_none(),
-                    "untrained has exp b3",
-                )?;
-                match (author == p_auth.as_str(), del) {
+                ExperimentBinding::Untrained => match (author == p_auth.as_str(), del) {
                     (true, None) => Ok(()),
                     (_, Some(d)) => verify_publisher_delegation(d, &p_auth, rec, "release"),
                     _ => Err(cerr("unauthorized untrained ReleaseRecord publisher")),
-                }
+                },
             }
         }
         _ => Err(cerr("unsupported schema for publisher authorization")),

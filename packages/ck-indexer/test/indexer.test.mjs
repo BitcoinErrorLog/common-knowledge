@@ -14,8 +14,9 @@ import {
   crockfordDecodeTimestampId, dayBucket, decodeCanonicalEd25519Sig, ed25519VerifyStrict,
   evaluateSpdx, EventStreamCursorTracker, matchesBlake3Hash, paginateHomeserverList,
   parseCanonicalStoragePath, parseEventsStreamFrame, parseNumericCursor, parseStrictIJson,
-  recordCanonicalBlake3, stepBucket, validateRecordSchema, validateRecordSpdx, validateSchema, validateSocialTagRecord,
-  verifyFetchedPublicRecord, verifyMirrorChallengeProof, z32Decode,
+  recordCanonicalBlake3, stepBucket, validateRecordSchema, validateRecordSpdx, validateSchema,
+  validateSocialFollowRecord, validateSocialTagRecord,
+  verifyFetchedPublicRecord, verifyMirrorChallengeProof, verifyPublisherAuthorization, z32Decode,
 } from "../src/index.mjs";
 
 const Z32_ALPHA = "ybndrfg8ejkmcpqxot1uwisza345h769";
@@ -610,4 +611,205 @@ test("P1-IDX-R3-1..3: shared-URI rollback, viewer private mutes, and canonical P
     ["MIT", "MIT OR GPL-3.0-only", ["MIT"], false], ["Apache-2.0", "Apache-2.0 WITH LLVM-exception", ["Apache-2.0"], false],
     ["MIT", "((MIT))", ["MIT"], false], ["MIT", "MIT AND Apache-2.0", ["Apache-2.0", "MIT"], false], ["MIT", "MIT AND MIT", ["MIT", "MIT"], false],
   ]) assert.throws(() => validateRecordSpdx(mkDs(lic, ex, lvs, pd)));
+});
+
+test("C2-1: handles live multi-app Pubky Social follows, non-collection posts, and unrelated social records without crashing", () => {
+  const domain = createCommonKnowledgeDomain();
+  const st = domain.createEmptyState();
+  const [proj] = GOLDEN.public_records;
+  const alice = keyFromSeed(0x41).pk, bob = keyFromSeed(0x42).pk, carol = keyFromSeed(0x43).pk;
+  const v1FollowPath = `/pub/social/v1/follows/${bob}.json`;
+  const v1FollowUri = `pubky://${alice}${v1FollowPath}`;
+  const legacyFollowPath = `/pub/pubky.app/follows/${carol}`;
+  const legacyFollowUri = `pubky://${alice}${legacyFollowPath}`;
+  const v1PostPath = `/pub/social/v1/posts/${encodeTimestampId(1_797_773_400_000_000)}/${encodeTimestampId(1_797_773_401_000_000)}.json`;
+  const v1PostUri = `pubky://${alice}${v1PostPath}`;
+  const legacyPostPath = "/pub/pubky.app/posts/0032A7B8C9D00";
+  const legacyPostUri = `pubky://${alice}${legacyPostPath}`;
+  const legacyProfilePath = "/pub/pubky.app/profile.json";
+  const legacyProfileUri = `pubky://${alice}${legacyProfilePath}`;
+  const v1ProfilePath = "/pub/social/v1/profile.json";
+  const v1ProfileUri = `pubky://${alice}${v1ProfilePath}`;
+
+  // Batch mixing multi-app Pubky Social traffic + a CK ProjectRecord must succeed without rollback
+  const batchRes = domain.reduceBatch(st, [
+    { type: "PUT", fetchedUri: v1FollowUri, path: v1FollowPath, rawBytes: JSON.stringify({ created_at: 1_797_773_400_000_000 }), cursor: 1n, homeserverKey: "hs-multi", nowUnixUs: GOLDEN_NOW_US },
+    { type: "PUT", fetchedUri: legacyFollowUri, path: legacyFollowPath, rawBytes: JSON.stringify({ created_at: 1_797_773_400_000 }), cursor: 2n, homeserverKey: "hs-multi", nowUnixUs: GOLDEN_NOW_US },
+    { type: "PUT", fetchedUri: v1PostUri, path: v1PostPath, rawBytes: JSON.stringify({ kind: "short", content: "Hello from Pubky Social!", created_at: 1_797_773_400_000_000 }), cursor: 3n, homeserverKey: "hs-multi", nowUnixUs: GOLDEN_NOW_US },
+    { type: "PUT", fetchedUri: legacyPostUri, path: legacyPostPath, rawBytes: JSON.stringify({ content: "Legacy pubky.app post", kind: "short", attachments: [] }), cursor: 4n, homeserverKey: "hs-multi", nowUnixUs: GOLDEN_NOW_US },
+    { type: "PUT", fetchedUri: legacyProfileUri, path: legacyProfilePath, rawBytes: JSON.stringify({ name: "Alice", bio: "researcher" }), cursor: 5n, homeserverKey: "hs-multi", nowUnixUs: GOLDEN_NOW_US },
+    { type: "PUT", fetchedUri: v1ProfileUri, path: v1ProfilePath, rawBytes: JSON.stringify({ name: "Alice v1" }), cursor: 6n, homeserverKey: "hs-multi", nowUnixUs: GOLDEN_NOW_US },
+    putEvt(proj, { cursor: 7n, homeserverKey: "hs-multi" }),
+  ]);
+  assert.deepEqual(batchRes.map((r) => r.action), [
+    "indexed_social_follow", "indexed_social_follow", "skipped_non_collection_post",
+    "skipped_non_collection_post", "skipped_unrelated_social", "skipped_unrelated_social", "indexed_record",
+  ]);
+  assert.equal(st.cursors.get("hs-multi").cursor, 7n);
+  assert.equal(st.follows.size, 2);
+  assert.equal(st.follows.get(v1FollowUri).authority, "discovery_only");
+  assert.equal(st.follows.get(v1FollowUri).canAuthorizeExecution, false);
+  assert.equal(st.follows.get(legacyFollowUri).namespace, "pubky_app");
+  assert.equal(st.follows.get(legacyFollowUri).followee, carol);
+  assert.equal(st.records.has(uriOf(proj)), true);
+
+  // Viewer mute filters follows in queryState; DEL removes follow and advances cursor cleanly
+  const mutePath = `/priv/social/v1/mutes/${bob}.json`, muteUri = `pubky://${alice}${mutePath}`;
+  domain.reduce(st, { type: "PUT", fetchedUri: muteUri, path: mutePath, rawBytes: JSON.stringify({ mutee: bob, created_at: 1_797_773_400_000_000 }), cursor: 8n, homeserverKey: "hs-multi", nowUnixUs: GOLDEN_NOW_US });
+  assert.deepEqual(domain.queryState(st, { viewerPubkey: alice }).follows.map((f) => f.followee), [carol]);
+  domain.reduce(st, { type: "DEL", fetchedUri: legacyFollowUri, path: legacyFollowPath, cursor: 9n, homeserverKey: "hs-multi" });
+  assert.equal(st.follows.has(legacyFollowUri), false);
+  domain.reduce(st, { type: "DEL", fetchedUri: legacyPostUri, path: legacyPostPath, cursor: 10n, homeserverKey: "hs-multi" });
+  assert.equal(st.cursors.get("hs-multi").cursor, 10n);
+
+  // Malformed follow and malformed collection post MUST still fail closed
+  assert.throws(() => validateSocialFollowRecord(v1FollowPath, JSON.stringify({ followee: carol, created_at: 1_797_773_400_000_000 }), v1FollowUri, GOLDEN_NOW_US), /disagrees/);
+  assert.throws(() => domain.reduce(st, { type: "PUT", fetchedUri: v1PostUri, path: v1PostPath, rawBytes: JSON.stringify({ kind: "collection", items: [{ uri: `pubky://${alice}/priv/secret.json` }], created_at: 1_797_773_400_000_000 }), nowUnixUs: GOLDEN_NOW_US }), /\/pub\//);
+});
+
+test("C2-2 & C2-3: enforces ExperimentRecord.author_pubkey == project.author_pubkey and reconciles bounded out-of-order pending buffer", () => {
+  const domain = createCommonKnowledgeDomain({ maxPendingRecords: 16, pendingTtlUs: 10_000_000 });
+  const [proj, ds, exp, ckpt0, contribGrad, ckpt1, contribEval, mr, att, , , , proj2, exp2, ckpt2, fork] = GOLDEN.public_records;
+
+  // 1. Direct unauthorized third-party ExperimentRecord claiming Alice's project_uri MUST throw
+  const stAuth = domain.createEmptyState();
+  domain.reduce(stAuth, putEvt(proj));
+  const rogueExp = resignRecord(exp, 0x99, (r) => {
+    r.project_uri = uriOf(proj);
+    r.project_record_blake3 = recordCanonicalBlake3(proj);
+  });
+  assert.throws(() => domain.reduce(stAuth, putEvt(rogueExp)), /unauthorized ExperimentRecord: author_pubkey must match project\.author_pubkey/);
+  assert.equal(stAuth.records.has(rogueExp.uri), false);
+
+  // Direct verifyPublisherAuthorization also rejects CheckpointManifest whose ExperimentRecord author != ProjectRecord author
+  const rogueCkpt = resignRecord(ckpt0, 0x99, (r, pk) => {
+    r.project_uri = uriOf(proj);
+    r.project_record_blake3 = recordCanonicalBlake3(proj);
+    r.experiment_uri = rogueExp.uri;
+    r.experiment_record_blake3 = recordCanonicalBlake3(rogueExp.rec);
+    r.author_pubkey = pk;
+  });
+  assert.throws(() => verifyPublisherAuthorization(rogueCkpt.rec, { project: proj, experiment: rogueExp.rec, nowUnixUs: GOLDEN_NOW_US }), /ExperimentRecord binding mismatch/);
+
+  // 2. Full scrambled out-of-order ingestion: children arrive BEFORE parents, then reconcile deterministically
+  const stOoo = domain.createEmptyState();
+  const outOfOrderChildren = [fork, att, mr, contribEval, ckpt1, contribGrad, ckpt0, exp, ckpt2, exp2];
+  let cur = 1n;
+  for (const child of outOfOrderChildren) {
+    const res = domain.reduce(stOoo, putEvt(child, { cursor: cur++, homeserverKey: "hs-ooo" }));
+    assert.equal(res.action, "pending_parent");
+    assert.equal(res.missingParents.length > 0, true);
+    assert.equal(stOoo.records.has(uriOf(child)), false);
+  }
+  assert.equal(stOoo.pending.size, outOfOrderChildren.length);
+
+  // Also inject rogue third-party ExperimentRecord into pending BEFORE proj arrives: must NOT block proj!
+  const rogueRes = domain.reduce(stOoo, putEvt(rogueExp, { cursor: cur++, homeserverKey: "hs-ooo" }));
+  assert.equal(rogueRes.action, "pending_parent");
+
+  // Arrive proj -> transitively reconciles exp, ckpt0, contribGrad, ckpt1, contribEval, mr, att AND evicts rogueExp!
+  const projRes = domain.reduce(stOoo, putEvt(proj, { cursor: cur++, homeserverKey: "hs-ooo" }));
+  assert.equal(projRes.action, "indexed_record");
+  assert.equal(stOoo.records.has(uriOf(proj)), true);
+  assert.equal(stOoo.records.has(rogueExp.uri), false);
+  assert.equal(projRes.replayedRejected.some((r) => r.uri === rogueExp.uri && /author_pubkey/.test(r.reason)), true);
+  for (const r of [exp, ckpt0, contribGrad, ckpt1, contribEval, mr, att]) {
+    assert.equal(stOoo.records.has(uriOf(r)), true, `expected ${r.schema_version} reconciled`);
+  }
+  // Fork still waiting on proj2 (which owns exp2 -> ckpt2 -> fork)
+  assert.equal(stOoo.records.has(uriOf(fork)), false);
+  const proj2Res = domain.reduce(stOoo, putEvt(proj2, { cursor: cur++, homeserverKey: "hs-ooo" }));
+  assert.equal(proj2Res.action, "indexed_record");
+  for (const r of [proj2, exp2, ckpt2, fork]) {
+    assert.equal(stOoo.records.has(uriOf(r)), true, `expected ${r.schema_version} reconciled after proj2`);
+  }
+  assert.equal(stOoo.pending.size, 0);
+
+  // 3. Bounded capacity eviction (FIFO) and TTL expiry and DEL of pending child
+  const smallDomain = createCommonKnowledgeDomain({ maxPendingRecords: 2, pendingTtlUs: 5_000_000 });
+  const stCap = smallDomain.createEmptyState();
+  smallDomain.reduce(stCap, putEvt(exp, { nowUnixUs: GOLDEN_NOW_US }));
+  smallDomain.reduce(stCap, putEvt(ckpt0, { nowUnixUs: GOLDEN_NOW_US }));
+  smallDomain.reduce(stCap, putEvt(att, { nowUnixUs: GOLDEN_NOW_US }));
+  assert.equal(stCap.pending.size, 2);
+  assert.equal(stCap.pending.has(uriOf(exp)), false); // oldest evicted
+  assert.equal(stCap.pendingStats.evictedCapacity, 1);
+
+  // DEL clears pending entry so it cannot resurrect
+  smallDomain.reduce(stCap, { type: "DEL", fetchedUri: uriOf(ckpt0), path: ckpt0.signature.canonical_storage_path, cursor: 1n, homeserverKey: "hs-del" });
+  assert.equal(stCap.pending.has(uriOf(ckpt0)), false);
+
+  // TTL expiry prunes stale entry when time advances beyond pendingTtlUs
+  smallDomain.reduce(stCap, putEvt(ds, { nowUnixUs: GOLDEN_NOW_US + 6_000_000 }));
+  assert.equal(stCap.pending.size, 0);
+  assert.equal(stCap.pendingStats.evictedExpired, 1);
+});
+
+test("C2-4: configurable multi-checkpoint rollback window replaces 16-event cliff and fails closed with CURSOR_RESEED_REQUIRED", () => {
+  const [proj] = GOLDEN.public_records;
+  // 1. Default window handles > 16 events (no 16-event cliff!)
+  const defaultDomain = createCommonKnowledgeDomain();
+  const stDefault = defaultDomain.createEmptyState();
+  const alice = keyFromSeed(0x51).pk;
+  for (let i = 1; i <= 25; i++) {
+    const p = `/pub/pubky.app/posts/post-${i}`;
+    defaultDomain.reduce(stDefault, { type: "PUT", fetchedUri: `pubky://${alice}${p}`, path: p, rawBytes: JSON.stringify({ content: `m${i}` }), cursor: BigInt(i * 10), homeserverKey: "hs-big", nowUnixUs: GOLDEN_NOW_US });
+  }
+  assert.throws(() => defaultDomain.reduce(stDefault, { type: "PUT", fetchedUri: `pubky://${alice}/pub/pubky.app/posts/post-rb`, path: "/pub/pubky.app/posts/post-rb", rawBytes: JSON.stringify({ content: "rb" }), cursor: 55n, homeserverKey: "hs-big", nowUnixUs: GOLDEN_NOW_US }), (err) => {
+    assert.equal(err.code, "CURSOR_ROLLBACK");
+    assert.equal(err.restoredCursor, 50n);
+    return true;
+  });
+
+  // 2. Bounded multi-checkpoint window + explicit CURSOR_RESEED_REQUIRED fail-closed beyond window
+  const bounded = createCommonKnowledgeDomain({ maxHistorySnapshots: 3, checkpointStride: 4, maxCheckpointSnapshots: 2 });
+  const st = bounded.createEmptyState();
+  bounded.reduce(st, putEvt(proj, { cursor: 10n, homeserverKey: "hs-win" }));
+  for (let i = 2; i <= 12; i++) {
+    const p = `/pub/pubky.app/posts/p-${i}`;
+    bounded.reduce(st, { type: "PUT", fetchedUri: `pubky://${alice}${p}`, path: p, rawBytes: JSON.stringify({ content: `x${i}` }), cursor: BigInt(i * 10), homeserverKey: "hs-win", nowUnixUs: GOLDEN_NOW_US });
+  }
+  // Fine rollback inside recent window (recent covers 90..120, checkpoints cover 80, 120 -> oldest retained = 80)
+  assert.throws(() => bounded.reduce(st, { type: "PUT", fetchedUri: `pubky://${alice}/pub/pubky.app/posts/rb1`, path: "/pub/pubky.app/posts/rb1", rawBytes: "{}", cursor: 105n, homeserverKey: "hs-win", nowUnixUs: GOLDEN_NOW_US }), (err) => {
+    assert.equal(err.code, "CURSOR_ROLLBACK");
+    assert.equal(err.restoredCursor, 100n);
+    return true;
+  });
+  // Coarse rollback older than fine window (90) but inside sparse checkpoint window (80)
+  assert.throws(() => bounded.reduce(st, { type: "PUT", fetchedUri: `pubky://${alice}/pub/pubky.app/posts/rb2`, path: "/pub/pubky.app/posts/rb2", rawBytes: "{}", cursor: 85n, homeserverKey: "hs-win", nowUnixUs: GOLDEN_NOW_US }), (err) => {
+    assert.equal(err.code, "CURSOR_ROLLBACK");
+    assert.equal(err.restoredCursor, 80n);
+    return true;
+  });
+  // Rollback strictly before oldest retained checkpoint (80) MUST fail closed with CURSOR_RESEED_REQUIRED (NOT wipe state!)
+  assert.throws(() => bounded.reduce(st, { type: "PUT", fetchedUri: `pubky://${alice}/pub/pubky.app/posts/rb3`, path: "/pub/pubky.app/posts/rb3", rawBytes: "{}", cursor: 25n, homeserverKey: "hs-win", nowUnixUs: GOLDEN_NOW_US }), (err) => {
+    assert.equal(err.code, "CURSOR_RESEED_REQUIRED");
+    assert.equal(err.requiresReseed, true);
+    assert.equal(err.rolledBack, false);
+    assert.equal(err.oldestRetainedCursor, 80n);
+    return true;
+  });
+  assert.equal(st.reseedRequired.has("hs-win"), true);
+  assert.equal(st.records.has(uriOf(proj)), true); // existing state preserved, not silently corrupted
+
+  // Subsequent events on hs-win stay blocked until explicit acknowledgeCursorReseed
+  assert.throws(() => bounded.reduce(st, { type: "PUT", fetchedUri: `pubky://${alice}/pub/pubky.app/posts/after`, path: "/pub/pubky.app/posts/after", rawBytes: "{}", cursor: 81n, homeserverKey: "hs-win", nowUnixUs: GOLDEN_NOW_US }), /CURSOR_RESEED_REQUIRED|explicit cursor reseed/);
+  bounded.acknowledgeCursorReseed(st, "hs-win");
+  assert.equal(st.reseedRequired.has("hs-win"), false);
+  assert.equal(st.records.has(uriOf(proj)), false);
+  const resync = bounded.reduce(st, putEvt(proj, { cursor: 1n, homeserverKey: "hs-win" }));
+  assert.equal(resync.action, "indexed_record");
+
+  // EventStreamCursorTracker enforces the exact same multi-checkpoint + CURSOR_RESEED_REQUIRED contract
+  const tracker = new EventStreamCursorTracker({ maxHistorySnapshots: 2, checkpointStride: 3, maxCheckpointSnapshots: 2 });
+  for (let i = 1; i <= 8; i++) {
+    tracker.advance("hs-t", { type: "PUT", uri: `pubky://${alice}/pub/pubky.app/posts/t-${i}`, author: alice, path: `/pub/pubky.app/posts/t-${i}`, cursor: BigInt(i * 10), contentHash: null });
+  }
+  assert.throws(() => tracker.advance("hs-t", { type: "PUT", uri: `pubky://${alice}/pub/pubky.app/posts/t-deep`, author: alice, path: "/pub/pubky.app/posts/t-deep", cursor: 15n, contentHash: null }), (err) => {
+    assert.equal(err.code, "CURSOR_RESEED_REQUIRED");
+    assert.equal(err.requiresReseed, true);
+    return true;
+  });
+  tracker.acknowledgeReseed("hs-t");
+  assert.equal(tracker.cursorOf("hs-t"), 0n);
 });

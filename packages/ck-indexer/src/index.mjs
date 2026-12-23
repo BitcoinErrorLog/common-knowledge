@@ -14,10 +14,12 @@ export {
 export {
   buildEventsStreamQuery, buildListQuery, COMMON_KNOWLEDGE_PATH_GROUPS, COMPACT_RECORD_MAX_BYTES,
   compilePerspectiveQuery, computeBlake3Etag, crawlShardedListing, createCommonKnowledgeDomain,
-  DEFAULT_LIST_LIMIT, EventStreamCursorTracker, IndexerError, MANIFEST_RECORD_MAX_BYTES,
-  matchesBlake3Hash, MAX_BIGINT_CURSOR, MAX_EVENT_STREAM_PATHS, MAX_EVENT_STREAM_USERS,
-  paginateHomeserverList, parseEventsStreamFrame, parseNumericCursor, PRIVATE_OWNER_STREAM_PATHS,
-  PUBLIC_WOT_STREAM_PATHS, queryDiscoveryState, validateSocialCollectionRecord,
+  DEFAULT_CHECKPOINT_STRIDE, DEFAULT_LIST_LIMIT, DEFAULT_MAX_CHECKPOINT_SNAPSHOTS,
+  DEFAULT_MAX_HISTORY_SNAPSHOTS, DEFAULT_MAX_PENDING_RECORDS, DEFAULT_PENDING_TTL_US,
+  EventStreamCursorTracker, IndexerError, MANIFEST_RECORD_MAX_BYTES, matchesBlake3Hash,
+  MAX_BIGINT_CURSOR, MAX_EVENT_STREAM_PATHS, MAX_EVENT_STREAM_USERS, paginateHomeserverList,
+  parseEventsStreamFrame, parseNumericCursor, PRIVATE_OWNER_STREAM_PATHS, PUBLIC_WOT_STREAM_PATHS,
+  queryDiscoveryState, validateSocialCollectionRecord, validateSocialFollowRecord,
   validateSocialMuteRecord, validateSocialTagRecord,
 } from "./domain.mjs";
 export { loadSchemaRegistry, SchemaValidationError, validateRecordSchema, validateSchema } from "./schema.mjs";

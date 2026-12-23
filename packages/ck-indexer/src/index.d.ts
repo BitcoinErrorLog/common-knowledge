@@ -14,7 +14,17 @@ export interface DiscoveryOnlySocialCollection {
   readonly items: ReadonlyArray<Readonly<{ uri: string; note: string | null }>>; readonly createdAt: number;
   readonly authority: "discovery_only"; readonly canAuthorizeExecution: false; readonly canEstablishCheckpointTrust: false; readonly canTriggerHardViolation: false;
 }
+export interface DiscoveryOnlySocialFollow {
+  readonly follower: string; readonly followee: string; readonly path: string; readonly namespace: "social_v1" | "pubky_app"; readonly createdAt: number;
+  readonly authority: "discovery_only"; readonly canAuthorizeExecution: false; readonly canEstablishCheckpointTrust: false; readonly canTriggerHardViolation: false;
+}
 export interface SocialMuteEntry { readonly owner: string; readonly mutee: string; readonly path: string; readonly createdAt: number; readonly reason: string | null; }
+export interface CursorReseedInfo { oldestRetainedCursor: bigint; incomingCursor: bigint; lastCursor: bigint; }
+export interface PendingChildRecord { uri: string; entry: IndexedRecordEntry; missingParents: string[]; enqueuedAtUs: number; hsKey: string | null; }
+export interface DomainConfigOptions {
+  maxHistorySnapshots?: number; checkpointStride?: number; maxCheckpointSnapshots?: number;
+  maxPendingRecords?: number; pendingTtlUs?: number;
+}
 export interface PublisherAuthContext {
   project?: Record<string, unknown> | null; experiment?: Record<string, unknown> | null;
   parentCheckpoint?: Record<string, unknown> | null; parentProject?: Record<string, unknown> | null; parentExperiment?: Record<string, unknown> | null;
@@ -34,6 +44,10 @@ export interface CursorMark { cursor: bigint; author: string; type: string; path
 export interface DomainState {
   records: Map<string, IndexedRecordEntry>; tags: Map<string, DiscoveryOnlySocialTag>;
   collections: Map<string, DiscoveryOnlySocialCollection>; mutes: Map<string, SocialMuteEntry>;
+  follows: Map<string, DiscoveryOnlySocialFollow>;
+  pending: Map<string, PendingChildRecord>;
+  pendingStats: { evictedCapacity: number; evictedExpired: number; replayedAccepted: number; replayedRejected: number };
+  reseedRequired: Map<string, CursorReseedInfo>;
   rejected: Array<{ uri: string; reason: string }>; cursors: Map<string, CursorMark>;
 }
 export interface ReduceEvent {
@@ -43,21 +57,25 @@ export interface ReduceEvent {
 }
 export interface ReduceResult {
   accepted: boolean; action: string; uri: string;
-  entry?: IndexedRecordEntry; tag?: DiscoveryOnlySocialTag; collection?: DiscoveryOnlySocialCollection; mute?: SocialMuteEntry;
+  entry?: IndexedRecordEntry; tag?: DiscoveryOnlySocialTag; collection?: DiscoveryOnlySocialCollection;
+  mute?: SocialMuteEntry; follow?: DiscoveryOnlySocialFollow;
+  missingParents?: string[]; replayedAccepted?: string[]; replayedRejected?: Array<{ uri: string; reason: string }>;
 }
 export type ListPageFetcher = (req: { path: string; query: string; limit: number; reverse: boolean; shallow: boolean; cursor: string | null }) =>
   Promise<string[] | null | { status?: number; entries?: string[]; body?: string }>;
 export interface CommonKnowledgeDomain {
   readonly name: string; readonly groups: readonly PathGroup[]; readonly publicStreamPaths: readonly string[]; readonly privateStreamPaths: readonly string[];
+  readonly config: Readonly<Required<DomainConfigOptions>>;
   createEmptyState(): DomainState;
   snapshotState(state: DomainState): Record<string, unknown>;
   restoreState(state: DomainState, snapshot: Record<string, unknown>): void;
-  queryState(state: DomainState, opts?: { ast?: PerspectiveAst | null; viewerPubkey?: string }): { records: IndexedRecordEntry[]; tags: DiscoveryOnlySocialTag[]; collections: DiscoveryOnlySocialCollection[] };
+  acknowledgeCursorReseed(state: DomainState, homeserverKey: string): void;
+  queryState(state: DomainState, opts?: { ast?: PerspectiveAst | null; viewerPubkey?: string }): { records: IndexedRecordEntry[]; tags: DiscoveryOnlySocialTag[]; collections: DiscoveryOnlySocialCollection[]; follows: DiscoveryOnlySocialFollow[] };
   paginateHomeserverList: typeof paginateHomeserverList;
   crawlShardedListing: typeof crawlShardedListing;
   scopeGroup(path: string): string; needsBody(path: string): "render" | "later"; timeOfPath(path: string): number | null;
   matchesHash(bytes: Uint8Array | string, expectedHash: string): boolean; linksOf(record: Record<string, unknown>): string[];
-  reviveData(serialized: { records?: Record<string, IndexedRecordEntry>; tags?: Record<string, DiscoveryOnlySocialTag>; collections?: Record<string, DiscoveryOnlySocialCollection>; mutes?: Record<string, SocialMuteEntry> }): DomainState;
+  reviveData(serialized: { records?: Record<string, IndexedRecordEntry>; tags?: Record<string, DiscoveryOnlySocialTag>; collections?: Record<string, DiscoveryOnlySocialCollection>; mutes?: Record<string, SocialMuteEntry>; follows?: Record<string, DiscoveryOnlySocialFollow> }): DomainState;
   reduce(state: DomainState, event: ReduceEvent): ReduceResult;
   reduceBatch(state: DomainState, events: readonly ReduceEvent[]): ReduceResult[];
   resolveWithUntrustedAccelerator(opts: {
@@ -104,17 +122,24 @@ export function paginateHomeserverList(opts: { dirPath: string; fetchPage: ListP
 export function crawlShardedListing(opts: { collectionPath: string; fetchPage: ListPageFetcher; expectedPubkey?: string | null; shardLimit?: number; pageLimit?: number; maxShards?: number; reverseShards?: boolean; reverseEntries?: boolean }): Promise<{ shards: string[]; entries: string[] }>;
 export function parseEventsStreamFrame(frameText: string): EventsStreamFrame;
 export class EventStreamCursorTracker {
+  constructor(opts?: Pick<DomainConfigOptions, "maxHistorySnapshots" | "checkpointStride" | "maxCheckpointSnapshots">);
+  reseedRequired: Map<string, CursorReseedInfo>;
   advance(homeserverKey: string, evt: EventsStreamFrame, onRollback?: (restoredCursor: bigint, previousCursor: bigint) => void): CursorMark;
+  acknowledgeReseed(homeserverKey: string): void;
   cursorOf(homeserverKey: string): bigint;
 }
 export function computeSocialTagId(uri: string, label: string): string;
 export function validateSocialTagRecord(storagePath: string, rawBytes: Uint8Array | string, fetchedUri: string, nowUnixUs?: number): DiscoveryOnlySocialTag;
+export function validateSocialFollowRecord(storagePath: string, rawBytes: Uint8Array | string, fetchedUri: string, nowUnixUs?: number): DiscoveryOnlySocialFollow;
 export function validateSocialCollectionRecord(storagePath: string, rawBytes: Uint8Array | string, fetchedUri: string, nowUnixUs?: number): DiscoveryOnlySocialCollection;
 export function validateSocialMuteRecord(storagePath: string, rawBytes: Uint8Array | string, fetchedUri: string, nowUnixUs?: number): SocialMuteEntry;
-export function queryDiscoveryState(state: DomainState, opts?: { ast?: PerspectiveAst | null; viewerPubkey?: string }): { records: IndexedRecordEntry[]; tags: DiscoveryOnlySocialTag[]; collections: DiscoveryOnlySocialCollection[] };
+export function queryDiscoveryState(state: DomainState, opts?: { ast?: PerspectiveAst | null; viewerPubkey?: string }): { records: IndexedRecordEntry[]; tags: DiscoveryOnlySocialTag[]; collections: DiscoveryOnlySocialCollection[]; follows: DiscoveryOnlySocialFollow[] };
 export function compilePerspectiveQuery(ast: PerspectiveAst): Readonly<PerspectiveAst>;
-export function createCommonKnowledgeDomain(): CommonKnowledgeDomain;
+export function createCommonKnowledgeDomain(opts?: DomainConfigOptions): CommonKnowledgeDomain;
 export class CryptoError extends Error {}
 export class SchemaValidationError extends Error {}
 export class SpdxError extends Error {}
-export class IndexerError extends Error { code?: string; rolledBack?: boolean; restoredCursor?: bigint; hsKey?: string; }
+export class IndexerError extends Error {
+  code?: string; rolledBack?: boolean; restoredCursor?: bigint; hsKey?: string;
+  requiresReseed?: boolean; oldestRetainedCursor?: bigint; incomingCursor?: bigint; lastCursor?: bigint;
+}

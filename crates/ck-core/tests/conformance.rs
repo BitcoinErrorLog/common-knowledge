@@ -593,3 +593,127 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
     let malleable = wf(proj, "signature", JsonValue::Object(sig_entries));
     assert!(verify_public_record_signature(&malleable, None, None).is_err());
 }
+
+#[test]
+fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
+    let b = golden();
+    let recs = ga(&b, "public_records");
+    let (proj, exp, gen) = (&recs[0], &recs[2], &recs[3]);
+
+    // 1. Explicit ExperimentBinding typing rejects malformed types and unpaired fields.
+    assert_eq!(
+        extract_experiment_binding(&JsonValue::Object(vec![])).unwrap(),
+        ExperimentBinding::Untrained
+    );
+    assert_eq!(
+        extract_experiment_binding(&JsonValue::Object(vec![
+            ("experiment_uri".into(), JsonValue::Null),
+            ("experiment_record_blake3".into(), JsonValue::Null),
+        ]))
+        .unwrap(),
+        ExperimentBinding::Untrained
+    );
+    assert!(matches!(
+        extract_experiment_binding(gen).unwrap(),
+        ExperimentBinding::Trained { .. }
+    ));
+    let bad_types = [
+        wf(gen, "experiment_uri", JsonValue::Uint(42)),
+        wf(gen, "experiment_record_blake3", JsonValue::Bool(true)),
+        wf(gen, "experiment_record_blake3", JsonValue::Null),
+        wf(gen, "experiment_uri", JsonValue::Null),
+        wf(gen, "experiment_record_blake3", js("not-hex-64")),
+    ];
+    for bad in bad_types {
+        assert!(extract_experiment_binding(&bad).is_err());
+    }
+
+    // 2. Unauthorized third-party ExperimentRecord claiming another author's project fails closed.
+    let rogue_exp = resign(exp, 0x77);
+    let rogue_exp_b3 = record_canonical_blake3(&rogue_exp).unwrap();
+    let child_on_rogue_exp = resign(
+        &wfs(
+            &gen.without_key("publisher_delegation").unwrap(),
+            &[
+                ("experiment_uri", js(&ruri(&rogue_exp))),
+                ("experiment_record_blake3", js(&rogue_exp_b3)),
+            ],
+        ),
+        0x11,
+    );
+    assert!(verify_publisher_authorization(
+        &child_on_rogue_exp,
+        proj,
+        Some(&rogue_exp),
+        None,
+        false,
+        None,
+        ParentAuthContext::default(),
+    )
+    .is_err());
+
+    // 3. Unified file validators: FP8 NaN, unknown extension fail-closed, EOF non-zero pad, and symlink rejection.
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("ck-core-c2-{ns}"));
+    fs::create_dir_all(&tmp).unwrap();
+
+    let mk_fp8 = |dtype: &str, bytes: &[u8]| {
+        let h = format!(
+            r#"{{"w":{{"dtype":"{dtype}","shape":[{}],"data_offsets":[0,{}]}}}}"#,
+            bytes.len(),
+            bytes.len()
+        );
+        [
+            (h.len() as u64).to_le_bytes().as_slice(),
+            h.as_bytes(),
+            bytes,
+        ]
+        .concat()
+    };
+    let ok_e5_b = mk_fp8("F8_E5M2", &[0x3c, 0x00]);
+    let ok_e5 = tmp.join("ok_e5.safetensors");
+    fs::write(&ok_e5, &ok_e5_b).unwrap();
+    validate_artifact_file(&ok_e5, "ok_e5.safetensors", ok_e5_b.len() as u64).unwrap();
+
+    let nan_e5_b = mk_fp8("F8_E5M2", &[0x7d, 0x00]);
+    let nan_e5 = tmp.join("nan_e5.safetensors");
+    fs::write(&nan_e5, &nan_e5_b).unwrap();
+    assert!(validate_artifact_file(&nan_e5, "nan_e5.safetensors", nan_e5_b.len() as u64).is_err());
+
+    let nan_e4_b = mk_fp8("F8_E4M3", &[0x7f, 0x00]);
+    let nan_e4 = tmp.join("nan_e4.safetensors");
+    fs::write(&nan_e4, &nan_e4_b).unwrap();
+    assert!(validate_artifact_file(&nan_e4, "nan_e4.safetensors", nan_e4_b.len() as u64).is_err());
+
+    let unknown = tmp.join("payload.bin");
+    fs::write(&unknown, b"arbitrary").unwrap();
+    assert!(validate_artifact_file(&unknown, "payload.bin", 9).is_err());
+
+    let kv = vec![
+        ("general.architecture", 8, gstr("qwen3")),
+        ("general.file_type", 4, 0u32.to_le_bytes().to_vec()),
+    ];
+    let mut g_bad_pad = gguf_v3(
+        &kv,
+        &[("w", &[2], 0, 0)],
+        &[1.0f32, 2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    g_bad_pad.extend([0u8, 0, 0, 1]);
+    let g_pad_p = tmp.join("badpad.gguf");
+    fs::write(&g_pad_p, &g_bad_pad).unwrap();
+    assert!(validate_artifact_file(&g_pad_p, "badpad.gguf", g_bad_pad.len() as u64).is_err());
+
+    #[cfg(unix)]
+    {
+        let sym = tmp.join("link.safetensors");
+        std::os::unix::fs::symlink(&ok_e5, &sym).unwrap();
+        assert!(validate_artifact_file(&sym, "link.safetensors", ok_e5_b.len() as u64).is_err());
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}

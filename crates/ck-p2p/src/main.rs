@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -25,7 +26,33 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn parse_csv_addrs<T: std::str::FromStr>(raw: Option<&str>) -> Result<Vec<T>, (u8, String)>
+where
+    T::Err: std::fmt::Display,
+{
+    let Some(s) = raw else {
+        return Ok(Vec::new());
+    };
+    s.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(|x| {
+            x.parse::<T>()
+                .map_err(|e| (2, format!("invalid addr '{x}': {e}")))
+        })
+        .collect()
+}
+
 fn run(a: &[String]) -> Result<(), (u8, String)> {
+    let norm: Vec<String> = match a.first().map(String::as_str) {
+        Some("fetch") => {
+            let mut v = vec!["p2p".to_string()];
+            v.extend(a.iter().cloned());
+            v
+        }
+        _ => a.to_vec(),
+    };
+    let a = norm.as_slice();
     let r = a.get(2..).unwrap_or(&[]);
     let fv = |k: &str| r.windows(2).find(|w| w[0] == k).map(|w| w[1].as_str());
     let rf = |k: &str| fv(k).ok_or_else(|| (2, format!("missing {k}")));
@@ -76,13 +103,81 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
         (Some("p2p"), Some("fetch")) => {
             let (desc, store) = (ld(arg()?)?, PathBuf::from(rf("--store")?));
             let tb = fv("--torrent").map(rd).transpose()?;
+            let transport = fv("--transport")
+                .map(|s| s.parse::<FetchTransport>().map_err(ep))
+                .transpose()?
+                .unwrap_or(FetchTransport::Auto);
             let cfg = MirrorFetchConfig {
                 allow_private_mirror: has("--allow-private-mirror"),
+                ca_cert_path: fv("--ca-cert").map(PathBuf::from),
+                ..Default::default()
+            };
+            let bt_opts = BtFetchOptions {
+                dht_bootstrap: parse_csv_addrs::<SocketAddr>(fv("--dht-bootstrap"))?,
+                explicit_peers: parse_csv_addrs::<SocketAddrV4>(fv("--peers"))?,
+                worker_script: fv("--worker-script").map(PathBuf::from),
                 ..Default::default()
             };
             let cli = HttpMirrorClient::new();
-            let d = fetch_verified_bundle(&desc, tb.as_deref(), &store, &cfg, &cli).map_err(ep)?;
+            let d = fetch_verified_bundle_with_transport(
+                &desc,
+                tb.as_deref(),
+                &store,
+                transport,
+                &cfg,
+                &bt_opts,
+                &cli,
+            )
+            .map_err(ep)?;
             println!("VERIFIED: {}", d.display());
+        }
+        (Some("seed"), Some("run")) => {
+            let rp = PathBuf::from(rf("--registry")?);
+            let reg = SeedingRegistry::load(&rp).map_err(ep)?;
+            let np = NodePrivacyPolicy {
+                allow_seeding: has("--allow-seeding"),
+                ..Default::default()
+            };
+            let sp = SeedingPolicy {
+                enabled: has("--allow-seeding"),
+                acknowledged_ip_exposure: has("--ack-ip-exposure"),
+                announce_peer: true,
+                serve_dht: has("--serve-dht"),
+                publish_pkarr: has("--publish-pkarr"),
+                ..Default::default()
+            };
+            let bind_addr: SocketAddr = fv("--bind")
+                .unwrap_or("0.0.0.0:0")
+                .parse()
+                .map_err(|e| e2(&e))?;
+            let interval_secs: u64 = fv("--announce-interval-secs")
+                .map(|s| s.parse().map_err(|e| e2(&e)))
+                .transpose()?
+                .unwrap_or(900);
+            let max_cycles: Option<usize> = fv("--max-cycles")
+                .map(|s| s.parse().map_err(|e| e2(&e)))
+                .transpose()?;
+            let max_duration = fv("--duration-secs")
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map(Duration::from_secs)
+                        .map_err(|e| e2(&e))
+                })
+                .transpose()?;
+            let loop_cfg = SeedLoopConfig {
+                dht_bind_addr: bind_addr,
+                dht_bootstrap: parse_csv_addrs::<SocketAddr>(fv("--dht-bootstrap"))?,
+                node_policy: np,
+                seeding_policy: sp,
+                announce_interval: Duration::from_secs(interval_secs),
+                max_cycles,
+                max_duration,
+                worker_script: fv("--worker-script").map(PathBuf::from),
+                torrent_dir: fv("--torrent-dir").map(PathBuf::from),
+                ..Default::default()
+            };
+            let reps = run_seeding_loop(&reg, &loop_cfg).map_err(ep)?;
+            println!("{}", serde_json::to_string_pretty(&reps).unwrap());
         }
         (Some("seed"), Some("add")) => {
             let (desc, vd) = (ld(arg()?)?, PathBuf::from(rf("--verified-dir")?));

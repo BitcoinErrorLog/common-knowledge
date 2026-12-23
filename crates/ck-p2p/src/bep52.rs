@@ -3,11 +3,12 @@
 //! Deterministic BEP 52 BitTorrent v2 metainfo builder, parser, and streaming Merkle verifier.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use ck_core::paths::{compute_bundle_merkle_blake3, validate_relative_path};
+use ck_core::validators::open_regular_nofollow;
 use ck_dht::bencode::{decode, dict, encode, BVal};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -137,7 +138,8 @@ pub fn compute_single_piece_hash(b: &[u8], pl: usize, mp: bool) -> Result<[u8; 3
 }
 
 pub(crate) fn walk_regular_files(dir: &Path) -> Result<Vec<(String, PathBuf, u64)>, P2pError> {
-    ok_e(dir.is_dir(), B, "not dir")?;
+    let dm = fs::symlink_metadata(dir)?;
+    ok_e(!dm.file_type().is_symlink() && dm.is_dir(), B, "not dir")?;
     let (mut list, mut st) = (Vec::new(), vec![dir.to_path_buf()]);
     while let Some(cur) = st.pop() {
         for e in fs::read_dir(&cur)? {
@@ -177,7 +179,9 @@ pub fn pack_directory(
     let (mut es, mut lb, mut tree) = (Vec::new(), BTreeMap::new(), BTreeMap::new());
     let mut buf = vec![0u8; pl];
     for (rel, path, len) in fs_list {
-        let mut rd = BufReader::new(File::open(&path)?);
+        let (file, open_len) = open_regular_nofollow(&path).map_err(|e| B(e.0))?;
+        ok_e(open_len == len, B, "size changed during pack")?;
+        let mut rd = BufReader::new(file);
         let (mut sha, mut b3, mut phs) = (Sha256::new(), blake3::Hasher::new(), Vec::new());
         let (mp, mut rem) = (len > pl as u64, len);
         while rem > 0 {
