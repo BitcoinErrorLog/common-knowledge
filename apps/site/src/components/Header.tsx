@@ -52,6 +52,7 @@ export function Header() {
           <a
             href={GITHUB_REPO_URL}
             className="header-github"
+            aria-label="GitHub repository"
             target="_blank"
             rel="noopener noreferrer"
           >

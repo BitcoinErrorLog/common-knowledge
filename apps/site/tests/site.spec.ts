@@ -179,6 +179,21 @@ test("mobile 390x844 renders with zero horizontal overflow, zero external reques
   await page.goto("/", { waitUntil: "networkidle" });
   await assertCleanCopyAndLayout(page);
 
+  const mobileHeader = await page.evaluate(() => {
+    const brand = document.querySelector<HTMLElement>(".brand-link")!.getBoundingClientRect();
+    const actions = document.querySelector<HTMLElement>(".header-actions")!.getBoundingClientRect();
+    const menuBtn = document.querySelector<HTMLElement>(".mobile-menu-btn")!.getBoundingClientRect();
+    return {
+      brandRight: brand.right,
+      actionsLeft: actions.left,
+      menuWidth: menuBtn.width,
+      menuHeight: menuBtn.height,
+    };
+  });
+  expect(mobileHeader.brandRight).toBeLessThanOrEqual(mobileHeader.actionsLeft - 8);
+  expect(mobileHeader.menuWidth).toBeGreaterThanOrEqual(44);
+  expect(mobileHeader.menuHeight).toBeGreaterThanOrEqual(44);
+
   await page.getByRole("button", { name: "Open navigation menu" }).click();
   await expect(page.locator("#mobile-nav-drawer")).toBeVisible();
   await page.keyboard.press("Escape");
