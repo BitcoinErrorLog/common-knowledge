@@ -437,7 +437,7 @@ test("prerendered HTML, AIO endpoints, SEO metadata, JSON-LD, and strict style-s
   );
   expect(capturedViolations).toEqual([]);
 
-  const primaryBg = await page.locator(".btn-primary").evaluate((el) => window.getComputedStyle(el).backgroundImage);
+  const primaryBg = await page.locator(".btn-primary").first().evaluate((el) => window.getComputedStyle(el).backgroundImage);
   expect(primaryBg).toContain("37, 99, 235");
   expect(primaryBg).not.toContain("45, 212, 191");
 
@@ -445,3 +445,242 @@ test("prerendered HTML, AIO endpoints, SEO metadata, JSON-LD, and strict style-s
   expect(monitors.pageErrors).toEqual([]);
   expect(monitors.externalRequests).toEqual([]);
 });
+
+async function assertCleanFaqCopyAndLayout(page: Page) {
+  const overflow = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.innerWidth);
+
+  const renderedText = await page.evaluate(() => document.body.innerText);
+  expect(renderedText).not.toMatch(/[\u2014\u2013\u2192]/);
+  expect(renderedText).not.toContain("->");
+  expect(renderedText).not.toContain("=>");
+  expect(renderedText).not.toMatch(/\p{Extended_Pictographic}/u);
+  expect(renderedText).not.toContain("pkarr.org");
+
+  const lower = renderedText.toLowerCase();
+  for (const banned of ["prototype", "pre-production", "experimental", "not audited", "early preview", "mixup", "open" + "ai"]) {
+    expect(lower).not.toContain(banned);
+  }
+
+  const danglingAriaControls = await page.evaluate(() => {
+    const bad: string[] = [];
+    for (const el of Array.from(document.querySelectorAll("[aria-controls]"))) {
+      const targetId = el.getAttribute("aria-controls");
+      if (!targetId || !document.getElementById(targetId)) bad.push(targetId ?? "");
+    }
+    return bad;
+  });
+  expect(danglingAriaControls).toEqual([]);
+}
+
+test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, category filters, and zero CSP violations", async ({ page }) => {
+  for (const faqPath of ["/faq", "/faq/"]) {
+    const res = await page.request.get(faqPath);
+    expect(res.status(), `Expected 200 for ${faqPath}`).toBe(200);
+    const html = await res.text();
+    for (const marker of [
+      "<header",
+      "<main",
+      "<h1",
+      "<footer",
+      "<details",
+      "FAQ | Common Knowledge (ck)",
+      "https://ck.tools/faq",
+      '"@type": "FAQPage"',
+      "How do I discover peers for model weights, datasets, and checkpoints?",
+      "How do peers discover projects, experiments, and forks without a central registry?",
+    ]) {
+      expect(html).toContain(marker);
+    }
+    expect(html).not.toContain('<div id="root"></div>');
+    expect(html).not.toContain("pkarr.org");
+  }
+
+  const sitemap = await (await page.request.get("/sitemap.xml")).text();
+  expect(sitemap).toContain("https://ck.tools/faq");
+
+  const llms = await (await page.request.get("/llms.txt")).text();
+  expect(llms).toContain("https://ck.tools/faq");
+
+  const llmsFull = await (await page.request.get("/llms-full.txt")).text();
+  expect(llmsFull).toContain("https://ck.tools/faq");
+  expect(llmsFull).not.toContain("pkarr.org");
+  expect(llmsFull).not.toMatch(/[\u2014\u2013\u2192]/);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const monitors = attachRuntimeMonitors(page);
+  await page.addInitScript(() => {
+    window.addEventListener("securitypolicyviolation", (event) => {
+      (window as unknown as { __cspViolations?: string[] }).__cspViolations = [
+        ...((window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []),
+        `${event.violatedDirective}:${event.blockedURI}`,
+      ];
+    });
+  });
+
+  await page.goto("/faq", { waitUntil: "networkidle" });
+  await assertCleanFaqCopyAndLayout(page);
+
+  await expect(page).toHaveTitle("FAQ | Common Knowledge (ck)");
+  await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", "https://ck.tools/faq");
+  await expect(page.locator('meta[property="og:url"]')).toHaveAttribute("content", "https://ck.tools/faq");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("How Common Knowledge Works Under the Hood");
+
+  const faqJsonLd = await page.evaluate(() => {
+    const node = document.querySelector('script[type="application/ld+json"]');
+    return node ? JSON.parse(node.textContent ?? "{}") : null;
+  });
+  expect(faqJsonLd?.["@context"]).toBe("https://schema.org");
+  const faqNode = (faqJsonLd?.["@graph"] ?? []).find(
+    (entry: { "@type"?: string }) => entry["@type"] === "FAQPage"
+  );
+  expect(faqNode).toBeTruthy();
+  expect(faqNode.mainEntity).toHaveLength(16);
+  for (const q of faqNode.mainEntity) {
+    expect(q["@type"]).toBe("Question");
+    expect(q.acceptedAnswer?.["@type"]).toBe("Answer");
+    expect(typeof q.acceptedAnswer?.text).toBe("string");
+    expect(q.acceptedAnswer.text.length).toBeGreaterThan(40);
+  }
+
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 16 of 16 questions");
+
+  // Category filtering
+  await page.getByTestId("faq-filter-discovery-p2p").click();
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 3 of 16 questions");
+  await expect(page.getByTestId("faq-item-how-do-i-discover-peers")).toBeVisible();
+  await expect(page.getByTestId("faq-item-how-do-peers-discover-projects")).toBeVisible();
+
+  await page.getByTestId("faq-filter-pubky-sovereignty").click();
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 3 of 16 questions");
+  await expect(page.getByTestId("faq-item-how-does-ck-use-pubky-and-pkarr")).toBeVisible();
+
+  await page.getByTestId("faq-filter-all").click();
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 16 of 16 questions");
+
+  // Search filtering and empty state reset
+  const searchInput = page.getByTestId("faq-search-input");
+  await searchInput.fill("Paykit");
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 1 of 16 questions");
+  await expect(page.getByTestId("faq-item-why-no-native-token-or-blockchain")).toBeVisible();
+
+  await searchInput.fill("xyznonexistentterm");
+  await expect(page.getByTestId("faq-empty-state")).toBeVisible();
+  await page.getByRole("button", { name: "Clear search and filters" }).click();
+  await expect(page.getByTestId("faq-results-count")).toHaveText("Showing 16 of 16 questions");
+
+  // Collapse all / Expand all and anchor link copy
+  const toggleAllBtn = page.getByTestId("faq-toggle-all");
+  await expect(toggleAllBtn).toHaveText("Collapse all");
+  await toggleAllBtn.click();
+  await expect(toggleAllBtn).toHaveText("Expand all");
+  await expect(page.getByTestId("faq-item-how-do-i-discover-peers")).not.toHaveAttribute("open", "");
+  await toggleAllBtn.click();
+  await expect(toggleAllBtn).toHaveText("Collapse all");
+  await expect(page.getByTestId("faq-item-how-do-i-discover-peers")).toHaveAttribute("open", "");
+
+  await page.getByTestId("faq-copy-how-do-i-discover-peers").click();
+  await expect(page.getByTestId("faq-copy-how-do-i-discover-peers")).toContainText("Link copied");
+
+  const capturedViolations = await page.evaluate(
+    () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []
+  );
+  expect(capturedViolations).toEqual([]);
+
+  // Verify 0.00px sticky-header scroll stability on /faq
+  const headerSamples = await page.evaluate(async () => {
+    const header = document.querySelector<HTMLElement>(".site-header")!;
+    const target = document.getElementById("what-is-three-ring-ol9-licensing")!;
+    window.scrollTo({ top: Math.max(0, target.offsetTop - 24), behavior: "instant" });
+    const rects: { top: number; height: number; left: number }[] = [];
+    for (let i = 0; i < 36; i++) {
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      const r = header.getBoundingClientRect();
+      rects.push({ top: r.top, height: r.height, left: r.left });
+    }
+    return { rects, scrollY: window.scrollY };
+  });
+  expect(headerSamples.scrollY).toBeGreaterThan(200);
+  const tops = headerSamples.rects.map((r) => r.top);
+  const heights = headerSamples.rects.map((r) => r.height);
+  const lefts = headerSamples.rects.map((r) => r.left);
+  expect(Math.max(...tops) - Math.min(...tops)).toBeLessThanOrEqual(0.01);
+  expect(Math.max(...heights) - Math.min(...heights)).toBeLessThanOrEqual(0.01);
+  expect(Math.max(...lefts) - Math.min(...lefts)).toBeLessThanOrEqual(0.01);
+  expect(tops[0]).toBeCloseTo(0, 2);
+  expect(heights[0]).toBeCloseTo(69, 1);
+
+  expect(monitors.consoleErrors).toEqual([]);
+  expect(monitors.pageErrors).toEqual([]);
+  expect(monitors.externalRequests).toEqual([]);
+});
+
+test("client navigation transitions cleanly between / and /faq on desktop and 390x844 mobile", async ({ page }) => {
+  const monitors = attachRuntimeMonitors(page);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/", { waitUntil: "networkidle" });
+
+  // Navigate Home to FAQ via bottom CTA
+  await page.getByTestId("home-faq-cta").click();
+  await expect(page).toHaveURL(/\/faq$/);
+  await expect(page).toHaveTitle("FAQ | Common Knowledge (ck)");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("How Common Knowledge Works Under the Hood");
+  await assertCleanFaqCopyAndLayout(page);
+
+  // Navigate FAQ back to Home via brand link
+  await page.locator(".site-header .brand-link").click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveTitle("Common Knowledge | Free Knowledge with Open-Source AI");
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Free Knowledge Through Distributed Open-Source AI");
+  await assertCleanCopyAndLayout(page);
+
+  // Navigate Home to FAQ via header nav, test browser history popstate, then back to /#pillars
+  await page.locator('.desktop-nav a[href="/faq"]').click();
+  await expect(page).toHaveURL(/\/faq$/);
+  await page.goBack();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page).toHaveTitle("Common Knowledge | Free Knowledge with Open-Source AI");
+  await page.goForward();
+  await expect(page).toHaveURL(/\/faq$/);
+  await expect(page).toHaveTitle("FAQ | Common Knowledge (ck)");
+  await page.locator('.desktop-nav a[href="/#pillars"]').click();
+  await expect(page).toHaveURL(/\/#pillars$/);
+  await expect(page.locator("#pillars-heading")).toBeVisible();
+
+  // Verify mobile 390x844 header clearance and zero overflow on /faq
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/faq", { waitUntil: "networkidle" });
+  await assertCleanFaqCopyAndLayout(page);
+
+  const mobileHeader = await page.evaluate(() => {
+    const brand = document.querySelector<HTMLElement>(".brand-link")!.getBoundingClientRect();
+    const actions = document.querySelector<HTMLElement>(".header-actions")!.getBoundingClientRect();
+    const menuBtn = document.querySelector<HTMLElement>(".mobile-menu-btn")!.getBoundingClientRect();
+    return {
+      brandRight: brand.right,
+      actionsLeft: actions.left,
+      menuWidth: menuBtn.width,
+      menuHeight: menuBtn.height,
+    };
+  });
+  expect(mobileHeader.brandRight).toBeLessThanOrEqual(mobileHeader.actionsLeft - 8);
+  expect(mobileHeader.menuWidth).toBeGreaterThanOrEqual(44);
+  expect(mobileHeader.menuHeight).toBeGreaterThanOrEqual(44);
+
+  // Mobile drawer navigation from /faq back to /
+  await page.getByRole("button", { name: "Open navigation menu" }).click();
+  await expect(page.locator("#mobile-nav-drawer")).toBeVisible();
+  await page.locator('#mobile-nav-drawer a[href="/#quickstart"]').click();
+  await expect(page.locator("#mobile-nav-drawer")).toBeHidden();
+  await expect(page).toHaveURL(/\/#quickstart$/);
+  await expect(page.getByRole("heading", { level: 1 })).toContainText("Free Knowledge Through Distributed Open-Source AI");
+
+  expect(monitors.consoleErrors).toEqual([]);
+  expect(monitors.pageErrors).toEqual([]);
+  expect(monitors.externalRequests).toEqual([]);
+});
+

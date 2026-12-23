@@ -159,3 +159,48 @@ export function StageGlyph({ id, x, y, color }: { id: "datasets" | "training" | 
     </g>
   );
 }
+
+export function SearchIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+      <circle cx="9" cy="9" r="5.8" />
+      <path d="M13.5 13.5L17.2 17.2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function ChevronIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.9" aria-hidden="true">
+      <path d="M5.5 7.5L10 12l4.5-4.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+export function LinkIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.75" aria-hidden="true">
+      <path d="M8.5 11.5l3-3" strokeLinecap="round" />
+      <path d="M10.7 6.3l1.4-1.4a2.8 2.8 0 014 4l-1.4 1.4" strokeLinecap="round" />
+      <path d="M9.3 13.7l-1.4 1.4a2.8 2.8 0 01-4-4l1.4-1.4" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function ArrowLeftIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.85" aria-hidden="true">
+      <path d="M15.5 10h-11" strokeLinecap="round" />
+      <path d="M9 5.5L4.5 10 9 14.5" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+export function CloseIcon({ className }: IconProps) {
+  return (
+    <svg className={className} viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.9" aria-hidden="true">
+      <path d="M5.5 5.5l9 9M14.5 5.5l-9 9" strokeLinecap="round" />
+    </svg>
+  );
+}
+

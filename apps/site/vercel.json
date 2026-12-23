@@ -1,4 +1,5 @@
 {
+  "cleanUrls": true,
   "headers": [
     {
       "source": "/(.*)",
@@ -70,7 +71,7 @@
       ]
     },
     {
-      "source": "/(|index\\.html)",
+      "source": "/(|index\\.html|faq|faq/|faq/index\\.html)",
       "headers": [
         {
           "key": "Cache-Control",

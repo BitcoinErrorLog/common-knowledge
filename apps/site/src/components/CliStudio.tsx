@@ -1,31 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { CLI_COMMANDS, SITE_DOMAIN, type CliCommandSpec } from "../data/siteContent";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { CheckIcon, CopyIcon } from "./Icons";
-
-async function copyText(text: string): Promise<boolean> {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall back to DOM selection copy when clipboard API permission is unavailable.
-    }
-  }
-  try {
-    const helper = document.createElement("textarea");
-    helper.value = text;
-    helper.setAttribute("readonly", "");
-    helper.className = "copy-helper";
-    document.body.appendChild(helper);
-    helper.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(helper);
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 function renderCommandTokens(command: string) {
   const parts = command.split(" ");
@@ -109,7 +86,7 @@ export function CliStudio() {
   }
 
   async function handleCopy() {
-    const ok = await copyText(activeSpec.command);
+    const ok = await copyTextToClipboard(activeSpec.command);
     if (!ok) {
       selectCommandCode();
       setCopyState("fallback");
