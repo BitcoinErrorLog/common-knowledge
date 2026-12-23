@@ -123,7 +123,7 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   const commandCode = page.getByTestId("cli-command-code");
   await expect(commandCode).toContainText("ck fit");
   for (const [tabLabel, expectedSnippet] of [
-    ["ck p2p", "ck p2p fetch https://mirrors.common-knowledge.org/releases/qwen3-4b-open.json"],
+    ["ck p2p", "ck p2p fetch https://mirrors.ck.tools/releases/qwen3-4b-open.json"],
     ["ck lora", "ck lora train"],
     ["ck merge", "ck merge --adapters skills-a.safetensors,skills-b.safetensors --method dare_ties --output-kind adapter --min-energy 0.95"],
     ["ck serve", "ck serve --model"],
@@ -365,6 +365,81 @@ test("tablet 768x1024 and intermediate widths render header cleanly with zero ov
     expect(layout.nav.right).toBeLessThanOrEqual(layout.actions.left - 8);
     expect(layout.maxNavLinkHeight).toBeLessThanOrEqual(32);
   }
+
+  expect(monitors.consoleErrors).toEqual([]);
+  expect(monitors.pageErrors).toEqual([]);
+  expect(monitors.externalRequests).toEqual([]);
+});
+
+test("prerendered HTML, AIO endpoints, SEO metadata, JSON-LD, and strict style-src CSP pass with zero violations", async ({ page }) => {
+  const rawRes = await page.request.get("/");
+  expect(rawRes.status()).toBe(200);
+  const rawHtml = await rawRes.text();
+  for (const marker of ["<header", "<main", "<h1", "<footer", "Free Knowledge Through", "ck fit", "Credible Exit", "Apache-2.0"]) {
+    expect(rawHtml).toContain(marker);
+  }
+  expect(rawHtml).not.toContain('<div id="root"></div>');
+
+  for (const assetPath of [
+    "/llms.txt",
+    "/llms-full.txt",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/manifest.json",
+    "/og-image.png",
+    "/apple-touch-icon.png",
+    "/favicon-32x32.png",
+    "/favicon.svg",
+  ]) {
+    const res = await page.request.get(assetPath);
+    expect(res.status(), `Expected 200 for ${assetPath}`).toBe(200);
+  }
+
+  const llmsText = await (await page.request.get("/llms.txt")).text();
+  expect(llmsText).toContain("https://ck.tools/");
+  expect(llmsText).toContain("Apache-2.0");
+  expect(llmsText).not.toContain("pkarr.org");
+  expect(llmsText).not.toMatch(/[\u2014\u2013\u2192]/);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const monitors = attachRuntimeMonitors(page);
+  await page.addInitScript(() => {
+    window.addEventListener("securitypolicyviolation", (event) => {
+      (window as unknown as { __cspViolations?: string[] }).__cspViolations = [
+        ...((window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []),
+        `${event.violatedDirective}:${event.blockedURI}`,
+      ];
+    });
+  });
+
+  await page.goto("/", { waitUntil: "networkidle" });
+
+  await expect(page.locator('meta[http-equiv="Content-Security-Policy"]')).toHaveAttribute("content", /style-src 'self'(?! 'unsafe-inline')/);
+  await expect(page.locator('link[rel="canonical"]')).toHaveAttribute("href", "https://ck.tools/");
+  await expect(page.locator('link[rel="alternate"][title="LLMs.txt"]')).toHaveAttribute("href", "https://ck.tools/llms.txt");
+  await expect(page.locator('meta[property="og:url"]')).toHaveAttribute("content", "https://ck.tools/");
+  await expect(page.locator('meta[property="og:image"]')).toHaveAttribute("content", "https://ck.tools/og-image.png");
+  await expect(page.locator('meta[name="twitter:card"]')).toHaveAttribute("content", "summary_large_image");
+  await expect(page.locator('link[rel="apple-touch-icon"]')).toHaveAttribute("href", "/apple-touch-icon.png");
+  await expect(page.locator('link[rel="manifest"]')).toHaveAttribute("href", "/manifest.json");
+
+  const jsonLd = await page.evaluate(() => {
+    const node = document.querySelector('script[type="application/ld+json"]');
+    return node ? JSON.parse(node.textContent ?? "{}") : null;
+  });
+  expect(jsonLd?.["@context"]).toBe("https://schema.org");
+  const types = (jsonLd?.["@graph"] ?? []).map((entry: { "@type"?: string }) => entry["@type"]);
+  expect(types).toEqual(expect.arrayContaining(["WebSite", "Organization", "SoftwareApplication"]));
+
+  await page.getByRole("button", { name: "Copy command" }).click();
+  const capturedViolations = await page.evaluate(
+    () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []
+  );
+  expect(capturedViolations).toEqual([]);
+
+  const primaryBg = await page.locator(".btn-primary").evaluate((el) => window.getComputedStyle(el).backgroundImage);
+  expect(primaryBg).toContain("37, 99, 235");
+  expect(primaryBg).not.toContain("45, 212, 191");
 
   expect(monitors.consoleErrors).toEqual([]);
   expect(monitors.pageErrors).toEqual([]);

@@ -24,7 +24,7 @@ export function CredibleExitExplorer() {
   const isExit = mode === "credible-exit";
 
   return (
-    <section id="architecture" className="section" aria-labelledby="architecture-heading">
+    <section id="architecture" className="section section-architecture" aria-labelledby="architecture-heading">
       <div className="container">
         <div className="section-header">
           <p className="section-eyebrow">How the Network Works</p>
@@ -37,11 +37,11 @@ export function CredibleExitExplorer() {
         </div>
 
         <div className="substrate-grid">
-          {SUBSTRATE_PRIMITIVES.map((item) => (
-            <article key={item.layer} className="substrate-card">
+          {SUBSTRATE_PRIMITIVES.map((item, idx) => (
+            <article key={item.layer} className={`substrate-card ${idx % 2 === 1 ? "substrate-card-amber" : "substrate-card-cobalt"}`}>
               <div className="substrate-top">
                 <span className="substrate-layer">{item.layer}</span>
-                <span className="exit-subsystem-pill">{item.tech}</span>
+                <span className={`exit-subsystem-pill ${idx % 2 === 1 ? "pill-amber" : ""}`}>{item.tech}</span>
               </div>
               <p className="exit-subsystem-detail">{item.summary}</p>
             </article>
@@ -50,7 +50,7 @@ export function CredibleExitExplorer() {
 
         <div id="credible-exit" className="credible-exit-block">
           <div className="section-header">
-            <p className="section-eyebrow">Credible Exit Guarantee</p>
+            <p className="section-eyebrow section-eyebrow-amber">Credible Exit Guarantee</p>
             <h2 id="credible-exit-heading" className="section-title">
               An AI commons that survives any single operator disappearing
             </h2>
@@ -98,26 +98,49 @@ export function CredibleExitExplorer() {
                 data-mode={mode}
                 aria-label={
                   isExit
-                    ? "Credible Exit topology showing original coordinator offline while open homeservers, Mainline DHT, BitTorrent v2 mirrors, contributor GPUs, and local llama.cpp remain active"
+                    ? "Credible Exit topology showing original coordinator offline while open homeservers, Mainline DHT, BitTorrent v2 mirrors, contributor GPUs, and local llama.cpp remain active in warm amber survivor mode"
                     : "Normal Operation topology showing original coordinator online alongside open homeservers, Mainline DHT, BitTorrent v2 mirrors, contributor GPUs, and local llama.cpp"
                 }
               >
-                <rect x="6" y="6" width="528" height="318" rx="14" fill="#090d14" stroke="rgba(148,163,184,0.16)" />
+                <defs>
+                  <radialGradient id="exit-glow-cobalt" cx="50%" cy="55%" r="55%">
+                    <stop offset="0%" stopColor="rgba(79, 140, 255, 0.22)" />
+                    <stop offset="100%" stopColor="rgba(79, 140, 255, 0)" />
+                  </radialGradient>
+                  <radialGradient id="exit-glow-amber" cx="50%" cy="62%" r="55%">
+                    <stop offset="0%" stopColor="rgba(255, 176, 32, 0.26)" />
+                    <stop offset="100%" stopColor="rgba(255, 176, 32, 0)" />
+                  </radialGradient>
+                </defs>
+                <rect x="6" y="6" width="528" height="318" rx="14" fill="#080d18" stroke="rgba(148,163,184,0.18)" />
+                <circle cx="270" cy="200" r="185" fill={isExit ? "url(#exit-glow-amber)" : "url(#exit-glow-cobalt)"} />
 
-                <line x1="270" y1="78" x2="132" y2="164" stroke={isExit ? "rgba(251, 113, 133, 0.35)" : "rgba(45, 212, 191, 0.5)"} strokeWidth="1.6" strokeDasharray={isExit ? "4 6" : "0"} />
-                <line x1="270" y1="78" x2="408" y2="164" stroke={isExit ? "rgba(251, 113, 133, 0.35)" : "rgba(45, 212, 191, 0.5)"} strokeWidth="1.6" strokeDasharray={isExit ? "4 6" : "0"} />
+                <path
+                  d="M270 78 Q196 108 132 148"
+                  fill="none"
+                  stroke={isExit ? "rgba(251, 113, 133, 0.42)" : "rgba(79, 140, 255, 0.65)"}
+                  strokeWidth="1.7"
+                  strokeDasharray={isExit ? "4 6" : "0"}
+                />
+                <path
+                  d="M270 78 Q344 108 408 148"
+                  fill="none"
+                  stroke={isExit ? "rgba(251, 113, 133, 0.42)" : "rgba(79, 140, 255, 0.65)"}
+                  strokeWidth="1.7"
+                  strokeDasharray={isExit ? "4 6" : "0"}
+                />
 
                 {isExit && (
-                  <g stroke="#fb7185" strokeWidth="2.2" strokeLinecap="round">
-                    <path d="M194 114l14 14M208 114l-14 14" />
-                    <path d="M332 114l14 14M346 114l-14 14" />
+                  <g stroke="#fb7185" strokeWidth="2.3" strokeLinecap="round">
+                    <path d="M192 106l14 14M206 106l-14 14" />
+                    <path d="M334 106l14 14M348 106l-14 14" />
                   </g>
                 )}
 
-                <line x1="132" y1="176" x2="408" y2="176" stroke={isExit ? "#f59e0b" : "#2dd4bf"} strokeWidth={isExit ? 2.5 : 1.7} className="arch-flow-line" />
-                <line x1="132" y1="196" x2="168" y2="258" stroke={isExit ? "#2dd4bf" : "rgba(45, 212, 191, 0.65)"} strokeWidth={isExit ? 2.3 : 1.6} />
-                <line x1="408" y1="196" x2="372" y2="258" stroke={isExit ? "#2dd4bf" : "rgba(45, 212, 191, 0.65)"} strokeWidth={isExit ? 2.3 : 1.6} />
-                <line x1="168" y1="274" x2="372" y2="274" stroke={isExit ? "#f59e0b" : "#2dd4bf"} strokeWidth={isExit ? 2.5 : 1.8} className="arch-flow-line" />
+                <line x1="234" y1="173" x2="306" y2="173" stroke={isExit ? "#ffb020" : "#4f8cff"} strokeWidth={isExit ? 2.5 : 1.9} className="arch-flow-line" />
+                <path d="M132 198 Q144 226 154 248" fill="none" stroke={isExit ? "#ffb020" : "#6ba3ff"} strokeWidth={isExit ? 2.4 : 1.7} />
+                <path d="M408 198 Q396 226 386 248" fill="none" stroke={isExit ? "#ffb020" : "#6ba3ff"} strokeWidth={isExit ? 2.4 : 1.7} />
+                <line x1="252" y1="273" x2="288" y2="273" stroke={isExit ? "#fbbf24" : "#4f8cff"} strokeWidth={isExit ? 2.5 : 1.9} className="arch-flow-line" />
 
                 <g>
                   <rect
@@ -126,23 +149,25 @@ export function CredibleExitExplorer() {
                     width="230"
                     height="52"
                     rx="11"
-                    fill={isExit ? "rgba(251, 113, 133, 0.1)" : "#111b2a"}
-                    stroke={isExit ? "#fb7185" : "#2dd4bf"}
-                    strokeWidth="1.6"
+                    fill={isExit ? "rgba(251, 113, 133, 0.12)" : "#101b33"}
+                    stroke={isExit ? "#fb7185" : "#4f8cff"}
+                    strokeWidth="1.7"
                     strokeDasharray={isExit ? "5 4" : "0"}
                   />
-                  <circle cx="177" cy="52" r="5" fill={isExit ? "#fb7185" : "#2dd4bf"} />
-                  <text x="192" y="48" fill={isExit ? "#fda4af" : "#f1f5f9"} fontSize="12.5" fontWeight="700" fontFamily="var(--font-sans)">
+                  <circle cx="177" cy="52" r="5" fill={isExit ? "#fb7185" : "#4f8cff"} />
+                  <text x="192" y="48" fill={isExit ? "#fda4af" : "#f4f7fb"} fontSize="12.5" fontWeight="700" fontFamily="var(--font-sans)">
                     Original Coordinator
                   </text>
-                  <text x="192" y="65" fill={isExit ? "#fb7185" : "#8b99b0"} fontSize="10.5" fontFamily="var(--font-mono)">
+                  <text x="192" y="65" fill={isExit ? "#fb7185" : "#93c5fd"} fontSize="10.5" fontFamily="var(--font-mono)">
                     {isExit ? "DISCONNECTED / SEVERED" : "ONLINE (NON-EXCLUSIVE)"}
                   </text>
                 </g>
 
                 {COMMUNITY_NODES.map((node) => {
-                  const accent = node.tier === "mid" ? (isExit ? "#f59e0b" : "#2dd4bf") : "#34d399";
-                  const stroke = node.tier === "mid" ? accent : "#2dd4bf";
+                  const accent = isExit ? "#ffb020" : node.tier === "mid" ? "#4f8cff" : "#7cb0ff";
+                  const stroke = isExit ? "#ffb020" : node.tier === "mid" ? "#4f8cff" : "rgba(124, 176, 255, 0.65)";
+                  const fill = isExit ? "#1a1714" : node.tier === "mid" ? "#0f1c34" : "#0e172a";
+                  const subFill = isExit ? "#fcd34d" : "#9db2d1";
                   return (
                     <g key={node.title}>
                       <rect
@@ -151,15 +176,15 @@ export function CredibleExitExplorer() {
                         width={node.width}
                         height="50"
                         rx="11"
-                        fill={node.tier === "mid" ? "#0f1b24" : "#101826"}
+                        fill={fill}
                         stroke={stroke}
-                        strokeWidth="1.7"
+                        strokeWidth={isExit ? "1.9" : "1.6"}
                       />
                       <circle cx={node.x + 20} cy={node.y + 25} r="4.5" fill={accent} />
-                      <text x={node.x + 34} y={node.y + 21} fill="#f1f5f9" fontSize="12" fontWeight="650" fontFamily="var(--font-sans)">
+                      <text x={node.x + 34} y={node.y + 21} fill="#f4f7fb" fontSize="12" fontWeight="650" fontFamily="var(--font-sans)">
                         {node.title}
                       </text>
-                      <text x={node.x + 34} y={node.y + 38} fill="#94a3b8" fontSize="10.5" fontFamily="var(--font-mono)">
+                      <text x={node.x + 34} y={node.y + 38} fill={subFill} fontSize="10.5" fontFamily="var(--font-mono)">
                         {isExit ? node.exitSub : node.normalSub}
                       </text>
                     </g>
