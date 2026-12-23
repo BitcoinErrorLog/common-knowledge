@@ -1,5 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+<svg viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg" width="32" height="32" fill="#f5f4f0" role="img" aria-label="Common Knowledge">
   <rect width="32" height="32" rx="6" fill="#09090b"/>
-  <path fill="#f5f4f0" d="M2 10 16 2h12L14 10v12l14 8H16L2 22z"/>
-  <path fill="#f07d49" d="M17 12 30 4.5v7L22 16l8 4.5v7L17 20z"/>
+  <path d="M2 14V10A8 8 0 0 1 10 2H14A12 12 0 0 1 2 14Z"/>
+  <path transform="rotate(90 16 16)" d="M2 14V10A8 8 0 0 1 10 2H14A12 12 0 0 1 2 14Z"/>
+  <path transform="rotate(180 16 16)" d="M2 14V10A8 8 0 0 1 10 2H14A12 12 0 0 1 2 14Z"/>
+  <path transform="rotate(-90 16 16)" d="M2 14V10A8 8 0 0 1 10 2H14A12 12 0 0 1 2 14Z"/>
+  <path fill="#d97745" d="M16 10l6 6-6 6-6-6Z"/>
 </svg>

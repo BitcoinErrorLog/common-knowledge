@@ -36,7 +36,7 @@ try {
     ${tokens}
     body { margin: 0; padding: 56px 60px; background: var(--paper); color: var(--ink); font-family: var(--sans); }
     header { display: flex; gap: 14px; align-items: center; font-size: 27px; font-weight: 600; letter-spacing: -.035em; }
-    header svg { width: 46px; }
+    header svg { width: 46px; height: 46px; }
     h1 { font-size: 72px; font-weight: 500; letter-spacing: -.044em; line-height: 1.03; margin: 113px 0; }
     em { font-family: var(--serif); font-weight: 400; }
     footer { font: 23px var(--mono); color: var(--copper); }
@@ -53,7 +53,7 @@ try {
     await page.setContent(`<!doctype html><style>
       ${tokens}
       body { margin: 0; background: var(--paper); }
-      svg { display: block; width: ${size === 32 ? 100 : 76}%; margin: auto; }
+      svg { display: block; width: ${size === 32 ? 100 : 76}%; height: ${size === 32 ? 100 : 76}%; margin: auto; }
       body { display: grid; height: 100vh; }
     </style>${mark}`);
     await page.screenshot({ path: asset(`${file}.png`) });

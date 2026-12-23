@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { GITHUB_REPO_URL, THREE_RINGS } from "../data/siteContent";
+import { OpenAperturePaths } from "./Icons";
 
 export function ThreeRingsSection() {
   return (
@@ -28,7 +29,9 @@ export function ThreeRingsSection() {
               <path d="M-190 0H190M0-190V190" stroke="#414147" strokeDasharray="3 6" />
               <circle r="74" fill="var(--raised)" stroke="var(--copper)" />
               <circle r="66" stroke="var(--copper)" strokeOpacity=".38" />
-              <image href="/favicon.svg" x="-21" y="-35" width="42" height="42" />
+              <svg x="-21" y="-35" width="42" height="42" viewBox="0 0 32 32" fill="#f5f4f0" aria-hidden="true">
+                <OpenAperturePaths />
+              </svg>
               <text y="31" textAnchor="middle" fill="var(--ink)" fontSize="14">Apache-2.0</text>
               {[[53, -52], [110, 0], [144, 83]].map(([x, y], i) => (
                 <g key={i} stroke={i === 0 ? "var(--copper)" : "var(--ink)"}>

@@ -1,8 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { ReactNode } from "react";
 
-export function BrandMark() {
-  return <img src="/favicon.svg" width="32" height="32" alt="" />;
+const APERTURE_LENS = "M2 14V10A8 8 0 0 1 10 2H14A12 12 0 0 1 2 14Z";
+
+export function OpenAperturePaths() {
+  return (
+    <>
+      <path d={APERTURE_LENS} />
+      <path transform="rotate(90 16 16)" d={APERTURE_LENS} />
+      <path transform="rotate(180 16 16)" d={APERTURE_LENS} />
+      <path transform="rotate(-90 16 16)" d={APERTURE_LENS} />
+      <path fill="#d97745" d="M16 10l6 6-6 6-6-6Z" />
+    </>
+  );
+}
+
+export function BrandMark({ size = 28 }: { size?: number }) {
+  return (
+    <svg
+      viewBox="0 0 32 32"
+      width={size}
+      height={size}
+      fill="#f5f4f0"
+      aria-hidden="true"
+    >
+      <OpenAperturePaths />
+    </svg>
+  );
 }
 
 function Icon({ children, size = 18 }: { children: ReactNode; size?: number }) {
