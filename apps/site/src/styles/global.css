@@ -206,9 +206,10 @@ button { font: inherit; color: inherit; }
 }
 @media (max-width: 480px) {
   .header-inner { gap: 0.5rem; }
-  .brand-link { gap: 0.45rem; font-size: 0.94rem; }
-  .header-actions { gap: 0.45rem; }
-  .header-github { padding: 0.42rem 0.72rem; font-size: 0.82rem; }
+  .brand-link { gap: 0.5rem; font-size: 0.96rem; }
+  .header-actions { gap: 0.5rem; }
+  .header-github { width: 40px; height: 40px; padding: 0; justify-content: center; border-radius: var(--radius-sm); }
+  .header-github span { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
