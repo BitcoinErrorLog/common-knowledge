@@ -72,11 +72,11 @@ Common Knowledge distinguishes clearly between capabilities verified in reposito
 
 | Area | Verified Today (Phase 0 Baseline) | Active Multi-Host Hardening / Phase 1 Roadmap |
 |---|---|---|
-| **Record Core & Contracts** | All 8 `/pub/common-knowledge/v1/` records, 13 Draft 2020-12 schemas, 20 golden vectors, 49 BLAKE3 pin checks, strict RFC 8032 Ed25519 + RFC 8785 JCS verified across Rust, Node 22, and Python (`cargo test`, `node --test`, `pytest`). | Shared cross-language adversarial conformance fixtures in CI; additive `v1.1` signed `KeyRotationRecord`, revocation tombstones, and scoped attestation/contribution sub-key delegations post-Track-C. |
+| **Record Core & Contracts** | All 8 `/pub/common-knowledge/v1/` records, 13 Draft 2020-12 schemas, 20 golden vectors, 49 BLAKE3 pin checks, strict RFC 8032 Ed25519 + RFC 8785 JCS verified across Rust, Node 22, and Python (`cargo test`, `node --test`, `pytest`). Local `revokedDelegationIds` filtering is enforced in `packages/ck-indexer`. | Extend `revokedDelegationIds` enforcement to Python and Rust `ck-core` verifiers (Workstream C2); add shared cross-language adversarial conformance fixtures in CI; stage additive `v1.1` signed `KeyRotationRecord`, revocation tombstones, and scoped attestation/contribution sub-key delegations post-Track-C. |
 | **License & Format Purity (`OL9`)** | Machine-enforced Three-Ring SPDX allowlists, CycloneDX 1.6 SBOM gate, zero-pickle AST and binary scanning (`ci/check_purity.py`), `safetensors`/`GGUF`/`.tok16` validators in `ck-core` and Python. | Unify `ck-p2p` streaming artifact validation onto `ck-core::validators`, derive checkpoint `transitive_license_closure` dynamically from the generated SBOM, and consolidate all `SCRUB-01..08` callers onto `ck_runtime.scrub`. |
-| **Bulk P2P & Mainline DHT (`BEP 52` / `BEP 19`)** | Deterministic `BEP 52` Merkle hashing, `BEP 19` HTTPS Range fetching with SSRF IP pinning, `ck-dht` KRPC + `BEP 44` PKARR wire handling, and Track C dual-transport rehearsal over live `libtorrent` + Nginx mirrors. | Wire `ck-p2p fetch --transport bt` and live `ck-p2p seed` directly to a shipped `libtorrent` (`enable_dht=false`) worker; harden `ck-dht` (ping-before-evict k-buckets, public-routable default filter, `301`/`302` publish quorum, idempotent equal-`seq` BEP 44 refresh, IPv6 peers, neutral default bootstraps); move `ck-p2p` HTTPS to keep-alive `OL9`-pure Rust TLS with resumable `.part` staging. |
+| **Bulk P2P & Mainline DHT (`BEP 52` / `BEP 19`)** | Deterministic `BEP 52` Merkle hashing, `BEP 19` HTTPS Range fetching with SSRF IP pinning, `ck-dht` (`CkDhtNode`) KRPC + `BEP 44` PKARR wire handling, and Track C dual-transport rehearsal over live `libtorrent` + Nginx mirrors. | Wire `ck-p2p fetch --transport bt` and live `ck-p2p seed` directly to a shipped `libtorrent` (`enable_dht=false`) worker; harden `ck-dht` (ping-before-evict k-buckets, public-routable default filter, `301`/`302` publish quorum, idempotent equal-`seq` BEP 44 refresh, IPv6 peers, neutral default bootstraps); move `ck-p2p` HTTPS to keep-alive `OL9`-pure Rust TLS with resumable `.part` staging. |
 | **Distributed Training (`ck diloco`)** | Clean-room `Apache-2.0` 200-entry `24,576 B` SparseLoCo codec, 4-slot crash-atomic checkpoints, `22/21/21` churn reassignment, two-phase outer sync, and 20-step `ck parity` verification (`OL3`, `OL21`). | Advance `_RoundWindowState` strictly on coordinator `commit_round` (closing single-worker future-round eviction DoS); split single-process `DiLoCoRunner` into remote TLS/PubkyTLS `ck diloco coordinator` and `ck diloco worker` daemons with one keypair per host; add private/commit-reveal canary probes and fix dense-warmup outer Nesterov momentum. |
-| **Verification, Runtime & Indexing** | Experiment 2 `OL10` 320-task benchmark and signed `OL12` `documentation_bundle` release (`ck-exp2-v1`), deterministic CPU `f64` `ck merge`, zero-egress offline `ck serve` + BM25 retrieval, rootless Podman `ck-verifier`/`ck-candidate` containers, and `ck-indexer` `CommonKnowledgeDomain`. | Wire live in-container `/run/ck-verdict/verdict.json` tmpfs/permissions and host `pure_cpu` verdict runner; unify `serve.py` and `lora.py` onto one pinned Qwen3 Jinja template; fix live Pubky Social `follows`/`posts` handling and out-of-order parent/child buffering in `ck-indexer`; enforce sticky `FORKED` multi-device merges, audited constant-time crypto crates, and OS `flock` in `ck-fsm`; sign Track C Gates `C-02` through `C-07` against `C-01`; pass a zero-mock 3-party containerized integration harness. |
+| **Verification, Runtime & Indexing** | Experiment 2 `OL10` 320-task benchmark harness and `OL12` `documentation_bundle` release pipeline (golden release `v0-1-0-pubky-docs-bundle` in `vectors/v1/golden-vectors.v1.json` and fallback builder `v0-1-0-exp2-docs-fallback` verified in `tests/test_ck_eval_benchmark.py`, alongside the sealed Experiment 2 confirmation run), deterministic CPU `f64` `ck merge`, zero-egress offline `ck serve` + BM25 retrieval, rootless Podman `ck-verifier`/`ck-candidate` containers, and `ck-indexer` `CommonKnowledgeDomain`. | Enforce the updated spec rules in `crates/ck-fsm` (sticky `FORKED` multi-device merge dominance, `fork.new_checkpoint_uri`-bound `AUTO_FOLLOW_QUORUM`, audited constant-time crypto crates, and OS `flock` in companion branch `fix/review-fsm-dht-hardening`); wire live in-container `/run/ck-verdict/verdict.json` tmpfs/permissions and host `pure_cpu` verdict runner; unify `serve.py` and `lora.py` onto one pinned Qwen3 Jinja template; fix live Pubky Social `follows`/`posts` handling and out-of-order parent/child buffering in `ck-indexer`; sign Track C Gates `C-02` through `C-07` against `C-01`; pass a zero-mock 3-party containerized integration harness. |
 | **Website & Documentation (`OL15`)** | Prerendered static `https://ck.tools` and `/faq` (`apps/site/`) with `FAQPage` JSON-LD, `/llms.txt`, zero trackers/external fonts, and Playwright desktop/tablet/mobile checks. | Sync review-driven AI-agent, metadata privacy, and key-lifecycle FAQ coverage; ship unified `ck --json` CLI output contract and `ck proof pack` offline bundles in Phase 1 (`v1.1`). |
 
 ## Multi-Runtime Quickstart
@@ -95,8 +95,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 ### 2. Node 22 & pnpm Workspace (`packages/ck-indexer`, `apps/site`)
 
 ```bash
+# Install locked workspace dependencies once (Node >= 22, pnpm)
+pnpm install --frozen-lockfile
+
 # Run zero-dependency CommonKnowledgeDomain indexer tests (Node >= 22)
 node --test packages/ck-indexer/test/*.test.mjs
+
+# Install Playwright Chromium browser once before running site E2E tests
+pnpm --filter @common-knowledge/site exec playwright install chromium
 
 # Verify OL9 Ring 1/2 SPDX compliance, typecheck, prerendered build, and Playwright checks for apps/site
 pnpm --filter @common-knowledge/site run check:spdx
@@ -107,18 +113,27 @@ pnpm --filter @common-knowledge/site run test
 
 ### 3. Python Toolchain, Contract Parity, Purity & Spec Checks (`python/ck_*`)
 
+Requires Python `>= 3.11` (`pyproject.toml`):
+
 ```bash
+# Create a Python 3.11+ virtual environment and install hash-pinned Ring 2 dependencies
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install --require-hashes --only-binary=:all: -r ci/requirements-ci.lock
+python -m pip install --no-build-isolation --no-deps -e .
+
 # Verify 13 generated schemas and 20 golden vectors match docs/spec/common-knowledge-v1.md verbatim
-python3 -m ck_core.contract_gen --check
+PYTHONPATH=python python -B -m ck_core.contract_gen --check
 
 # Run Python unit, contract, validator, purity, runtime, and drill test suites
+# (note: test_check_purity.py also inspects installed node_modules from `pnpm install --frozen-lockfile`)
 pytest -q
 
 # Blocking OL9 license, CycloneDX 1.6 SBOM, zero-pickle, and native binary purity gate
-python3 ci/check_purity.py --repo-root . --emit-sbom /tmp/ck-sbom.cdx.json
+python ci/check_purity.py --repo-root . --emit-sbom /tmp/ck-sbom.cdx.json
 
 # Verify exported specifications have valid SPDX headers, zero broken relative links, and clean formatting
-python3 scripts/export_specs.py --check-repo
+python scripts/export_specs.py --check-repo
 ```
 
 ## Specifications and Governance
