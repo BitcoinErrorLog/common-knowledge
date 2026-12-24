@@ -28,6 +28,9 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo build --workspace --locked
           cargo test --workspace --locked
+          cargo test -p ck-core --test cross_lang_conformance --locked
+          cargo test -p ck-dht --test upstream_wire_interop --locked
+          cargo test -p ck-p2p --test bep52_wire_interop --locked
           cargo run --locked -- spdx-check "CC0-1.0" --category dataset_and_base_weights --provenance cc0_dedication
 
   python-and-purity:
@@ -62,7 +65,9 @@ jobs:
       - name: Build Rust workspace binaries
         run: cargo build --workspace --locked
       - name: Run Python test suite
-        run: pytest -v
+        run: pytest -v --ignore=tests/integration_3party --ignore=tests/test_cross_lang_conformance.py --ignore=tests/test_wire_interop.py
+      - name: Run cross-language conformance, live wire-interop, and 3-party E2E suites
+        run: pytest -v tests/test_cross_lang_conformance.py tests/test_wire_interop.py tests/integration_3party/
       - name: Verify exported Phase 0 specs
         run: python3 scripts/export_specs.py --check-repo
       - name: Verify 13 canonical JSON Schemas and golden vectors parity
@@ -115,5 +120,5 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
-      - name: Run zero-dependency ck-indexer test suite
-        run: node --test packages/ck-indexer/test/*.test.mjs
+      - name: Run zero-dependency ck-indexer and cross-language conformance suites
+        run: node --test packages/ck-indexer/test/indexer.test.mjs packages/ck-indexer/test/cross_lang_conformance.test.mjs

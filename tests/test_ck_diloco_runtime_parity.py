@@ -1388,7 +1388,28 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
     )
     r_evil = DiLoCoRunner(cfg, st1, probe_stream=st2)
     evil_dir = tmp_path / "evil_proj_anchor"
-    evil_m, _ = r_evil.save_checkpoint(checkpoint_dir=evil_dir, project_record=proj_a, experiment_record=evil_exp, dataset_manifests=[ds_a], seed_32b=evil_seed, created_at_micros=1_797_772_390_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    with pytest.raises(CryptoContractError, match="does not belong to supplied ProjectRecord"):
+        r_evil.save_checkpoint(checkpoint_dir=evil_dir, project_record=proj_a, experiment_record=evil_exp, dataset_manifests=[ds_a], seed_32b=evil_seed, created_at_micros=1_797_772_390_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+
+    def _forge_bundle_dir(src_dir: Path, dst_dir: Path, base_m: dict[str, Any], records: list[dict[str, Any]], updates: dict[str, Any], storage_path: str, signer_seed: bytes) -> dict[str, Any]:
+        shutil.copytree(src_dir, dst_dir)
+        rb_bytes = serialize_records_bundle_jsonl(records)
+        (dst_dir / "meta/records_bundle.jsonl").write_bytes(rb_bytes)
+        forged = {**copy.deepcopy(base_m), **updates}
+        forged.pop("signature", None)
+        for fe in forged["files"]:
+            if fe["relative_path"] == "meta/records_bundle.jsonl":
+                fe.update({k: v for k, v in file_digests(rb_bytes, piece_length=262_144).items() if k in ("byte_length", "sha256", "blake3", "pieces_root")})
+        forged["bundle_merkle_blake3"] = compute_bundle_merkle_blake3(forged["files"])
+        return sign_public_record(forged, storage_path, signer_seed)
+
+    evil_exp_uri, evil_exp_b3 = f"pubky://{evil_pk}{evil_exp_path}", blake3.blake3(canonicalize_jcs(evil_exp)).hexdigest()
+    evil_ckpt_path = gen_m["signature"]["canonical_storage_path"].replace(f"/{same_exp_id}/", f"/{evil_exp_id}/")
+    evil_m = _forge_bundle_dir(
+        tmp_path / "gen", evil_dir, gen_m, [proj_a, evil_exp, ds_a],
+        {"author_pubkey": evil_pk, "experiment_id": evil_exp_id, "experiment_uri": evil_exp_uri, "experiment_record_blake3": evil_exp_b3},
+        evil_ckpt_path, evil_seed,
+    )
     for bad_anchor_kw in (
         {"expected_project_uri": proj_a_uri},
         {"expected_project_blake3": proj_a_b3},
@@ -1398,11 +1419,18 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
             load_and_verify_checkpoint(evil_dir, evil_m, **bad_anchor_kw)
     evil_fork_dir = tmp_path / "evil_parent_anchor"
     r_evil.run_steps(4)
-    evil_fork_m, _ = r_evil.save_checkpoint(
-        checkpoint_dir=evil_fork_dir, project_record=proj_b, experiment_record=exp_b, dataset_manifests=[ds_a],
-        parent_checkpoint_record=evil_m, allow_cross_project_fork_anchor=True,
-        parent_project_record=proj_a, parent_experiment_record=evil_exp,
-        seed_32b=fork_seed, created_at_micros=1_797_772_400_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40,
+    with pytest.raises(CryptoContractError, match="does not belong to supplied ProjectRecord"):
+        r_evil.save_checkpoint(
+            checkpoint_dir=evil_fork_dir, project_record=proj_b, experiment_record=exp_b, dataset_manifests=[ds_a],
+            parent_checkpoint_record=evil_m, allow_cross_project_fork_anchor=True,
+            parent_project_record=proj_a, parent_experiment_record=evil_exp,
+            seed_32b=fork_seed, created_at_micros=1_797_772_400_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40,
+        )
+    evil_m_uri, evil_m_b3 = f"pubky://{evil_pk}{evil_ckpt_path}", blake3.blake3(canonicalize_jcs(evil_m)).hexdigest()
+    evil_fork_m = _forge_bundle_dir(
+        fork_dir, evil_fork_dir, fork_m, [proj_b, exp_b, ds_a, proj_a, evil_exp, evil_m],
+        {"parent_checkpoint_uri": evil_m_uri, "parent_checkpoint_blake3": evil_m_b3, "parent_bundle_merkle_blake3": evil_m["bundle_merkle_blake3"]},
+        fork_m["signature"]["canonical_storage_path"], fork_seed,
     )
     with pytest.raises(CheckpointError, match="bundled parent ExperimentRecord not authored by parent ProjectRecord owner"):
         load_and_verify_checkpoint(evil_fork_dir, evil_fork_m, expected_coordinator_pubkey=fork_pk, allow_cross_project_fork_anchor=True, expected_parent_project_uri=proj_a_uri)
