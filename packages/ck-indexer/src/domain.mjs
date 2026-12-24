@@ -536,7 +536,9 @@ const clonePendingItem = (it) => ({
   missingParents: [...it.missingParents],
   revokedDelegationIds: it.revokedDelegationIds ? new Set(it.revokedDelegationIds) : null,
 });
-const cloneUndoOp = (op) => (op.kind === "pending" ? { ...op, prevItem: op.prevItem === ABSENT ? ABSENT : clonePendingItem(op.prevItem) } : { ...op });
+const clonePendingRec = (r) => ({ item: clonePendingItem(r.item), ingestSeq: r.ingestSeq });
+const clonePendingSources = (ps) => new Map([...ps].map(([u, m]) => [u, new Map([...m].map(([k, r]) => [k, clonePendingRec(r)]))]));
+const cloneUndoOp = (op) => (op.kind === "pending" ? { ...op, prevRec: op.prevRec === ABSENT ? ABSENT : clonePendingRec(op.prevRec) } : { ...op });
 const cloneDeltaEntry = (d) => ({ ...d, ops: d.ops.map(cloneUndoOp) });
 const cloneCoarseEntry = (cp) => ({ ...cp, ops: new Map([...cp.ops].map(([k, v]) => [k, cloneUndoOp(v)])) });
 const cloneHistRec = (rec) => ({
@@ -548,47 +550,79 @@ const cloneHistRec = (rec) => ({
   lastIsCheckpoint: rec.lastIsCheckpoint,
 });
 
-function indexPendingParents(state, uri, missingParents) {
-  for (const parentUri of missingParents) {
-    let set = state._pendingByParent.get(parentUri);
-    if (!set) { set = new Set(); state._pendingByParent.set(parentUri, set); }
-    set.add(uri);
-  }
-}
-
-function unindexPendingParents(state, uri, missingParents) {
-  for (const parentUri of missingParents) {
+function unindexPendingUri(state, uri) {
+  const prevParents = state._pendingUriParents.get(uri);
+  if (!prevParents) return;
+  for (const parentUri of prevParents) {
     const set = state._pendingByParent.get(parentUri);
     if (!set) continue;
     set.delete(uri);
     if (set.size === 0) state._pendingByParent.delete(parentUri);
   }
+  state._pendingUriParents.delete(uri);
 }
 
-function putPendingEntry(state, item) {
-  const prev = state.pending.get(item.uri);
-  if (prev) unindexPendingParents(state, item.uri, prev.missingParents);
-  state.pending.set(item.uri, item);
-  indexPendingParents(state, item.uri, item.missingParents);
+function materializePendingUri(state, uri) {
+  unindexPendingUri(state, uri);
+  const m = state._pendingSources.get(uri);
+  if (!m || m.size === 0) {
+    state.pending.delete(uri);
+    return;
+  }
+  let winK = null, winE = null;
+  const parentSet = new Set();
+  for (const [k, rec] of m) {
+    if (!winE || rec.ingestSeq > winE.ingestSeq || (rec.ingestSeq === winE.ingestSeq && srcKeyStr(k) > srcKeyStr(winK))) {
+      winK = k;
+      winE = rec;
+    }
+    for (const p of rec.item.missingParents) parentSet.add(p);
+  }
+  state.pending.set(uri, winE.item);
+  if (parentSet.size > 0) {
+    state._pendingUriParents.set(uri, parentSet);
+    for (const parentUri of parentSet) {
+      let set = state._pendingByParent.get(parentUri);
+      if (!set) { set = new Set(); state._pendingByParent.set(parentUri, set); }
+      set.add(uri);
+    }
+  }
 }
 
-function deletePendingEntry(state, uri) {
-  const prev = state.pending.get(uri);
-  if (!prev) return null;
-  state.pending.delete(uri);
-  unindexPendingParents(state, uri, prev.missingParents);
-  return prev;
+function setPendingSourceEntry(state, uri, srcKey, rec) {
+  let m = state._pendingSources.get(uri);
+  if (rec === ABSENT) {
+    if (m) {
+      m.delete(srcKey);
+      if (m.size === 0) state._pendingSources.delete(uri);
+    }
+  } else {
+    if (!m) { m = new Map(); state._pendingSources.set(uri, m); }
+    m.set(srcKey, rec);
+  }
+  materializePendingUri(state, uri);
 }
 
-function updatePendingMissingParents(state, item, newMissing) {
-  unindexPendingParents(state, item.uri, item.missingParents);
-  item.missingParents = newMissing;
-  indexPendingParents(state, item.uri, newMissing);
+function countAllPendingEntries(state) {
+  let n = 0;
+  for (const m of state._pendingSources.values()) n += m.size;
+  return n;
+}
+
+function allPendingEntriesOldestFirst(state) {
+  const out = [];
+  for (const [uri, m] of state._pendingSources) {
+    for (const [srcKey, rec] of m) out.push({ uri, srcKey, rec });
+  }
+  out.sort((a, b) => a.rec.ingestSeq - b.rec.ingestSeq);
+  return out;
 }
 
 function rebuildPendingIndex(state) {
+  state.pending.clear();
   state._pendingByParent.clear();
-  for (const [uri, item] of state.pending) indexPendingParents(state, uri, item.missingParents);
+  state._pendingUriParents.clear();
+  for (const uri of state._pendingSources.keys()) materializePendingUri(state, uri);
 }
 
 const snapshotState = (s) => ({
@@ -598,6 +632,7 @@ const snapshotState = (s) => ({
   pendingStats: { ...s.pendingStats }, reseedRequired: new Map(s.reseedRequired),
   revokedDelegationIds: new Set(s.revokedDelegationIds ?? []),
   rejected: [...s.rejected], _sources: cloneSources(s._sources),
+  _pendingSources: clonePendingSources(s._pendingSources),
   _history: new Map([...s._history].map(([k, v]) => [k, cloneHistRec(v)])),
   _ingestSeq: s._ingestSeq,
 });
@@ -607,8 +642,12 @@ function restoreState(s, snap) {
     s[key].clear();
     if (snap[key]) for (const [k, v] of snap[key]) s[key].set(k, v);
   }
-  s.pending.clear();
-  if (snap.pending) for (const [k, v] of snap.pending) s.pending.set(k, clonePendingItem(v));
+  s._pendingSources.clear();
+  if (snap._pendingSources) {
+    for (const [u, m] of snap._pendingSources) {
+      s._pendingSources.set(u, new Map([...m].map(([k, r]) => [k, clonePendingRec(r)])));
+    }
+  }
   rebuildPendingIndex(s);
   if (snap.pendingStats) Object.assign(s.pendingStats, snap.pendingStats);
   if (s.revokedDelegationIds) {
@@ -640,7 +679,9 @@ function setSourceEntry(state, bucket, uri, srcKey, rec) {
   }
 }
 
-const undoOpKey = (op) => (op.kind === "bucket" ? `b:${op.bucket}:${srcKeyStr(op.srcKey)}:${op.uri}` : `p:${op.uri}`);
+const undoOpKey = (op) => (op.kind === "bucket"
+  ? `b:${op.bucket}:${srcKeyStr(op.srcKey)}:${op.uri}`
+  : `p:${srcKeyStr(op.srcKey)}:${op.uri}`);
 
 function coalesceUndoOps(targetMap, ops) {
   for (const op of ops) {
@@ -654,12 +695,13 @@ function applyUndoOps(state, hsKey, ops) {
     const op = ops[i];
     if (op.kind === "bucket") {
       setSourceEntry(state, op.bucket, op.uri, op.srcKey, op.prevRec);
-    } else if (op.kind === "pending") {
-      if (op.prevItem === ABSENT) {
-        if (state.pending.get(op.uri)?.hsKey === hsKey) deletePendingEntry(state, op.uri);
-      } else if (op.prevItem.hsKey === hsKey) {
-        putPendingEntry(state, clonePendingItem(op.prevItem));
-      }
+    } else if (op.kind === "pending" && (op.srcKey === hsKey || op.srcKey === DIRECT_SRC)) {
+      setPendingSourceEntry(
+        state,
+        op.uri,
+        op.srcKey,
+        op.prevRec === ABSENT ? ABSENT : clonePendingRec(op.prevRec),
+      );
     }
   }
 }
@@ -941,6 +983,9 @@ function getMissingParents(state, record, authContext) {
     case "common-knowledge.release.v1": {
       need(record.project_uri, authContext?.project);
       if (record.experiment_uri != null) need(record.experiment_uri, authContext?.experiment);
+      if (record.source_checkpoint_uri != null) {
+        need(record.source_checkpoint_uri, authContext?.sourceCheckpoint ?? authContext?.parentCheckpoint);
+      }
       if (record.parent_release_uri != null) need(record.parent_release_uri, authContext?.parentRelease);
       break;
     }
@@ -1015,6 +1060,37 @@ function verifyStage2ParentAuthorization(state, record, authContext, effectiveNo
   const recUri = (r) => (r && typeof r.author_pubkey === "string" && typeof r.signature?.canonical_storage_path === "string"
     ? `pubky://${r.author_pubkey}${r.signature.canonical_storage_path}` : null);
 
+  const TRAINED_RELEASE_KINDS = new Set(["base_model", "fine_tuned_model", "lora_adapter", "quantized_gguf"]);
+
+  const verifyReleaseSourceCheckpoint = (relRec, projEntry, expEntry, ckptOverride, label) => {
+    const isTrained = relRec.experiment_uri != null || TRAINED_RELEASE_KINDS.has(relRec.release_kind);
+    if (!isTrained) {
+      assertI(
+        relRec.source_checkpoint_uri == null && relRec.source_checkpoint_blake3 == null && relRec.source_bundle_merkle_blake3 == null,
+        `untrained ReleaseRecord cannot carry source_checkpoint fields for ${label}`,
+      );
+      return null;
+    }
+    assertI(expEntry !== null, `trained ReleaseRecord requires verified ExperimentRecord for ${label}`);
+    assertI(
+      typeof relRec.source_checkpoint_uri === "string" && relRec.source_checkpoint_uri.length > 0,
+      `trained ReleaseRecord requires source_checkpoint_uri for ${label}`,
+    );
+    const ckpt = resolveAuthorizedTarget(relRec.source_checkpoint_uri, ckptOverride, projEntry, expEntry, "checkpoint", label);
+    assertI(
+      ckpt.record.project_uri === relRec.project_uri
+        && ckpt.record.experiment_uri === relRec.experiment_uri
+        && ckpt.record.experiment_record_blake3 === expEntry.recordBlake3,
+      `ReleaseRecord source_checkpoint lineage disagrees with project/experiment for ${label}`,
+    );
+    assertI(
+      relRec.source_checkpoint_blake3 === ckpt.recordBlake3
+        && relRec.source_bundle_merkle_blake3 === ckpt.record.bundle_merkle_blake3,
+      `ReleaseRecord source_checkpoint hash mismatch for ${label}`,
+    );
+    return ckpt;
+  };
+
   const authorizeOverridePublisher = (targetEntry, projEntry, expEntry, visited = new Set()) => {
     if (!targetEntry.fromOverride || visited.has(targetEntry.uri)) return;
     visited.add(targetEntry.uri);
@@ -1022,6 +1098,12 @@ function verifyStage2ParentAuthorization(state, record, authContext, effectiveNo
     const tExp = expEntry ?? (tRec.experiment_uri != null
       ? resolveAuthorizedExperiment(tRec.experiment_uri, tRec.experiment_uri === recUri(authContext?.experiment) ? authContext.experiment : null, projEntry, tRec.schema_version)
       : null);
+    if (tRec.schema_version === "common-knowledge.release.v1") {
+      const ckptOv = tRec.source_checkpoint_uri === recUri(authContext?.sourceCheckpoint)
+        ? authContext.sourceCheckpoint
+        : (tRec.source_checkpoint_uri === recUri(authContext?.parentReleaseCheckpoint) ? authContext.parentReleaseCheckpoint : null);
+      verifyReleaseSourceCheckpoint(tRec, projEntry, tExp, ckptOv, `${tRec.schema_version} override`);
+    }
     const tParentCkpt = tRec.parent_checkpoint_uri != null ? resolveRec(tRec.parent_checkpoint_uri) : null;
     const tParentRel = tRec.parent_release_uri != null ? resolveRec(tRec.parent_release_uri) : null;
     verifyPublisherAuthorization(tRec, {
@@ -1081,6 +1163,15 @@ function verifyStage2ParentAuthorization(state, record, authContext, effectiveNo
     let parentRelProjEntry = null;
     let parentRelExpEntry = null;
     let parentRelCkptEntry = null;
+    if (record.schema_version === "common-knowledge.release.v1") {
+      verifyReleaseSourceCheckpoint(
+        record,
+        pe,
+        ee,
+        authContext?.sourceCheckpoint ?? authContext?.parentCheckpoint,
+        "ReleaseRecord",
+      );
+    }
     if (record.parent_release_uri != null) {
       parentReleaseEntry = entryOrCtx(record.parent_release_uri, authContext?.parentRelease);
       assertI(parentReleaseEntry?.record.schema_version === "common-knowledge.release.v1", "verified parent ReleaseRecord required");
@@ -1089,9 +1180,13 @@ function verifyStage2ParentAuthorization(state, record, authContext, effectiveNo
       parentRelExpEntry = rRec.experiment_uri != null
         ? (rRec.experiment_uri === ee?.uri ? ee : resolveAuthorizedExperiment(rRec.experiment_uri, authContext?.parentReleaseExperiment, parentRelProjEntry, "parentRelease"))
         : null;
-      if (rRec.source_checkpoint_uri != null) {
-        parentRelCkptEntry = resolveAuthorizedTarget(rRec.source_checkpoint_uri, authContext?.parentReleaseCheckpoint, parentRelProjEntry, parentRelExpEntry, "checkpoint", "parentRelease");
-      }
+      parentRelCkptEntry = verifyReleaseSourceCheckpoint(
+        rRec,
+        parentRelProjEntry,
+        parentRelExpEntry,
+        authContext?.parentReleaseCheckpoint,
+        "parentRelease",
+      );
       if (parentReleaseEntry.fromOverride) authorizeOverridePublisher(parentReleaseEntry, parentRelProjEntry, parentRelExpEntry);
     }
     const parentCheckpoint = parentCheckpointEntry?.record ?? null;
@@ -1183,67 +1278,78 @@ function runStage3Validation(record) {
 }
 
 function pruneExpiredPending(state, effectiveNow, pendingTtlUs) {
-  for (const [uri, item] of [...state.pending.entries()]) {
-    if (effectiveNow - item.enqueuedAtUs > pendingTtlUs) {
-      deletePendingEntry(state, uri);
-      state.pendingStats.evictedExpired += 1;
+  for (const [uri, m] of [...state._pendingSources.entries()]) {
+    for (const [srcKey, rec] of [...m.entries()]) {
+      if (effectiveNow - rec.item.enqueuedAtUs > pendingTtlUs) {
+        setPendingSourceEntry(state, uri, srcKey, ABSENT);
+        state.pendingStats.evictedExpired += 1;
+      }
     }
   }
 }
 
-function enqueuePendingChild(state, item, limits) {
+function enqueuePendingChild(state, item, srcKey, limits) {
   const { maxPendingRecords, maxPendingPerAuthor, maxPendingPerHomeserver } = limits;
   const ops = [];
-  const priorSame = state.pending.get(item.uri);
-  if (priorSame) deletePendingEntry(state, item.uri);
+  const prevOwn = state._pendingSources.get(item.uri)?.get(srcKey) ?? ABSENT;
+  if (prevOwn !== ABSENT) setPendingSourceEntry(state, item.uri, srcKey, ABSENT);
 
-  // Per-author quota: evict ONLY this author's oldest pending record.
-  let authorCount = 0;
-  for (const v of state.pending.values()) if (v.author === item.author) authorCount += 1;
-  while (authorCount >= maxPendingPerAuthor) {
-    let victim = null;
-    for (const v of state.pending.values()) { if (v.author === item.author) { victim = v; break; } }
-    if (!victim) break;
-    deletePendingEntry(state, victim.uri);
+  const evictEntry = (victim) => {
+    setPendingSourceEntry(state, victim.uri, victim.srcKey, ABSENT);
     state.pendingStats.evictedCapacity += 1;
+    if (victim.srcKey !== DIRECT_SRC) {
+      const undo = { kind: "pending", uri: victim.uri, srcKey: victim.srcKey, prevRec: victim.rec };
+      if (victim.srcKey === srcKey && item.hsKey !== null) ops.push(undo);
+      else appendUndoOpToHsLatest(state, victim.srcKey, undo);
+    }
+  };
+
+  // Per-author quota: evict ONLY this author's oldest pending record (preferring same owner first).
+  const pickAuthorVictim = () => {
+    const all = allPendingEntriesOldestFirst(state);
+    return all.find((e) => e.rec.item.author === item.author && e.srcKey === srcKey)
+      ?? all.find((e) => e.rec.item.author === item.author)
+      ?? null;
+  };
+  let authorCount = 0;
+  for (const m of state._pendingSources.values()) {
+    for (const rec of m.values()) if (rec.item.author === item.author) authorCount += 1;
+  }
+  while (authorCount >= maxPendingPerAuthor) {
+    const victim = pickAuthorVictim();
+    if (!victim) break;
+    evictEntry(victim);
     authorCount -= 1;
-    if (victim.hsKey !== null && victim.hsKey === item.hsKey) ops.push({ kind: "pending", uri: victim.uri, prevItem: victim });
   }
 
   // Per-homeserver quota: evict ONLY this homeserver's oldest pending record.
   if (item.hsKey !== null) {
     let hsCount = 0;
-    for (const v of state.pending.values()) if (v.hsKey === item.hsKey) hsCount += 1;
+    for (const m of state._pendingSources.values()) if (m.has(item.hsKey)) hsCount += 1;
     while (hsCount >= maxPendingPerHomeserver) {
-      let victim = null;
-      for (const v of state.pending.values()) { if (v.hsKey === item.hsKey) { victim = v; break; } }
+      const victim = allPendingEntriesOldestFirst(state).find((e) => e.srcKey === item.hsKey) ?? null;
       if (!victim) break;
-      deletePendingEntry(state, victim.uri);
-      state.pendingStats.evictedCapacity += 1;
+      evictEntry(victim);
       hsCount -= 1;
-      ops.push({ kind: "pending", uri: victim.uri, prevItem: victim });
     }
   }
 
-  // Global quota: evict the oldest entry from the highest-occupancy author so floods cannot starve other authors.
-  while (state.pending.size >= maxPendingRecords) {
-    const counts = new Map();
-    for (const v of state.pending.values()) counts.set(v.author, (counts.get(v.author) ?? 0) + 1);
-    let maxAuthor = null, maxCount = 0;
-    for (const [a, c] of counts) if (c > maxCount) { maxCount = c; maxAuthor = a; }
-    let victim = null;
-    for (const v of state.pending.values()) { if (v.author === maxAuthor) { victim = v; break; } }
-    if (!victim) break;
-    deletePendingEntry(state, victim.uri);
-    state.pendingStats.evictedCapacity += 1;
-    if (victim.hsKey !== null && victim.hsKey === item.hsKey) ops.push({ kind: "pending", uri: victim.uri, prevItem: victim });
+  // Global quota: NEVER evict other compliant authors; only self-evict from incoming author or homeserver.
+  while (countAllPendingEntries(state) >= maxPendingRecords) {
+    const victim = pickAuthorVictim()
+      ?? (item.hsKey !== null ? (allPendingEntriesOldestFirst(state).find((e) => e.srcKey === item.hsKey) ?? null) : null);
+    if (!victim) {
+      state.pendingStats.evictedCapacity += 1;
+      return { admitted: false, ops };
+    }
+    evictEntry(victim);
   }
 
-  putPendingEntry(state, item);
+  setPendingSourceEntry(state, item.uri, srcKey, { item, ingestSeq: ++state._ingestSeq });
   if (item.hsKey !== null) {
-    ops.push({ kind: "pending", uri: item.uri, prevItem: (priorSame && priorSame.hsKey === item.hsKey) ? priorSame : ABSENT });
+    ops.push({ kind: "pending", uri: item.uri, srcKey, prevRec: prevOwn });
   }
-  return ops;
+  return { admitted: true, ops };
 }
 
 export function createCommonKnowledgeDomain(opts = {}) {
@@ -1268,7 +1374,8 @@ export function createCommonKnowledgeDomain(opts = {}) {
       records: new Map(), tags: new Map(), collections: new Map(), mutes: new Map(), follows: new Map(),
       pending: new Map(), pendingStats: { evictedCapacity: 0, evictedExpired: 0, replayedAccepted: 0, replayedRejected: 0 },
       reseedRequired: new Map(), revokedDelegationIds: new Set(),
-      rejected: [], cursors: new Map(), _history: new Map(), _sources: emptyOwn(), _pendingByParent: new Map(), _ingestSeq: 0,
+      rejected: [], cursors: new Map(), _history: new Map(), _sources: emptyOwn(),
+      _pendingSources: new Map(), _pendingByParent: new Map(), _pendingUriParents: new Map(), _ingestSeq: 0,
     }),
     snapshotState, restoreState, queryState: queryDiscoveryState, paginateHomeserverList, crawlShardedListing, matchesHash: matchesBlake3Hash,
 
@@ -1282,8 +1389,8 @@ export function createCommonKnowledgeDomain(opts = {}) {
           if (state._sources[b].get(uri)?.has(homeserverKey)) setSourceEntry(state, b, uri, homeserverKey, ABSENT);
         }
       }
-      for (const [uri, item] of [...state.pending.entries()]) {
-        if (item.hsKey === homeserverKey) deletePendingEntry(state, uri);
+      for (const uri of [...state._pendingSources.keys()]) {
+        if (state._pendingSources.get(uri)?.has(homeserverKey)) setPendingSourceEntry(state, uri, homeserverKey, ABSENT);
       }
     },
 
@@ -1336,7 +1443,7 @@ export function createCommonKnowledgeDomain(opts = {}) {
     },
 
     reduce(state, event) {
-      const { type, fetchedUri, path, rawBytes, etag = null, contentHash = null, nowUnixUs = undefined, authContext = null } = event;
+      const { type, fetchedUri, path, rawBytes, etag = null, contentHash = null, nowUnixUs = undefined, authContext = null, allowPending = true } = event;
       const origin = parseAndBindOrigin(fetchedUri, path), effectivePath = origin.path;
 
       if (type === "DEL") {
@@ -1349,10 +1456,17 @@ export function createCommonKnowledgeDomain(opts = {}) {
         }
         const ops = [];
         if (bucket === "records") {
-          const pend = state.pending.get(fetchedUri);
-          if (pend && (pend.hsKey === guard.hsKey || pend.hsKey === null)) {
-            deletePendingEntry(state, fetchedUri);
-            if (pend.hsKey === guard.hsKey) ops.push({ kind: "pending", uri: fetchedUri, prevItem: pend });
+          const srcKey = guard ? guard.hsKey : DIRECT_SRC;
+          const pm = state._pendingSources.get(fetchedUri);
+          const preOwn = pm && pm.has(srcKey) ? pm.get(srcKey) : ABSENT;
+          const preDirect = srcKey !== DIRECT_SRC && pm && pm.has(DIRECT_SRC) ? pm.get(DIRECT_SRC) : ABSENT;
+          if (preOwn !== ABSENT) {
+            setPendingSourceEntry(state, fetchedUri, srcKey, ABSENT);
+            if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey, prevRec: preOwn });
+          }
+          if (preDirect !== ABSENT) {
+            setPendingSourceEntry(state, fetchedUri, DIRECT_SRC, ABSENT);
+            if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey: DIRECT_SRC, prevRec: preDirect });
           }
         }
         const bucketOps = recordBucketMutation(state, guard, bucket, fetchedUri, ABSENT, true);
@@ -1429,12 +1543,19 @@ export function createCommonKnowledgeDomain(opts = {}) {
       if (missingParents.length > 0) {
         // Validate Stage 3 before buffering so malformed/unsigned/SPDX-violating records never poison the queue.
         runStage3Validation(record);
-        const pendingOps = enqueuePendingChild(state, {
+        if (!allowPending) {
+          return { accepted: false, action: "missing_parent", uri: fetchedUri, missingParents };
+        }
+        const srcKey = guard ? guard.hsKey : DIRECT_SRC;
+        const { admitted, ops: pendingOps } = enqueuePendingChild(state, {
           uri: fetchedUri, entry, missingParents, enqueuedAtUs: effectiveNow,
           hsKey: guard?.hsKey ?? null, author: record.author_pubkey,
           revokedDelegationIds: effectiveRevoked ? new Set(effectiveRevoked) : null,
-        }, pendingLimits);
+        }, srcKey, pendingLimits);
         commitCursorSnapshot(state, guard, pendingOps, rollbackCfg);
+        if (!admitted) {
+          return { accepted: false, action: "pending_capacity_full", uri: fetchedUri, missingParents };
+        }
         return { accepted: true, action: "pending_parent", uri: fetchedUri, missingParents };
       }
 
@@ -1445,15 +1566,16 @@ export function createCommonKnowledgeDomain(opts = {}) {
       runStage3Validation(record);
 
       const ops = [];
-      const selfPend = deletePendingEntry(state, fetchedUri);
-      if (selfPend && selfPend.hsKey !== null) {
-        const selfUndo = { kind: "pending", uri: fetchedUri, prevItem: selfPend };
-        if (guard && selfPend.hsKey === guard.hsKey) ops.push(selfUndo);
-        else appendUndoOpToHsLatest(state, selfPend.hsKey, selfUndo);
+      const ownSrcKey = guard ? guard.hsKey : DIRECT_SRC;
+      const ownPend = state._pendingSources.get(fetchedUri)?.get(ownSrcKey) ?? ABSENT;
+      if (ownPend !== ABSENT) {
+        setPendingSourceEntry(state, fetchedUri, ownSrcKey, ABSENT);
+        if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey: ownSrcKey, prevRec: ownPend });
       }
       for (const op of recordBucketMutation(state, guard, "records", fetchedUri, entry)) ops.push(op);
 
       const replayedAccepted = [], replayedRejected = [];
+      const replayedAcceptedSet = new Set();
       const worklist = [fetchedUri];
       const maxCascadeSteps = Math.max(maxPendingRecords + 1, 64);
       let steps = 0;
@@ -1463,39 +1585,47 @@ export function createCommonKnowledgeDomain(opts = {}) {
         const dependents = state._pendingByParent.get(arrivedUri);
         if (!dependents || dependents.size === 0) continue;
         for (const childUri of [...dependents]) {
-          const item = state.pending.get(childUri);
-          if (!item) continue;
-          const stillMissing = getMissingParents(state, item.entry.record, null);
-          if (stillMissing.length > 0) {
-            updatePendingMissingParents(state, item, stillMissing);
-            continue;
-          }
-          deletePendingEntry(state, childUri);
-          const childRevoked = mergeRevokedIds(effectiveRevoked, item.revokedDelegationIds);
-          const childPendingUndo = item.hsKey !== null ? { kind: "pending", uri: childUri, prevItem: item } : null;
-          if (childPendingUndo) {
-            if (guard && item.hsKey === guard.hsKey) ops.push(childPendingUndo);
-            else appendUndoOpToHsLatest(state, item.hsKey, childPendingUndo);
-          }
-          try {
-            verifyStage2ParentAuthorization(
-              state,
-              item.entry.record,
-              childRevoked ? { revokedDelegationIds: childRevoked } : null,
-              effectiveNow,
-            );
-            const childGuard = item.hsKey !== null ? { hsKey: item.hsKey } : null;
-            const childOps = recordBucketMutation(state, childGuard, "records", childUri, item.entry);
-            for (const op of childOps) {
-              if (guard && item.hsKey === guard.hsKey) ops.push(op);
-              else if (item.hsKey !== null) appendUndoOpToHsLatest(state, item.hsKey, op);
+          const ownerMap = state._pendingSources.get(childUri);
+          if (!ownerMap || ownerMap.size === 0) continue;
+          for (const [childSrcKey, childRec] of [...ownerMap.entries()]) {
+            const item = childRec.item;
+            const stillMissing = getMissingParents(state, item.entry.record, null);
+            if (stillMissing.length > 0) {
+              item.missingParents = stillMissing;
+              materializePendingUri(state, childUri);
+              continue;
             }
-            state.pendingStats.replayedAccepted += 1;
-            replayedAccepted.push(childUri);
-            worklist.push(childUri);
-          } catch (replayErr) {
-            state.pendingStats.replayedRejected += 1;
-            replayedRejected.push({ uri: childUri, reason: replayErr.message });
+            setPendingSourceEntry(state, childUri, childSrcKey, ABSENT);
+            const childRevoked = mergeRevokedIds(effectiveRevoked, item.revokedDelegationIds);
+            const childHsKey = childSrcKey === DIRECT_SRC ? null : childSrcKey;
+            if (childHsKey !== null) {
+              const childPendingUndo = { kind: "pending", uri: childUri, srcKey: childSrcKey, prevRec: childRec };
+              if (guard && childHsKey === guard.hsKey) ops.push(childPendingUndo);
+              else appendUndoOpToHsLatest(state, childHsKey, childPendingUndo);
+            }
+            try {
+              verifyStage2ParentAuthorization(
+                state,
+                item.entry.record,
+                childRevoked ? { revokedDelegationIds: childRevoked } : null,
+                effectiveNow,
+              );
+              const childGuard = childHsKey !== null ? { hsKey: childHsKey } : null;
+              const childOps = recordBucketMutation(state, childGuard, "records", childUri, item.entry);
+              for (const op of childOps) {
+                if (guard && childHsKey === guard.hsKey) ops.push(op);
+                else if (childHsKey !== null) appendUndoOpToHsLatest(state, childHsKey, op);
+              }
+              state.pendingStats.replayedAccepted += 1;
+              if (!replayedAcceptedSet.has(childUri)) {
+                replayedAcceptedSet.add(childUri);
+                replayedAccepted.push(childUri);
+                worklist.push(childUri);
+              }
+            } catch (replayErr) {
+              state.pendingStats.replayedRejected += 1;
+              replayedRejected.push({ uri: childUri, reason: replayErr.message });
+            }
           }
         }
       }
@@ -1573,10 +1703,9 @@ export function createCommonKnowledgeDomain(opts = {}) {
         try {
           const sm = state._sources.records.get(uri), prevDirect = sm && sm.has(DIRECT_SRC) ? sm.get(DIRECT_SRC) : ABSENT;
           const fetched = await fetchCanonicalUri(uri);
-          const res = this.reduce(state, { type: "PUT", fetchedUri: uri, path, rawBytes: fetched.rawBytes, etag: fetched.etag ?? null, authContext, nowUnixUs });
+          const res = this.reduce(state, { type: "PUT", fetchedUri: uri, path, rawBytes: fetched.rawBytes, etag: fetched.etag ?? null, authContext, nowUnixUs, allowPending: false });
           if (!res.entry) {
-            deletePendingEntry(state, uri);
-            rejected.push({ uri, reason: res.action === "pending_parent" ? "missing required parent record" : "record not indexed" }); continue;
+            rejected.push({ uri, reason: (res.action === "missing_parent" || res.action === "pending_parent") ? "missing required parent record" : "record not indexed" }); continue;
           }
           if (isRecordMuted(res.entry.record, uri, muted)) {
             setSourceEntry(state, "records", uri, DIRECT_SRC, prevDirect);

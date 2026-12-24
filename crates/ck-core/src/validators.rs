@@ -926,8 +926,19 @@ pub fn validate_parquet_file(path: &Path) -> Result<(), ValidationError> {
     validate_parquet_stream(&mut f, tot, &sample)
 }
 
+const MAX_CDX_DEPTH: usize = 32;
+const MAX_CDX_TOTAL_COMPONENTS: usize = 65_536;
+
 fn is_forbidden_ring3_component(s: &str) -> bool {
     let low = s.to_ascii_lowercase();
+    if low == "nvidia"
+        || low == "cuda"
+        || low.contains("/nvidia/")
+        || low.contains("/cuda/")
+        || low.starts_with("com.nvidia")
+    {
+        return true;
+    }
     const PREFIXES: &[&str] = &[
         "nvidia-", "nvidia_", "cuda-", "cuda_", "cudnn", "cublas", "nccl", "tensorrt", "nvml",
         "cu11", "cu12", "triton-",
@@ -947,6 +958,12 @@ fn validate_cdx_license_entries(
             entry.as_object().is_some(),
             "CycloneDX license entry not object",
         )?;
+        let has_expr = entry.get("expression").is_some();
+        let has_lic = entry.get("license").is_some();
+        ensure(
+            !(has_expr && has_lic),
+            "CycloneDX license entry cannot specify both expression and license",
+        )?;
         if let Some(expr) = entry.get("expression").and_then(JsonValue::as_str) {
             validate_spdx_expression(expr, category).map_err(|e| verr(e.message))?;
         } else if let Some(lic) = entry.get("license").filter(|v| v.as_object().is_some()) {
@@ -959,6 +976,68 @@ fn validate_cdx_license_entries(
             return Err(verr(
                 "CycloneDX license entry must specify SPDX expression or license.id",
             ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_cdx_component(
+    comp: &JsonValue,
+    depth: usize,
+    total: &mut usize,
+) -> Result<(), ValidationError> {
+    ensure(
+        depth <= MAX_CDX_DEPTH,
+        "CycloneDX component nesting depth > 32",
+    )?;
+    *total += 1;
+    ensure(
+        *total <= MAX_CDX_TOTAL_COMPONENTS,
+        "CycloneDX total components > 65,536",
+    )?;
+    ensure(comp.as_object().is_some(), "CycloneDX component not object")?;
+    let name = some_or(
+        comp.get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty()),
+        "CycloneDX component missing non-empty name",
+    )?;
+    ensure(
+        !is_forbidden_ring3_component(name),
+        "CycloneDX component rejected by OL9 Ring 3 vendor ban",
+    )?;
+    if let Some(group_val) = comp.get("group").filter(|v| !matches!(v, JsonValue::Null)) {
+        let group = some_or(
+            group_val.as_str(),
+            "CycloneDX component group must be string",
+        )?;
+        ensure(
+            !is_forbidden_ring3_component(group),
+            "CycloneDX component group rejected by OL9 Ring 3 vendor ban",
+        )?;
+    }
+    if let Some(purl_val) = comp.get("purl").filter(|v| !matches!(v, JsonValue::Null)) {
+        let purl = some_or(purl_val.as_str(), "CycloneDX component purl must be string")?;
+        ensure(
+            !is_forbidden_ring3_component(purl),
+            "CycloneDX component purl rejected by OL9 Ring 3 vendor ban",
+        )?;
+    }
+    let lics = some_or(
+        comp.get("licenses").and_then(JsonValue::as_array),
+        "CycloneDX component missing licenses array",
+    )?;
+    validate_cdx_license_entries(lics, LicenseCategory::ThirdPartyCode)?;
+    if let Some(children_val) = comp
+        .get("components")
+        .filter(|v| !matches!(v, JsonValue::Null))
+    {
+        let children = some_or(
+            children_val.as_array(),
+            "CycloneDX nested components must be array",
+        )?;
+        for child in children {
+            validate_cdx_component(child, depth + 1, total)?;
         }
     }
     Ok(())
@@ -977,45 +1056,42 @@ pub fn validate_cyclonedx_sbom_json(val: &JsonValue) -> Result<(), ValidationErr
         val.get("specVersion").and_then(JsonValue::as_str) == Some("1.6"),
         "CycloneDX SBOM requires specVersion == '1.6'",
     )?;
-    if let Some(meta_lics) = val
+    let mut total = 0usize;
+    if let Some(meta_val) = val
         .get("metadata")
-        .and_then(|m| m.get("component"))
-        .and_then(|c| c.get("licenses"))
-        .and_then(JsonValue::as_array)
+        .filter(|v| !matches!(v, JsonValue::Null))
     {
-        validate_cdx_license_entries(meta_lics, LicenseCategory::ThirdPartyCode)?;
+        ensure(
+            meta_val.as_object().is_some(),
+            "CycloneDX metadata must be object",
+        )?;
+        if let Some(meta_lics_val) = meta_val
+            .get("licenses")
+            .filter(|v| !matches!(v, JsonValue::Null))
+        {
+            let meta_lics = some_or(
+                meta_lics_val.as_array(),
+                "CycloneDX metadata.licenses must be array",
+            )?;
+            validate_cdx_license_entries(meta_lics, LicenseCategory::ThirdPartyCode)?;
+        }
+        if let Some(meta_comp) = meta_val
+            .get("component")
+            .filter(|v| !matches!(v, JsonValue::Null))
+        {
+            validate_cdx_component(meta_comp, 0, &mut total)?;
+        }
     }
     let components = some_or(
         val.get("components").and_then(JsonValue::as_array),
         "CycloneDX SBOM requires components array",
     )?;
     ensure(
-        !components.is_empty() && components.len() <= 65_536,
+        !components.is_empty(),
         "CycloneDX SBOM components must contain 1..=65,536 entries",
     )?;
     for comp in components {
-        ensure(comp.as_object().is_some(), "CycloneDX component not object")?;
-        let name = some_or(
-            comp.get("name")
-                .and_then(JsonValue::as_str)
-                .filter(|s| !s.is_empty()),
-            "CycloneDX component missing non-empty name",
-        )?;
-        ensure(
-            !is_forbidden_ring3_component(name),
-            "CycloneDX component rejected by OL9 Ring 3 vendor ban",
-        )?;
-        if let Some(purl) = comp.get("purl").and_then(JsonValue::as_str) {
-            ensure(
-                !is_forbidden_ring3_component(purl),
-                "CycloneDX component purl rejected by OL9 Ring 3 vendor ban",
-            )?;
-        }
-        let lics = some_or(
-            comp.get("licenses").and_then(JsonValue::as_array),
-            "CycloneDX component missing licenses array",
-        )?;
-        validate_cdx_license_entries(lics, LicenseCategory::ThirdPartyCode)?;
+        validate_cdx_component(comp, 0, &mut total)?;
     }
     Ok(())
 }

@@ -222,19 +222,17 @@ pub fn build_libtorrent_config(
         "127.0.0.1:0".into()
     };
     let cap = u32::try_from(node.max_upload_kbps / 8).unwrap_or(u32::MAX);
-    let mut ws = Vec::new();
+    // Validate mirror SSRF policy fail-closed, but keep libtorrent web_seeds empty so
+    // BEP 19 HTTPS retrieval stays exclusively in hardened Rust HttpMirrorClient.
     for m in b
         .transports
         .https_mirrors
         .iter()
         .filter(|m| m.bep19_webseed)
     {
-        ws.push(validate_web_seed_url_policy(
-            &m.base_url,
-            node.allow_private_ip_mirrors,
-        )?);
+        let _ = validate_web_seed_url_policy(&m.base_url, node.allow_private_ip_mirrors)?;
     }
-    let bridge = LibtorrentDhtBridgeConfig::new(&bt.btih_v2, listen, peers, ws)
+    let bridge = LibtorrentDhtBridgeConfig::new(&bt.btih_v2, listen, peers, Vec::new())
         .map_err(|e| P(e.to_string()))?;
     Ok(LibtorrentIsolationConfig {
         bridge,
@@ -332,10 +330,20 @@ impl Drop for TempDirGuard {
     }
 }
 
-struct ChildGuard(Vec<Child>);
+struct ChildGuard(BTreeMap<String, Child>);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        for ch in &mut self.0 {
+        for ch in self.0.values_mut() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+}
+
+struct SingleChildGuard(Option<Child>);
+impl Drop for SingleChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut ch) = self.0.take() {
             let _ = ch.kill();
             let _ = ch.wait();
         }
@@ -417,26 +425,36 @@ fn run_worker_with_deadline(
     timeout: Duration,
     output_cap: usize,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), P2pError> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| SU(format!("worker spawn: {e}")))?;
-    let out_h = child.stdout.take().map(|r| drain_bounded(r, output_cap));
-    let err_h = child.stderr.take().map(|r| drain_bounded(r, output_cap));
+    let mut guard = SingleChildGuard(Some(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| SU(format!("worker spawn: {e}")))?,
+    ));
+    let out_h = guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+        .map(|r| drain_bounded(r, output_cap));
+    let err_h = guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stderr.take())
+        .map(|r| drain_bounded(r, output_cap));
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = guard.0.as_mut().expect("child guard active").try_wait()? {
+            guard.0 = None;
             let stdout = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
             let stderr = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
             return Ok((status, stdout, stderr));
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_h.map(thread::JoinHandle::join);
-            let _ = err_h.map(thread::JoinHandle::join);
+            drop(guard);
+            // Detach pipe drainers on timeout so an inherited-pipe grandchild cannot hang kill/reap.
+            drop(out_h);
+            drop(err_h);
             return Err(R(format!(
                 "bt worker exceeded {}ms deadline and was killed",
                 timeout.as_millis()
@@ -688,7 +706,7 @@ pub fn run_seeding_loop(
         let _ = dht.bootstrap(&cfg.dht_bootstrap);
     }
 
-    let mut children = ChildGuard(Vec::new());
+    let mut children = ChildGuard(BTreeMap::new());
     let mut cfg_dir_guard = None;
     if let (Some(worker), Some(tdir)) = (&cfg.worker_script, &cfg.torrent_dir) {
         check_worker_script(worker)?;
@@ -730,7 +748,8 @@ pub fn run_seeding_loop(
             );
             let mut cmd = Command::new(&cfg.python_bin);
             cmd.args(&argv[1..]);
-            children.0.push(
+            children.0.insert(
+                bid.clone(),
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -750,7 +769,14 @@ pub fn run_seeding_loop(
         if stopped() {
             break;
         }
-        reports.push(run_seed_announce_once(reg, &dht, &cfg.dht_bootstrap)?);
+        let rep = run_seed_announce_once(reg, &dht, &cfg.dht_bootstrap)?;
+        for failed_bid in rep.failed.keys() {
+            if let Some(mut ch) = children.0.remove(failed_bid) {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+        reports.push(rep);
         cycle += 1;
         if cfg.max_cycles.is_some_and(|m| cycle >= m)
             || cfg.max_duration.is_some_and(|d| started.elapsed() >= d)

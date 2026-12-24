@@ -32,6 +32,7 @@ export interface DomainConfigOptions {
 export interface PublisherAuthContext {
   project?: Record<string, unknown> | null; experiment?: Record<string, unknown> | null;
   target?: Record<string, unknown> | null;
+  sourceCheckpoint?: Record<string, unknown> | null;
   parentCheckpoint?: Record<string, unknown> | null; parentProject?: Record<string, unknown> | null; parentExperiment?: Record<string, unknown> | null;
   newProject?: Record<string, unknown> | null; newExperiment?: Record<string, unknown> | null; newCheckpoint?: Record<string, unknown> | null;
   parentRelease?: Record<string, unknown> | null; parentReleaseProject?: Record<string, unknown> | null;
@@ -60,7 +61,7 @@ export interface DomainState {
 export interface ReduceEvent {
   type: "PUT" | "DEL"; fetchedUri: string; path?: string; rawBytes?: Uint8Array | string; etag?: string | null;
   contentHash?: string | null; nowUnixUs?: number; authContext?: PublisherAuthContext | null;
-  cursor?: string | bigint | number; homeserverKey?: string;
+  cursor?: string | bigint | number; homeserverKey?: string; allowPending?: boolean;
 }
 export interface ReduceResult {
   accepted: boolean; action: string; uri: string;
@@ -94,11 +95,11 @@ export interface CommonKnowledgeDomain {
   }): Promise<{ verified: IndexedRecordEntry[]; rejected: Array<{ uri: string; reason: string }>; usedSovereignFallback: boolean }>;
 }
 
-export const BANNED_ARTIFACT_EXTENSIONS: ReadonlySet<string>;
+export const BANNED_ARTIFACT_EXTENSIONS: readonly string[];
 export const BANNED_LOCATOR_SCHEMES: ReadonlySet<string>;
 export const COMMON_KNOWLEDGE_PATH_GROUPS: readonly PathGroup[];
 export const COMPACT_RECORD_MAX_BYTES: number;
-export const DATASET_AND_BASE_WEIGHTS_SPDX: ReadonlySet<string>;
+export const DATASET_AND_BASE_WEIGHTS_SPDX: readonly string[];
 export const DEFAULT_CHECKPOINT_STRIDE: number;
 export const DEFAULT_LIST_LIMIT: number;
 export const DEFAULT_MAX_CHECKPOINT_SNAPSHOTS: number;
@@ -107,7 +108,7 @@ export const DEFAULT_MAX_PENDING_PER_AUTHOR: number;
 export const DEFAULT_MAX_PENDING_PER_HOMESERVER: number;
 export const DEFAULT_MAX_PENDING_RECORDS: number;
 export const DEFAULT_PENDING_TTL_US: number;
-export const FIRST_PARTY_SPDX: ReadonlySet<string>;
+export const FIRST_PARTY_SPDX: readonly string[];
 export const MANIFEST_RECORD_MAX_BYTES: number;
 export const MAX_BIGINT_CURSOR: bigint;
 export const MAX_EVENT_STREAM_PATHS: number;
@@ -116,7 +117,7 @@ export const PRIVATE_OWNER_STREAM_PATHS: readonly string[];
 export const PUBLIC_DOMAIN_PROVENANCE: ReadonlySet<string>;
 export const PUBLIC_DOMAIN_SPDX: ReadonlySet<string>;
 export const PUBLIC_WOT_STREAM_PATHS: readonly string[];
-export const THIRD_PARTY_CODE_SPDX: ReadonlySet<string>;
+export const THIRD_PARTY_CODE_SPDX: readonly string[];
 
 export function blake3(input: Uint8Array | string): Uint8Array;
 export function blake3Hex(input: Uint8Array | string): string;
@@ -127,7 +128,7 @@ export function parseCanonicalStoragePath(path: string): ParsedCanonicalPath;
 export function stepBucket(step: number): string;
 export function dayBucket(unixMicros: number): string;
 export function resolveNowUnixUs(nowUnixUs?: number | null): number;
-export function z32Decode(s: string): Uint8Array;
+export function z32Decode(s: string, expectedBytes?: number): Uint8Array;
 export function isValidPubkyId(s: unknown): s is string;
 export function isValidSlugId(s: unknown): s is string;
 export function isValidTimestampId(s: unknown): s is string;
@@ -135,7 +136,7 @@ export function isValidHashId(s: unknown): s is string;
 export function crockfordDecodeTimestampId(id: string): number;
 export function crockfordEncodeHashId(hashBytes: Uint8Array): string;
 export function decodeCanonicalEd25519Sig(sigB64u: string): Uint8Array;
-export function ed25519VerifyStrict(pubKeyBytes: Uint8Array, msgBytes: Uint8Array, sigBytes: Uint8Array): boolean;
+export function ed25519VerifyStrict(pubKeyBytes: Uint8Array, sigBytes: Uint8Array, msgBytes: Uint8Array): void;
 export function recordCanonicalBlake3(record: Record<string, unknown>): string;
 export function computeBundleMerkleBlake3(entries: ReadonlyArray<Record<string, unknown>>): string;
 export function computeDatasetId(authorPubkey: string, projectSlug: string, shardsMerkleHex: string): string;
@@ -152,7 +153,7 @@ export function loadSchemaRegistry(schemasDir?: string): Map<string, Record<stri
 export function validateSchema(instance: unknown, schema: Record<string, unknown>, registry?: Map<string, Record<string, unknown>>): void;
 export function validateRecordSchema(record: Record<string, unknown>, registry?: Map<string, Record<string, unknown>>): void;
 export function evaluateSpdx(expr: string, category?: LicenseCategory, publicDomainProvenance?: string | null): string;
-export function evaluateSpdxWithLeaves(expr: string, category?: LicenseCategory, publicDomainProvenance?: string | null): { normalized: string; leaves: string[] };
+export function evaluateSpdxWithLeaves(expr: string, category?: LicenseCategory, publicDomainProvenance?: string | null): { chosen: string; leaves: Set<string> };
 export function evaluateCatalogLicense(expr: string): string;
 export function validateRecordSpdx(record: Record<string, unknown>): void;
 export function computeBlake3Etag(bytes: Uint8Array | string): string;

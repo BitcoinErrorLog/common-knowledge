@@ -10,78 +10,15 @@ import ipaddress
 import json
 import re
 import signal
-import socket
 import sys
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 EXIT_CODE_SEEDING_UNAVAILABLE = 24
 HEX40_RE = re.compile(r"\A[0-9a-f]{40}\Z")
 HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
-MAX_URL_LEN = 2048
-
-
-def _is_public_unicast_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip, ipaddress.IPv4Address):
-        a, b, c, _ = ip.packed
-        blocked = (
-            a in (0, 10, 127)
-            or a >= 224
-            or (a == 100 and 64 <= b <= 127)
-            or (a == 169 and b == 254)
-            or (a == 172 and 16 <= b <= 31)
-            or (a == 192 and (b == 168 or (b == 0 and c in (0, 2)) or (b == 88 and c == 99)))
-            or (a == 198 and (b in (18, 19) or (b == 51 and c == 100)))
-            or (a == 203 and b == 0 and c == 113)
-        )
-        return not blocked
-    segs = [int.from_bytes(ip.packed[i : i + 2], "big") for i in range(0, 16, 2)]
-    special = (
-        (segs[0] == 0x2001 and (segs[1] < 0x0200 or segs[1] == 0x0DB8))
-        or segs[0] == 0x2002
-        or (segs[0] == 0x3FFF and segs[1] < 0x1000)
-    )
-    return (segs[0] & 0xE000) == 0x2000 and not special
-
-
-def validate_web_seed_url(url: str, allow_private: bool, resolve_dns: bool = False) -> str:
-    if not isinstance(url, str) or not url or len(url) > MAX_URL_LEN:
-        raise ValueError("invalid web_seed URL length")
-    if "#" in url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
-        raise ValueError("web_seed URL contains fragment or control/whitespace character")
-    parts = urlsplit(url)
-    if parts.scheme == "https":
-        default_port = 443
-    elif parts.scheme == "http" and allow_private:
-        default_port = 80
-    else:
-        raise ValueError(f"non-https web_seed URL rejected: {url}")
-    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
-        raise ValueError("web_seed URL credentials forbidden")
-    host = parts.hostname
-    port = parts.port or default_port
-    if not host or not (1 <= port <= 65535):
-        raise ValueError("invalid web_seed host or port")
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        ip = None
-    if ip is not None:
-        if not allow_private and not _is_public_unicast_ip(ip):
-            raise ValueError(f"private/non-public web_seed IP rejected: {host}")
-    elif not allow_private and host.lower() in ("localhost", "localhost.localdomain"):
-        raise ValueError(f"private web_seed host rejected: {host}")
-    if resolve_dns and not allow_private:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        if not infos:
-            raise ValueError(f"web_seed DNS lookup returned no addresses: {host}")
-        for info in infos:
-            resolved = ipaddress.ip_address(info[4][0])
-            if not _is_public_unicast_ip(resolved):
-                raise ValueError(f"web_seed resolved to private/non-public IP: {resolved}")
-    return url
+FORBIDDEN_TORRENT_TOP_KEYS = (b"announce", b"announce-list", b"url-list", b"httpseeds", b"nodes")
 
 
 def _bdecode(raw: bytes, idx: int = 0) -> tuple[Any, int]:
@@ -134,8 +71,9 @@ def verify_bep52_v2_only_torrent(torrent_path: Path, expected_btih_v2: str) -> d
     info = top.get(b"info")
     if pos + 1 != len(raw) or info_raw is None or not isinstance(info, dict):
         raise ValueError("trailing bytes or missing info dict")
-    if b"announce" in top or b"announce-list" in top:
-        raise ValueError("torrent-embedded trackers (announce/announce-list) forbidden in isolated worker")
+    for fk in FORBIDDEN_TORRENT_TOP_KEYS:
+        if fk in top:
+            raise ValueError(f"torrent-embedded '{fk.decode('ascii')}' forbidden in isolated worker")
     if info.get(b"meta version") != 2 or b"pieces" in info or b"files" in info or not isinstance(info.get(b"file tree"), dict):
         raise ValueError("BEP 52 v2-only required (meta version=2, file tree present, no v1 pieces/files)")
     btih_v2 = hashlib.sha256(info_raw).hexdigest()
@@ -199,9 +137,7 @@ def _normalize_peers(cfg: dict[str, Any]) -> list[tuple[str, int]]:
     return peers
 
 
-def validate_isolation_config(
-    cfg: dict[str, Any], seed_mode: bool, allow_private_mirror: bool = False
-) -> dict[str, Any]:
+def validate_isolation_config(cfg: dict[str, Any], seed_mode: bool) -> dict[str, Any]:
     for flag in ("enable_dht", "enable_upnp", "enable_natpmp", "enable_lsd"):
         if cfg.get(flag) is not False:
             raise ValueError(f"libtorrent {flag} MUST be false")
@@ -221,17 +157,16 @@ def validate_isolation_config(
         if any(cfg.get(k) is not False for k in ("seed_mode", "upload_mode", "share_mode")):
             raise ValueError("zero-upload mode forbids seed_mode/upload_mode/share_mode")
     peers = _normalize_peers(cfg)
-    allow_priv = bool(allow_private_mirror or cfg.get("allow_private_web_seeds", False))
     raw_ws = cfg.get("web_seeds", [])
     if not isinstance(raw_ws, list):
         raise ValueError("web_seeds must be a list")
-    web_seeds = [validate_web_seed_url(u, allow_private=allow_priv, resolve_dns=False) for u in raw_ws]
+    if raw_ws:
+        raise ValueError("libtorrent web_seeds forbidden; BEP 19 HTTPS retrieval runs exclusively in Rust HttpMirrorClient")
     return {
         "btih_v2": btih,
         "listen_interfaces": listen,
         "injected_peers": peers,
-        "web_seeds": web_seeds,
-        "allow_private_web_seeds": allow_priv,
+        "web_seeds": [],
         "max_connections": max(1, int(cfg.get("max_connections", 32))),
         "max_upload_kib_s": int(cfg.get("max_upload_kib_s", 0)),
         "unchoke_slots_limit": int(cfg.get("unchoke_slots_limit", 0)),
@@ -242,8 +177,12 @@ def validate_isolation_config(
 
 def build_session_settings(v: dict[str, Any]) -> dict[str, Any]:
     sm = v["seed_mode"]
-    # libtorrent treats upload_rate_limit == 0 as unlimited; use 1 B/s + 0 unchoke/optimistic slots
-    # + max_uploads=0 + incoming listeners disabled for fail-closed zero-upload mode.
+    # Python libtorrent (boost.python) does not expose C++ peer_plugin::on_request.
+    # Enforce common-knowledge-runtime-p2p.md:277 in C++ peer_connection::incoming_request
+    # by choking all peers (unchoke_slots_limit=0, num_optimistic_unchoke_slots=0, max_uploads=0),
+    # disabling BEP 6 allowed-fast blocks (allowed_fast_set_size=0, suggest_mode=0), disabling
+    # incoming listeners, capping upload_rate_limit=1 B/s (0 means unlimited in libtorrent), and
+    # fail-closing on any non-zero total_payload_upload or num_uploads.
     return {
         "enable_dht": False,
         "enable_upnp": False,
@@ -253,6 +192,8 @@ def build_session_settings(v: dict[str, Any]) -> dict[str, Any]:
         "listen_interfaces": v["listen_interfaces"],
         "unchoke_slots_limit": v["unchoke_slots_limit"] if sm else 0,
         "num_optimistic_unchoke_slots": 1 if sm else 0,
+        "allowed_fast_set_size": 5 if sm else 0,
+        "suggest_mode": 0,
         "active_seeds": 64 if sm else 0,
         "upload_rate_limit": max(1024, v["max_upload_kib_s"] * 1024) if sm else 1,
         "choking_algorithm": 0,
@@ -263,6 +204,22 @@ def build_session_settings(v: dict[str, Any]) -> dict[str, Any]:
         "allow_multiple_connections_per_ip": False,
         "enable_outgoing_tcp": True,
         "enable_incoming_tcp": sm,
+    }
+
+
+def derive_zero_upload_guards(settings: dict[str, Any], max_uploads: int) -> dict[str, Any]:
+    unchoke_zero = settings["unchoke_slots_limit"] == 0
+    optimistic_zero = settings["num_optimistic_unchoke_slots"] == 0
+    allowed_fast_zero = settings["allowed_fast_set_size"] == 0
+    incoming_disabled = (not settings["enable_incoming_tcp"]) and (not settings["enable_incoming_utp"])
+    uploads_zero = max_uploads == 0
+    reject_all = unchoke_zero and optimistic_zero and allowed_fast_zero and incoming_disabled and uploads_zero
+    return {
+        "reject_peer_requests": reject_all,
+        "max_uploads": max_uploads,
+        "allowed_fast_set_size": settings["allowed_fast_set_size"],
+        "incoming_disabled": incoming_disabled,
+        "enforcement_mechanism": "choke_all_plus_allowed_fast_zero_plus_upload_abort",
     }
 
 
@@ -277,7 +234,6 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--seed", action="store_true")
     ap.add_argument("--timeout-secs", type=int, default=300)
     ap.add_argument("--duration-secs", type=int, default=0)
-    ap.add_argument("--allow-private-mirror", action="store_true")
     ap.add_argument("--dry-run-config", action="store_true")
     args = ap.parse_args(argv)
     if args.enable_dht != "false" or args.config.is_symlink() or not args.config.is_file() or args.dir.is_symlink():
@@ -287,16 +243,12 @@ def main(argv: list[str] | None = None) -> int:
     validated = validate_isolation_config(
         json.loads(args.config.read_text(encoding="utf-8")),
         seed_mode=args.seed,
-        allow_private_mirror=args.allow_private_mirror,
     )
     meta = verify_bep52_v2_only_torrent(args.torrent, validated["btih_v2"])
     settings = build_session_settings(validated)
+    max_uploads = validated["unchoke_slots_limit"] if args.seed else 0
     if args.dry_run_config:
-        guards = {
-            "reject_peer_requests": not args.seed,
-            "max_uploads": validated["unchoke_slots_limit"] if args.seed else 0,
-            "incoming_disabled": not args.seed,
-        }
+        guards = derive_zero_upload_guards(settings, max_uploads)
         print(
             json.dumps(
                 {
@@ -304,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
                     "meta": meta,
                     "settings": settings,
                     "peer_count": len(validated["injected_peers"]),
-                    "web_seed_count": len(validated["web_seeds"]),
+                    "web_seed_count": 0,
                     "zero_upload_guards": guards,
                 }
             )
@@ -333,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if hasattr(ti, "clear_trackers"):
         ti.clear_trackers()
+    if hasattr(ti, "set_web_seeds"):
+        ti.set_web_seeds([])
     atp = lt.add_torrent_params()
     atp.ti, atp.save_path = ti, str(args.dir)
     if args.zero_upload:
@@ -352,10 +306,6 @@ def main(argv: list[str] | None = None) -> int:
         handle.set_upload_limit(1)
     for ip, port in validated["injected_peers"]:
         handle.connect_peer((ip, port))
-    if not args.seed:
-        for url in validated["web_seeds"]:
-            validate_web_seed_url(url, allow_private=validated["allow_private_web_seeds"], resolve_dns=True)
-            handle.add_url_seed(url)
     started = time.monotonic()
     while not stop:
         st = handle.status()

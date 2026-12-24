@@ -725,14 +725,18 @@ test("C2-2 & C2-3: enforces ExperimentRecord.author_pubkey == project.author_pub
   }
   assert.equal(stOoo.pending.size, 0);
 
-  // 3. Bounded capacity eviction (FIFO) and TTL expiry and DEL of pending child
+  // 3. Bounded capacity self-eviction (FIFO within same author) and TTL expiry and DEL of pending child
   const smallDomain = createCommonKnowledgeDomain({ maxPendingRecords: 2, pendingTtlUs: 5_000_000 });
   const stCap = smallDomain.createEmptyState();
+  const expSameAuthor = resignRecord(exp, 0x11, (r) => {
+    r.experiment_id = encodeTimestampId(1_797_770_999_000_000);
+    r.created_at = 1_797_770_999_000_000;
+  }, (r) => `/pub/common-knowledge/v1/experiments/${r.project_slug}/${r.experiment_id}.json`);
   smallDomain.reduce(stCap, putEvt(exp, { nowUnixUs: GOLDEN_NOW_US }));
   smallDomain.reduce(stCap, putEvt(ckpt0, { nowUnixUs: GOLDEN_NOW_US }));
-  smallDomain.reduce(stCap, putEvt(att, { nowUnixUs: GOLDEN_NOW_US }));
+  smallDomain.reduce(stCap, putEvt(expSameAuthor, { nowUnixUs: GOLDEN_NOW_US }));
   assert.equal(stCap.pending.size, 2);
-  assert.equal(stCap.pending.has(uriOf(exp)), false); // oldest evicted
+  assert.equal(stCap.pending.has(uriOf(exp)), false); // oldest of same author evicted
   assert.equal(stCap.pendingStats.evictedCapacity, 1);
 
   // DEL clears pending entry so it cannot resurrect
@@ -1034,7 +1038,7 @@ test("R2-5: per-author and per-homeserver pending quotas prevent orphan flood fr
   void proj;
 });
 
-test("R2-6b: runtime index.mjs and TypeScript index.d.ts export surface parity", async () => {
+test("R2-6b & R3-8: runtime index.mjs and TypeScript index.d.ts export surface and signature parity", async () => {
   const mod = await import("../src/index.mjs");
   const dts = readFileSync(resolve(REPO_ROOT, "packages/ck-indexer/src/index.d.ts"), "utf8");
   const missing = [];
@@ -1043,4 +1047,192 @@ test("R2-6b: runtime index.mjs and TypeScript index.d.ts export surface parity",
     if (!re.test(dts)) missing.push(name);
   }
   assert.deepEqual(missing, [], `missing index.d.ts declarations: ${missing.join(", ")}`);
+
+  // Verify container types match runtime (frozen arrays vs Sets).
+  for (const arrName of ["BANNED_ARTIFACT_EXTENSIONS", "FIRST_PARTY_SPDX", "THIRD_PARTY_CODE_SPDX", "DATASET_AND_BASE_WEIGHTS_SPDX"]) {
+    assert.equal(Array.isArray(mod[arrName]), true, `${arrName} must be an array at runtime`);
+    assert.match(dts, new RegExp(`export const ${arrName}: readonly string\\[\\];`));
+  }
+  for (const setName of ["BANNED_LOCATOR_SCHEMES", "PUBLIC_DOMAIN_SPDX", "PUBLIC_DOMAIN_PROVENANCE"]) {
+    assert.equal(mod[setName] instanceof Set, true, `${setName} must be a Set at runtime`);
+    assert.match(dts, new RegExp(`export const ${setName}: ReadonlySet<string>;`));
+  }
+  assert.match(dts, /export function z32Decode\(s: string, expectedBytes\?: number\): Uint8Array;/);
+  assert.match(dts, /export function ed25519VerifyStrict\(pubKeyBytes: Uint8Array, sigBytes: Uint8Array, msgBytes: Uint8Array\): void;/);
+  assert.match(dts, /export function evaluateSpdxWithLeaves\([^)]+\): \{ chosen: string; leaves: Set<string> \};/);
+  assert.match(dts, /\bsourceCheckpoint\?: Record<string, unknown> \| null;/);
+
+  // Runtime behavior parity for z32Decode, ed25519VerifyStrict, evaluateSpdxWithLeaves.
+  const [proj] = GOLDEN.public_records;
+  const { sign } = await import("node:crypto");
+  const kp = keyFromSeed(0x11);
+  const pk32 = mod.z32Decode(proj.author_pubkey, 32);
+  assert.equal(pk32.length, 32);
+  const msg = new TextEncoder().encode("ed25519-parity-check");
+  const sig64 = new Uint8Array(sign(null, msg, kp.priv));
+  assert.equal(mod.ed25519VerifyStrict(pk32, sig64, msg), undefined);
+  assert.throws(() => mod.ed25519VerifyStrict(pk32, sig64, new Uint8Array([0])), /Ed25519/);
+  const evalRes = mod.evaluateSpdxWithLeaves("Apache-2.0 OR MIT", "first_party");
+  assert.equal(evalRes.chosen, "Apache-2.0");
+  assert.equal(evalRes.leaves instanceof Set, true);
+});
+
+test("R3-1: composite (ownerKey, uri) pending isolation, non-evicting global cap, and accelerator isolation", async () => {
+  const [proj, , exp, ckpt0] = GOLDEN.public_records;
+  const domain = createCommonKnowledgeDomain();
+  const st = domain.createEmptyState();
+
+  // 1. Exact cross-homeserver same-URI rollback & DEL counterexample:
+  // hsB buffers ckpt0 at cursors 1 and 2; hsA buffers same ckpt0 at cursor 1; hsB rolls back to cursor 1.
+  domain.reduce(st, putEvt(ckpt0, { cursor: 1n, homeserverKey: "hsB" }));
+  domain.reduce(st, putEvt(ckpt0, { cursor: 2n, homeserverKey: "hsB" }));
+  domain.reduce(st, putEvt(ckpt0, { cursor: 1n, homeserverKey: "hsA" }));
+  assert.equal(st.pending.get(uriOf(ckpt0))?.hsKey, "hsA");
+
+  assert.throws(
+    () => domain.reduce(st, putEvt(exp, { cursor: 1n, homeserverKey: "hsB" })),
+    (err) => err.code === "CURSOR_ROLLBACK" && err.restoredCursor === 1n,
+  );
+  // hsB rollback MUST NOT overwrite hsA's live pending ownership!
+  assert.equal(st.pending.get(uriOf(ckpt0))?.hsKey, "hsA");
+  // hsA DEL removes ONLY hsA's slot, cleanly revealing hsB's surviving pending slot!
+  domain.reduce(st, { type: "DEL", fetchedUri: uriOf(ckpt0), path: ckpt0.signature.canonical_storage_path, cursor: 2n, homeserverKey: "hsA" });
+  assert.equal(st.pending.get(uriOf(ckpt0))?.hsKey, "hsB");
+  // hsB DEL removes hsB's slot so pending is now empty.
+  domain.reduce(st, { type: "DEL", fetchedUri: uriOf(ckpt0), path: ckpt0.signature.canonical_storage_path, cursor: 2n, homeserverKey: "hsB" });
+  assert.equal(st.pending.has(uriOf(ckpt0)), false);
+
+  // 2. Same-URI two-homeserver replay preserves BOTH owners in _sources.records.
+  const st2 = domain.createEmptyState();
+  domain.reduce(st2, putEvt(ckpt0, { cursor: 1n, homeserverKey: "hsB" }));
+  domain.reduce(st2, putEvt(ckpt0, { cursor: 1n, homeserverKey: "hsA" }));
+  domain.reduce(st2, putEvt(proj, { cursor: 1n, homeserverKey: "hsC" }));
+  domain.reduce(st2, putEvt(exp, { cursor: 2n, homeserverKey: "hsC" }));
+  assert.equal(st2.records.has(uriOf(ckpt0)), true);
+  assert.equal(st2.pending.size, 0);
+  domain.reduce(st2, { type: "DEL", fetchedUri: uriOf(ckpt0), path: ckpt0.signature.canonical_storage_path, cursor: 2n, homeserverKey: "hsA" });
+  assert.equal(st2.records.has(uriOf(ckpt0)), true, "hsB owner must survive hsA DEL");
+  domain.reduce(st2, { type: "DEL", fetchedUri: uriOf(ckpt0), path: ckpt0.signature.canonical_storage_path, cursor: 2n, homeserverKey: "hsB" });
+  assert.equal(st2.records.has(uriOf(ckpt0)), false, "both owners deleted -> record removed");
+
+  // 3. Global cap non-eviction: Sybil authors CANNOT evict compliant authors holding per-author max!
+  const capDom = createCommonKnowledgeDomain({ maxPendingRecords: 4, maxPendingPerAuthor: 2, maxPendingPerHomeserver: 4 });
+  const stCap = capDom.createEmptyState();
+  const makeOrphan = (seed, ts) => resignRecord(exp, seed, (r) => {
+    r.experiment_id = encodeTimestampId(ts);
+    r.created_at = ts;
+  }, (r) => `/pub/common-knowledge/v1/experiments/${r.project_slug}/${r.experiment_id}.json`);
+  const a1 = makeOrphan(0xa1, 1_797_773_000_000_000);
+  const a2 = makeOrphan(0xa1, 1_797_773_001_000_000);
+  const b1 = makeOrphan(0xa2, 1_797_773_002_000_000);
+  const b2 = makeOrphan(0xa2, 1_797_773_003_000_000);
+  for (const [rec, hs, cur] of [[a1, "hsA", 1n], [a2, "hsA", 2n], [b1, "hsB", 1n], [b2, "hsB", 2n]]) {
+    assert.equal(capDom.reduce(stCap, putEvt(rec, { cursor: cur, homeserverKey: hs })).action, "pending_parent");
+  }
+  assert.equal(stCap.pending.size, 4);
+  for (let i = 0; i < 4; i++) {
+    const sybil = makeOrphan(0xb0 + i, 1_797_773_010_000_000 + i * 1_000_000);
+    const res = capDom.reduce(stCap, putEvt(sybil, { cursor: 1n, homeserverKey: `hsS${i}` }));
+    assert.equal(res.accepted, false);
+    assert.equal(res.action, "pending_capacity_full");
+  }
+  for (const legit of [a1, a2, b1, b2]) {
+    assert.equal(stCap.pending.has(legit.uri), true, "Sybil flood must never evict compliant pending entries");
+  }
+  assert.equal(stCap.pending.size, 4);
+
+  // 4. resolveWithUntrustedAccelerator MUST NOT overwrite, delete, or evict live homeserver pending entries!
+  const stAcc = capDom.createEmptyState();
+  capDom.reduce(stAcc, putEvt(ckpt0, { cursor: 1n, homeserverKey: "hsB" }));
+  const preEvicts = stAcc.pendingStats.evictedCapacity;
+  const ckptBytes = new TextEncoder().encode(JSON.stringify(ckpt0));
+  const accOut = await capDom.resolveWithUntrustedAccelerator({
+    ast: { kind: "perspective_ast_v1", collection: "checkpoints", limit: 10 },
+    acceleratorQuery: async () => [uriOf(ckpt0)],
+    sovereignCrawl: async () => [],
+    fetchCanonicalUri: async () => ({ rawBytes: ckptBytes }),
+    state: stAcc,
+    nowUnixUs: GOLDEN_NOW_US,
+  });
+  assert.equal(accOut.verified.length, 0);
+  assert.equal(accOut.rejected.length, 1);
+  assert.equal(stAcc.pending.get(uriOf(ckpt0))?.hsKey, "hsB", "accelerator must not clobber hsB pending entry");
+  assert.equal(stAcc.pendingStats.evictedCapacity, preEvicts);
+});
+
+test("R3-2: trained ReleaseRecord requires and verifies source_checkpoint lineage and hashes", () => {
+  const [proj, , exp, ckpt0, , ckpt1, , , , rel0, relDoc, rel1] = GOLDEN.public_records;
+  const domain = createCommonKnowledgeDomain();
+
+  // 1. Trained release with ONLY project + experiment overrides (no sourceCheckpoint) MUST buffer, NOT index!
+  const stEmpty = domain.createEmptyState();
+  const missRes = domain.reduce(stEmpty, putEvt(rel0, { authContext: { project: proj, experiment: exp } }));
+  assert.equal(missRes.action, "pending_parent");
+  assert.equal(missRes.missingParents.includes(rel0.source_checkpoint_uri), true);
+  assert.equal(stEmpty.records.has(uriOf(rel0)), false);
+
+  // 2. Trained release with allowPending=false and missing sourceCheckpoint is rejected.
+  const stNoPend = domain.createEmptyState();
+  assert.equal(
+    domain.reduce(stNoPend, putEvt(rel0, { authContext: { project: proj, experiment: exp }, allowPending: false })).action,
+    "missing_parent",
+  );
+
+  // 3. Trained release with valid sourceCheckpoint override (and its parent checkpoint resolvable) succeeds!
+  const stOk = seedBaseState(domain, [proj, exp, ckpt0]);
+  const okRes = domain.reduce(stOk, putEvt(rel0, { authContext: { project: proj, experiment: exp, sourceCheckpoint: ckpt1 } }));
+  assert.equal(okRes.action, "indexed_record");
+
+  // 4. Trained release with tampered source_checkpoint_blake3 MUST fail Stage 2!
+  const stBase = seedBaseState(domain, [proj, exp, ckpt0, ckpt1]);
+  const badHashRel = resignRecord(rel0, 0x11, (r) => {
+    delete r.publisher_delegation;
+    r.release_id = "v0-1-0-bad-src-hash";
+    r.source_checkpoint_blake3 = "0".repeat(64);
+  }, (r) => `/pub/common-knowledge/v1/releases/${r.project_slug}/${r.release_id}.json`);
+  assert.throws(() => domain.reduce(stBase, putEvt(badHashRel)), /source_checkpoint hash mismatch/);
+
+  // 5. Trained release pointing at wrong experiment's checkpoint MUST fail Stage 2!
+  const expOther = resignRecord(exp, 0x11, (r) => {
+    r.experiment_id = encodeTimestampId(1_797_774_000_000_000);
+    r.created_at = 1_797_774_000_000_000;
+  }, (r) => `/pub/common-knowledge/v1/experiments/${r.project_slug}/${r.experiment_id}.json`);
+  domain.reduce(stBase, putEvt(expOther));
+  const wrongExpRel = resignRecord(rel0, 0x11, (r) => {
+    delete r.publisher_delegation;
+    r.release_id = "v0-1-0-wrong-exp";
+    r.experiment_id = expOther.rec.experiment_id;
+    r.experiment_uri = expOther.uri;
+    r.experiment_record_blake3 = recordCanonicalBlake3(expOther.rec);
+  }, (r) => `/pub/common-knowledge/v1/releases/${r.project_slug}/${r.release_id}.json`);
+  assert.throws(() => domain.reduce(stBase, putEvt(wrongExpRel)), /source_checkpoint lineage disagrees/);
+
+  // 6. Untrained documentation_bundle release passes with null source_checkpoint_* and rejects orphaned source_checkpoint_uri!
+  assert.equal(domain.reduce(stBase, putEvt(relDoc)).action, "indexed_record");
+  const badDocRel = resignRecord(relDoc, 0x11, (r) => {
+    delete r.publisher_delegation;
+    r.release_id = "v0-1-0-docs-bad-src";
+    r.source_checkpoint_uri = uriOf(ckpt1);
+    r.source_checkpoint_blake3 = recordCanonicalBlake3(ckpt1);
+    r.source_bundle_merkle_blake3 = ckpt1.bundle_merkle_blake3;
+  }, (r) => `/pub/common-knowledge/v1/releases/${r.project_slug}/${r.release_id}.json`);
+  assert.throws(() => domain.reduce(stBase, putEvt(badDocRel)), /untrained ReleaseRecord cannot carry source_checkpoint/);
+
+  // 7. parentRelease with tampered source_checkpoint_blake3 MUST fail Stage 2!
+  const badParentRel = resignRecord(rel0, 0x11, (r) => {
+    delete r.publisher_delegation;
+    r.release_id = "v0-1-0-bad-parent-rel";
+    r.source_checkpoint_blake3 = "f".repeat(64);
+  }, (r) => `/pub/common-knowledge/v1/releases/${r.project_slug}/${r.release_id}.json`);
+  const childOfBadParent = resignRecord(rel1, 0x11, (r) => {
+    delete r.publisher_delegation;
+    r.release_id = "v0-1-0-child-of-bad-parent";
+    r.parent_release_uri = badParentRel.uri;
+    r.parent_release_blake3 = recordCanonicalBlake3(badParentRel.rec);
+    r.parent_artifact_sha256 = badParentRel.rec.artifacts[0].sha256;
+  }, (r) => `/pub/common-knowledge/v1/releases/${r.project_slug}/${r.release_id}.json`);
+  assert.throws(
+    () => domain.reduce(stBase, putEvt(childOfBadParent, { authContext: { parentRelease: badParentRel.rec, parentReleaseCheckpoint: ckpt1 } })),
+    /source_checkpoint hash mismatch/,
+  );
 });

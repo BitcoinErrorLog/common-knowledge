@@ -1390,15 +1390,25 @@ fn round2_bt_parity_ssrf_deadlines_persistent_resume_wire_budget_and_sbom() {
         j_dl["peer_count"], 1,
         "injected_peers must round-trip from Rust"
     );
-    assert_eq!(j_dl["web_seed_count"], 1);
+    assert_eq!(
+        j_dl["web_seed_count"], 0,
+        "libtorrent web_seeds disabled; Rust HttpMirrorClient owns BEP 19"
+    );
     assert_eq!(j_dl["settings"]["listen_interfaces"], "127.0.0.1:0");
     assert_eq!(j_dl["settings"]["unchoke_slots_limit"], 0);
     assert_eq!(j_dl["settings"]["num_optimistic_unchoke_slots"], 0);
+    assert_eq!(j_dl["settings"]["allowed_fast_set_size"], 0);
+    assert_eq!(j_dl["settings"]["suggest_mode"], 0);
     assert_eq!(j_dl["settings"]["upload_rate_limit"], 1);
     assert_eq!(j_dl["settings"]["enable_incoming_tcp"], false);
     assert_eq!(j_dl["settings"]["enable_incoming_utp"], false);
     assert_eq!(j_dl["zero_upload_guards"]["reject_peer_requests"], true);
     assert_eq!(j_dl["zero_upload_guards"]["max_uploads"], 0);
+    assert_eq!(j_dl["zero_upload_guards"]["allowed_fast_set_size"], 0);
+    assert_eq!(
+        j_dl["zero_upload_guards"]["enforcement_mechanism"],
+        "choke_all_plus_allowed_fast_zero_plus_upload_abort"
+    );
 
     let iso_seed = build_libtorrent_config(
         &pk.descriptor,
@@ -1441,31 +1451,59 @@ fn round2_bt_parity_ssrf_deadlines_persistent_resume_wire_budget_and_sbom() {
     assert_eq!(j_seed["settings"]["listen_interfaces"], "0.0.0.0:6881");
     assert_eq!(j_seed["settings"]["unchoke_slots_limit"], 8);
 
-    // R2-7 P2: torrent with embedded announce tracker MUST be rejected by ck_bt_worker.py.
-    let mut tracked_raw = Vec::new();
-    tracked_raw.extend_from_slice(b"d8:announce24:http://tracker.invalid/a");
-    tracked_raw.extend_from_slice(&pk.torrent_bytes[1..]);
-    let tracked_tp = dry.join("tracked.torrent");
-    fs::write(&tracked_tp, &tracked_raw).unwrap();
-    assert!(!Command::new("python3")
-        .args([
-            worker.to_str().unwrap(),
-            "--torrent",
-            tracked_tp.to_str().unwrap(),
-            "--dir",
-            dry.join("dl_tr").to_str().unwrap(),
-            "--config",
-            cp_dl.to_str().unwrap(),
-            "--enable-dht=false",
-            "--zero-upload",
-            "--dry-run-config",
-        ])
-        .output()
-        .unwrap()
-        .status
-        .success());
+    // R2-7 & R3-3: torrents with embedded announce, url-list, httpseeds, or nodes MUST be rejected by ck_bt_worker.py.
+    for (fname, prefix) in [
+        (
+            "tracked.torrent",
+            b"d8:announce24:http://tracker.invalid/a".as_slice(),
+        ),
+        (
+            "urllist.torrent",
+            b"d8:url-list28:https://mirror.example.org/a".as_slice(),
+        ),
+        (
+            "httpseeds.torrent",
+            b"d9:httpseeds28:https://mirror.example.org/a".as_slice(),
+        ),
+        ("nodes.torrent", b"d5:nodesll9:127.0.0.1i6881eee".as_slice()),
+    ] {
+        // Insert key at sorted bencode top-level position (before "info" for announce/httpseeds, after "info" for nodes/url-list).
+        let raw = if fname == "tracked.torrent" || fname == "httpseeds.torrent" {
+            let mut v = Vec::new();
+            v.extend_from_slice(prefix);
+            v.extend_from_slice(&pk.torrent_bytes[1..]);
+            v
+        } else {
+            let mut v = pk.torrent_bytes[..pk.torrent_bytes.len() - 1].to_vec();
+            v.extend_from_slice(&prefix[1..]);
+            v.push(b'e');
+            v
+        };
+        let bad_tp = dry.join(fname);
+        fs::write(&bad_tp, &raw).unwrap();
+        assert!(
+            !Command::new("python3")
+                .args([
+                    worker.to_str().unwrap(),
+                    "--torrent",
+                    bad_tp.to_str().unwrap(),
+                    "--dir",
+                    dry.join("dl_tr").to_str().unwrap(),
+                    "--config",
+                    cp_dl.to_str().unwrap(),
+                    "--enable-dht=false",
+                    "--zero-upload",
+                    "--dry-run-config",
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "torrent '{fname}' must fail closed in ck_bt_worker.py"
+        );
+    }
 
-    // R2-8: WebSeed SSRF enforcement in BOTH build_libtorrent_config AND ck_bt_worker.py!
+    // R2-8 & R3-3: WebSeed SSRF enforcement in build_libtorrent_config AND ANY non-empty web_seeds rejected in ck_bt_worker.py!
     let mut d_priv = pk.descriptor.clone();
     d_priv.transports.https_mirrors = vec![HttpsMirrorDescriptor {
         base_url: "https://127.0.0.1/private/".into(),
@@ -1481,27 +1519,32 @@ fn round2_bt_parity_ssrf_deadlines_persistent_resume_wire_budget_and_sbom() {
         ),
         Err(P2pError::Ssrf(_))
     ));
-    let mut bad_ws_json: serde_json::Value = serde_json::to_value(&iso_dl).unwrap();
-    bad_ws_json["web_seeds"] = serde_json::json!(["https://192.168.1.10/ck/"]);
-    let cp_bad_ws = dry.join("cfg_bad_ws.json");
-    fs::write(&cp_bad_ws, serde_json::to_string(&bad_ws_json).unwrap()).unwrap();
-    assert!(!Command::new("python3")
-        .args([
-            worker.to_str().unwrap(),
-            "--torrent",
-            tp.to_str().unwrap(),
-            "--dir",
-            dry.join("dl_ws").to_str().unwrap(),
-            "--config",
-            cp_bad_ws.to_str().unwrap(),
-            "--enable-dht=false",
-            "--zero-upload",
-            "--dry-run-config",
-        ])
-        .output()
-        .unwrap()
-        .status
-        .success());
+    for ws_url in ["https://192.168.1.10/ck/", "https://mirror.example.org/ck/"] {
+        let mut bad_ws_json: serde_json::Value = serde_json::to_value(&iso_dl).unwrap();
+        bad_ws_json["web_seeds"] = serde_json::json!([ws_url]);
+        let cp_bad_ws = dry.join("cfg_bad_ws.json");
+        fs::write(&cp_bad_ws, serde_json::to_string(&bad_ws_json).unwrap()).unwrap();
+        assert!(
+            !Command::new("python3")
+                .args([
+                    worker.to_str().unwrap(),
+                    "--torrent",
+                    tp.to_str().unwrap(),
+                    "--dir",
+                    dry.join("dl_ws").to_str().unwrap(),
+                    "--config",
+                    cp_bad_ws.to_str().unwrap(),
+                    "--enable-dht=false",
+                    "--zero-upload",
+                    "--dry-run-config",
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "ck_bt_worker.py must reject non-empty web_seeds ({ws_url})"
+        );
+    }
 
     // R2-10: Host-side BT subprocess deadline kills & reaps hung worker cleanly!
     let mock_hang = dry.join("mock_hang.py");
@@ -1820,5 +1863,265 @@ fn round2_bt_parity_ssrf_deadlines_persistent_resume_wire_budget_and_sbom() {
     let _ = bt;
     for d in [src, dry, st_hang, st_seed, st_resume, sbom_dir] {
         let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn round3_pooled_accounting_control_body_caps_chunked_redirect_and_seed_worker_quarantine() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let pc = pcfg(None);
+
+    // R3-5a: Failed pooled read with wb > 0 MUST NOT swallow partial wire bytes and retry on a fresh socket!
+    let l_pool = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_pool = l_pool.local_addr().unwrap();
+    let h_pool = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l_pool.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let r1 = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/8\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: keep-alive\r\n\r\nABCD";
+            let _ = s.write_all(r1.as_bytes());
+            let _ = s.flush();
+            // Second request on SAME pooled socket returns truncated body (wb > 0 then EOF)!
+            let _ = s.read(&mut req);
+            let r2 = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-7/8\r\nContent-Length: 4\r\nETag: \"v1\"\r\n\r\nXY";
+            let _ = s.write_all(r2.as_bytes());
+            let _ = s.flush();
+        }
+    });
+    let cli_pool = HttpMirrorClient::new();
+    let (b1, _) = cli_pool
+        .fetch_range(&format!("http://{addr_pool}/f"), 0, 3, 8, None, &pc)
+        .unwrap();
+    assert_eq!(b1, b"ABCD");
+    let e2 = cli_pool
+        .fetch_range(
+            &format!("http://{addr_pool}/f"),
+            4,
+            7,
+            8,
+            Some("\"v1\""),
+            &pc,
+        )
+        .unwrap_err();
+    assert!(matches!(e2, P2pError::RangeProtocol(_)));
+    assert_eq!(
+        cli_pool.connections_opened(),
+        1,
+        "failed pooled read with wb > 0 must not silently open a retry socket"
+    );
+    let _ = h_pool.join();
+
+    // R3-5b: Chunked Transfer-Encoding on 302 redirect MUST be rejected immediately (never followed)!
+    let l_te = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_te = l_te.local_addr().unwrap();
+    let h_te = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l_te.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let r = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{addr_te}/next\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n0\r\n\r\n"
+            );
+            let _ = s.write_all(r.as_bytes());
+        }
+    });
+    let cli_te = HttpMirrorClient::new();
+    let e_te = cli_te
+        .fetch_range(&format!("http://{addr_te}/start"), 0, 3, 4, None, &pc)
+        .unwrap_err();
+    assert!(
+        e_te.to_string().contains("transfer-encoding"),
+        "expected transfer-encoding rejection, got: {e_te}"
+    );
+    assert_eq!(cli_te.requests_attempted(), 1);
+    let _ = h_te.join();
+
+    // R3-5c: Control body > 65,536 bytes (with Content-Length AND without Content-Length) fails closed; 206 missing Content-Length fails closed!
+    let l_big_cl = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_big_cl = l_big_cl.local_addr().unwrap();
+    let h_big_cl = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l_big_cl.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let r = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(r.as_bytes());
+        }
+    });
+    let e_big_cl = cli_te
+        .fetch_range(&format!("http://{addr_big_cl}/x"), 0, 3, 4, None, &pc)
+        .unwrap_err();
+    assert!(e_big_cl
+        .to_string()
+        .contains("oversized control response body"));
+    let _ = h_big_cl.join();
+
+    let l_big_nocl = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_big_nocl = l_big_nocl.local_addr().unwrap();
+    let h_big_nocl = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l_big_nocl.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\r\n");
+            let chunk = [b'Z'; 8192];
+            for _ in 0..12 {
+                if s.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let e_big_nocl = cli_te
+        .fetch_range(&format!("http://{addr_big_nocl}/x"), 0, 3, 4, None, &pc)
+        .unwrap_err();
+    assert!(e_big_nocl
+        .to_string()
+        .contains("oversized control response body"));
+    let _ = h_big_nocl.join();
+
+    let l_206_nocl = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_206_nocl = l_206_nocl.local_addr().unwrap();
+    let h_206_nocl = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l_206_nocl.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nConnection: close\r\n\r\nABCD");
+        }
+    });
+    let e_206_nocl = cli_te
+        .fetch_range(&format!("http://{addr_206_nocl}/x"), 0, 3, 4, None, &pc)
+        .unwrap_err();
+    assert!(e_206_nocl
+        .to_string()
+        .contains("206 missing content-length"));
+    let _ = h_206_nocl.join();
+
+    // R3-7: Later-cycle revalidation failure MUST immediately kill and reap the live seed worker mid-loop!
+    let src = tdir("r3_seed_src");
+    fs::write(src.join("meta.json"), br#"{"ok":true}"#).unwrap();
+    let pk = pack_directory(
+        &src,
+        Some(16_384),
+        "https://mirror.example.org/b.torrent",
+        vec![HttpsMirrorDescriptor {
+            base_url: "https://mirror.example.org/".into(),
+            bep19_webseed: true,
+            supports_range: true,
+        }],
+    )
+    .unwrap();
+    let srv =
+        LocalRangeMirrorServer::start_bundle_dir(&src, &pk.descriptor.info_name, F::Ok).unwrap();
+    let mut d = pk.descriptor.clone();
+    d.transports.https_mirrors[0].base_url = srv.base_url();
+    let st = tdir("r3_seed_store");
+    let vdir = fetch_verified_bundle(&d, Some(&pk.torrent_bytes), &st, &pc, &cli_te).unwrap();
+    let tdir_p = tdir("r3_seed_tor");
+    fs::write(
+        tdir_p.join(format!("{}.torrent", d.bundle_merkle_blake3)),
+        &pk.torrent_bytes,
+    )
+    .unwrap();
+    let pid_file = tdir_p.join("worker.pid");
+    let mock_seed = tdir_p.join("mock_seed.py");
+    fs::write(
+        &mock_seed,
+        format!(
+            "#!/usr/bin/env python3\nimport os, pathlib, time\npathlib.Path({:?}).write_text(str(os.getpid()))\ntime.sleep(30)\n",
+            pid_file.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+
+    let mut boot = ck_dht::CkDhtNode::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ck_dht::DhtPrivacyConfig {
+            serve_dht: true,
+            announce_peer: false,
+            publish_pkarr: false,
+        },
+    )
+    .unwrap();
+    let boot_addr = boot.local_addr();
+    let np_on = NodePrivacyPolicy {
+        allow_seeding: true,
+        allow_private_ip_mirrors: true,
+        ..Default::default()
+    };
+    let mut reg = SeedingRegistry::default();
+    reg.add_bundle(&d, &vdir, 6892, true, &np_on).unwrap();
+
+    // Tamper with vdir/meta.json after cycle 1, then observe worker PID die BEFORE cycle 3 ends!
+    let vdir_t = vdir.clone();
+    let pid_f2 = pid_file.clone();
+    let loop_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let loop_done_c = loop_done.clone();
+    let killed_mid_loop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let killed_mid_loop_c = killed_mid_loop.clone();
+    let tamper_h = std::thread::spawn(move || {
+        for _ in 0..80 {
+            if pid_f2.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid: u32 = fs::read_to_string(&pid_f2).unwrap().trim().parse().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let _ = fs::write(vdir_t.join("meta.json"), br#"{"tampered":true}"#);
+        for _ in 0..60 {
+            let alive = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive && !loop_done_c.load(std::sync::atomic::Ordering::SeqCst) {
+                killed_mid_loop_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    });
+
+    let reps = run_seeding_loop(
+        &reg,
+        &SeedLoopConfig {
+            dht_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            dht_bootstrap: vec![boot_addr],
+            node_policy: np_on,
+            seeding_policy: SeedingPolicy {
+                enabled: true,
+                acknowledged_ip_exposure: true,
+                announce_peer: true,
+                ..Default::default()
+            },
+            announce_interval: Duration::from_millis(150),
+            max_cycles: Some(3),
+            worker_script: Some(mock_seed),
+            torrent_dir: Some(tdir_p.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    loop_done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = tamper_h.join();
+    boot.shutdown();
+
+    assert_eq!(reps.len(), 3);
+    assert!(reps[0].announced.contains_key(&d.bundle_merkle_blake3));
+    assert!(
+        reps.iter()
+            .skip(1)
+            .any(|r| r.failed.contains_key(&d.bundle_merkle_blake3)),
+        "later cycle must detect tampered bundle and quarantine worker"
+    );
+    assert!(
+        killed_mid_loop.load(std::sync::atomic::Ordering::SeqCst),
+        "seed worker must be killed and reaped immediately on cycle failure before loop exit"
+    );
+
+    for dir in [src, st, tdir_p] {
+        let _ = fs::remove_dir_all(dir);
     }
 }

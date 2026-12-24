@@ -35,6 +35,7 @@ pub const MAX_URL_LEN: usize = 2_048;
 pub const MAX_REDIRECTS: usize = 3;
 pub const MIRROR_QUARANTINE_THRESHOLD: usize = 3;
 pub const MAX_HTTP_HEADER_BYTES: usize = 16_384;
+const MAX_CONTROL_BODY_BYTES: u64 = 65_536;
 pub const MAX_BUNDLE_FILES: usize = 4_096;
 pub const MAX_HTTPS_MIRRORS: usize = 16;
 pub const MAX_CUSTOM_CA_PEM_BYTES: usize = 1_048_576;
@@ -397,13 +398,16 @@ impl HttpMirrorClient {
                         && br.get_mut().write_all(req.as_bytes()).is_ok()
                         && br.get_mut().flush().is_ok()
                     {
-                        if let Ok((st, hdrs, body, reusable, wb)) =
-                            read_http_resp_deadline(&mut br, elen, deadline, wire_budget)
-                        {
-                            if reusable && br.buffer().is_empty() {
-                                self.store_pooled(key, br);
+                        match read_http_resp_deadline(&mut br, elen, deadline, wire_budget) {
+                            Ok((st, hdrs, body, reusable, wb)) => {
+                                if reusable && br.buffer().is_empty() {
+                                    self.store_pooled(key, br);
+                                }
+                                return Ok((st, hdrs, body, wb));
                             }
-                            return Ok((st, hdrs, body, wb));
+                            // Only retry a fresh connection on clean idle keep-alive EOF (wb == 0).
+                            Err((_, 0)) => {}
+                            Err((err, wb)) => return Err((err, wb)),
                         }
                     }
                 }
@@ -644,7 +648,7 @@ fn read_http_resp_deadline(
     ok_e(ver == "HTTP/1.1" || ver == "HTTP/1.0", self::R, "version").map_err(|e| (e, hdr_bytes))?;
     let status: u16 = some_e(parts.next().and_then(|c| c.parse().ok()), self::R, "status")
         .map_err(|e| (e, hdr_bytes))?;
-    let mut hdrs = HashMap::new();
+    let mut hdrs: HashMap<String, String> = HashMap::new();
     for l in ls {
         ok_e(!l.is_empty() && !bad_ctl(l), self::R, "hdr CTL").map_err(|e| (e, hdr_bytes))?;
         let (k, v) = some_e(l.split_once(':'), self::R, "header").map_err(|e| (e, hdr_bytes))?;
@@ -654,7 +658,7 @@ fn read_http_resp_deadline(
         hdrs.insert(kl, v.trim().into());
     }
     if hdrs.contains_key("transfer-encoding") {
-        return Ok((status, hdrs, Vec::new(), false, hdr_bytes));
+        return Err((self::R("transfer-encoding forbidden".into()), hdr_bytes));
     }
     let wants_close = ver == "HTTP/1.0"
         || hdrs.get("connection").is_some_and(|v| {
@@ -663,53 +667,58 @@ fn read_http_resp_deadline(
         });
     let rem_budget_u64 = wire_budget.map(|b| b.saturating_sub(hdr_bytes));
     if let Some(cls) = hdrs.get("content-length") {
-        let cl: usize = cls
+        let cl: u64 = cls
             .parse()
             .map_err(|_| (self::R("invalid content-length".into()), hdr_bytes))?;
         let is_control_status = status != 206;
         if is_control_status {
-            // Drain/account redirect & error bodies bounded by remaining wire budget without unbounded RAM allocation.
-            let drain_cap = rem_budget_u64
-                .map_or(max_body.max(MAX_HTTP_HEADER_BYTES), |b| {
-                    usize::try_from(b.min(65_536)).unwrap_or(65_536)
-                })
-                .min(cl);
+            let total_wire = hdr_bytes.saturating_add(cl);
+            if wire_budget.is_some_and(|b| total_wire > b) {
+                return Err((R("1.5x download byte budget exceeded".into()), total_wire));
+            }
+            if cl > MAX_CONTROL_BODY_BYTES {
+                return Err((R("oversized control response body".into()), total_wire));
+            }
+            let cl_usize = usize::try_from(cl)
+                .map_err(|_| (R("oversized control response body".into()), total_wire))?;
             let mut drained = 0usize;
             let mut scratch = [0u8; 4096];
-            while drained < drain_cap {
-                let tk = (drain_cap - drained).min(scratch.len());
+            while drained < cl_usize {
+                let tk = (cl_usize - drained).min(scratch.len());
                 match read_exact_deadline(r, &mut scratch[..tk], deadline) {
                     Ok(n) => drained += n,
-                    Err((_, partial)) => {
-                        drained += partial;
-                        break;
+                    Err((err, partial)) => {
+                        return Err((err, hdr_bytes.saturating_add((drained + partial) as u64)));
                     }
                 }
             }
-            let wire = hdr_bytes.saturating_add(drained as u64);
-            if let Some(b) = wire_budget {
-                if hdr_bytes.saturating_add(cl as u64) > b {
-                    return Err((
-                        R("1.5x download byte budget exceeded".into()),
-                        wire.max(b + 1),
-                    ));
-                }
-            }
-            return Ok((status, hdrs, Vec::new(), false, wire));
+            return Ok((
+                status,
+                hdrs,
+                Vec::new(),
+                false,
+                hdr_bytes.saturating_add(drained as u64),
+            ));
         }
-        if cl > max_body {
-            let wire = hdr_bytes.saturating_add(cl as u64);
+        if cl > max_body as u64 {
+            let wire = hdr_bytes.saturating_add(cl);
             return Err((self::R("oversized body".into()), wire));
         }
         if let Some(b) = rem_budget_u64 {
-            if (cl as u64) > b {
+            if cl > b {
                 return Err((
                     R("1.5x download byte budget exceeded".into()),
-                    hdr_bytes.saturating_add(cl as u64),
+                    hdr_bytes.saturating_add(cl),
                 ));
             }
         }
-        let mut body = vec![0u8; cl];
+        let cl_usize = usize::try_from(cl).map_err(|_| {
+            (
+                self::R("oversized body".into()),
+                hdr_bytes.saturating_add(cl),
+            )
+        })?;
+        let mut body = vec![0u8; cl_usize];
         let got_b = match read_exact_deadline(r, &mut body, deadline) {
             Ok(n) => n,
             Err((err, partial)) => return Err((err, hdr_bytes.saturating_add(partial as u64))),
@@ -723,42 +732,43 @@ fn read_http_resp_deadline(
             hdr_bytes.saturating_add(got_b as u64),
         ));
     }
-    let body_cap = rem_budget_u64.map_or(max_body, |b| {
-        max_body.min(usize::try_from(b).unwrap_or(max_body))
-    });
-    let mut body = Vec::new();
+    if status == 206 {
+        return Err((self::R("206 missing content-length".into()), hdr_bytes));
+    }
+    let drain_cap =
+        rem_budget_u64.map_or(MAX_CONTROL_BODY_BYTES, |b| b.min(MAX_CONTROL_BODY_BYTES));
+    let mut drained = 0u64;
     let mut tmp = [0u8; 4096];
     loop {
-        let rem = remaining_deadline(deadline)
-            .map_err(|e| (e, hdr_bytes.saturating_add(body.len() as u64)))?;
-        r.get_mut().set_timeout(rem).map_err(|e| {
-            (
-                P2pError::from(e),
-                hdr_bytes.saturating_add(body.len() as u64),
-            )
-        })?;
-        let n = r.read(&mut tmp).map_err(|e| {
-            (
-                P2pError::from(e),
-                hdr_bytes.saturating_add(body.len() as u64),
-            )
-        })?;
+        let rem =
+            remaining_deadline(deadline).map_err(|e| (e, hdr_bytes.saturating_add(drained)))?;
+        r.get_mut()
+            .set_timeout(rem)
+            .map_err(|e| (P2pError::from(e), hdr_bytes.saturating_add(drained)))?;
+        let n = r
+            .read(&mut tmp)
+            .map_err(|e| (P2pError::from(e), hdr_bytes.saturating_add(drained)))?;
         if n == 0 {
             break;
         }
-        body.extend_from_slice(&tmp[..n]);
-        if body.len() > body_cap {
-            let wire = hdr_bytes.saturating_add(body.len() as u64);
-            let err = if rem_budget_u64.is_some_and(|b| (body.len() as u64) > b) {
+        drained = drained.saturating_add(n as u64);
+        if drained > drain_cap {
+            let wire = hdr_bytes.saturating_add(drained);
+            let err = if rem_budget_u64.is_some_and(|b| drained > b) {
                 R("1.5x download byte budget exceeded".into())
             } else {
-                R("oversized body".into())
+                R("oversized control response body".into())
             };
             return Err((err, wire));
         }
     }
-    let wire = hdr_bytes.saturating_add(body.len() as u64);
-    Ok((status, hdrs, body, false, wire))
+    Ok((
+        status,
+        hdrs,
+        Vec::new(),
+        false,
+        hdr_bytes.saturating_add(drained),
+    ))
 }
 
 fn part_file_path(final_dest: &Path) -> Res<PathBuf> {

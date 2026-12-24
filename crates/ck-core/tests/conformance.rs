@@ -716,8 +716,8 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
         assert!(validate_artifact_file(&sym, "link.safetensors", ok_e5_b.len() as u64).is_err());
     }
 
-    // 4. Role-aware CycloneDX 1.6 SBOM license validation (OL9 Ring 2 allowlist + Ring 3 vendor ban).
-    let ok_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"rustls","licenses":[{"expression":"Apache-2.0 OR MIT"}]},{"name":"blake3","licenses":[{"license":{"id":"Apache-2.0"}}]}]}"#;
+    // 4. Role-aware CycloneDX 1.6 SBOM license validation (OL9 Ring 2 allowlist + Ring 3 vendor ban + recursive walk).
+    let ok_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":[{"expression":"Apache-2.0"}],"component":{"name":"app-root","licenses":[{"expression":"Apache-2.0"}],"components":[{"name":"sub-mod","licenses":[{"license":{"id":"MIT"}}]}]}},"components":[{"name":"rustls","licenses":[{"expression":"Apache-2.0 OR MIT"}],"components":[{"name":"ring-sub","licenses":[{"expression":"ISC"}]}]},{"name":"blake3","licenses":[{"license":{"id":"Apache-2.0"}}]}]}"#;
     let sbom_ok_p = tmp.join("sbom.cdx.json");
     fs::write(&sbom_ok_p, ok_sbom).unwrap();
     ck_core::validators::validate_artifact_file_with_role(
@@ -732,6 +732,38 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
         (
             "gpl.json",
             br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"copyleft","licenses":[{"expression":"GPL-3.0-only"}]}]}"#,
+        ),
+        (
+            "nested_gpl.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"wrapper","licenses":[{"expression":"MIT"}],"components":[{"name":"nested-gpl","licenses":[{"expression":"GPL-3.0-only"}]}]}]}"#,
+        ),
+        (
+            "nested_missing_lic.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"wrapper","licenses":[{"expression":"MIT"}],"components":[{"name":"nested-unlicensed"}]}]}"#,
+        ),
+        (
+            "meta_missing_lic.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":{"name":"app"}},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_bad_lic.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":[{"expression":"GPL-3.0-only"}]},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_nvidia.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":{"name":"nvidia-cublas","licenses":[{"expression":"MIT"}]}},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "dual_expr_and_lic.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"smuggled","licenses":[{"expression":"MIT","license":{"id":"GPL-3.0-only"}}]}]}"#,
+        ),
+        (
+            "group_nvidia.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"helper","group":"com.nvidia","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "purl_nvidia_path.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"helper","purl":"pkg:oci/nvidia/base@1.0","licenses":[{"expression":"MIT"}]}]}"#,
         ),
         (
             "mpl.json",
@@ -772,6 +804,24 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
             "CycloneDX SBOM '{fname}' must fail closed"
         );
     }
+    // Deep nesting > 32 MUST fail closed cleanly without stack overflow.
+    let mut deep = serde_json::json!({"name": "leaf", "licenses": [{"expression": "MIT"}]});
+    for i in 0..34 {
+        deep = serde_json::json!({"name": format!("lvl-{i}"), "licenses": [{"expression": "MIT"}], "components": [deep]});
+    }
+    let deep_sbom = serde_json::to_vec(
+        &serde_json::json!({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [deep]}),
+    )
+    .unwrap();
+    let deep_p = tmp.join("deep.json");
+    fs::write(&deep_p, &deep_sbom).unwrap();
+    assert!(ck_core::validators::validate_artifact_file_with_role(
+        &deep_p,
+        "deep.json",
+        deep_sbom.len() as u64,
+        Some("sbom_cyclonedx"),
+    )
+    .is_err());
 
     let _ = fs::remove_dir_all(&tmp);
 }
