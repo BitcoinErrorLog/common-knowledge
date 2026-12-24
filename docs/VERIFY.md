@@ -33,7 +33,7 @@ PYTHONPATH=python pytest -q tests/test_published_proof_manifests.py
 This single command checks, with zero network access:
 
 1. All 10 signed v1 public records across Experiment 1 (`proofs/exp1-150m-wan/`) and Experiment 2 (`proofs/exp2-qwen3-coding-loop/`) against the 13 Draft 2020-12 JSON Schemas in `schemas/v1/`, strict Ed25519 verification and cross-record BLAKE3 pin chains.
-2. Both CycloneDX 1.5 bills of materials, the Experiment 1 benchmark report (including the pre-fix validation perplexity regression and 20-step continuation trace) and the Experiment 2 fail-closed release gate report.
+2. Both CycloneDX 1.6 bills of materials, the Experiment 1 benchmark report (including the pre-fix validation perplexity regression and 20-step continuation trace) and the Experiment 2 fail-closed release gate report.
 3. All 7/7 signed disconnect-drill gate receipts (`proofs/track-c-credible-exit/bound_c01_receipt.json` through `bound_c07_receipt.json`), the full signed drill bundle (`track_c_bound_receipts.json`), the operator fork approval (`c06_observer_approval.json`) and all 24/24 signed verifier task receipts (`c07_task_receipts_canonical.json`).
 4. Negative tamper checks proving that flipping a single bit in a payload or signature causes verification to fail closed.
 
@@ -62,7 +62,7 @@ Common Knowledge enforces a three-ring open-source license boundary across every
 PYTHONPATH=python python3 ci/check_purity.py --repo-root . --static-only
 ```
 
-Verify the committed CycloneDX 1.5 bills of materials directly against the same policy gate:
+Verify the committed CycloneDX 1.6 bills of materials directly against the same policy gate:
 
 ```bash
 PYTHONPATH=python python3 ci/check_purity.py --repo-root . --static-only \

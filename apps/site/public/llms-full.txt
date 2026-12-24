@@ -208,9 +208,9 @@ Before release, independent verifiers re-run candidate models on separate, seale
 
 Ring 1 is the first-party work produced in this repository: code, specifications, trained weights and adapters use `Apache-2.0`.
 
-Ring 2 covers third-party dependencies and datasets. They retain their own permissive licenses and attribution requirements. Automated CI checks SPDX identifiers, lockfiles and CycloneDX software bills of materials against separate code and data allowlists so copyleft, non-commercial and restrictive model licenses are blocked.
+Ring 2 covers third-party dependencies and datasets. They retain their own permissive licenses and attribution requirements. Automated CI checks SPDX identifiers, lockfiles and CycloneDX 1.6 software bills of materials against separate 12-license code and data allowlists so weak and strong copyleft (`MPL-2.0`, `GPL`, `LGPL`, `AGPL`), Business Source (`BUSL`), non-commercial and restrictive model licenses are blocked.
 
-Ring 3 isolates optional vendor-specific GPU acceleration outside the repository. Default builds and recovery bundles must not require proprietary plugins.
+Ring 3 isolates optional vendor-specific GPU acceleration strictly out-of-tree behind `common-knowledge-accel-*` runtime boundaries. Default builds and recovery bundles never link or require proprietary plugins.
 
 [Inspect ci/check_purity.py on GitHub](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/ci/check_purity.py)
 

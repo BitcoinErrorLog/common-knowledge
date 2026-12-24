@@ -18,10 +18,11 @@ All headline metrics in these reports and on [`https://ck.tools`](https://ck.too
 
 ## Verify All Published Manifests Offline
 
-The `44` committed Ed25519 signatures span five domain-separated RFC 8785 JCS signature schemes:
+The `44` committed Ed25519 signatures span six domain-separated RFC 8785 JCS signature schemes:
 - `common-knowledge-record-v1` (`10` v1 public records under `proofs/exp1-150m-wan/` and `proofs/exp2-qwen3-coding-loop/`, 6-key `signature` envelope)
-- `common-knowledge-drill-gate-receipt-v1` (`7` standalone Track C gate receipts: `bound_c01_receipt.json` through `bound_c07_receipt.json`, plus the matching bundled receipts inside `track_c_bound_receipts.json`)
-- `common-knowledge-drill-isolation-v1` and `common-knowledge-drill-bundle-v1` (`2` signatures inside `track_c_bound_receipts.json`: host-isolation attestation and top-level bundle signature)
+- `common-knowledge-drill-gate-receipt-v1` (`7` Track C gate receipts: `bound_c01_receipt.json` through `bound_c07_receipt.json` and the matching bundled receipts inside `track_c_bound_receipts.json`)
+- `common-knowledge-host-isolation-v1` (`1` clean-exit host-isolation attestation inside `track_c_bound_receipts.json`)
+- `common-knowledge-drill-bundle-v1` (`1` top-level Track C bundle signature inside `track_c_bound_receipts.json`)
 - `common-knowledge-fork-approval-v1` (`1` Track C operator fork approval: `c06_observer_approval.json`)
 - `common-knowledge-sandbox-receipt-v1` (`24` Track C closed-world `SandboxReceipt` records in `c07_task_receipts_canonical.json`)
 

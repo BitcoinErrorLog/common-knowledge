@@ -19,11 +19,13 @@ Common Knowledge is an open-source protocol and CLI toolkit for collaborative AI
 
 ## Three-Ring Permissive License Boundary
 
-Every artifact in the repository and every published dataset or model release must pass automated SPDX and CycloneDX 1.5 SBOM verification (`ci/check_purity.py`):
+Every artifact in the repository and every published dataset or model release must pass automated SPDX and CycloneDX 1.6 SBOM verification (`ci/check_purity.py`, enforced from `python/ck_core/constants.py`):
 
-- **Ring 1 (First-party code and schemas):** `Apache-2.0` across all Rust, TypeScript and Python packages, with mandatory SPDX headers.
-- **Ring 2 (Third-party code dependencies):** Permissive licenses only (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MPL-2.0`, `CC0-1.0`, `Unlicense`, `0BSD`, `Zlib`, `BSL-1.0`). Copyleft, GPL, LGPL, AGPL, SSPL and source-available dependencies are rejected by CI.
-- **Ring 3 (Datasets and base weights):** Permissive open licenses (`CC0-1.0`, `CC-BY-4.0`, `ODC-By-1.0`, `Apache-2.0`, `MIT`, `BSD-*`) or verifiable public-domain provenance. Non-commercial (`NC`), no-derivatives (`ND`), ShareAlike (`SA`) and custom restrictive model licenses are blocked before tokenization or publishing.
+- **Ring 1 (First-party code, schemas and trained weights):** 100% `Apache-2.0` across all Rust, TypeScript and Python packages, with mandatory SPDX headers.
+- **Ring 2 (Consumed third-party code dependencies and open datasets):**
+  - *Third-party code dependencies:* Strictly limited to the 12-license allowlist (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `Unicode-3.0`, `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl`). Weak and strong copyleft (`MPL-2.0` / `MPL-*`, `GPL-*`, `LGPL-*`, `AGPL-*`, `SSPL-*`, `EPL-*`, `CDDL-*`), Business Source (`BUSL-*`), `CC-BY-NC-*`, and public-domain-only dedications (`CC0-1.0`, `Unlicense`) are excluded from third-party code dependencies by CI.
+  - *Open training/evaluation datasets and base weights:* Strictly limited to the 12-license allowlist (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `0BSD`, `Unlicense`, `CC0-1.0`, `PDM-1.0`, `CC-BY-3.0`, `CC-BY-4.0`, `ODC-By-1.0`, `CDLA-Permissive-2.0`), with attribution sidecars and verified public-domain provenance where required. Non-commercial (`CC-BY-NC-*`), ShareAlike (`CC-BY-SA-*`), no-derivatives (`CC-BY-ND-*`), proprietary datasets and restrictive model licenses are blocked before tokenization or publishing.
+- **Ring 3 (Out-of-tree optional hardware acceleration):** Optional vendor GPU drivers and plugins stay strictly out-of-tree behind `common-knowledge-accel-*` runtime boundaries and are never linked into core artifacts or recovery bundles.
 
 ## Signed Benchmarks and Phase 0 Engineering Validation
 
@@ -37,7 +39,7 @@ Every artifact in the repository and every published dataset or model release mu
 | **2. Fail-closed Qwen3 4B coding benchmark** ([report](docs/proofs/experiment-2-qwen3-coding-loop.md)) | 320 paired coding tasks (60 dev, 260 sealed holdouts) in isolated rootless two-container sandboxes with eight-rule secret/benchmark scrubbing and conflicting-example quarantine | Adapter gained `+20.5 pp` accuracy and passed non-regression checks, but added `+21.64%` decode latency (above the `15%` cap), so the gate refused promotion and shipped a signed 1,182-chunk offline BM25 docs bundle | Demonstrates fail-closed release gating and safe fallback delivery; adapter promotion requires clearing the latency ceiling in a follow-up run. |
 | **3. Seven-step offline disconnect drill** ([report](docs/proofs/track-c-credible-exit.md)) | Full kernel `nftables` severance and DNS sinkholing across four independent hosts, BEP 52 + HTTPS mirror recovery (10.05 GB), 20-step checkpoint parity, explicit-approval fork crawl and air-gapped Qwen3 4B evaluation | `7/7` disconnect checks passed; **all `7/7` verbatim signed gate receipts**, the signed bundle, the operator fork approval and all `24/24` signed verifier task receipts (`10/20` vs `9/20` published, `19/20` exact task match) are committed in git | Ephemeral cloud drill VMs were permanently destroyed after receipt capture; every signature and hash verifies completely offline via `ck drill verify-receipts`. |
 
-Verify all committed manifests, CycloneDX SBOMs and all 7/7 disconnect-drill receipts offline in one command:
+Verify all committed manifests, CycloneDX 1.6 SBOMs and all 7/7 disconnect-drill receipts offline in one command:
 
 ```bash
 PYTHONPATH=python pytest -q tests/test_published_proof_manifests.py
@@ -50,7 +52,7 @@ See [`docs/VERIFY.md`](docs/VERIFY.md) for the standalone CLI verification comma
 | Area | Status | Notes |
 | --- | --- | --- |
 | Canonical record schemas, Ed25519 signing, BLAKE3 Merkle manifests and cross-runtime test vectors | Implemented and tested | Rust, TypeScript and Python pass shared golden vectors and Draft 2020-12 JSON Schema validation. |
-| Three-ring permissive license gate, zero-pickle check and CycloneDX 1.5 SBOM validator | Implemented and enforced in CI | Runs offline via `ci/check_purity.py --static-only` or `ck purity`. |
+| Three-ring permissive license gate, zero-pickle check and CycloneDX 1.6 SBOM validator | Implemented and enforced in CI | Runs offline via `ci/check_purity.py --static-only` or `ck purity`. |
 | Distributed 150M SparseLoCo runner, mid-round churn recovery and 20-step continuation verifier | Implemented; post-fix 4-GPU rerun pending | Outer-momentum warmup bug fixed in PR #33; post-fix 4-GPU convergence rerun is tracked openly. |
 | Rootless two-container evaluation sandbox, eight-rule scrubber, conflict quarantine and paired release gate | Implemented and tested | Exercised end to end across 320 coding tasks in Experiment 2 and 24 air-gapped verifier runs in the disconnect drill. |
 | BitTorrent v2 + HTTPS mirror transport (`ck-p2p`) and live Pubky homeserver/Mainline DHT client | Implemented; live interop fixes landed in PR #38 | Offline proof verification requires zero network access; live Pubky/DHT publishing requires user-provided homeserver credentials. |
@@ -60,33 +62,37 @@ See [`docs/VERIFY.md`](docs/VERIFY.md) for the standalone CLI verification comma
 
 | Path | Contents |
 | --- | --- |
-| `crates/` | Rust workspace (`ck-core`, `ck-p2p`, `ck-pubky`) for canonical JSON, Ed25519/BLAKE3, BitTorrent v2 and Pubky/DHT interop |
-| `packages/` | TypeScript workspace (`@ck/core`, `@ck/p2p`, `@ck/pubky`) matching Rust and Python golden vectors |
+| `crates/` | Rust workspace (`ck-core`, `ck-dirfd`, `ck-dht`, `ck-p2p`, `ck-fsm`) for canonical JSON, Ed25519/BLAKE3, BitTorrent v2, Mainline DHT and Credible-Exit FSM |
+| `packages/` | Zero-dependency Node 22 / TypeScript indexer package (`@common-knowledge/ck-indexer` in `packages/ck-indexer`) matching Rust and Python golden vectors |
 | `python/` | Python packages (`ck_core`, `ck_diloco`, `ck_eval`, `ck_runtime`) and the unified `ck` CLI |
 | `schemas/v1/` | 13 Draft 2020-12 JSON Schemas covering all signed v1 public records and verification envelopes |
-| `proofs/` | Verbatim signed Phase 0 manifests, CycloneDX SBOMs and all 7/7 disconnect-drill receipts |
+| `proofs/` | Verbatim signed Phase 0 manifests, CycloneDX 1.6 SBOMs and all 7/7 disconnect-drill receipts |
 | `docs/` | Plain-language verification guide ([`VERIFY.md`](docs/VERIFY.md)), signed benchmark reports ([`proofs/`](docs/proofs/)) and technical specifications ([`spec/`](docs/spec/)) |
 | `apps/site/` | Static editorial website source for [ck.tools](https://ck.tools) (zero trackers, zero external CDNs) |
-| `ci/` | Permissive license, zero-pickle, binary audit and SBOM gate (`check_purity.py`) |
+| `ci/` | Permissive license, zero-pickle, binary audit and CycloneDX 1.6 SBOM gate (`check_purity.py`) |
 
-## Quickstart (Build and Test Locally)
+## Quick Verification (Build and Test Locally)
 
 ```bash
+# 0. Set up a lightweight Python environment for offline verification (no GPU or PyTorch required)
+python3 -m venv .venv && . .venv/bin/activate
+pip install pytest blake3 cryptography jsonschema
+
 # 1. Verify all signed proof packs and 7/7 disconnect-drill receipts offline
 PYTHONPATH=python pytest -q tests/test_published_proof_manifests.py
 
-# 2. Run the permissive license, zero-pickle and SBOM gate
+# 2. Run the permissive license, zero-pickle and CycloneDX 1.6 SBOM gate
 PYTHONPATH=python python3 ci/check_purity.py --repo-root . --static-only
 
 # 3. Run the Python unit and schema contract test suite
 PYTHONPATH=python pytest -q tests/
 
 # 4. Run Rust workspace tests
-cargo test --workspace
+cargo test --workspace --locked
 
-# 5. Build and test TypeScript packages and website
-pnpm install --frozen-lockfile
-pnpm -r build
+# 5. Run Node 22 / TypeScript indexer tests and build the website
+npm --prefix packages/ck-indexer test
+pnpm install --frozen-lockfile && npm --prefix apps/site run build
 ```
 
 ## Specification Cross-Reference

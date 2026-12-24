@@ -7,7 +7,6 @@ import base64
 import contextlib
 import copy
 import hashlib
-import inspect
 import io
 import ipaddress
 import re
@@ -34,7 +33,9 @@ from ck_core.paths import build_common_knowledge_uri, parse_common_knowledge_uri
 from ck_eval.drill import (
     OPERATOR_APPROVAL_SIG_DOMAIN,
     DrillConfig,
+    _flatten_c07_task_receipts,
     _verify_gate_signature,
+    compute_c07_task_receipts_blake3,
     verify_drill_receipts,
 )
 from ck_eval.sandbox import SandboxSecurityError, verify_sandbox_receipt
@@ -124,14 +125,38 @@ def _scrub_signed_verbatim_exceptions(rel_path: str, text: str) -> str:
     return text
 
 
-def _assert_no_private_rfc1918_ips(rel_path: str, text: str) -> None:
+_IPV4_DISALLOWED_NETS = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("100.64.0.0/10"),  # RFC 6598 CGNAT
+    ipaddress.IPv4Network("169.254.0.0/16"),  # IPv4 link-local
+)
+_IPV6_ULA_NET = ipaddress.IPv6Network("fc00::/7")
+_IPV6_LINK_LOCAL_NET = ipaddress.IPv6Network("fe80::/10")
+_IPV6_SYNTHETIC_PROBE_NET = ipaddress.IPv6Network("fd00:c006::/64")
+_IPV6_CANDIDATE_RE = re.compile(r"(?<![0-9a-fA-F:])[0-9a-fA-F:]{2,39}(?![0-9a-fA-F:])")
+
+
+def _assert_no_private_ips(rel_path: str, text: str) -> None:
     for ip_str in set(IPV4_RE.findall(text)):
         try:
             addr = ipaddress.IPv4Address(ip_str)
         except ValueError:
             continue
-        if addr.is_private and not addr.is_loopback and not ip_str.startswith("198.51.100."):
-            raise AssertionError(f"private RFC 1918 IPv4 {ip_str!r} disallowed in {rel_path}")
+        if any(addr in net for net in _IPV4_DISALLOWED_NETS):
+            raise AssertionError(f"private/CGNAT/link-local IPv4 {ip_str!r} disallowed in {rel_path}")
+    for tok in set(_IPV6_CANDIDATE_RE.findall(text)):
+        if ":" not in tok:
+            continue
+        try:
+            addr6 = ipaddress.IPv6Address(tok)
+        except ValueError:
+            continue
+        if addr6 in _IPV6_LINK_LOCAL_NET:
+            raise AssertionError(f"link-local IPv6 {tok!r} disallowed in {rel_path}")
+        if addr6 in _IPV6_ULA_NET and addr6 not in _IPV6_SYNTHETIC_PROBE_NET:
+            raise AssertionError(f"private ULA IPv6 {tok!r} disallowed in {rel_path}")
 
 
 def test_proofs_pack_size_extensions_and_privacy_hygiene() -> None:
@@ -155,8 +180,9 @@ def test_proofs_pack_size_extensions_and_privacy_hygiene() -> None:
         assert m is None, f"hygiene violation {m.group(0)!r} in {rel}"
         if rel in TRACK_C_SIGNED_NETWORK_FILES:
             # Signed verbatim Track C receipts record public DNS A/AAAA snapshots, RFC 5737 test nets,
-            # and permanently destroyed ephemeral drill VMs; private RFC 1918 IPs remain strictly banned.
-            _assert_no_private_rfc1918_ips(rel, text)
+            # synthetic fd00:c006::/64 probes, and destroyed ephemeral drill VMs; private RFC 1918,
+            # CGNAT, link-local, and non-probe IPv6 ULA addresses remain strictly banned.
+            _assert_no_private_ips(rel, text)
         else:
             for rx in (IPV4_RE, IPV6_RE, PKARR_ORG_RE):
                 hit = rx.search(text)
@@ -381,24 +407,21 @@ def test_track_c_all_seven_gates_and_canonical_sandbox_receipts_verify_offline()
 
     c07_can = loads_strict_ijson((tc_dir / "c07_task_receipts_canonical.json").read_text(encoding="utf-8"))
     assert blake3.blake3(canonicalize_jcs(c07_can)).hexdigest() == manifest["gates"]["C-07"]["canonical_task_receipts_jcs_blake3"]
+    c07_pin_b3 = manifest["gates"]["C-07"]["canonical_task_receipts_pin_blake3"]
+    assert c07_pin_b3 == compute_c07_task_receipts_blake3(_flatten_c07_task_receipts(c07_can)) == TRACK_C_C07_PIN_B3
 
     # 1. Full end-to-end offline verify_drill_receipts verification of all 7/7 gates (C-01..C-07) + C-07 24/24 receipts.
-    vr_params = inspect.signature(verify_drill_receipts).parameters
     vr_kwargs: dict[str, Any] = {
         "config": cfg,
         "trusted_drill_runner_pubkeys": {TRACK_C_RUNNER_PK},
         "authorized_observer_pubkeys": {TRACK_C_OBSERVER_PK},
         "schemas_dir": SCHEMAS_DIR,
         "expected_drill_run_nonce": TRACK_C_NONCE,
+        "allow_historical_replay": True,
+        "c07_task_receipts": c07_can,
+        "trusted_verifier_pubkeys": {TRACK_C_VERIFIER_PK},
+        "expected_c07_task_receipts_blake3": c07_pin_b3,
     }
-    if "allow_historical_replay" in vr_params:
-        vr_kwargs["allow_historical_replay"] = True
-    if "c07_task_receipts" in vr_params:
-        vr_kwargs["c07_task_receipts"] = c07_can
-    if "trusted_verifier_pubkeys" in vr_params:
-        vr_kwargs["trusted_verifier_pubkeys"] = {TRACK_C_VERIFIER_PK}
-    if "expected_c07_task_receipts_blake3" in vr_params:
-        vr_kwargs["expected_c07_task_receipts_blake3"] = TRACK_C_C07_PIN_B3
 
     scorecard = verify_drill_receipts(bundle, **vr_kwargs)
     assert scorecard.passed is True, f"verify_drill_receipts failed: {scorecard.errors}"
@@ -444,7 +467,12 @@ def test_track_c_all_seven_gates_and_canonical_sandbox_receipts_verify_offline()
     ok_bad, _ = _verify_gate_signature("C-03", tampered_c03, {TRACK_C_RUNNER_PK})
     assert ok_bad is False
 
-    # 3. Verify C-06 OperatorForkApproval signature + tampered-signature negative proof.
+    # 3. Verify C-06 observer digest, pinned_commit bindings, and OperatorForkApproval signature + tampered-signature proof.
+    c06 = loaded_gates["C-06"]
+    assert c06["observer_host_isolation_attestation_blake3"] == manifest["host_isolation_attestations_jcs_blake3"]["observer"]
+    assert c06["record_chain"]["new_checkpoint"]["code_commit_sha"] == manifest["pinned_commit"]
+    assert c06["record_chain"]["new_release"]["code_commit_sha"] == manifest["pinned_commit"]
+
     obs_app = loads_strict_ijson((tc_dir / "c06_observer_approval.json").read_text(encoding="utf-8"))
     assert blake3.blake3(canonicalize_jcs(obs_app)).hexdigest() == manifest["gates"]["C-06"]["observer_approval_jcs_blake3"]
     assert obs_app["observer_pubkey"] == TRACK_C_OBSERVER_PK

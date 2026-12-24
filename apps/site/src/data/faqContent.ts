@@ -177,10 +177,10 @@ export const FAQ_ITEMS: FaqItem[] = [
     question: "What is the three-ring permissive open-source licensing boundary?",
     paragraphs: [
       "Ring 1 is the first-party work produced in this repository: code, specifications, trained weights and adapters use `Apache-2.0`.",
-      "Ring 2 covers third-party dependencies and datasets. They retain their own permissive licenses and attribution requirements. Automated CI checks SPDX identifiers, lockfiles and CycloneDX software bills of materials against separate code and data allowlists so copyleft, non-commercial and restrictive model licenses are blocked.",
-      "Ring 3 isolates optional vendor-specific GPU acceleration outside the repository. Default builds and recovery bundles must not require proprietary plugins.",
+      "Ring 2 covers third-party dependencies and datasets. They retain their own permissive licenses and attribution requirements. Automated CI checks SPDX identifiers, lockfiles and CycloneDX 1.6 software bills of materials against separate 12-license code and data allowlists so weak and strong copyleft (`MPL-2.0`, `GPL`, `LGPL`, `AGPL`), Business Source (`BUSL`), non-commercial and restrictive model licenses are blocked.",
+      "Ring 3 isolates optional vendor-specific GPU acceleration strictly out-of-tree behind `common-knowledge-accel-*` runtime boundaries. Default builds and recovery bundles never link or require proprietary plugins.",
     ],
-    tags: ["Three-Ring License Gate", "Apache-2.0", "CycloneDX 1.6 SBOM", "Zero GPL / BUSL / CC-BY-NC"],
+    tags: ["Three-Ring License Gate", "Apache-2.0", "CycloneDX 1.6 SBOM", "Zero MPL-2.0 / GPL / BUSL / CC-BY-NC"],
     links: [{ label: "Inspect ci/check_purity.py on GitHub", href: `${GITHUB_REPO_URL}/blob/main/ci/check_purity.py` }],
   },
   {
