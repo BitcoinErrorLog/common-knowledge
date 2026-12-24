@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import hashlib, hmac, http.client, http.server, ipaddress, secrets, socket, ssl, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import hashlib, hmac, http.client, http.server, ipaddress, math, secrets, socket, ssl, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -26,6 +26,8 @@ DEFAULT_MAX_DELTA_CONTENT_LENGTH, DEFAULT_MAX_MODEL_CONTENT_LENGTH = 64 * 1024 *
 DEFAULT_MAX_CONTENT_LENGTH = DEFAULT_MAX_MODEL_CONTENT_LENGTH
 DEFAULT_MAX_TOTAL_BUFFERED_BYTES, DEFAULT_MAX_PUT_RESPONSE_BYTES, DEFAULT_MAX_CONCURRENT_REQUESTS = 1024 * 1024 * 1024, 65_536, 32
 MAX_HTTP_HEADERS, MAX_HTTP_HEADER_BYTES = 64, 16_384
+DEFAULT_CONTROL_TIMEOUT_SEC, DEFAULT_TRANSFER_TIMEOUT_SEC, DEFAULT_MAX_TRANSFER_TIMEOUT_SEC = 10.0, 300.0, 1800.0
+TRANSFER_SCALING_BYTES_PER_SEC, TRANSFER_SCALING_OVERHEAD_SEC = 1_000_000.0, 30.0
 
 
 class TransportError(RuntimeError):
@@ -136,6 +138,35 @@ class _PinnedTLSConnection(http.client.HTTPSConnection):
                 raise TransportError("server TLS certificate SHA-256 pin mismatch")
 
 
+def _validate_timeout_value(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0.0:
+        raise TransportError(f"{name} must be a finite positive number, got {value!r}")
+    return float(value)
+
+
+def _resolve_timeouts(*, socket_timeout_sec: float | None = None, control_timeout_sec: float | None = None, transfer_timeout_sec: float | None = None, max_transfer_timeout_sec: float | None = None) -> tuple[float, float, float]:
+    sock_v = _validate_timeout_value("socket_timeout_sec", socket_timeout_sec) if socket_timeout_sec is not None else None
+    ctrl_v = _validate_timeout_value("control_timeout_sec", control_timeout_sec) if control_timeout_sec is not None else None
+    xfer_v = _validate_timeout_value("transfer_timeout_sec", transfer_timeout_sec) if transfer_timeout_sec is not None else None
+    max_v = _validate_timeout_value("max_transfer_timeout_sec", max_transfer_timeout_sec) if max_transfer_timeout_sec is not None else None
+    if sock_v is not None:
+        ctrl, xfer = (sock_v if ctrl_v is None else ctrl_v), (sock_v if xfer_v is None else xfer_v)
+        max_xfer = max_v if max_v is not None else (sock_v if xfer_v is None else max(DEFAULT_MAX_TRANSFER_TIMEOUT_SEC, xfer))
+    else:
+        ctrl, xfer = (DEFAULT_CONTROL_TIMEOUT_SEC if ctrl_v is None else ctrl_v), (DEFAULT_TRANSFER_TIMEOUT_SEC if xfer_v is None else xfer_v)
+        max_xfer = max(DEFAULT_MAX_TRANSFER_TIMEOUT_SEC, xfer) if max_v is None else max_v
+    if xfer > max_xfer: raise TransportError(f"transfer_timeout_sec ({xfer}) must be <= max_transfer_timeout_sec ({max_xfer})")
+    return ctrl, xfer, max_xfer
+
+
+def compute_transfer_timeout_sec(payload_bytes: int, *, transfer_timeout_sec: float = DEFAULT_TRANSFER_TIMEOUT_SEC, max_transfer_timeout_sec: float = DEFAULT_MAX_TRANSFER_TIMEOUT_SEC) -> float:
+    xfer, max_xfer = _validate_timeout_value("transfer_timeout_sec", transfer_timeout_sec), _validate_timeout_value("max_transfer_timeout_sec", max_transfer_timeout_sec)
+    if xfer > max_xfer: raise TransportError(f"transfer_timeout_sec ({xfer}) must be <= max_transfer_timeout_sec ({max_xfer})")
+    if isinstance(payload_bytes, bool) or not isinstance(payload_bytes, int) or payload_bytes < 0:
+        raise TransportError(f"payload_bytes must be a non-negative integer, got {payload_bytes!r}")
+    return max(0.05, min(max_xfer, max(xfer, float(math.ceil(payload_bytes / TRANSFER_SCALING_BYTES_PER_SEC) + TRANSFER_SCALING_OVERHEAD_SEC))))
+
+
 def _read_exact_with_deadline(stream: Any, sock: Any | None, n_bytes: int, timeout_sec: float) -> bytes:
     deadline, chunks, rem, read_fn = time.monotonic() + max(0.05, timeout_sec), [], n_bytes, (getattr(stream, "read1", None) or stream.read)
     while rem > 0:
@@ -146,6 +177,17 @@ def _read_exact_with_deadline(stream: Any, sock: Any | None, n_bytes: int, timeo
         if not (chunk := read_fn(min(rem, 65_536))): break
         chunks.append(chunk); rem -= len(chunk)
     return b"".join(chunks)
+
+
+def _write_exact_with_deadline(stream: Any, sock: Any | None, data: bytes, timeout_sec: float) -> None:
+    deadline, mv, off = time.monotonic() + max(0.05, timeout_sec), memoryview(data), 0
+    while off < len(mv):
+        if (left := deadline - time.monotonic()) <= 0: raise TimeoutError("HTTP body write exceeded wall-clock deadline")
+        if sock is not None:
+            try: sock.settimeout(min(left, timeout_sec))
+            except OSError: pass
+        stream.write(mv[off : off + 65_536]); off += 65_536
+    stream.flush()
 
 
 class _HeaderLimitError(Exception):
@@ -430,12 +472,17 @@ def _pem_leaf_sha256(cert_path: Path | str) -> str:
     return hashlib.sha256(der).hexdigest()
 
 
-def _read_bounded_http_response(resp: http.client.HTTPResponse, sock: Any, path: str, method: str, deadline: float, max_bytes: int) -> bytes:
+def _read_bounded_http_response(
+    resp: http.client.HTTPResponse, sock: Any, path: str, method: str, deadline: float, max_bytes: int,
+    *, body_deadline_fn: Callable[[int], float] | None = None,
+) -> bytes:
     if resp.status in (301, 302, 303, 307, 308):
         raise TransportError(f"HTTP redirect ({resp.status} -> {resp.getheader('Location')!r}) forbidden by SSRF policy")
     if resp.getheader("Transfer-Encoding") is not None:
         raise TransportError(f"HTTP {method} {path} disallowed Transfer-Encoding response framing")
     cl_all = resp.headers.get_all("Content-Length") if hasattr(resp.headers, "get_all") else ([resp.getheader("Content-Length")] if resp.getheader("Content-Length") is not None else [])
+    if resp.status == 304 and not cl_all:
+        return b""
     if not cl_all or len(cl_all) != 1 or not str(cl_all[0]).strip().isdigit():
         raise TransportError(f"HTTP {method} {path} missing or invalid response Content-Length")
     resp_cl = int(str(cl_all[0]).strip())
@@ -443,7 +490,8 @@ def _read_bounded_http_response(resp: http.client.HTTPResponse, sock: Any, path:
         raise TransportError(f"HTTP {method} {path} response Content-Length {resp_cl} exceeds cap {max_bytes}")
     if resp_cl == 0:
         return b""
-    if (rem := deadline - time.monotonic()) <= 0:
+    eff_deadline = body_deadline_fn(resp_cl) if (body_deadline_fn is not None and resp.status == 200) else deadline
+    if (rem := eff_deadline - time.monotonic()) <= 0:
         raise TimeoutError(f"HTTP {method} wall-clock deadline exceeded before reading response body")
     body = _read_exact_with_deadline(resp, sock, resp_cl, rem)
     if len(body) != resp_cl:
@@ -471,10 +519,13 @@ def _http_put_raw(
     base_url: str, path: str, payload: bytes, headers: Mapping[str, str], *,
     timeout_sec: float, max_resp_bytes: int, ssl_ctx: ssl.SSLContext | None,
     pinned_cert_sha256: str | None, allow_insecure_http: bool,
+    connect_timeout_sec: float | None = None,
 ) -> float:
     t0 = time.monotonic()
-    deadline = t0 + max(0.05, float(timeout_sec))
-    conn = _open_http_connection(base_url, timeout=max(0.05, deadline - time.monotonic()), ssl_ctx=ssl_ctx, pinned_cert_sha256=pinned_cert_sha256, allow_insecure_http=allow_insecure_http)
+    total_timeout = max(0.05, float(timeout_sec))
+    deadline = t0 + total_timeout
+    conn_to = max(0.05, min(total_timeout, float(connect_timeout_sec))) if connect_timeout_sec is not None else total_timeout
+    conn = _open_http_connection(base_url, timeout=conn_to, ssl_ctx=ssl_ctx, pinned_cert_sha256=pinned_cert_sha256, allow_insecure_http=allow_insecure_http)
     resp: http.client.HTTPResponse | None = None
     try:
         conn.connect()
@@ -510,30 +561,37 @@ def _http_put_raw(
         conn.close()
 
 
-def _http_get_raw(
+def _http_get_status_raw(
     base_url: str, path: str, headers: Mapping[str, str], *,
     timeout_sec: float, max_ok_bytes: int, max_err_bytes: int, ssl_ctx: ssl.SSLContext | None,
     pinned_cert_sha256: str | None, allow_insecure_http: bool,
-) -> tuple[bytes, dict[str, str], float]:
+    connect_timeout_sec: float | None = None,
+    body_timeout_fn: Callable[[int], float] | None = None,
+    allow_not_modified: bool = False,
+) -> tuple[int, bytes, dict[str, str], float]:
     t0 = time.monotonic()
-    deadline = t0 + max(0.05, float(timeout_sec))
-    conn = _open_http_connection(base_url, timeout=max(0.05, deadline - time.monotonic()), ssl_ctx=ssl_ctx, pinned_cert_sha256=pinned_cert_sha256, allow_insecure_http=allow_insecure_http)
+    hdr_timeout = max(0.05, float(timeout_sec if connect_timeout_sec is None else connect_timeout_sec))
+    hdr_deadline = t0 + hdr_timeout
+    conn = _open_http_connection(base_url, timeout=max(0.05, hdr_deadline - time.monotonic()), ssl_ctx=ssl_ctx, pinned_cert_sha256=pinned_cert_sha256, allow_insecure_http=allow_insecure_http)
     resp: http.client.HTTPResponse | None = None
     try:
         conn.connect()
-        if (rem := deadline - time.monotonic()) <= 0: raise TimeoutError("HTTP GET wall-clock deadline exceeded after connect")
+        if (rem := hdr_deadline - time.monotonic()) <= 0: raise TimeoutError("HTTP GET wall-clock deadline exceeded after connect")
         if conn.sock is not None: conn.sock.settimeout(rem)
         conn.putrequest("GET", path)
         for hk, hv in headers.items(): conn.putheader(hk, hv)
         conn.endheaders()
-        if (rem := deadline - time.monotonic()) <= 0: raise TimeoutError("HTTP GET wall-clock deadline exceeded waiting for headers")
+        if (rem := hdr_deadline - time.monotonic()) <= 0: raise TimeoutError("HTTP GET wall-clock deadline exceeded waiting for headers")
         if conn.sock is not None: conn.sock.settimeout(rem)
         resp = conn.getresponse()
-        body = _read_bounded_http_response(resp, conn.sock, path, "GET", deadline, max_ok_bytes if resp.status == 200 else max_err_bytes)
-        if resp.status != 200:
+        body_deadline_fn = (lambda cl: t0 + max(0.05, float(body_timeout_fn(cl)))) if body_timeout_fn is not None else None
+        max_b = max_ok_bytes if resp.status == 200 else (0 if (allow_not_modified and resp.status == 304) else max_err_bytes)
+        body = _read_bounded_http_response(resp, conn.sock, path, "GET", hdr_deadline, max_b, body_deadline_fn=body_deadline_fn)
+        allowed = (200, 304) if allow_not_modified else (200,)
+        if resp.status not in allowed:
             raise TransportError(f"HTTP GET {path} failed ({resp.status}): {body.decode('utf-8', errors='replace')}")
         resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
-        return body, resp_hdrs, time.monotonic() - t0
+        return resp.status, body, resp_hdrs, time.monotonic() - t0
     except TransportError: raise
     except (urllib.error.URLError, BrokenPipeError, ConnectionResetError, TimeoutError, http.client.HTTPException, ssl.SSLError, OSError) as exc:
         raise TransportError(f"HTTP GET {path} failed: {exc}") from exc
@@ -542,6 +600,17 @@ def _http_get_raw(
             try: resp.close()
             except Exception: pass
         conn.close()
+
+
+def _http_get_raw(*args: Any, **kwargs: Any) -> tuple[bytes, dict[str, str], float]:
+    _, body, resp_hdrs, elapsed = _http_get_status_raw(*args, allow_not_modified=False, **kwargs)
+    return body, resp_hdrs, elapsed
+
+
+def _validate_hex64(name: str, value: str) -> str:
+    norm = value.strip().lower()
+    if len(norm) != 64 or any(c not in "0123456789abcdef" for c in norm): raise TransportError(f"{name} must be a 64-char hex digest")
+    return norm
 
 
 def _verify_signed_model_response(round_idx: int, body: bytes, hdrs: Mapping[str, str], coordinator_pubkey: str) -> None:
@@ -557,6 +626,17 @@ def _verify_signed_model_response(round_idx: int, body: bytes, hdrs: Mapping[str
         raise TransportError(f"downloaded model failed signature or safetensors check: {exc}") from exc
 
 
+def _verify_signed_model_not_modified(round_idx: int, expected_blake3: str, hdrs: Mapping[str, str], coordinator_pubkey: str) -> None:
+    exp_sha, exp_b3 = (hdrs.get("x-ck-sha256") or "").strip().lower(), (hdrs.get("x-ck-blake3") or "").strip().lower()
+    c_signer, c_sig = (hdrs.get("x-ck-coordinator-signer") or "").strip(), (hdrs.get("x-ck-coordinator-signature") or "").strip()
+    if len(exp_sha) != 64 or len(exp_b3) != 64 or not hmac.compare_digest(exp_b3, expected_blake3) or c_signer != coordinator_pubkey:
+        raise TransportError("304 Not Modified model response failed digest or coordinator signer verification")
+    try:
+        ed25519_verify_strict(z32_decode(coordinator_pubkey, 32), decode_canonical_ed25519_sig(c_sig), _model_put_preimage(round_idx, exp_sha, exp_b3))
+    except CryptoContractError as exc:
+        raise TransportError(f"304 Not Modified model response failed signature check: {exc}") from exc
+
+
 class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
     """Fail-closed slot-bound Ed25519, TLS/mTLS-capable, replay-resistant, zero-redirect, deadline- and memory-bounded HTTP(S) safetensors transport."""
     def __init__(
@@ -566,7 +646,9 @@ class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
         max_model_content_length: int | None = None, max_total_buffered_bytes: int | None = None,
         max_round_buffered_bytes: int | None = None, max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS,
         max_put_response_bytes: int = DEFAULT_MAX_PUT_RESPONSE_BYTES, expected_k: int | None = None,
-        shared_secret: bytes | None = None, socket_timeout_sec: float = 10.0, max_buffered_rounds: int = 4,
+        shared_secret: bytes | None = None, socket_timeout_sec: float | None = None,
+        control_timeout_sec: float | None = None, transfer_timeout_sec: float | None = None,
+        max_transfer_timeout_sec: float | None = None, max_buffered_rounds: int = 4,
         max_slots_per_round: int = 16, max_clock_skew_sec: int = 300,
         tls_certfile: Path | str | None = None, tls_keyfile: Path | str | None = None,
         tls_client_cafile: Path | str | None = None, tls_cafile: Path | str | None = None,
@@ -578,6 +660,10 @@ class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
         self.allowed_signers, self._win = frozenset(self.slot_signers.values()), _RoundWindowState(max_buffered_rounds, max_slots_per_round)
         if min(max_concurrent_requests, max_put_response_bytes, max_nonces_per_signer) < 1:
             raise TransportError("concurrency, PUT response, and nonce caps must be >= 1")
+        ctrl_to, xfer_to, max_xfer_to = _resolve_timeouts(
+            socket_timeout_sec=socket_timeout_sec, control_timeout_sec=control_timeout_sec,
+            transfer_timeout_sec=transfer_timeout_sec, max_transfer_timeout_sec=max_transfer_timeout_sec,
+        )
         if (tls_certfile is None) != (tls_keyfile is None):
             raise TransportError("TLS requires both tls_certfile and tls_keyfile")
         if tls_client_cafile is not None and tls_certfile is None:
@@ -614,7 +700,9 @@ class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
         self.max_total_buffered_bytes, self.max_round_buffered_bytes = tot_lim, r_lim
         self.max_put_response_bytes, self.max_concurrent_requests = int(max_put_response_bytes), int(max_concurrent_requests)
         self._conn_sem = threading.BoundedSemaphore(self.max_concurrent_requests)
-        self.expected_k, self.shared_secret, self.socket_timeout_sec, self.max_buffered_rounds, self.max_slots_per_round, self.max_clock_skew_sec = expected_k, shared_secret, socket_timeout_sec, max_buffered_rounds, max_slots_per_round, max_clock_skew_sec
+        self.expected_k, self.shared_secret, self.max_buffered_rounds, self.max_slots_per_round, self.max_clock_skew_sec = expected_k, shared_secret, max_buffered_rounds, max_slots_per_round, max_clock_skew_sec
+        self.control_timeout_sec, self.transfer_timeout_sec, self.max_transfer_timeout_sec = ctrl_to, xfer_to, max_xfer_to
+        self.socket_timeout_sec = ctrl_to
         self.require_put_nonces = bool(require_put_nonces)
         self.max_nonces_per_signer = int(max_nonces_per_signer)
         self._max_global_nonces = max(16_384, self.max_nonces_per_signer * (len(self.allowed_signers) + 1))
@@ -634,6 +722,9 @@ class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
         if self._server is None: raise TransportError("SafetensorsHTTPTransport server is not running")
         scheme = "https" if self.use_tls else "http"
         return f"{scheme}://{self._server.server_address[0]}:{self._server.server_address[1]}"
+
+    def transfer_timeout_for_bytes(self, payload_bytes: int) -> float:
+        return compute_transfer_timeout_sec(payload_bytes, transfer_timeout_sec=self.transfer_timeout_sec, max_transfer_timeout_sec=self.max_transfer_timeout_sec)
 
     def _auth_mac(self, method: str, path: str, a: str, b: str) -> str:
         assert self.shared_secret is not None; return hmac.new(self.shared_secret, f"{method}:{path}:{a}:{b}".encode("ascii"), hashlib.sha256).hexdigest()
@@ -700,7 +791,7 @@ class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
                 conn = request
                 try:
                     if parent._server_ssl_ctx is not None:
-                        request.settimeout(parent.socket_timeout_sec)
+                        request.settimeout(max(0.05, parent.control_timeout_sec))
                         try:
                             conn = parent._server_ssl_ctx.wrap_socket(request, server_side=True)
                         except (ssl.SSLError, OSError, TimeoutError):
@@ -713,29 +804,37 @@ class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
         class _Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
             def setup(self) -> None:
-                self.request.settimeout(parent.socket_timeout_sec)
+                self.request.settimeout(max(0.05, parent.control_timeout_sec))
                 super().setup()
                 self._raw_rfile = self.rfile
-                self._req_deadline = time.monotonic() + max(0.05, parent.socket_timeout_sec)
+                self._req_start = time.monotonic()
+                self._req_deadline = self._req_start + max(0.05, parent.control_timeout_sec)
             def handle_one_request(self) -> None:
-                self._req_deadline = time.monotonic() + max(0.05, parent.socket_timeout_sec)
+                self._req_start = time.monotonic()
+                self._req_deadline = self._req_start + max(0.05, parent.control_timeout_sec)
                 self.rfile = _DeadlineLineReader(self._raw_rfile, self.connection, self._req_deadline)
                 try:
                     super().handle_one_request()
                 except _HeaderLimitError:
                     try: self._send(431, b"request headers exceed cap", close=True)
-                    except OSError: pass
+                    except (OSError, TimeoutError, ssl.SSLError): pass
                     self.close_connection = True
-                except (TimeoutError, ssl.SSLError):
+                except (TimeoutError, ssl.SSLError, BrokenPipeError, ConnectionResetError):
                     self.close_connection = True
             def log_message(self, format: str, *args: Any) -> None: return
-            def _send(self, code: int, body: bytes = b"", headers: Mapping[str, str] | None = None, *, close: bool = False) -> None:
+            def _send(self, code: int, body: bytes = b"", headers: Mapping[str, str] | None = None, *, close: bool = False, write_timeout_sec: float | None = None) -> None:
                 if close: self.close_connection = True
+                w_to = max(0.05, parent.control_timeout_sec if write_timeout_sec is None else float(write_timeout_sec))
+                try: self.connection.settimeout(w_to)
+                except OSError: pass
                 self.send_response(code); self.send_header("Content-Length", str(len(body))); self.send_header("Content-Type", "application/octet-stream")
                 if close: self.send_header("Connection", "close")
                 for k, v in (headers or {}).items(): self.send_header(k, v)
                 self.end_headers()
-                if body: self.wfile.write(body)
+                if body: _write_exact_with_deadline(self.wfile, self.connection, body, w_to)
+                if not close:
+                    try: self.connection.settimeout(max(0.05, parent.control_timeout_sec))
+                    except OSError: pass
 
             def _check_header_caps(self) -> bool:
                 items = self.headers.items()
@@ -797,7 +896,8 @@ class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
                     parent._inflight_keys.add(inflight_key)
                     parent._inflight_bytes += cl
                 try:
-                    rem = self._req_deadline - time.monotonic()
+                    body_deadline = self._req_start + parent.transfer_timeout_for_bytes(cl)
+                    rem = body_deadline - time.monotonic()
                     if rem <= 0: self._send(408, b"request deadline exceeded", close=True); return
                     try: body = _read_exact_with_deadline(self._raw_rfile, self.connection, cl, rem)
                     except TimeoutError: self._send(408, b"request body read deadline exceeded", close=True); return
@@ -902,7 +1002,12 @@ class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
                     return
                 assert item is not None
                 body, sha_h, b3_h, c_sig = item
-                self._send(200, body, {"X-CK-SHA256": sha_h, "X-CK-BLAKE3": b3_h, "X-CK-Coordinator-Signer": parent.coordinator_pubkey, "X-CK-Coordinator-Signature": c_sig})
+                model_hdrs = {"ETag": f'"{b3_h}"', "X-CK-SHA256": sha_h, "X-CK-BLAKE3": b3_h, "X-CK-Coordinator-Signer": parent.coordinator_pubkey, "X-CK-Coordinator-Signature": c_sig}
+                inm_b3 = (self.headers.get("If-None-Match") or "").strip().strip('"').strip().lower()
+                if len(inm_b3) == 64 and hmac.compare_digest(inm_b3, b3_h):
+                    self._send(304, b"", model_hdrs)
+                    return
+                self._send(200, body, model_hdrs, write_timeout_sec=parent.transfer_timeout_for_bytes(len(body)))
 
         self._server = _BoundedThreadingHTTPServer((self.host, self.requested_port), _Handler)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True); self._thread.start()
@@ -917,17 +1022,14 @@ class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
     def _read_bounded_http_response(self, resp: http.client.HTTPResponse, sock: Any, path: str, method: str, deadline: float, max_bytes: int) -> bytes:
         return _read_bounded_http_response(resp, sock, path, method, deadline, max_bytes)
 
-    def _put_signed(self, path: str, payload: bytes, headers_extra: Mapping[str, str], *, max_bytes: int | None = None) -> tuple[str, str, float]:
+    def _put_signed(self, path: str, payload: bytes, headers_extra: Mapping[str, str], *, max_bytes: int | None = None, timeout_sec: float | None = None) -> tuple[str, str, float]:
         lim = self.max_content_length if max_bytes is None else max_bytes
         if len(payload) > lim: raise TransportError(f"payload {len(payload)} B exceeds limit {lim}")
         sha_h, b3_h = hashlib.sha256(payload).hexdigest(), blake3.blake3(payload).hexdigest()
         headers = {"Content-Type": "application/octet-stream", "Content-Length": str(len(payload)), "X-CK-SHA256": sha_h, "X-CK-BLAKE3": b3_h, **headers_extra}
         if self.shared_secret is not None: headers["X-CK-Auth"] = self._auth_mac("PUT", path, sha_h, b3_h)
-        elapsed = _http_put_raw(
-            self.base_url, path, payload, headers, timeout_sec=self.socket_timeout_sec,
-            max_resp_bytes=self.max_put_response_bytes, ssl_ctx=self._client_ssl_ctx,
-            pinned_cert_sha256=self._client_pin, allow_insecure_http=not self.use_tls,
-        )
+        eff_timeout = self.transfer_timeout_for_bytes(len(payload)) if timeout_sec is None else max(0.05, _validate_timeout_value("timeout_sec", timeout_sec))
+        elapsed = _http_put_raw(self.base_url, path, payload, headers, timeout_sec=eff_timeout, connect_timeout_sec=min(self.control_timeout_sec, eff_timeout), max_resp_bytes=self.max_put_response_bytes, ssl_ctx=self._client_ssl_ctx, pinned_cert_sha256=self._client_pin, allow_insecure_http=not self.use_tls)
         with self._lock: self._metrics.bytes_sent += len(payload); self._metrics.comm_sec += elapsed
         return sha_h, b3_h, elapsed
 
@@ -1009,15 +1111,22 @@ class SafetensorsHTTPTransport(_BudgetStoreMixin, OuterTransport):
             hdrs["X-CK-Signature"] = model_sig
         return self._put_signed(f"/model/{round_idx}", payload, hdrs, max_bytes=self.max_model_content_length)[1]
 
-    def fetch_global_model(self, round_idx: int, *, requester_seed_32b: bytes) -> bytes:
+    def fetch_global_model(self, round_idx: int, *, requester_seed_32b: bytes, timeout_sec: float | None = None) -> bytes:
+        res = self.fetch_global_model_if_changed(round_idx, requester_seed_32b=requester_seed_32b, known_blake3=None, timeout_sec=timeout_sec)
+        assert res is not None; return res
+
+    def fetch_global_model_if_changed(self, round_idx: int, *, requester_seed_32b: bytes, known_blake3: str | None = None, timeout_sec: float | None = None) -> bytes | None:
+        kb3 = _validate_hex64("known_blake3", known_blake3) if known_blake3 is not None else None
         path, req_ts, nonce, pk_z32 = f"/model/{round_idx}", int(time.time()), secrets.token_hex(16), z32_encode(ed25519_pubkey_from_seed(requester_seed_32b))
         headers = {"X-CK-Signer": pk_z32, "X-CK-Signature": b64url_encode_nopad(ed25519_sign(requester_seed_32b, _model_get_preimage(round_idx, req_ts, nonce))), "X-CK-Request-Timestamp": str(req_ts), "X-CK-Request-Nonce": nonce}
+        if kb3 is not None: headers["If-None-Match"] = f'"{kb3}"'
         if self.shared_secret is not None: headers["X-CK-Auth"] = self._auth_mac("GET", path, str(req_ts), nonce)
-        body, resp_hdrs, elapsed = _http_get_raw(
-            self.base_url, path, headers, timeout_sec=self.socket_timeout_sec,
-            max_ok_bytes=self.max_model_content_length, max_err_bytes=self.max_put_response_bytes,
-            ssl_ctx=self._client_ssl_ctx, pinned_cert_sha256=self._client_pin, allow_insecure_http=not self.use_tls,
-        )
+        conn_to, eff_to, body_fn = (min(self.control_timeout_sec, self.transfer_timeout_for_bytes(0)), min(self.control_timeout_sec, self.transfer_timeout_for_bytes(0)), self.transfer_timeout_for_bytes) if timeout_sec is None else (None, max(0.05, _validate_timeout_value("timeout_sec", timeout_sec)), None)
+        status, body, resp_hdrs, elapsed = _http_get_status_raw(self.base_url, path, headers, timeout_sec=eff_to, connect_timeout_sec=conn_to, body_timeout_fn=body_fn, max_ok_bytes=self.max_model_content_length, max_err_bytes=self.max_put_response_bytes, ssl_ctx=self._client_ssl_ctx, pinned_cert_sha256=self._client_pin, allow_insecure_http=not self.use_tls, allow_not_modified=(kb3 is not None))
+        if status == 304:
+            assert kb3 is not None; _verify_signed_model_not_modified(round_idx, kb3, resp_hdrs, self.coordinator_pubkey)
+            with self._lock: self._metrics.comm_sec += elapsed
+            return None
         _verify_signed_model_response(round_idx, body, resp_hdrs, self.coordinator_pubkey)
         with self._lock: self._metrics.bytes_received += len(body); self._metrics.comm_sec += elapsed
         return body
@@ -1042,7 +1151,9 @@ class SafetensorsHTTPClient:
         tls_cafile: Path | str | None = None, pinned_cert_sha256: str | None = None,
         tls_client_certfile: Path | str | None = None, tls_client_keyfile: Path | str | None = None,
         allow_insecure_http: bool = False, shared_secret: bytes | None = None,
-        socket_timeout_sec: float = 10.0, expected_k: int | None = None,
+        socket_timeout_sec: float | None = None, control_timeout_sec: float | None = None,
+        transfer_timeout_sec: float | None = None, max_transfer_timeout_sec: float | None = None,
+        expected_k: int | None = None,
         max_delta_content_length: int | None = None, max_model_content_length: int | None = None,
         max_put_response_bytes: int = DEFAULT_MAX_PUT_RESPONSE_BYTES,
     ) -> None:
@@ -1058,14 +1169,23 @@ class SafetensorsHTTPClient:
             raise TransportError("SafetensorsHTTPClient requires https:// unless allow_insecure_http=True is explicitly set")
         if slot_index is not None and (isinstance(slot_index, bool) or not isinstance(slot_index, int) or slot_index < 0):
             raise TransportError("slot_index must be a non-negative integer")
+        ctrl_to, xfer_to, max_xfer_to = _resolve_timeouts(
+            socket_timeout_sec=socket_timeout_sec, control_timeout_sec=control_timeout_sec,
+            transfer_timeout_sec=transfer_timeout_sec, max_transfer_timeout_sec=max_transfer_timeout_sec,
+        )
         d_lim, m_lim, _, _ = _resolve_budget_limits(codec, 1, max_content_length=None, max_delta_content_length=max_delta_content_length, max_model_content_length=max_model_content_length, max_round_buffered_bytes=None, max_total_buffered_bytes=None)
         self.base_url, self.codec, self.coordinator_pubkey, self._signer_seed = base_url.rstrip("/"), codec, coordinator_pubkey, bytes(signer_seed_32b)
         self.signer_pubkey, self.slot_index, self.allow_insecure_http = z32_encode(ed25519_pubkey_from_seed(self._signer_seed)), slot_index, bool(allow_insecure_http)
-        self.shared_secret, self.socket_timeout_sec, self.expected_k = shared_secret, float(socket_timeout_sec), expected_k
+        self.shared_secret, self.expected_k = shared_secret, expected_k
+        self.control_timeout_sec, self.transfer_timeout_sec, self.max_transfer_timeout_sec = ctrl_to, xfer_to, max_xfer_to
+        self.socket_timeout_sec = ctrl_to
         self.max_delta_content_length, self.max_model_content_length, self.max_put_response_bytes = d_lim, m_lim, int(max_put_response_bytes)
         self._pinned_cert_sha256 = _validate_cert_pin(pinned_cert_sha256)
         self._ssl_ctx = _build_client_ssl_context(tls_cafile=tls_cafile, pinned_cert_sha256=self._pinned_cert_sha256, tls_client_certfile=tls_client_certfile, tls_client_keyfile=tls_client_keyfile) if scheme == "https" else None
         self._lock, self._metrics = threading.Lock(), TransportMetrics(transport_name="SafetensorsHTTPClient")
+
+    def transfer_timeout_for_bytes(self, payload_bytes: int) -> float:
+        return compute_transfer_timeout_sec(payload_bytes, transfer_timeout_sec=self.transfer_timeout_sec, max_transfer_timeout_sec=self.max_transfer_timeout_sec)
 
     def _auth_mac(self, method: str, path: str, a: str, b: str) -> str:
         assert self.shared_secret is not None
@@ -1074,7 +1194,7 @@ class SafetensorsHTTPClient:
     def _open_conn(self, timeout: float) -> http.client.HTTPConnection:
         return _open_http_connection(self.base_url, timeout=timeout, ssl_ctx=self._ssl_ctx, pinned_cert_sha256=self._pinned_cert_sha256, allow_insecure_http=self.allow_insecure_http)
 
-    def send_delta(self, round_idx: int, slot_index: int | None, payload: bytes, *, step: int, tokens_processed: int, wire_mode: str = "sparse", expected_k: int | None = None, signer_seed_32b: bytes | None = None) -> TransportReceipt:
+    def send_delta(self, round_idx: int, slot_index: int | None, payload: bytes, *, step: int, tokens_processed: int, wire_mode: str = "sparse", expected_k: int | None = None, signer_seed_32b: bytes | None = None, timeout_sec: float | None = None) -> TransportReceipt:
         target_slot = self.slot_index if slot_index is None else slot_index
         if target_slot is None or target_slot < 0: raise TransportError("valid non-negative slot_index required")
         if tokens_processed <= 0: raise TransportError("tokens_processed must be > 0")
@@ -1091,20 +1211,35 @@ class SafetensorsHTTPClient:
             "X-CK-Signature": b64url_encode_nopad(ed25519_sign(seed, _delta_preimage_v2(round_idx, target_slot, step, tokens_processed, wire_mode, sha_h, b3_h, req_ts, nonce))),
         }
         if self.shared_secret is not None: headers["X-CK-Auth"] = self._auth_mac("PUT", path, sha_h, b3_h)
-        elapsed = _http_put_raw(self.base_url, path, payload, headers, timeout_sec=self.socket_timeout_sec, max_resp_bytes=self.max_put_response_bytes, ssl_ctx=self._ssl_ctx, pinned_cert_sha256=self._pinned_cert_sha256, allow_insecure_http=self.allow_insecure_http)
+        eff_timeout = self.transfer_timeout_for_bytes(len(payload)) if timeout_sec is None else max(0.05, _validate_timeout_value("timeout_sec", timeout_sec))
+        elapsed = _http_put_raw(self.base_url, path, payload, headers, timeout_sec=eff_timeout, connect_timeout_sec=min(self.control_timeout_sec, eff_timeout), max_resp_bytes=self.max_put_response_bytes, ssl_ctx=self._ssl_ctx, pinned_cert_sha256=self._pinned_cert_sha256, allow_insecure_http=self.allow_insecure_http)
         with self._lock: self._metrics.bytes_sent += len(payload); self._metrics.comm_sec += elapsed; self._metrics.rounds_completed += 1
         return TransportReceipt(round_idx, target_slot, step, tokens_processed, len(payload), sha_h, b3_h, elapsed)
 
-    def _signed_get(self, path: str, preimage: bytes, *, req_ts: int, nonce: str, max_bytes: int, requester_seed_32b: bytes | None = None, timeout_sec: float | None = None) -> tuple[bytes, dict[str, str], float]:
+    def _signed_get_with_status(self, path: str, preimage: bytes, *, req_ts: int, nonce: str, max_bytes: int, requester_seed_32b: bytes | None = None, timeout_sec: float | None = None, extra_headers: Mapping[str, str] | None = None, connect_timeout_sec: float | None = None, body_timeout_fn: Callable[[int], float] | None = None, allow_not_modified: bool = False) -> tuple[int, bytes, dict[str, str], float]:
         seed = self._signer_seed if requester_seed_32b is None else bytes(requester_seed_32b)
         headers = {"X-CK-Signer": z32_encode(ed25519_pubkey_from_seed(seed)), "X-CK-Signature": b64url_encode_nopad(ed25519_sign(seed, preimage)), "X-CK-Request-Timestamp": str(req_ts), "X-CK-Request-Nonce": nonce}
+        if extra_headers: headers.update(extra_headers)
         if self.shared_secret is not None: headers["X-CK-Auth"] = self._auth_mac("GET", path, str(req_ts), nonce)
-        eff_timeout = self.socket_timeout_sec if timeout_sec is None else max(0.05, float(timeout_sec))
-        return _http_get_raw(self.base_url, path, headers, timeout_sec=eff_timeout, max_ok_bytes=max_bytes, max_err_bytes=self.max_put_response_bytes, ssl_ctx=self._ssl_ctx, pinned_cert_sha256=self._pinned_cert_sha256, allow_insecure_http=self.allow_insecure_http)
+        eff_timeout = self.control_timeout_sec if timeout_sec is None else max(0.05, _validate_timeout_value("timeout_sec", timeout_sec))
+        return _http_get_status_raw(self.base_url, path, headers, timeout_sec=eff_timeout, max_ok_bytes=max_bytes, max_err_bytes=self.max_put_response_bytes, ssl_ctx=self._ssl_ctx, pinned_cert_sha256=self._pinned_cert_sha256, allow_insecure_http=self.allow_insecure_http, connect_timeout_sec=connect_timeout_sec, body_timeout_fn=body_timeout_fn, allow_not_modified=allow_not_modified)
+
+    def _signed_get(self, path: str, preimage: bytes, *, req_ts: int, nonce: str, max_bytes: int, requester_seed_32b: bytes | None = None, timeout_sec: float | None = None) -> tuple[bytes, dict[str, str], float]:
+        return self._signed_get_with_status(path, preimage, req_ts=req_ts, nonce=nonce, max_bytes=max_bytes, requester_seed_32b=requester_seed_32b, timeout_sec=timeout_sec)[1:]
 
     def fetch_global_model(self, round_idx: int, *, requester_seed_32b: bytes | None = None, timeout_sec: float | None = None) -> bytes:
+        res = self.fetch_global_model_if_changed(round_idx, known_blake3=None, requester_seed_32b=requester_seed_32b, timeout_sec=timeout_sec)
+        assert res is not None; return res
+
+    def fetch_global_model_if_changed(self, round_idx: int, *, known_blake3: str | None = None, requester_seed_32b: bytes | None = None, timeout_sec: float | None = None) -> bytes | None:
+        kb3 = _validate_hex64("known_blake3", known_blake3) if known_blake3 is not None else None
         req_ts, nonce = int(time.time()), secrets.token_hex(16)
-        body, hdrs, elapsed = self._signed_get(f"/model/{round_idx}", _model_get_preimage(round_idx, req_ts, nonce), req_ts=req_ts, nonce=nonce, max_bytes=self.max_model_content_length, requester_seed_32b=requester_seed_32b, timeout_sec=timeout_sec)
+        conn_to, eff_to, body_fn = (min(self.control_timeout_sec, self.transfer_timeout_for_bytes(0)), min(self.control_timeout_sec, self.transfer_timeout_for_bytes(0)), self.transfer_timeout_for_bytes) if timeout_sec is None else (None, max(0.05, _validate_timeout_value("timeout_sec", timeout_sec)), None)
+        status, body, hdrs, elapsed = self._signed_get_with_status(f"/model/{round_idx}", _model_get_preimage(round_idx, req_ts, nonce), req_ts=req_ts, nonce=nonce, max_bytes=self.max_model_content_length, requester_seed_32b=requester_seed_32b, timeout_sec=eff_to, extra_headers=({"If-None-Match": f'"{kb3}"'} if kb3 is not None else None), connect_timeout_sec=conn_to, body_timeout_fn=body_fn, allow_not_modified=(kb3 is not None))
+        if status == 304:
+            assert kb3 is not None; _verify_signed_model_not_modified(round_idx, kb3, hdrs, self.coordinator_pubkey)
+            with self._lock: self._metrics.comm_sec += elapsed
+            return None
         _verify_signed_model_response(round_idx, body, hdrs, self.coordinator_pubkey)
         with self._lock: self._metrics.bytes_received += len(body); self._metrics.comm_sec += elapsed
         return body

@@ -15,7 +15,7 @@ from ck_diloco.checkpoint import (
     CheckpointError, StreamingBep52Hasher, _default_cyclonedx_sbom,
     derive_transitive_license_closure, load_and_verify_checkpoint,
 )
-from ck_diloco.codec import CANONICAL_150M_ARCH, ModelArchSpec, SparseLoCoCodec
+from ck_diloco.codec import CANONICAL_150M_ARCH, DENSE_BF16_WIRE_BYTES, FP32_MASTER_BYTES, SPARSELOCO_WIRE_BYTES, ModelArchSpec, SparseLoCoCodec
 from ck_diloco.daemon import CoordinatorDaemon, WorkerDaemon, _codec_for_config, _encode_model_weights
 from ck_diloco.parity import (
     DEFAULT_BEP19_RANGE_CHUNK_BYTES, PARITY_PROFILES,
@@ -27,9 +27,11 @@ from ck_diloco.runner import (
     NumericalFaultHygieneGate, _apply_nesterov_candidate, init_micro_model_weights, micro_forward_and_grad,
 )
 from ck_diloco.spdx_gate import build_permissive_dataset
+from ck_diloco import transport as transport_mod
 from ck_diloco.transport import (
+    DEFAULT_CONTROL_TIMEOUT_SEC, DEFAULT_MAX_TRANSFER_TIMEOUT_SEC, DEFAULT_TRANSFER_TIMEOUT_SEC,
     HivemindTransportAdapter, SafetensorsHTTPClient, SafetensorsHTTPTransport,
-    TransportError, _delta_preimage, _delta_preimage_v2, _validate_slot_signers,
+    TransportError, _delta_preimage, _delta_preimage_v2, _validate_slot_signers, compute_transfer_timeout_sec,
 )
 from test_ck_diloco_runtime_parity import (
     COMMIT_40, COORD_SEED, W0_SEED, W1_SEED, W2_SEED,
@@ -425,6 +427,7 @@ def test_c4_5b_cli_multiprocess_tls_daemons_quorum_worker_canary_and_poll_timeou
         assert r_rec["accepted_slots"] == [0, 1, 2] and CanaryCommitReveal.verify_reveal(r_rec["canary_commitment"], r_rec["canary_reveal"], expected_experiment_uri=exp_uri) is True
     for ws in w_sums:
         assert len(ws["rounds"]) == 2 and all(r["canary_reveal_verified"] is True for r in ws["rounds"]) and [r["model_blake3"] for r in ws["rounds"]] == [r["model_blake3"] for r in coord_sum["rounds"]]
+        assert ws["model_fetch_count"] == 3 and ws["model_cache_hit_count"] == 1
 
     # Post-filter & post-hygiene < min_workers aborts (no reveal, no commit), mini-probe=4, worker fail-closed commitment/reveal, poll timeout, and wot_flags!
     sm_cfg = DiLoCoConfig.smoke(inner_steps_h=2, ef_warmup_steps=2); sm_cfg.logical_worker_slots = 3; sm_cfg.microbatches_per_step = 12
@@ -568,3 +571,175 @@ def test_c4_7_pytorch_150m_backend_in_daemons(tmp_path: Path) -> None:
     assert cs["uses_torch_backend"] is True and cs["outer_round"] == 2 and not cs["quarantined"]
     for ws in w_sums:
         assert ws["uses_torch_backend"] is True and [r["model_blake3"] for r in ws["rounds"]] == [r["model_blake3"] for r in cs["rounds"]]
+        assert ws["model_fetch_count"] == 3 and ws["model_cache_hit_count"] == 1
+
+
+def test_c4_8_wan_transfer_deadlines_control_vs_bulk_and_cli_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Control RPCs keep 10s deadline while bulk PUT/GET transfers enforce >= 300s payload-scaled deadlines covering 298 MB uploads."""
+    assert (DEFAULT_CONTROL_TIMEOUT_SEC, DEFAULT_TRANSFER_TIMEOUT_SEC, DEFAULT_MAX_TRANSFER_TIMEOUT_SEC) == (10.0, 300.0, 1800.0)
+    assert compute_transfer_timeout_sec(SPARSELOCO_WIRE_BYTES[128]) == 300.0 and compute_transfer_timeout_sec(DENSE_BF16_WIRE_BYTES) == 329.0 > 145.0
+    assert compute_transfer_timeout_sec(FP32_MASTER_BYTES) == 627.0 and compute_transfer_timeout_sec(3_000_000_000) == 1800.0
+
+    cfg = DiLoCoConfig.smoke(inner_steps_h=2, ef_warmup_steps=2); cfg.logical_worker_slots = 3; cfg.microbatches_per_step = 6
+    codec, coord_pk = _codec_for_config(cfg), pubkey_z32_from_seed(COORD_SEED)
+    slot_signers = {0: pubkey_z32_from_seed(W0_SEED), 1: pubkey_z32_from_seed(W1_SEED), 2: pubkey_z32_from_seed(W2_SEED)}
+    _, _, st1, st2 = _make_streams(tmp_path, cfg, ds_b3="d" * 64, salt1=101, salt2=103)
+    for bad_kw in ({"control_timeout_sec": 0.0}, {"control_timeout_sec": -1.0}, {"control_timeout_sec": float("nan")}, {"transfer_timeout_sec": 0.0}, {"transfer_timeout_sec": 2000.0, "max_transfer_timeout_sec": 1800.0}):
+        with pytest.raises(TransportError): SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, **bad_kw)
+        with pytest.raises(TransportError): SafetensorsHTTPClient(base_url="http://127.0.0.1:9999", codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED, allow_insecure_http=True, **bad_kw)
+
+    sample_wire = codec.encode_dense_bf16_wire({sp.name: [0.01] * sp.numel for sp in codec.specs})
+    put_calls: list[dict[str, Any]] = []; get_calls: list[dict[str, Any]] = []
+    orig_put, orig_get = transport_mod._http_put_raw, transport_mod._http_get_status_raw
+    def _spy_put(*a: Any, **kw: Any) -> float: put_calls.append({"path": a[1], "timeout_sec": kw.get("timeout_sec"), "connect_timeout_sec": kw.get("connect_timeout_sec")}); return orig_put(*a, **kw)
+    def _spy_get(*a: Any, **kw: Any) -> tuple[int, bytes, dict[str, str], float]: get_calls.append({"path": a[1], "timeout_sec": kw.get("timeout_sec"), "connect_timeout_sec": kw.get("connect_timeout_sec"), "body_timeout_fn": kw.get("body_timeout_fn")}); return orig_get(*a, **kw)
+
+    with CoordinatorDaemon(config=cfg, stream=st1, probe_stream=st2, coordinator_seed_32b=COORD_SEED, slot_signers=slot_signers, wire_codec=codec, allow_insecure_http=True) as coord:
+        assert (coord.transport.control_timeout_sec, coord.transport.transfer_timeout_sec, coord.transport.max_transfer_timeout_sec) == (10.0, 300.0, 1800.0)
+        worker = WorkerDaemon(slot_index=0, worker_seed_32b=W0_SEED, coordinator_url=coord.base_url, coordinator_pubkey=coord.coordinator_pubkey, config=cfg, stream=st1, wire_codec=codec, allow_insecure_http=True)
+        assert (worker.client.control_timeout_sec, worker.client.transfer_timeout_sec, worker.client.max_transfer_timeout_sec) == (10.0, 300.0, 1800.0)
+        assert worker.client.transfer_timeout_for_bytes(DENSE_BF16_WIRE_BYTES) == 329.0 and worker.client.transfer_timeout_for_bytes(FP32_MASTER_BYTES) == 627.0
+        with pytest.raises(TransportError): worker.client.fetch_status(timeout_sec=float("nan"))
+        with pytest.raises(TransportError): worker.client.send_delta(1, 0, sample_wire, step=2, tokens_processed=192, wire_mode="dense", timeout_sec=0.0)
+        with monkeypatch.context() as mp:
+            mp.setattr(transport_mod, "_http_put_raw", _spy_put); mp.setattr(transport_mod, "_http_get_status_raw", _spy_get)
+            assert worker.client.fetch_status()["committed_round"] == 0
+            raw_m0 = worker.client.fetch_global_model(0); assert len(raw_m0) > 0
+            worker.client.send_delta(1, 0, sample_wire, step=2, tokens_processed=192, wire_mode="dense")
+            coord.transport.broadcast_global_model(1, raw_m0, coordinator_seed_32b=COORD_SEED)
+        sc = next(c for c in get_calls if c["path"] == "/status")
+        mc = next(c for c in get_calls if c["path"] == "/model/0")
+        dp, mput = next(c for c in put_calls if c["path"] == "/delta/1/0"), next(c for c in put_calls if c["path"] == "/model/1")
+        assert sc["timeout_sec"] == 10.0 and sc["body_timeout_fn"] is None
+        assert mc["connect_timeout_sec"] == 10.0 and callable(mc["body_timeout_fn"]) and mc["body_timeout_fn"](DENSE_BF16_WIRE_BYTES) == 329.0 and mc["body_timeout_fn"](FP32_MASTER_BYTES) == 627.0
+        assert dp["timeout_sec"] >= 300.0 and dp["connect_timeout_sec"] == 10.0 and mput["timeout_sec"] >= 300.0 and mput["connect_timeout_sec"] == 10.0
+
+    def _signed_put_hdr(nonce: str) -> bytes:
+        sha_w, b3_w, ts_w = hashlib.sha256(sample_wire).hexdigest(), blake3.blake3(sample_wire).hexdigest(), int(time.time())
+        sig_w = b64url_encode_nopad(ed25519_sign(W0_SEED, _delta_preimage_v2(1, 0, 2, 192, "dense", sha_w, b3_w, ts_w, nonce)))
+        return f"PUT /delta/1/0 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {len(sample_wire)}\r\nX-CK-Step: 2\r\nX-CK-Tokens: 192\r\nX-CK-Mode: dense\r\nX-CK-Signer: {slot_signers[0]}\r\nX-CK-Request-Timestamp: {ts_w}\r\nX-CK-Request-Nonce: {nonce}\r\nX-CK-Signature: {sig_w}\r\nX-CK-SHA256: {sha_w}\r\nX-CK-BLAKE3: {b3_w}\r\n\r\n".encode("ascii")
+
+    with SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, control_timeout_sec=0.25, transfer_timeout_sec=1.5, max_transfer_timeout_sec=1.5) as tx_wan:
+        h_w, p_w = tx_wan._server.server_address
+        with socket.create_connection((h_w, p_w), timeout=1.0) as slow_hdr:
+            t_h0 = time.monotonic(); slow_hdr.sendall(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\n"); slow_hdr.settimeout(1.2)
+            assert slow_hdr.recv(64) == b"" and time.monotonic() - t_h0 < 1.0
+        with socket.create_connection((h_w, p_w), timeout=1.0) as slow_ok:
+            slow_ok.sendall(_signed_put_hdr("1122334455667788") + sample_wire[:16]); time.sleep(0.45); slow_ok.sendall(sample_wire[16:]); slow_ok.settimeout(1.5)
+            assert b"200 OK" in slow_ok.recv(512)
+        hang_srv, hang_stop, hang_addr = _serve_tcp_mock(lambda c, ev: ev.wait(timeout=5.0))
+        try:
+            cli_hung = SafetensorsHTTPClient(base_url=f"http://{hang_addr}", codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED, slot_index=0, allow_insecure_http=True, control_timeout_sec=0.25, transfer_timeout_sec=1.5, max_transfer_timeout_sec=1.5)
+            t_c0 = time.monotonic()
+            with pytest.raises(TransportError): cli_hung.fetch_status()
+            assert time.monotonic() - t_c0 < 1.0
+        finally:
+            hang_stop.set(); hang_srv.close()
+
+    with SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, control_timeout_sec=0.2, transfer_timeout_sec=0.4, max_transfer_timeout_sec=0.4) as tx_drop:
+        with socket.create_connection(tx_drop._server.server_address, timeout=1.0) as stalled:
+            stalled.sendall(_signed_put_hdr("8877665544332211") + sample_wire[:8]); stalled.settimeout(1.5); assert b"408" in stalled.recv(512)
+
+    env = {**os.environ, "PYTHONPATH": REPO_PYTHON}
+    for sub in ("coordinator", "worker"):
+        r_help = subprocess.run([sys.executable, "-B", "-m", "ck_core.cli", "diloco", sub, "--help"], env=env, capture_output=True, text=True, check=False)
+        assert r_help.returncode == 0 and all(f in r_help.stdout for f in ("--control-timeout-sec", "--transfer-timeout-sec", "--max-transfer-timeout-sec"))
+
+
+def test_c4_9_round_boundary_model_cache_skip_catchup_and_fail_closed(tmp_path: Path) -> None:
+    """3-round HTTP run proves 0 redundant round-boundary model downloads, skipped-round catch-up, restart invalidation, signed 304, and tamper fail-closed."""
+    mini_arch = ModelArchSpec("mini-64", vocab_size=64, d_model=64, n_layers=1, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
+    cfg = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=2, microbatches_per_step=6, seqs_per_microbatch=1, use_sparseloco=True); cfg.logical_worker_slots = 3
+    codec, w_seeds = _codec_for_config(cfg), {0: W0_SEED, 1: W1_SEED, 2: W2_SEED}
+    slot_signers = {s: pubkey_z32_from_seed(sd) for s, sd in w_seeds.items()}
+    _, _, st1, st2 = _make_streams(tmp_path, cfg, ds_b3="d" * 64, salt1=107, salt2=109, n_tokens=2048)
+
+    with CoordinatorDaemon(config=cfg, stream=st1, probe_stream=st2, coordinator_seed_32b=COORD_SEED, slot_signers=slot_signers, wire_codec=codec, allow_insecure_http=True, canary_secret=bytes.fromhex("66" * 32), mini_probe_cadence=1, min_workers=3) as coord:
+        model_sizes: dict[int, int] = {0: len(coord.transport._models[0][0])}
+        workers = [WorkerDaemon(slot_index=s, worker_seed_32b=sd, coordinator_url=coord.base_url, coordinator_pubkey=coord.coordinator_pubkey, config=cfg, stream=st1, wire_codec=codec, allow_insecure_http=True) for s, sd in w_seeds.items()]
+        fetched_by_worker: dict[int, list[int]] = {s: [] for s in w_seeds}
+        for w in workers:
+            orig_f = w.client.fetch_global_model
+            w.client.fetch_global_model = (lambda s, fn: lambda r, **kw: (fetched_by_worker[s].append(r), fn(r, **kw))[1])(w.slot_index, orig_f)  # type: ignore[method-assign]
+        w_out: dict[int, list[dict[str, Any]]] = {}; w_errs: list[Exception] = []
+        def _run_w(wk: WorkerDaemon) -> None:
+            try: w_out[wk.slot_index] = wk.run_rounds(3, poll_timeout_sec=15.0)
+            except Exception as exc: w_errs.append(exc)
+        threads = [threading.Thread(target=_run_w, args=(w,)) for w in workers]
+        for t in threads: t.start()
+        c_hist = []
+        for r in range(1, 4):
+            rec = coord.run_round(timeout_sec=15.0); c_hist.append(rec); model_sizes[r] = len(coord.transport._models[r][0])
+        for t in threads: t.join(timeout=15.0)
+        assert not w_errs and len(c_hist) == 3 and all(not rec["rolled_back"] for rec in c_hist)
+        assert c_hist[0]["use_sparseloco"] is False and c_hist[1]["use_sparseloco"] is True and c_hist[2]["use_sparseloco"] is True
+        exp_bytes = sum(model_sizes[r] for r in (0, 1, 2, 3))
+        for w in workers:
+            assert fetched_by_worker[w.slot_index] == [0, 1, 2, 3] and w.model_fetch_count == 4 and w.model_cache_hit_count == 2 and w.model_bytes_downloaded == exp_bytes
+            assert w.loaded_global_round == 3 and w.loaded_global_step == 6 and w.loaded_global_blake3 == c_hist[-1]["model_blake3"]
+            assert [r["model_blake3"] for r in w_out[w.slot_index]] == [rec["model_blake3"] for rec in c_hist]
+        b3_latest, bytes_before = c_hist[-1]["model_blake3"], workers[0].client.metrics_snapshot().bytes_received
+        assert workers[0].client.fetch_global_model_if_changed(3, known_blake3=b3_latest) is None and workers[0].client.metrics_snapshot().bytes_received == bytes_before
+        body_full = workers[0].client.fetch_global_model_if_changed(3, known_blake3="f" * 64)
+        assert body_full is not None and blake3.blake3(body_full).hexdigest() == b3_latest
+
+    cfg4 = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=2, microbatches_per_step=8, seqs_per_microbatch=1, use_sparseloco=True); cfg4.logical_worker_slots = 4
+    codec4, w4_seeds = _codec_for_config(cfg4), {0: W0_SEED, 1: W1_SEED, 2: W2_SEED, 3: W3_SEED}
+    signers4 = {s: pubkey_z32_from_seed(sd) for s, sd in w4_seeds.items()}
+    _, _, st4_1, st4_2 = _make_streams(tmp_path, cfg4, ds_b3="d" * 64, salt1=113, salt2=127, n_tokens=2048)
+    with CoordinatorDaemon(config=cfg4, stream=st4_1, probe_stream=st4_2, coordinator_seed_32b=COORD_SEED, slot_signers=signers4, wire_codec=codec4, allow_insecure_http=True, canary_secret=bytes.fromhex("77" * 32), mini_probe_cadence=1, min_workers=3) as coord4:
+        w4 = {s: WorkerDaemon(slot_index=s, worker_seed_32b=sd, coordinator_url=coord4.base_url, coordinator_pubkey=coord4.coordinator_pubkey, config=cfg4, stream=st4_1, wire_codec=codec4, allow_insecure_http=True) for s, sd in w4_seeds.items()}
+        f4: dict[int, list[int]] = {s: [] for s in w4_seeds}
+        for s, wk in w4.items():
+            wk.client.fetch_global_model = (lambda sl, fn: lambda r, **kw: (f4[sl].append(r), fn(r, **kw))[1])(s, wk.client.fetch_global_model)  # type: ignore[method-assign]
+        def _drive(r_idx: int, slots: Sequence[int], c_to: float) -> dict[str, Any]:
+            errs: list[Exception] = []; ts = []
+            for s in slots:
+                def _go(wk: WorkerDaemon = w4[s]) -> None:
+                    try: wk.run_round(r_idx, poll_timeout_sec=15.0)
+                    except Exception as exc: errs.append(exc)
+                t = threading.Thread(target=_go); t.start(); ts.append(t)
+            if len(slots) < 4:
+                dl = time.monotonic() + 15.0
+                while len(coord4.transport._deltas.get(r_idx, {})) < len(slots) and time.monotonic() < dl: time.sleep(0.02)
+            rec = coord4.run_round(timeout_sec=c_to)
+            for t in ts: t.join(timeout=15.0)
+            assert not errs and not rec["rolled_back"]; return rec
+        r1 = _drive(1, (0, 1, 2, 3), 15.0); assert w4[3].loaded_global_round == 1 and w4[3].loaded_global_blake3 == r1["model_blake3"]
+        r2 = _drive(2, (0, 1, 2), 0.2); assert set(r2["accepted_slots"]) == {0, 1, 2} and w4[3].loaded_global_round == 1
+        r3 = _drive(3, (0, 1, 2, 3), 15.0); assert set(r3["accepted_slots"]) == {0, 1, 2, 3}
+        for s in (0, 1, 2): assert f4[s] == [0, 1, 2, 3] and w4[s].model_cache_hit_count == 2
+        assert f4[3] == [0, 1, 2, 3] and w4[3].model_cache_hit_count == 0 and w4[3].loaded_global_round == 3 and w4[3].loaded_global_step == 6 and w4[3].loaded_global_blake3 == r3["model_blake3"]
+
+    cfg_a = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=2, microbatches_per_step=6, seqs_per_microbatch=1, use_sparseloco=True); cfg_a.logical_worker_slots = 3; cfg_a.init_seed = 1001
+    cfg_b = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=2, microbatches_per_step=6, seqs_per_microbatch=1, use_sparseloco=True); cfg_b.logical_worker_slots = 3; cfg_b.init_seed = 2002
+    with CoordinatorDaemon(config=cfg_a, stream=st1, probe_stream=st2, coordinator_seed_32b=COORD_SEED, slot_signers=slot_signers, wire_codec=codec, allow_insecure_http=True) as ca:
+        w_res = WorkerDaemon(slot_index=0, worker_seed_32b=W0_SEED, coordinator_url=ca.base_url, coordinator_pubkey=ca.coordinator_pubkey, config=cfg_a, stream=st1, wire_codec=codec, allow_insecure_http=True)
+        b3_a, _ = w_res.sync_to_global(0); assert w_res.model_fetch_count == 1 and w_res.model_cache_hit_count == 0
+        assert w_res.sync_to_global(0)[0] == b3_a and w_res.model_fetch_count == 1 and w_res.model_cache_hit_count == 1
+        with pytest.raises(TransportError, match="BLAKE3 digest mismatch"): w_res.sync_to_global(0, expected_step=0, status={"committed_round": 0, "global_step": 0, "committed_model_blake3": "a" * 64})
+        assert w_res.loaded_global_blake3 == b3_a and w_res.model_fetch_count == 1
+    with CoordinatorDaemon(config=cfg_b, stream=st1, probe_stream=st2, coordinator_seed_32b=COORD_SEED, slot_signers=slot_signers, wire_codec=codec, allow_insecure_http=True) as cb:
+        w_res.client.base_url = cb.base_url
+        b3_b, _ = w_res.sync_to_global(0)
+        assert b3_b != b3_a and w_res.loaded_global_blake3 == b3_b and w_res.model_fetch_count == 2 and w_res.model_cache_hit_count == 1
+
+    bad_304_mode = ["forged_sig"]
+    class _Evil304(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a: Any) -> None: return
+        def do_GET(self) -> None:
+            self.send_response(304); self.send_header("X-CK-SHA256", "1" * 64)
+            self.send_header("X-CK-BLAKE3", ("2" * 64) if bad_304_mode[0] == "wrong_b3" else ("3" * 64))
+            self.send_header("X-CK-Coordinator-Signer", pubkey_z32_from_seed(COORD_SEED))
+            self.send_header("X-CK-Coordinator-Signature", b64url_encode_nopad(b"\x01" * 64)); self.end_headers()
+    srv304 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Evil304)
+    threading.Thread(target=srv304.serve_forever, daemon=True).start()
+    try:
+        cli304 = SafetensorsHTTPClient(base_url=f"http://127.0.0.1:{srv304.server_address[1]}", codec=codec, coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED), signer_seed_32b=W0_SEED, slot_index=0, allow_insecure_http=True)
+        for m in ("forged_sig", "wrong_b3"):
+            bad_304_mode[0] = m
+            with pytest.raises(TransportError, match="304 Not Modified"): cli304.fetch_global_model_if_changed(0, known_blake3="3" * 64)
+        with pytest.raises(TransportError, match="304"): cli304.fetch_global_model(0)
+    finally:
+        srv304.shutdown(); srv304.server_close()

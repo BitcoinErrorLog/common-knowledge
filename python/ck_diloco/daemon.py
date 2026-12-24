@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse, contextlib, copy, hashlib, json, math, sys, threading, time
+import argparse, contextlib, copy, hashlib, hmac, json, math, sys, threading, time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -27,7 +27,7 @@ from ck_diloco.sparseloco import (
     decode_dense_bf16_wire_arrays_fast, decode_wire_arrays_fast,
     encode_dense_bf16_wire_fast, encode_wire_fast,
 )
-from ck_diloco.transport import SafetensorsHTTPClient, SafetensorsHTTPTransport, TransportError, _status_resp_preimage
+from ck_diloco.transport import SafetensorsHTTPClient, SafetensorsHTTPTransport, TransportError, _status_resp_preimage, _validate_timeout_value
 
 
 def _codec_for_config(cfg: DiLoCoConfig) -> SparseLoCoCodec:
@@ -183,7 +183,9 @@ class CoordinatorDaemon:
         churn_schedule: ChurnSchedule | None = None, host: str = "127.0.0.1", port: int = 0,
         tls_certfile: Path | str | None = None, tls_keyfile: Path | str | None = None,
         tls_client_cafile: Path | str | None = None, allow_insecure_http: bool | None = None,
-        shared_secret: bytes | None = None, socket_timeout_sec: float = 10.0, max_buffered_rounds: int = 4,
+        shared_secret: bytes | None = None, socket_timeout_sec: float | None = None,
+        control_timeout_sec: float | None = None, transfer_timeout_sec: float | None = None,
+        max_transfer_timeout_sec: float | None = None, max_buffered_rounds: int = 4,
         canary_secret: bytes | None = None, mini_probe_cadence: int = 4, min_workers: int | None = None,
         experiment_uri: str = "", use_torch_backend: bool | None = None,
     ) -> None:
@@ -215,7 +217,9 @@ class CoordinatorDaemon:
         self.transport = SafetensorsHTTPTransport(
             codec=self.wire_codec, slot_signers=slot_signers, coordinator_pubkey=self.coordinator_pubkey,
             host=host, port=port, expected_k=config.sparseloco_k if config.use_sparseloco else None,
-            shared_secret=shared_secret, socket_timeout_sec=socket_timeout_sec, max_buffered_rounds=max_buffered_rounds,
+            shared_secret=shared_secret, socket_timeout_sec=socket_timeout_sec,
+            control_timeout_sec=control_timeout_sec, transfer_timeout_sec=transfer_timeout_sec,
+            max_transfer_timeout_sec=max_transfer_timeout_sec, max_buffered_rounds=max_buffered_rounds,
             max_slots_per_round=max(config.logical_worker_slots, len(slot_signers)),
             tls_certfile=tls_certfile, tls_keyfile=tls_keyfile, tls_client_cafile=tls_client_cafile,
             allow_insecure_http=allow_insecure_http, require_put_nonces=True, status_provider=self._signed_status_payload,
@@ -258,11 +262,11 @@ class CoordinatorDaemon:
         return self._torch_backend.encode_weights(self._torch_weights, round_idx=round_idx, step=step) if self._torch_backend is not None else _encode_model_weights(self.model_weights, round_idx=round_idx, step=step)
 
     def start(self) -> str:
-        url = self.transport.start()
+        if self.transport._server is not None: return self.transport.base_url
         b3 = self.transport.publish_local_model(0, self._encode_current_model(round_idx=0, step=0), coordinator_seed_32b=self._coordinator_seed)
         with self._state_lock:
             self._current_model_blake3 = b3; self._prepare_round_commitment(1)
-        return url
+        return self.transport.start()
 
     def stop(self) -> None: self.transport.stop()
     def __enter__(self) -> CoordinatorDaemon: self.start(); return self
@@ -284,8 +288,9 @@ class CoordinatorDaemon:
         self.round_history.append(rec)
         return rec
 
-    def run_round(self, *, timeout_sec: float = 30.0) -> dict[str, Any]:
+    def run_round(self, *, timeout_sec: float | None = None) -> dict[str, Any]:
         if self.quarantined: raise RuntimeError(f"coordinator is quarantined: {self.quarantine_reason}")
+        eff_timeout = max(60.0, self.transport.transfer_timeout_sec) if timeout_sec is None else _validate_timeout_value("timeout_sec", timeout_sec)
         target_round, start_step, target_step = self.outer_round + 1, self.global_step + 1, self.global_step + self.config.inner_steps_h
         use_sl = self.config.use_sparseloco and is_sparseloco_active(target_step, self.config.ef_warmup_steps)
         expected_mode = "sparse" if use_sl else "dense"
@@ -294,7 +299,7 @@ class CoordinatorDaemon:
         expected_slots = sorted(s for s in expected_tokens if s in self.transport.slot_signers)
         if len(expected_slots) < self.min_workers: raise TransportError(f"round {target_round} authorized active slots ({len(expected_slots)}) < min_workers ({self.min_workers})")
 
-        envelopes = self.transport.collect_round_deltas(target_round, expected_slots, min_workers=self.min_workers, timeout_sec=timeout_sec, finalize=False)
+        envelopes = self.transport.collect_round_deltas(target_round, expected_slots, min_workers=self.min_workers, timeout_sec=eff_timeout, finalize=False)
         peer_wire, peer_tokens, meta_rejected, seen_signers = {}, {}, {}, set()
         for slot, env in envelopes.items():
             exp_signer = self.transport.slot_signers.get(slot)
@@ -367,7 +372,7 @@ class CoordinatorDaemon:
         self.round_history.append(rec)
         return rec
 
-    def run_rounds(self, num_rounds: int, *, timeout_sec: float = 30.0) -> list[dict[str, Any]]:
+    def run_rounds(self, num_rounds: int, *, timeout_sec: float | None = None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for _ in range(num_rounds):
             res = self.run_round(timeout_sec=timeout_sec); out.append(res)
@@ -385,7 +390,9 @@ class WorkerDaemon:
         churn_schedule: ChurnSchedule | None = None, tls_cafile: Path | str | None = None,
         pinned_cert_sha256: str | None = None, tls_client_certfile: Path | str | None = None,
         tls_client_keyfile: Path | str | None = None, allow_insecure_http: bool = False,
-        shared_secret: bytes | None = None, socket_timeout_sec: float = 10.0,
+        shared_secret: bytes | None = None, socket_timeout_sec: float | None = None,
+        control_timeout_sec: float | None = None, transfer_timeout_sec: float | None = None,
+        max_transfer_timeout_sec: float | None = None,
         experiment_uri: str | None = None, pool2_manifest_blake3: str | None = None,
         use_torch_backend: bool | None = None,
     ) -> None:
@@ -400,12 +407,17 @@ class WorkerDaemon:
             signer_seed_32b=bytes(worker_seed_32b), slot_index=slot_index, tls_cafile=tls_cafile,
             pinned_cert_sha256=pinned_cert_sha256, tls_client_certfile=tls_client_certfile,
             tls_client_keyfile=tls_client_keyfile, allow_insecure_http=allow_insecure_http,
-            shared_secret=shared_secret, socket_timeout_sec=socket_timeout_sec, expected_k=config.sparseloco_k if config.use_sparseloco else None,
+            shared_secret=shared_secret, socket_timeout_sec=socket_timeout_sec,
+            control_timeout_sec=control_timeout_sec, transfer_timeout_sec=transfer_timeout_sec,
+            max_transfer_timeout_sec=max_transfer_timeout_sec, expected_k=config.sparseloco_k if config.use_sparseloco else None,
         )
         self.inner_optim: dict[str, tuple[list[int], list[float]]] = {"adamw.step": ([1], [0.0])}
         self._torch_opt: dict[str, Any] = {"step": 0, "m": {}, "v": {}}
         self.ef_residuals: dict[str, tuple[list[int], list[float]]] = {}; self._torch_ef: dict[str, Any] = {}
         self.verified_canary_reveals: dict[int, bool] = {}
+        self.loaded_global_round: int | None = None; self.loaded_global_step: int | None = None; self.loaded_global_blake3: str | None = None
+        self._loaded_torch_weights: dict[str, Any] | None = None; self._loaded_model_weights: dict[str, tuple[list[int], list[float]]] | None = None
+        self.model_fetch_count = self.model_cache_hit_count = self.model_bytes_downloaded = 0
 
     @property
     def uses_torch_backend(self) -> bool: return self._torch_backend is not None
@@ -417,7 +429,7 @@ class WorkerDaemon:
         deadline, last_err = time.monotonic() + max(0.05, float(poll_timeout_sec)), None
         while (rem := deadline - time.monotonic()) > 0:
             try:
-                st = self.client.fetch_status(timeout_sec=min(self.client.socket_timeout_sec, max(0.05, rem)))
+                st = self.client.fetch_status(timeout_sec=min(self.client.control_timeout_sec, max(0.05, rem)))
                 if time.monotonic() > deadline: break
                 if st.get("quarantined") or int(st.get("committed_round", -1)) >= target_committed_round: return st
             except TransportError as exc: last_err = exc
@@ -425,26 +437,73 @@ class WorkerDaemon:
             time.sleep(min(0.03, sleep_rem))
         raise TransportError(f"timed out waiting for coordinator committed_round >= {target_committed_round} (last_err={last_err})")
 
-    def run_round(self, round_idx: int, *, poll_timeout_sec: float = 30.0) -> dict[str, Any]:
+    def _decode_verified_model_weights(self, raw_model: bytes, *, expected_round: int, expected_step: int) -> dict[str, Any]:
+        meta, tensors, _ = decode_safetensors_dict(raw_model)
+        if "round" in meta and str(meta["round"]) != str(expected_round): raise TransportError(f"downloaded model metadata round {meta['round']!r} != expected {expected_round}")
+        if "step" in meta and str(meta["step"]) != str(expected_step): raise TransportError(f"downloaded model metadata step {meta['step']!r} != expected {expected_step}")
+        for k, (dt, _, _) in tensors.items():
+            if dt != "F32": raise TransportError(f"expected F32 global model tensor {k!r}, got {dt!r}")
+        if self._torch_backend is not None:
+            torch = self._torch_backend.torch
+            return {k: torch.from_numpy(np.frombuffer(buf, dtype="<f4").reshape(sh).copy()) for k, (_, sh, buf) in tensors.items()}
+        return {k: ([int(d) for d in sh], unpack_f32_bytes(buf)) for k, (_, sh, buf) in tensors.items()}
+
+    def sync_to_global(self, target_round: int, *, expected_step: int | None = None, status: Mapping[str, Any] | None = None, poll_timeout_sec: float | None = None) -> tuple[str, dict[str, Any]]:
+        if isinstance(target_round, bool) or not isinstance(target_round, int) or target_round < 0: raise ValueError("target_round must be a non-negative integer")
+        eff_poll = max(60.0, self.client.transfer_timeout_sec) if poll_timeout_sec is None else _validate_timeout_value("poll_timeout_sec", poll_timeout_sec)
+        st = status if status is not None else self._wait_for_committed_round(target_round, poll_timeout_sec=eff_poll)
+        exp_step = target_round * self.config.inner_steps_h if expected_step is None else int(expected_step)
+        st_round, st_step, st_b3 = st.get("committed_round"), st.get("global_step"), str(st.get("committed_model_blake3") or "").strip().lower()
+        st_has_b3 = len(st_b3) == 64 and all(c in "0123456789abcdef" for c in st_b3)
+        st_matches_round = not isinstance(st_round, bool) and isinstance(st_round, int) and st_round == target_round
+        st_matches_step = not isinstance(st_step, bool) and isinstance(st_step, int) and st_step == exp_step
+        loaded = self._loaded_torch_weights if self._torch_backend is not None else self._loaded_model_weights
+        same_loaded = loaded is not None and self.loaded_global_round == target_round and self.loaded_global_step == exp_step and self.loaded_global_blake3 is not None
+        if st_matches_round and not st_matches_step: raise TransportError(f"coordinator global_step {st_step!r} != expected {exp_step} for round {target_round}")
+        if st_matches_round and not st_has_b3: raise TransportError(f"coordinator status missing valid 64-hex committed_model_blake3 for round {target_round}")
+        if st_matches_round and same_loaded and hmac.compare_digest(self.loaded_global_blake3, st_b3):
+            self.model_cache_hit_count += 1; return self.loaded_global_blake3, loaded
+        if not st_matches_round and same_loaded:
+            assert self.loaded_global_blake3 is not None
+            raw_opt = self.client.fetch_global_model_if_changed(target_round, known_blake3=self.loaded_global_blake3)
+            if raw_opt is None:
+                self.model_cache_hit_count += 1; return self.loaded_global_blake3, loaded
+            raw_model = raw_opt
+        else:
+            raw_model = self.client.fetch_global_model(target_round)
+        actual_b3 = blake3.blake3(raw_model).hexdigest()
+        if st_matches_round and not hmac.compare_digest(actual_b3, st_b3): raise TransportError(f"downloaded model round {target_round} BLAKE3 digest mismatch against coordinator status")
+        decoded = self._decode_verified_model_weights(raw_model, expected_round=target_round, expected_step=exp_step)
+        self.loaded_global_round, self.loaded_global_step, self.loaded_global_blake3 = target_round, exp_step, actual_b3
+        if self._torch_backend is not None: self._loaded_torch_weights = decoded
+        else: self._loaded_model_weights = decoded
+        self.model_fetch_count += 1; self.model_bytes_downloaded += len(raw_model)
+        return actual_b3, decoded
+
+    def run_round(self, round_idx: int, *, poll_timeout_sec: float | None = None) -> dict[str, Any]:
         if round_idx < 1: raise ValueError("round_idx must be >= 1")
-        pre_status = self._wait_for_committed_round(round_idx - 1, poll_timeout_sec=poll_timeout_sec)
+        eff_poll = max(60.0, self.client.transfer_timeout_sec) if poll_timeout_sec is None else _validate_timeout_value("poll_timeout_sec", poll_timeout_sec)
+        pre_status = self._wait_for_committed_round(round_idx - 1, poll_timeout_sec=eff_poll)
         if pre_status.get("quarantined"):
             return {"round_idx": round_idx, "slot_index": self.slot_index, "status": "coordinator_quarantined", "quarantined": True, "canary_reveal_verified": False}
-        raw_model = self.client.fetch_global_model(round_idx - 1)
-        parent_model_b3, pre_commit = blake3.blake3(raw_model).hexdigest(), pre_status.get("canary_commitment")
+        pre_commit = pre_status.get("canary_commitment")
         exp_pool2_b3 = self.pool2_manifest_blake3 if self.pool2_manifest_blake3 is not None else self.stream.dataset_manifest_blake3
         exp_uri = self.experiment_uri if self.experiment_uri is not None else str(pre_status.get("experiment_uri", ""))
+        if not CanaryCommitReveal.validate_commitment(pre_commit, expected_round_idx=round_idx, expected_experiment_uri=exp_uri, expected_pool2_manifest_blake3=exp_pool2_b3):
+            raise TransportError(f"round {round_idx} missing or invalid pre-round canary commitment; aborting before inner steps")
+        parent_step = (round_idx - 1) * self.config.inner_steps_h
+        parent_model_b3, loaded_parent = self.sync_to_global(round_idx - 1, expected_step=parent_step, status=pre_status, poll_timeout_sec=eff_poll)
         if not CanaryCommitReveal.validate_commitment(pre_commit, expected_round_idx=round_idx, expected_experiment_uri=exp_uri, expected_pool2_manifest_blake3=exp_pool2_b3, expected_parent_model_blake3=parent_model_b3):
             raise TransportError(f"round {round_idx} missing or invalid pre-round canary commitment; aborting before inner steps")
         assert isinstance(pre_commit, Mapping)
 
-        start_step, end_step = (round_idx - 1) * self.config.inner_steps_h + 1, round_idx * self.config.inner_steps_h
+        start_step, end_step = parent_step + 1, round_idx * self.config.inner_steps_h
         use_sl = self.config.use_sparseloco and is_sparseloco_active(end_step, self.config.ef_warmup_steps)
         beta_ef, wire_mode, toks_round, last_loss = (self.config.beta_ef if use_sl else 0.0), ("sparse" if use_sl else "dense"), 0, 0.0
 
         if self._torch_backend is not None:
             torch = self._torch_backend.torch
-            global_t = self._torch_backend.decode_weights(raw_model); local_t = {k: v.detach().clone() for k, v in global_t.items()}
+            global_t = loaded_parent; local_t = {k: v.detach().clone() for k, v in global_t.items()}
             if not self._torch_ef: self._torch_ef = {k: torch.zeros_like(v) for k, v in global_t.items() if len(v.shape) == 2}
             for step in range(start_step, end_step + 1):
                 alloc = self._step_allocation(step)
@@ -458,7 +517,7 @@ class WorkerDaemon:
             for n, g_t in global_t.items():
                 if len(g_t.shape) == 2: self._torch_ef[n] = torch.from_numpy((acc_np[n] - hat_np[n]).astype(np.float32, copy=True)) if use_sl else torch.zeros_like(g_t)
         else:
-            global_weights = _decode_model_weights(raw_model); local_weights = copy.deepcopy(global_weights)
+            global_weights = loaded_parent; local_weights = copy.deepcopy(global_weights)
             if not self.ef_residuals: self.ef_residuals = {k: (list(sh), [0.0] * len(v)) for k, (sh, v) in global_weights.items() if len(sh) == 2}
             for step in range(start_step, end_step + 1):
                 alloc = self._step_allocation(step)
@@ -474,7 +533,7 @@ class WorkerDaemon:
                 if len(sh) == 2: self.ef_residuals[n] = (list(sh), [a - h for a, h in zip(acc_map[n], hat_map[n])] if use_sl else [0.0] * len(acc_map[n]))
 
         receipt = self.client.send_delta(round_idx, self.slot_index, wb, step=end_step, tokens_processed=max(1, toks_round), wire_mode=wire_mode, expected_k=self.config.sparseloco_k if use_sl else None)
-        post_status = self._wait_for_committed_round(round_idx, poll_timeout_sec=poll_timeout_sec)
+        post_status = self._wait_for_committed_round(round_idx, poll_timeout_sec=eff_poll)
         if post_status.get("quarantined"):
             self.verified_canary_reveals[round_idx] = False
             return {"round_idx": round_idx, "slot_index": self.slot_index, "step": end_step, "tokens_processed": toks_round, "last_local_loss": last_loss, "wire_mode": wire_mode, "delta_blake3": receipt.blake3, "model_blake3": None, "canary_reveal_verified": False, "quarantined": True}
@@ -485,10 +544,10 @@ class WorkerDaemon:
         self.verified_canary_reveals[round_idx] = reveal_verified
         if not reveal_verified: raise TransportError(f"round {round_idx} coordinator canary reveal missing or invalid; refusing next outer model")
 
-        next_raw = self.client.fetch_global_model(round_idx)
-        return {"round_idx": round_idx, "slot_index": self.slot_index, "step": end_step, "tokens_processed": toks_round, "last_local_loss": last_loss, "wire_mode": wire_mode, "delta_blake3": receipt.blake3, "model_blake3": blake3.blake3(next_raw).hexdigest(), "canary_reveal_verified": True, "quarantined": False}
+        next_b3, _ = self.sync_to_global(round_idx, expected_step=end_step, status=post_status, poll_timeout_sec=eff_poll)
+        return {"round_idx": round_idx, "slot_index": self.slot_index, "step": end_step, "tokens_processed": toks_round, "last_local_loss": last_loss, "wire_mode": wire_mode, "delta_blake3": receipt.blake3, "model_blake3": next_b3, "canary_reveal_verified": True, "quarantined": False}
 
-    def run_rounds(self, num_rounds: int, *, poll_timeout_sec: float = 30.0) -> list[dict[str, Any]]:
+    def run_rounds(self, num_rounds: int, *, poll_timeout_sec: float | None = None) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         for r in range(1, num_rounds + 1):
             res = self.run_round(r, poll_timeout_sec=poll_timeout_sec); results.append(res)
@@ -507,6 +566,7 @@ def _add_common_daemon_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--config-json", type=Path, default=None); p.add_argument("--shard", type=Path, action="append", required=True)
     p.add_argument("--allow-insecure-http", action="store_true"); p.add_argument("--rounds", type=int, default=2)
     p.add_argument("--dataset-manifest-blake3", default="d" * 64); p.add_argument("--use-torch", action="store_true"); p.add_argument("--out-summary", type=Path, default=None)
+    p.add_argument("--control-timeout-sec", type=float, default=None); p.add_argument("--transfer-timeout-sec", type=float, default=None); p.add_argument("--max-transfer-timeout-sec", type=float, default=None)
 
 
 def add_coordinator_args(c: argparse.ArgumentParser) -> None:
@@ -514,7 +574,7 @@ def add_coordinator_args(c: argparse.ArgumentParser) -> None:
     c.add_argument("--probe-shard", type=Path, action="append", required=True); c.add_argument("--coordinator-seed-file", type=Path, required=True)
     c.add_argument("--slot-signers-json", type=Path, required=True); c.add_argument("--host", default="127.0.0.1"); c.add_argument("--port", type=int, default=0)
     c.add_argument("--tls-cert", type=Path, default=None); c.add_argument("--tls-key", type=Path, default=None); c.add_argument("--tls-client-ca", type=Path, default=None)
-    c.add_argument("--min-workers", type=int, default=None); c.add_argument("--mini-probe-cadence", type=int, default=4); c.add_argument("--round-timeout-sec", type=float, default=30.0)
+    c.add_argument("--min-workers", type=int, default=None); c.add_argument("--mini-probe-cadence", type=int, default=4); c.add_argument("--round-timeout-sec", type=float, default=None)
     c.add_argument("--experiment-uri", default=""); c.add_argument("--canary-secret-file", type=Path, default=None); c.add_argument("--ready-file", type=Path, default=None); c.add_argument("--linger-sec", type=float, default=0.5)
 
 
@@ -524,7 +584,7 @@ def add_worker_args(w: argparse.ArgumentParser) -> None:
     w.add_argument("--coordinator-url", required=True); w.add_argument("--coordinator-pubkey", required=True)
     w.add_argument("--tls-ca", type=Path, default=None); w.add_argument("--pinned-cert-sha256", default=None)
     w.add_argument("--tls-client-cert", type=Path, default=None); w.add_argument("--tls-client-key", type=Path, default=None)
-    w.add_argument("--poll-timeout-sec", type=float, default=30.0); w.add_argument("--experiment-uri", default=None); w.add_argument("--pool2-manifest-blake3", default=None)
+    w.add_argument("--poll-timeout-sec", type=float, default=None); w.add_argument("--experiment-uri", default=None); w.add_argument("--pool2-manifest-blake3", default=None)
 
 
 def run_coordinator_ns(ns: argparse.Namespace) -> int:
@@ -536,7 +596,7 @@ def run_coordinator_ns(ns: argparse.Namespace) -> int:
         kw = dict(vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=ns.dataset_manifest_blake3, microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
         st1, st2 = DeterministicTokenStream(ns.shard, pool_name="pool1", **kw), DeterministicTokenStream(ns.probe_shard, pool_name="pool2", **kw)
         c_secret = _read_seed_32b_file(ns.canary_secret_file) if ns.canary_secret_file is not None else None
-        with CoordinatorDaemon(config=cfg, stream=st1, probe_stream=st2, coordinator_seed_32b=seed, slot_signers=slot_signers, host=ns.host, port=ns.port, tls_certfile=ns.tls_cert, tls_keyfile=ns.tls_key, tls_client_cafile=ns.tls_client_ca, allow_insecure_http=True if ns.allow_insecure_http else None, canary_secret=c_secret, mini_probe_cadence=ns.mini_probe_cadence, min_workers=ns.min_workers, experiment_uri=ns.experiment_uri, use_torch_backend=True if ns.use_torch else None) as coord:
+        with CoordinatorDaemon(config=cfg, stream=st1, probe_stream=st2, coordinator_seed_32b=seed, slot_signers=slot_signers, host=ns.host, port=ns.port, tls_certfile=ns.tls_cert, tls_keyfile=ns.tls_key, tls_client_cafile=ns.tls_client_ca, allow_insecure_http=True if ns.allow_insecure_http else None, control_timeout_sec=ns.control_timeout_sec, transfer_timeout_sec=ns.transfer_timeout_sec, max_transfer_timeout_sec=ns.max_transfer_timeout_sec, canary_secret=c_secret, mini_probe_cadence=ns.mini_probe_cadence, min_workers=ns.min_workers, experiment_uri=ns.experiment_uri, use_torch_backend=True if ns.use_torch else None) as coord:
             if ns.ready_file is not None: atomic_write_file_nofollow(ns.ready_file, json.dumps({"base_url": coord.base_url, "coordinator_pubkey": coord.coordinator_pubkey, "server_cert_sha256": coord.server_cert_sha256}, sort_keys=True).encode("utf-8"))
             history = coord.run_rounds(ns.rounds, timeout_sec=ns.round_timeout_sec)
             if ns.linger_sec > 0: time.sleep(ns.linger_sec)
@@ -552,9 +612,9 @@ def run_worker_ns(ns: argparse.Namespace) -> int:
     try:
         cfg, seed = _load_config_json(ns.config_json), _read_seed_32b_file(ns.worker_seed_file)
         st1 = DeterministicTokenStream(ns.shard, vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=ns.dataset_manifest_blake3, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
-        worker = WorkerDaemon(slot_index=ns.slot_index, worker_seed_32b=seed, coordinator_url=ns.coordinator_url, coordinator_pubkey=ns.coordinator_pubkey, config=cfg, stream=st1, tls_cafile=ns.tls_ca, pinned_cert_sha256=ns.pinned_cert_sha256, tls_client_certfile=ns.tls_client_cert, tls_client_keyfile=ns.tls_client_key, allow_insecure_http=bool(ns.allow_insecure_http), experiment_uri=ns.experiment_uri, pool2_manifest_blake3=ns.pool2_manifest_blake3, use_torch_backend=True if ns.use_torch else None)
+        worker = WorkerDaemon(slot_index=ns.slot_index, worker_seed_32b=seed, coordinator_url=ns.coordinator_url, coordinator_pubkey=ns.coordinator_pubkey, config=cfg, stream=st1, tls_cafile=ns.tls_ca, pinned_cert_sha256=ns.pinned_cert_sha256, tls_client_certfile=ns.tls_client_cert, tls_client_keyfile=ns.tls_client_key, allow_insecure_http=bool(ns.allow_insecure_http), control_timeout_sec=ns.control_timeout_sec, transfer_timeout_sec=ns.transfer_timeout_sec, max_transfer_timeout_sec=ns.max_transfer_timeout_sec, experiment_uri=ns.experiment_uri, pool2_manifest_blake3=ns.pool2_manifest_blake3, use_torch_backend=True if ns.use_torch else None)
         results = worker.run_rounds(ns.rounds, poll_timeout_sec=ns.poll_timeout_sec)
-        summary = {"role": "worker", "slot_index": ns.slot_index, "worker_pubkey": worker.worker_pubkey, "uses_torch_backend": worker.uses_torch_backend, "rounds": results}
+        summary = {"role": "worker", "slot_index": ns.slot_index, "worker_pubkey": worker.worker_pubkey, "uses_torch_backend": worker.uses_torch_backend, "model_fetch_count": worker.model_fetch_count, "model_cache_hit_count": worker.model_cache_hit_count, "model_bytes_downloaded": worker.model_bytes_downloaded, "rounds": results}
         if ns.out_summary is not None: atomic_write_file_nofollow(ns.out_summary, json.dumps(summary, indent=2, sort_keys=True).encode("utf-8"))
         print(json.dumps(summary, sort_keys=True))
         ok = len(results) == ns.rounds and all(not r.get("quarantined") and r.get("canary_reveal_verified") is True for r in results)
