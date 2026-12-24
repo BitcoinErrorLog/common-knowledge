@@ -165,8 +165,8 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     metricLabel: "Step-1 replay delta",
     title: "Mid-round node-kill survival and replay parity",
     summary:
-      "When a traffic-shaped worker was killed mid-round at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step and welcomed a cold-cache rejoin at step 625. In the post-fix 20-step 4-slot replay, BitTorrent v2 and HTTPS Range checks verified all 8.35 GB and all three tampered negative controls failed closed.",
-    facts: ["22/21/21 post-kill split", "5.40e-6 20-step mean delta", "8.35 GB BEP 52 & BEP 19 checked"],
+      "When a traffic-shaped worker was killed mid-round at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step and welcomed a cold-cache rejoin at step 625. In the post-fix 20-step 4-slot replay, 10/11 automated parity checks passed (0.0 step-1 replay delta, 8.35 GB BitTorrent v2 and HTTPS Range mirror verification, and 3/3 tampered negative controls rejected), while reproduction_attestation.json records hard_fail solely on the 0.05 running-EMA spike cap (+0.0727 at step 765 on real Common Pile shards while overall loss fell from 3.4585 to 3.4379).",
+    facts: ["10/11 parity gates (EMA cap at 765)", "5.40e-6 20-step mean delta", "8.35 GB BEP 52 & BEP 19 checked"],
     linkLabel: "Inspect signed manifests",
     href: `${GITHUB_REPO_URL}/tree/main/proofs/exp1-150m-wan`,
   },
