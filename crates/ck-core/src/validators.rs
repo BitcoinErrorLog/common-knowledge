@@ -931,21 +931,25 @@ const MAX_CDX_TOTAL_COMPONENTS: usize = 65_536;
 
 fn is_forbidden_ring3_component(s: &str) -> bool {
     let low = s.to_ascii_lowercase();
-    if low == "nvidia"
-        || low == "cuda"
-        || low.contains("/nvidia/")
-        || low.contains("/cuda/")
-        || low.starts_with("com.nvidia")
-    {
-        return true;
-    }
+    const EXACT_SEGMENTS: &[&str] = &["nvidia", "cuda", "pynvml"];
     const PREFIXES: &[&str] = &[
-        "nvidia-", "nvidia_", "cuda-", "cuda_", "cudnn", "cublas", "nccl", "tensorrt", "nvml",
-        "cu11", "cu12", "triton-",
+        "nvidia-",
+        "nvidia_",
+        "cuda-",
+        "cuda_",
+        "cudnn",
+        "cublas",
+        "nccl",
+        "tensorrt",
+        "nvml",
+        "pynvml",
+        "cu11",
+        "cu12",
+        "triton-",
+        "com.nvidia",
     ];
-    PREFIXES
-        .iter()
-        .any(|p| low.starts_with(p) || low.contains(&format!("/{p}")))
+    low.split(['/', '@', '?', '#'])
+        .any(|seg| EXACT_SEGMENTS.contains(&seg) || PREFIXES.iter().any(|p| seg.starts_with(p)))
 }
 
 fn validate_cdx_license_entries(

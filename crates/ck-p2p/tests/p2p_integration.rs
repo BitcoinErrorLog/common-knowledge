@@ -1394,7 +1394,7 @@ fn round2_bt_parity_ssrf_deadlines_persistent_resume_wire_budget_and_sbom() {
         j_dl["web_seed_count"], 0,
         "libtorrent web_seeds disabled; Rust HttpMirrorClient owns BEP 19"
     );
-    assert_eq!(j_dl["settings"]["listen_interfaces"], "127.0.0.1:0");
+    assert_eq!(j_dl["settings"]["listen_interfaces"], "");
     assert_eq!(j_dl["settings"]["unchoke_slots_limit"], 0);
     assert_eq!(j_dl["settings"]["num_optimistic_unchoke_slots"], 0);
     assert_eq!(j_dl["settings"]["allowed_fast_set_size"], 0);

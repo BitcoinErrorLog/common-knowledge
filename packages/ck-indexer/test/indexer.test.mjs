@@ -1158,6 +1158,68 @@ test("R3-1: composite (ownerKey, uri) pending isolation, non-evicting global cap
   assert.equal(accOut.rejected.length, 1);
   assert.equal(stAcc.pending.get(uriOf(ckpt0))?.hsKey, "hsB", "accelerator must not clobber hsB pending entry");
   assert.equal(stAcc.pendingStats.evictedCapacity, preEvicts);
+
+  // 5. allowPending=false read-only isolation: (a) parent lookup does NOT replay pending child,
+  // (b) later-timestamp lookup does NOT prune/expire pending entries, (c) matching-URI lookup does NOT delete pending entry!
+  const ttlDom = createCommonKnowledgeDomain({ pendingTtlUs: 5_000_000 });
+  const stRo = ttlDom.createEmptyState();
+  // (a) exp buffered pending on proj; read-only accelerator fetches proj -> exp stays pending, zero replay!
+  ttlDom.reduce(stRo, putEvt(exp, { cursor: 1n, homeserverKey: "hsRo", nowUnixUs: GOLDEN_NOW_US }));
+  assert.equal(stRo.pending.has(uriOf(exp)), true);
+  const projBytes = new TextEncoder().encode(JSON.stringify(proj));
+  const expBytes = new TextEncoder().encode(JSON.stringify(exp));
+  const roParent = await ttlDom.resolveWithUntrustedAccelerator({
+    ast: { kind: "perspective_ast_v1", collection: "projects", limit: 10 },
+    acceleratorQuery: async () => [uriOf(proj)],
+    sovereignCrawl: async () => [],
+    fetchCanonicalUri: async () => ({ rawBytes: projBytes }),
+    state: stRo,
+    nowUnixUs: GOLDEN_NOW_US,
+  });
+  assert.equal(roParent.verified.length, 1);
+  assert.equal(stRo.records.has(uriOf(proj)), true);
+  assert.equal(stRo.pending.has(uriOf(exp)), true, "read-only parent lookup must not replay/drain pending child");
+  assert.equal(stRo.records.has(uriOf(exp)), false);
+  assert.equal(stRo.pendingStats.replayedAccepted, 0);
+
+  // (b) read-only lookup at timestamp past pendingTtlUs does NOT prune/expire pending entries!
+  const roLate = await ttlDom.resolveWithUntrustedAccelerator({
+    ast: { kind: "perspective_ast_v1", collection: "projects", limit: 10 },
+    acceleratorQuery: async () => [uriOf(proj)],
+    sovereignCrawl: async () => [],
+    fetchCanonicalUri: async () => ({ rawBytes: projBytes }),
+    state: stRo,
+    nowUnixUs: GOLDEN_NOW_US + 10_000_000,
+  });
+  assert.equal(roLate.verified.length, 1);
+  assert.equal(stRo.pending.has(uriOf(exp)), true, "read-only lookup at later timestamp must not expire pending entries");
+  assert.equal(stRo.pendingStats.evictedExpired, 0);
+
+  // (c) read-only lookup for URI that already has a direct pending entry (with parent now present) does NOT delete pending entry!
+  ttlDom.reduce(stRo, putEvt(ckpt0, { nowUnixUs: GOLDEN_NOW_US }));
+  assert.equal(stRo.pending.has(uriOf(ckpt0)), true);
+  const roSameUri = await ttlDom.resolveWithUntrustedAccelerator({
+    ast: { kind: "perspective_ast_v1", collection: "experiments", limit: 10 },
+    acceleratorQuery: async () => [uriOf(exp)],
+    sovereignCrawl: async () => [],
+    fetchCanonicalUri: async () => ({ rawBytes: expBytes }),
+    state: stRo,
+    nowUnixUs: GOLDEN_NOW_US,
+  });
+  assert.equal(roSameUri.verified.length, 1);
+  const ckpt0Bytes = new TextEncoder().encode(JSON.stringify(ckpt0));
+  const roSameDirect = await ttlDom.resolveWithUntrustedAccelerator({
+    ast: { kind: "perspective_ast_v1", collection: "checkpoints", limit: 10 },
+    acceleratorQuery: async () => [uriOf(ckpt0)],
+    sovereignCrawl: async () => [],
+    fetchCanonicalUri: async () => ({ rawBytes: ckpt0Bytes }),
+    state: stRo,
+    nowUnixUs: GOLDEN_NOW_US,
+  });
+  assert.equal(roSameDirect.verified.length, 1);
+  assert.equal(stRo.pending.has(uriOf(exp)), true, "matching-URI read-only lookup must not delete HS pending entry");
+  assert.equal(stRo.pending.has(uriOf(ckpt0)), true, "matching-URI read-only lookup must not delete direct pending entry");
+  assert.deepEqual(stRo.pendingStats, { evictedCapacity: 0, evictedExpired: 0, replayedAccepted: 0, replayedRejected: 0 });
 });
 
 test("R3-2: trained ReleaseRecord requires and verifies source_checkpoint lineage and hashes", () => {

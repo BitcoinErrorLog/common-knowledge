@@ -587,7 +587,11 @@ fn fetch_verified_bundle_bt(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeedAnnounceReport {
     pub announced: BTreeMap<String, usize>,
+    /// Permanent bundle integrity revalidation failures (quarantined and seed worker stopped).
     pub failed: BTreeMap<String, String>,
+    /// Transient DHT announce errors (bundle remains verified and active seed worker keeps serving).
+    #[serde(default)]
+    pub announce_errors: BTreeMap<String, String>,
 }
 
 fn revalidate_seeded_bundle(
@@ -629,7 +633,8 @@ pub fn run_seed_announce_once(
         P,
         "seeding registry inactive",
     )?;
-    let (mut announced, mut failed) = (BTreeMap::new(), BTreeMap::new());
+    let (mut announced, mut failed, mut announce_errors) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for (bid, entry) in &reg.bundles {
         if let Err(e) = revalidate_seeded_bundle(bid, entry) {
             failed.insert(bid.clone(), e.to_string());
@@ -640,11 +645,15 @@ pub fn run_seed_announce_once(
                 announced.insert(bid.clone(), n);
             }
             Err(e) => {
-                failed.insert(bid.clone(), e.to_string());
+                announce_errors.insert(bid.clone(), e.to_string());
             }
         }
     }
-    Ok(SeedAnnounceReport { announced, failed })
+    Ok(SeedAnnounceReport {
+        announced,
+        failed,
+        announce_errors,
+    })
 }
 
 #[derive(Debug, Clone)]

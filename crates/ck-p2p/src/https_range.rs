@@ -393,23 +393,26 @@ impl HttpMirrorClient {
         if let Some(mut br) = pooled {
             let clean = br.buffer().is_empty() && !br.get_ref().has_unread_or_closed();
             if clean {
-                if let Ok(rem) = remaining_deadline(deadline) {
-                    if br.get_mut().set_timeout(rem).is_ok()
-                        && br.get_mut().write_all(req.as_bytes()).is_ok()
-                        && br.get_mut().flush().is_ok()
-                    {
-                        match read_http_resp_deadline(&mut br, elen, deadline, wire_budget) {
-                            Ok((st, hdrs, body, reusable, wb)) => {
-                                if reusable && br.buffer().is_empty() {
-                                    self.store_pooled(key, br);
-                                }
-                                return Ok((st, hdrs, body, wb));
-                            }
-                            // Only retry a fresh connection on clean idle keep-alive EOF (wb == 0).
-                            Err((_, 0)) => {}
-                            Err((err, wb)) => return Err((err, wb)),
+                let rem = remaining_deadline(deadline).map_err(|err| (err, 0))?;
+                br.get_mut()
+                    .set_timeout(rem)
+                    .map_err(|err| (P2pError::from(err), 0))?;
+                br.get_mut()
+                    .write_all(req.as_bytes())
+                    .map_err(|err| (P2pError::from(err), 0))?;
+                br.get_mut()
+                    .flush()
+                    .map_err(|err| (P2pError::from(err), 0))?;
+                match read_http_resp_deadline(&mut br, elen, deadline, wire_budget) {
+                    Ok((st, hdrs, body, reusable, wb)) => {
+                        if reusable && br.buffer().is_empty() {
+                            self.store_pooled(key, br);
                         }
+                        return Ok((st, hdrs, body, wb));
                     }
+                    // Reserve transparent fresh-connection retry strictly for read-side clean idle EOF (wb == 0).
+                    Err((_, 0)) => {}
+                    Err((err, wb)) => return Err((err, wb)),
                 }
             }
         }

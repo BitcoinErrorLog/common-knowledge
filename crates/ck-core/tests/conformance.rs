@@ -766,6 +766,14 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
             br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"helper","purl":"pkg:oci/nvidia/base@1.0","licenses":[{"expression":"MIT"}]}]}"#,
         ),
         (
+            "purl_nvidia_terminal.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"helper","purl":"pkg:pypi/nvidia@1.0","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "pynvml.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"pynvml","purl":"pkg:pypi/pynvml@11.5.0","licenses":[{"expression":"BSD-3-Clause"}]}]}"#,
+        ),
+        (
             "mpl.json",
             br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"weakcopyleft","licenses":[{"license":{"id":"MPL-2.0"}}]}]}"#,
         ),

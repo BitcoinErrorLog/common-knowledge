@@ -1534,7 +1534,7 @@ export function createCommonKnowledgeDomain(opts = {}) {
       assertI(bytes.byteLength <= maxBytes, `record exceeds ${maxBytes}-byte client ceiling`);
       const effectiveNow = resolveNowUnixUs(nowUnixUs ?? authContext?.nowUnixUs);
       const effectiveRevoked = mergeRevokedIds(state.revokedDelegationIds, authContext?.revokedDelegationIds);
-      pruneExpiredPending(state, effectiveNow, pendingTtlUs);
+      if (allowPending) pruneExpiredPending(state, effectiveNow, pendingTtlUs);
       const { record, recordBlake3 } = verifyFetchedPublicRecord(bytes, fetchedUri, effectiveNow);
       assertI(record.signature.canonical_storage_path === effectivePath, "event.path disagrees with signed canonical_storage_path");
 
@@ -1566,65 +1566,69 @@ export function createCommonKnowledgeDomain(opts = {}) {
       runStage3Validation(record);
 
       const ops = [];
-      const ownSrcKey = guard ? guard.hsKey : DIRECT_SRC;
-      const ownPend = state._pendingSources.get(fetchedUri)?.get(ownSrcKey) ?? ABSENT;
-      if (ownPend !== ABSENT) {
-        setPendingSourceEntry(state, fetchedUri, ownSrcKey, ABSENT);
-        if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey: ownSrcKey, prevRec: ownPend });
+      if (allowPending) {
+        const ownSrcKey = guard ? guard.hsKey : DIRECT_SRC;
+        const ownPend = state._pendingSources.get(fetchedUri)?.get(ownSrcKey) ?? ABSENT;
+        if (ownPend !== ABSENT) {
+          setPendingSourceEntry(state, fetchedUri, ownSrcKey, ABSENT);
+          if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey: ownSrcKey, prevRec: ownPend });
+        }
       }
       for (const op of recordBucketMutation(state, guard, "records", fetchedUri, entry)) ops.push(op);
 
       const replayedAccepted = [], replayedRejected = [];
-      const replayedAcceptedSet = new Set();
-      const worklist = [fetchedUri];
-      const maxCascadeSteps = Math.max(maxPendingRecords + 1, 64);
-      let steps = 0;
-      while (worklist.length > 0 && steps < maxCascadeSteps) {
-        const arrivedUri = worklist.shift();
-        steps += 1;
-        const dependents = state._pendingByParent.get(arrivedUri);
-        if (!dependents || dependents.size === 0) continue;
-        for (const childUri of [...dependents]) {
-          const ownerMap = state._pendingSources.get(childUri);
-          if (!ownerMap || ownerMap.size === 0) continue;
-          for (const [childSrcKey, childRec] of [...ownerMap.entries()]) {
-            const item = childRec.item;
-            const stillMissing = getMissingParents(state, item.entry.record, null);
-            if (stillMissing.length > 0) {
-              item.missingParents = stillMissing;
-              materializePendingUri(state, childUri);
-              continue;
-            }
-            setPendingSourceEntry(state, childUri, childSrcKey, ABSENT);
-            const childRevoked = mergeRevokedIds(effectiveRevoked, item.revokedDelegationIds);
-            const childHsKey = childSrcKey === DIRECT_SRC ? null : childSrcKey;
-            if (childHsKey !== null) {
-              const childPendingUndo = { kind: "pending", uri: childUri, srcKey: childSrcKey, prevRec: childRec };
-              if (guard && childHsKey === guard.hsKey) ops.push(childPendingUndo);
-              else appendUndoOpToHsLatest(state, childHsKey, childPendingUndo);
-            }
-            try {
-              verifyStage2ParentAuthorization(
-                state,
-                item.entry.record,
-                childRevoked ? { revokedDelegationIds: childRevoked } : null,
-                effectiveNow,
-              );
-              const childGuard = childHsKey !== null ? { hsKey: childHsKey } : null;
-              const childOps = recordBucketMutation(state, childGuard, "records", childUri, item.entry);
-              for (const op of childOps) {
-                if (guard && childHsKey === guard.hsKey) ops.push(op);
-                else if (childHsKey !== null) appendUndoOpToHsLatest(state, childHsKey, op);
+      if (allowPending) {
+        const replayedAcceptedSet = new Set();
+        const worklist = [fetchedUri];
+        const maxCascadeSteps = Math.max(maxPendingRecords + 1, 64);
+        let steps = 0;
+        while (worklist.length > 0 && steps < maxCascadeSteps) {
+          const arrivedUri = worklist.shift();
+          steps += 1;
+          const dependents = state._pendingByParent.get(arrivedUri);
+          if (!dependents || dependents.size === 0) continue;
+          for (const childUri of [...dependents]) {
+            const ownerMap = state._pendingSources.get(childUri);
+            if (!ownerMap || ownerMap.size === 0) continue;
+            for (const [childSrcKey, childRec] of [...ownerMap.entries()]) {
+              const item = childRec.item;
+              const stillMissing = getMissingParents(state, item.entry.record, null);
+              if (stillMissing.length > 0) {
+                item.missingParents = stillMissing;
+                materializePendingUri(state, childUri);
+                continue;
               }
-              state.pendingStats.replayedAccepted += 1;
-              if (!replayedAcceptedSet.has(childUri)) {
-                replayedAcceptedSet.add(childUri);
-                replayedAccepted.push(childUri);
-                worklist.push(childUri);
+              setPendingSourceEntry(state, childUri, childSrcKey, ABSENT);
+              const childRevoked = mergeRevokedIds(effectiveRevoked, item.revokedDelegationIds);
+              const childHsKey = childSrcKey === DIRECT_SRC ? null : childSrcKey;
+              if (childHsKey !== null) {
+                const childPendingUndo = { kind: "pending", uri: childUri, srcKey: childSrcKey, prevRec: childRec };
+                if (guard && childHsKey === guard.hsKey) ops.push(childPendingUndo);
+                else appendUndoOpToHsLatest(state, childHsKey, childPendingUndo);
               }
-            } catch (replayErr) {
-              state.pendingStats.replayedRejected += 1;
-              replayedRejected.push({ uri: childUri, reason: replayErr.message });
+              try {
+                verifyStage2ParentAuthorization(
+                  state,
+                  item.entry.record,
+                  childRevoked ? { revokedDelegationIds: childRevoked } : null,
+                  effectiveNow,
+                );
+                const childGuard = childHsKey !== null ? { hsKey: childHsKey } : null;
+                const childOps = recordBucketMutation(state, childGuard, "records", childUri, item.entry);
+                for (const op of childOps) {
+                  if (guard && childHsKey === guard.hsKey) ops.push(op);
+                  else if (childHsKey !== null) appendUndoOpToHsLatest(state, childHsKey, op);
+                }
+                state.pendingStats.replayedAccepted += 1;
+                if (!replayedAcceptedSet.has(childUri)) {
+                  replayedAcceptedSet.add(childUri);
+                  replayedAccepted.push(childUri);
+                  worklist.push(childUri);
+                }
+              } catch (replayErr) {
+                state.pendingStats.replayedRejected += 1;
+                replayedRejected.push({ uri: childUri, reason: replayErr.message });
+              }
             }
           }
         }

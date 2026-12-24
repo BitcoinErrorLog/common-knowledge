@@ -90,10 +90,10 @@ def _normalize_listen_interfaces(cfg: dict[str, Any], seed_mode: bool) -> str:
         if norm_list != raw_single:
             raise ValueError("conflicting listen_interfaces and listen_interface in config")
     raw = raw_list if raw_list is not None else raw_single
-    if raw is None:
+    if raw is None or (not seed_mode and (raw == "" or raw == [])):
         if seed_mode:
             raise ValueError("seed mode requires explicit listen_interfaces '<ip>:<1..65535>'")
-        return "127.0.0.1:0"
+        return ""
     if isinstance(raw, list):
         if not raw or not all(isinstance(x, str) and x for x in raw):
             raise ValueError("listen_interfaces list must contain non-empty strings")
@@ -112,7 +112,7 @@ def _normalize_listen_interfaces(cfg: dict[str, Any], seed_mode: bool) -> str:
             raise ValueError(f"seed mode requires listen port 1..=65535, got '{entry}'")
         if not seed_mode and not (0 <= port <= 65535):
             raise ValueError(f"invalid listen port in '{entry}'")
-    return ",".join(entries)
+    return ",".join(entries) if seed_mode else ""
 
 
 def _normalize_peers(cfg: dict[str, Any]) -> list[tuple[str, int]]:
@@ -189,7 +189,7 @@ def build_session_settings(v: dict[str, Any]) -> dict[str, Any]:
         "enable_natpmp": False,
         "enable_lsd": False,
         "anonymous_mode": True,
-        "listen_interfaces": v["listen_interfaces"],
+        "listen_interfaces": v["listen_interfaces"] if sm else "",
         "unchoke_slots_limit": v["unchoke_slots_limit"] if sm else 0,
         "num_optimistic_unchoke_slots": 1 if sm else 0,
         "allowed_fast_set_size": 5 if sm else 0,
