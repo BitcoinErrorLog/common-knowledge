@@ -9,7 +9,7 @@ from typing import Any
 
 from ck_core.jcs import loads_strict_ijson
 from ck_core.validators import ArtifactValidationError
-from ck_runtime.bm25 import DEFAULT_B, DEFAULT_K1, build_bm25_index_from_jsonl, load_bm25_index, query_bm25_index
+from ck_runtime.bm25 import DEFAULT_B, DEFAULT_K1, DEFAULT_TOP_K, build_bm25_index_from_jsonl, load_bm25_index, query_bm25_index
 from ck_runtime.fit import DEFAULT_MAX_GGUF_HEADER_MIB, VALID_MODES, evaluate_fit
 from ck_runtime.lora import (
     LoraGateError, LoraTrainingError, export_gguf_to_safetensors, export_lora_to_gguf,
@@ -134,7 +134,7 @@ def _cmd_bm25_index(a: argparse.Namespace) -> int:
 def _cmd_bm25_query(a: argparse.Namespace) -> int:
     try:
         idx = load_bm25_index(Path(a.index))
-        hits = query_bm25_index(idx, a.query, top_k=a.top_k, max_tokens=a.max_tokens)
+        hits = query_bm25_index(idx, a.query, top_k=a.top_k, max_tokens=a.max_tokens, max_bpe_tokens=a.max_bpe_tokens)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -187,5 +187,11 @@ def register_subparsers(sub: Any) -> None:
     _add_args(bi, (("--input", {"required": True}), ("--out", {"required": True}), ("--k1", {"type": float, "default": DEFAULT_K1}), ("--b", {"type": float, "default": DEFAULT_B})))
     bi.set_defaults(func=_cmd_bm25_index)
     bq = bsub.add_parser("query", help="Query a verified BM25 index with deterministic tie-breaking")
-    _add_args(bq, (("--index", {"required": True}), ("--query", {"required": True}), ("--top-k", {"type": int, "default": 5}), ("--max-tokens", {"type": int, "default": None})))
+    _add_args(bq, (
+        ("--index", {"required": True}),
+        ("--query", {"required": True}),
+        ("--top-k", {"type": int, "default": DEFAULT_TOP_K, "help": "Maximum documents to return (default: 5)"}),
+        ("--max-tokens", {"type": int, "default": None, "help": "Whitespace-word token budget cap across returned hits"}),
+        ("--max-bpe-tokens", {"type": int, "default": None, "help": "Conservative BPE token budget cap (ceil(utf8_bytes/3.5)) across returned hits"}),
+    ))
     bq.set_defaults(func=_cmd_bm25_query)

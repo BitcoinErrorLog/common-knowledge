@@ -1119,13 +1119,42 @@ pub fn validate_artifact_file(
     validate_artifact_file_with_role(path, relative_path, expected_byte_length, None)
 }
 
+pub fn validate_artifact_extension(relative_path: &str) -> Result<(), ValidationError> {
+    validate_relative_path(relative_path, true).map_err(|e| verr(e.0))?;
+    let rp = Path::new(relative_path);
+    let ext = rp
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let fname = rp
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default();
+    match ext.as_deref() {
+        Some(
+            "safetensors" | "gguf" | "tok16" | "parquet" | "json" | "jinja" | "jsonl" | "txt"
+            | "md" | "py" | "rs" | "toml" | "sh" | "yml" | "yaml" | "cfg" | "ini" | "csv" | "tsv"
+            | "lock",
+        ) => Ok(()),
+        None if matches!(
+            fname.as_str(),
+            "LICENSE" | "NOTICE" | "README" | "AUTHORS" | "COPYING"
+        ) =>
+        {
+            Ok(())
+        }
+        _ => Err(verr(format!("unsupported artifact: {relative_path}"))),
+    }
+}
+
 pub fn validate_artifact_file_with_role(
     path: &Path,
     relative_path: &str,
     expected_byte_length: u64,
     role: Option<&str>,
 ) -> Result<(), ValidationError> {
-    validate_relative_path(relative_path, true).map_err(|e| verr(e.0))?;
+    validate_artifact_extension(relative_path)?;
     let (mut f, tot) = open_regular_nofollow(path)?;
     ensure(tot == expected_byte_length, "file size mismatch")?;
     let sample = read_head_tail_sample(&mut f, tot)?;

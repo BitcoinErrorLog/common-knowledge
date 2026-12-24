@@ -47,12 +47,15 @@ _VERDICT_KEYS: frozenset[str] = frozenset({
 
 _IDENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
 _OCI_IMAGE_RE = re.compile(r"\A[a-z0-9][a-z0-9._/:@-]{1,255}\Z")
-_IMG_DIGEST_RE, _HEX64_RE, _HEX32_RE, _COMMIT_SHA_RE = (
+_IMG_DIGEST_RE, _HEX64_RE, _HEX32_RE, _COMMIT_SHA_RE, _DRILL_NONCE_RE = (
     re.compile(r"\Asha256:[0-9a-f]{64}\Z"),
     re.compile(r"\A[0-9a-f]{64}\Z"),
     re.compile(r"\A[0-9a-f]{32}\Z"),
     re.compile(r"\A[0-9a-f]{40}\Z"),
+    re.compile(r"\A[0-9a-f]{32,128}\Z"),
 )
+VALID_SANDBOX_VERDICTS: frozenset[str] = frozenset({"pass", "fail", "hard_fail", "timeout", "error", "oracle_tamper", "cleanup_failed"})
+_OPTIONAL_RECEIPT_KEYS: frozenset[str] = frozenset({"drill_run_nonce"})
 _RECEIPT_KEYS: frozenset[str] = frozenset({
     "example_id", "task_id", "arm", "context_length", "suite_id", "suite_seal_sha256", "oracle_manifest_sha256",
     "candidate_patch_sha256", "base_model_sha256", "adapter_sha256", "retrieval_pack_sha256", "decoding_config_sha256",
@@ -199,9 +202,12 @@ class SandboxExecutionReceipt:
     verdict: str; oracle_tamper: bool; executed_in_candidate: bool; verified_by_verifier: bool
     evaluator_owned_assertions: bool; admin_port_isolated: bool; signer_pubkey: str; sig: str
     errors: tuple[str, ...] = field(default_factory=tuple)
+    drill_run_nonce: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        d = asdict(self); d["errors"] = list(self.errors); return d
+        d = asdict(self); d["errors"] = list(self.errors)
+        if self.drill_run_nonce is None: d.pop("drill_run_nonce", None)
+        return d
 
 
 def _check_safe_token(val: str, pattern: re.Pattern[str], label: str) -> None:
@@ -626,19 +632,50 @@ def sign_sandbox_receipt(unsigned_body: Mapping[str, Any], verifier_seed_hex: st
     seed = bytes.fromhex(verifier_seed_hex)
     signer = z32_encode(ed25519_pubkey_from_seed(seed))
     payload: dict[str, Any] = {k: v for k, v in unsigned_body.items() if k != "sig"}
+    if payload.get("drill_run_nonce") is None:
+        payload.pop("drill_run_nonce", None)
+    elif not isinstance(payload["drill_run_nonce"], str) or not _DRILL_NONCE_RE.match(payload["drill_run_nonce"]):
+        raise SandboxSecurityError("receipt.drill_run_nonce must be 32..128 lowercase hex characters")
     payload["signer_pubkey"] = signer
-    if set(payload.keys()) | {"sig"} != _RECEIPT_KEYS:
-        raise SandboxSecurityError(f"receipt missing/extra keys: {sorted((set(payload.keys()) | {'sig'}) ^ _RECEIPT_KEYS)}")
+    pkeys = set(payload.keys()) | {"sig"}
+    if not (_RECEIPT_KEYS <= pkeys <= (_RECEIPT_KEYS | _OPTIONAL_RECEIPT_KEYS)):
+        raise SandboxSecurityError(f"receipt missing/extra keys: {sorted(pkeys ^ _RECEIPT_KEYS)}")
     sig = b64url_encode_nopad(ed25519_sign(seed, SANDBOX_RECEIPT_SIG_DOMAIN + canonicalize_jcs(payload)))
     return SandboxExecutionReceipt(**{**payload, "sig": sig, "errors": tuple(payload.get("errors", ()))})
+
+
+def derive_sandbox_receipt_outcome(rec: Mapping[str, Any]) -> bool:
+    """Validate canonical execution/isolation/cleanup invariants and derive coherent boolean pass outcome."""
+    if not (
+        rec.get("oracle_tamper") is False and rec.get("executed_in_candidate") is True
+        and rec.get("verified_by_verifier") is True and rec.get("evaluator_owned_assertions") is True
+        and rec.get("admin_port_isolated") is True and rec.get("cleanup_ok") is True
+    ):
+        raise SandboxSecurityError("sandbox receipt failed mandatory execution/isolation/cleanup invariants")
+    verdict, cand_rc, ver_rc, asserts = rec.get("verdict"), rec.get("candidate_exit_code"), rec.get("verifier_exit_code"), rec.get("assertions_run")
+    if not isinstance(verdict, str) or verdict not in VALID_SANDBOX_VERDICTS or verdict in {"oracle_tamper", "cleanup_failed"}:
+        raise SandboxSecurityError(f"invalid or contradictory sandbox receipt verdict: {verdict!r}")
+    if isinstance(cand_rc, bool) or not isinstance(cand_rc, int) or not (0 <= cand_rc <= 255):
+        raise SandboxSecurityError(f"sandbox receipt candidate_exit_code out of [0, 255]: {cand_rc!r}")
+    if isinstance(ver_rc, bool) or not isinstance(ver_rc, int) or ver_rc < 0:
+        raise SandboxSecurityError(f"sandbox receipt verifier_exit_code invalid: {ver_rc!r}")
+    if isinstance(asserts, bool) or not isinstance(asserts, int) or asserts < 0:
+        raise SandboxSecurityError(f"sandbox receipt assertions_run invalid: {asserts!r}")
+    derived = (verdict == "pass" and cand_rc != 137 and ver_rc == 0 and asserts >= 1)
+    if not isinstance(rec.get("passed"), bool) or rec["passed"] is not derived:
+        raise SandboxSecurityError(f"contradictory sandbox receipt passed={rec.get('passed')!r} vs derived={derived!r}")
+    return derived
 
 
 def verify_sandbox_receipt(receipt: SandboxExecutionReceipt | Mapping[str, Any], trusted_verifier_pubkeys: frozenset[str] | set[str]) -> dict[str, Any]:
     if not trusted_verifier_pubkeys:
         raise SandboxSecurityError("trusted_verifier_pubkeys must be non-empty")
     rec = receipt.to_dict() if isinstance(receipt, SandboxExecutionReceipt) else dict(receipt)
-    if set(rec.keys()) != _RECEIPT_KEYS:
+    rkeys = set(rec.keys())
+    if not (_RECEIPT_KEYS <= rkeys <= (_RECEIPT_KEYS | _OPTIONAL_RECEIPT_KEYS)):
         raise SandboxSecurityError("sandbox receipt failed closed-world schema key check")
+    if "drill_run_nonce" in rec and (not isinstance(rec["drill_run_nonce"], str) or not _DRILL_NONCE_RE.match(rec["drill_run_nonce"])):
+        raise SandboxSecurityError("receipt.drill_run_nonce must be 32..128 lowercase hex characters")
     for bk in ("oracle_tamper", "passed", "cleanup_ok", "executed_in_candidate", "verified_by_verifier", "evaluator_owned_assertions", "admin_port_isolated"):
         if not isinstance(rec[bk], bool): raise SandboxSecurityError(f"receipt.{bk} must be boolean")
     for ik in ("context_length", "verifier_exit_code", "candidate_exit_code", "assertions_run"):
@@ -727,6 +764,7 @@ def execute_sandbox_plan(
     verifier_verdict_fn: Callable[[str, SandboxCommandPlan, int], Mapping[str, Any] | bytes | None] | None = None,
     pure_cpu_oracle_fn: Callable[[Path, OracleManifest, bytes, int, bytes, bytes], tuple[bool, int]] | None = None,
     readiness_retries: int = 10, readiness_delay_sec: float = 0.05,
+    drill_run_nonce: str | None = None,
 ) -> SandboxExecutionReceipt:
     """Orchestrate two-container execution with live image-digest inspection, verifier-only HMAC verdicts, and host pure_cpu oracle verification."""
     pre_oracle = snapshot_oracle_digests(config.oracle_dir)
@@ -961,6 +999,7 @@ def execute_sandbox_plan(
         "evaluator_owned_assertions": True,
         "admin_port_isolated": (config.admin_bind == "127.0.0.1:6288" and not FORBIDDEN_BRIDGE_PORTS.intersection(config.expose_bridge_ports)),
         "errors": all_errors,
+        **({"drill_run_nonce": drill_run_nonce} if drill_run_nonce is not None else {}),
     }, verifier_signing_seed_hex)
 
 

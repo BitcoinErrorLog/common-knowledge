@@ -294,7 +294,7 @@ To prevent schema-ID collision with the public `/pub/common-knowledge/v1/` `Chec
 - **Disk Usage Distinction (`1.0x` Steady-State vs `2.5x` Transient Staging):**
   - Incoming downloads stage under `$CK_HOME/store/.staging/<bundle_merkle_blake3>-<uuid>/<relative_path>`.
   - Before promotion, `ck-p2p` verifies every file's byte length, `sha256`, `blake3`, `pieces_root`, structural format validator (Section 4.3, Gate 7), and aggregate `bundle_merkle_blake3`.
-  - Promotion fsyncs all files and parent directories, atomically renames the staging folder to `$CK_HOME/store/bundles/<bundle_merkle_blake3>/`, and writes a read-only `verified.json` receipt.
+  - Promotion fsyncs all files and parent directories, atomically renames the staging folder to `$CK_HOME/store/bundles/<bundle_merkle_blake3>/`, and writes a sibling `<bundle_merkle_blake3>.verified.json` receipt beside the bundle directory (leaving the bundle directory inventory byte-exact to its manifest).
   - **Steady-state storage is `1.0x`** (the single verified directory is directly mmap-ed by `llama.cpp`/`safetensors` and directly seeded in place by `libtorrent` with zero Corestore duplication), while `ck fit` enforces **`>= 2.5x` free disk space preflight** to accommodate transient staging, atomic promotion, and concurrent checkpoint writes safely.
 
 ### 3.7 Opt-In Seeding Privacy Controls

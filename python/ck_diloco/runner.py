@@ -765,11 +765,23 @@ def _build_torch_canonical_model(arch: ModelArchSpec, init_seed: int = 0) -> Any
                 total = total + F.cross_entropy(logits, tgt[i : i + 512], reduction="sum") + Z_LOSS_COEFF * (lse * lse).sum()
             return total / max(1, n_tok)
 
-    torch.manual_seed(init_seed); mod = _LM(); res_std = 0.02 / math.sqrt(2.0 * max(1, arch.n_layers))
-    with torch.no_grad():
-        for name, p in mod.named_parameters():
-            if p.ndim == 2: nn.init.trunc_normal_(p, mean=0.0, std=res_std if name.endswith((".o_proj.weight", ".down_proj.weight")) else 0.02, a=-0.06, b=0.06)
-    return mod
+    prev_rng = torch.get_rng_state() if (hasattr(torch, "get_rng_state") and hasattr(torch, "set_rng_state")) else None
+    try:
+        gen = torch.Generator(device="cpu").manual_seed(init_seed) if hasattr(torch, "Generator") else None
+        if gen is None: torch.manual_seed(init_seed)
+        mod, res_std = _LM(), 0.02 / math.sqrt(2.0 * max(1, arch.n_layers))
+        with torch.no_grad():
+            for name, p in mod.named_parameters():
+                if p.ndim == 2:
+                    std_v = res_std if name.endswith((".o_proj.weight", ".down_proj.weight")) else 0.02
+                    try:
+                        nn.init.trunc_normal_(p, mean=0.0, std=std_v, a=-0.06, b=0.06, **({"generator": gen} if gen is not None else {}))
+                    except TypeError:
+                        torch.manual_seed(init_seed); gen = None
+                        nn.init.trunc_normal_(p, mean=0.0, std=std_v, a=-0.06, b=0.06)
+        return mod
+    finally:
+        if prev_rng is not None: torch.set_rng_state(prev_rng)
 
 
 def adamw_step_slot(weights: dict[str, tuple[list[int], list[float]]], grads: Mapping[str, Sequence[float]], opt_state: dict[str, tuple[list[int], list[float]]], *, lr: float, beta1: float = 0.9, beta2: float = 0.95, eps: float = 1e-8, weight_decay: float = 0.1, grad_clip: float = 1.0) -> float:
@@ -834,7 +846,7 @@ class DiLoCoRunner:
         if probe_stream is None or probe_stream is stream or probe_stream.pool_name != "pool2" or set(probe_stream.shard_paths) & set(stream.shard_paths):
             raise ValueError("distinct Pool-2 probe_stream (pool_name='pool2', disjoint shard paths from Pool 1) is required")
         self.config, self.stream, self.probe_stream, self.churn_schedule, self.worker_seeds, self.coordinator_seed, self.global_step, self.outer_round, self._torch_model, self.arch_spec = config, stream, probe_stream, churn_schedule, dict(worker_seeds or {}), coordinator_seed, global_step, outer_round, None, config.arch_spec
-        self._torch_device, self._has_real_torch = "cpu", False
+        self._torch_device, self._has_real_torch, self._torch_cpu_gen, self._torch_device_gen = "cpu", False, None, None
         n_s = config.logical_worker_slots
         need_torch = use_torch_backend or (self.arch_spec is not None and sum(s.numel for s in self.arch_spec.tensor_specs()) > DEFAULT_MAX_MATERIALIZE_PARAMS)
         if need_torch:
@@ -848,6 +860,10 @@ class DiLoCoRunner:
             self._torch_model = _build_torch_canonical_model(self.arch_spec, config.init_seed)
             self._has_real_torch = hasattr(torch, "Tensor") and hasattr(self._torch_model, "to")
             if self._has_real_torch:
+                if hasattr(torch, "Generator"):
+                    self._torch_cpu_gen = torch.Generator(device="cpu").manual_seed(config.init_seed)
+                    if self._torch_device.startswith("cuda") and torch.cuda.is_available():
+                        self._torch_device_gen = torch.Generator(device=self._torch_device).manual_seed(config.init_seed)
                 self._torch_model.use_grad_checkpoint = bool(config.grad_checkpoint)
                 self._torch_model.to(self._torch_device)
             self._init_torch_slots(model_weights, outer_opt_state, inner_optim_slots, slot_weights_slots, ef_residuals_slots); self.model_weights = {}
@@ -897,28 +913,29 @@ class DiLoCoRunner:
         if not self._has_real_torch:
             return
         torch = self._torch_mod
-        target_rng["torch_cpu_rng_hex"] = torch.get_rng_state().cpu().numpy().tobytes().hex()
+        cpu_state = self._torch_cpu_gen.get_state() if self._torch_cpu_gen is not None else torch.get_rng_state()
+        target_rng["torch_cpu_rng_hex"] = cpu_state.cpu().numpy().tobytes().hex()
         if self._torch_device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "get_rng_state"):
             target_rng["torch_mps_rng_hex"] = torch.mps.get_rng_state().cpu().numpy().tobytes().hex()
         elif self._torch_device.startswith("cuda") and torch.cuda.is_available():
             idx = self._cuda_device_index()
             target_rng["torch_cuda_device_index"] = idx
-            target_rng["torch_cuda_rng_hex"] = torch.cuda.get_rng_state(idx).cpu().numpy().tobytes().hex()
+            cuda_state = self._torch_device_gen.get_state() if self._torch_device_gen is not None else torch.cuda.get_rng_state(idx)
+            target_rng["torch_cuda_rng_hex"] = cuda_state.cpu().numpy().tobytes().hex()
 
     def _restore_torch_rng(self, src_rng: Mapping[str, Any]) -> None:
         if not self._has_real_torch:
             return
         torch = self._torch_mod
         if isinstance(src_rng.get("torch_cpu_rng_hex"), str) and src_rng["torch_cpu_rng_hex"]:
-            raw = bytes.fromhex(src_rng["torch_cpu_rng_hex"])
-            torch.set_rng_state(torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy()))
+            state_t = torch.from_numpy(np.frombuffer(bytes.fromhex(src_rng["torch_cpu_rng_hex"]), dtype=np.uint8).copy())
+            (self._torch_cpu_gen.set_state if self._torch_cpu_gen is not None else torch.set_rng_state)(state_t)
         if self._torch_device == "mps" and isinstance(src_rng.get("torch_mps_rng_hex"), str) and src_rng["torch_mps_rng_hex"] and hasattr(torch, "mps") and hasattr(torch.mps, "set_rng_state"):
-            raw = bytes.fromhex(src_rng["torch_mps_rng_hex"])
-            torch.mps.set_rng_state(torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy()))
+            torch.mps.set_rng_state(torch.from_numpy(np.frombuffer(bytes.fromhex(src_rng["torch_mps_rng_hex"]), dtype=np.uint8).copy()))
         elif self._torch_device.startswith("cuda") and isinstance(src_rng.get("torch_cuda_rng_hex"), str) and src_rng["torch_cuda_rng_hex"] and torch.cuda.is_available():
-            raw = bytes.fromhex(src_rng["torch_cuda_rng_hex"])
-            idx = self._cuda_device_index()
-            torch.cuda.set_rng_state(torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy()), idx)
+            state_t = torch.from_numpy(np.frombuffer(bytes.fromhex(src_rng["torch_cuda_rng_hex"]), dtype=np.uint8).copy())
+            if self._torch_device_gen is not None: self._torch_device_gen.set_state(state_t)
+            else: torch.cuda.set_rng_state(state_t, self._cuda_device_index())
 
     def _clear_torch_model_grads(self) -> None:
         if self._torch_model is not None:

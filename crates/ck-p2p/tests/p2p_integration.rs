@@ -332,6 +332,9 @@ fn bep52_bep19_ssrf_streaming_staging_preflight_tls_and_faults() {
     let extra = tdir("extra");
     fs::write(extra.join("a.tok16"), "ab").unwrap();
     fs::write(extra.join("verified.json"), "{}").unwrap();
+    assert!(verify_staging_exact_manifest(&extra, &[ent("a.tok16", 2)]).is_err());
+    fs::remove_file(extra.join("verified.json")).unwrap();
+    assert!(verify_staging_exact_manifest(&extra, &[ent("a.tok16", 2)]).is_ok());
     fs::write(extra.join("rogue.txt"), "x").unwrap();
     assert!(verify_staging_exact_manifest(&extra, &[ent("a.tok16", 2)]).is_err());
     #[cfg(unix)]
@@ -2117,4 +2120,102 @@ fn round3_pooled_accounting_control_body_caps_chunked_redirect_and_seed_worker_q
     for dir in [src, st, tdir_p] {
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+#[test]
+fn pack_and_fetch_align_jinja_extension_and_place_verified_marker_outside_bundle() {
+    use ck_p2p::https_range::verified_marker_path;
+    let src = tdir("jinja_src");
+    fs::create_dir_all(src.join("config")).unwrap();
+    fs::write(
+        src.join("config/qwen3-ck-v1-nothink.jinja"),
+        b"{%- for m in messages -%}{{ m['content'] }}{%- endfor -%}\n",
+    )
+    .unwrap();
+    fs::write(src.join("meta.json"), br#"{"ok":true}"#).unwrap();
+
+    let pk = pack_directory(&src, Some(16_384), "https://m.example/b.torrent", vec![]).unwrap();
+    let je = pk
+        .descriptor
+        .files
+        .iter()
+        .find(|f| f.relative_path == "config/qwen3-ck-v1-nothink.jinja")
+        .expect("jinja");
+    assert_eq!(je.role, "chat_template");
+    verify_artifact_file_streaming(&src.join(&je.relative_path), je).unwrap();
+    for bad in ["evil.pkl", "weights.pt", "blob.bin", "prog.exe", "raw.dat"] {
+        let bdir = tdir(&format!("bad_{bad}"));
+        fs::write(bdir.join(bad), b"hello").unwrap();
+        assert!(
+            pack_directory(&bdir, Some(16_384), "https://m.example/b.torrent", vec![]).is_err()
+        );
+        let mut be = je.clone();
+        (be.relative_path, be.byte_length) = (bad.into(), 5);
+        assert!(verify_artifact_file_streaming(&bdir.join(bad), &be).is_err());
+        let _ = fs::remove_dir_all(&bdir);
+    }
+
+    let srv =
+        LocalRangeMirrorServer::start_bundle_dir(&src, &pk.descriptor.info_name, F::Ok).unwrap();
+    let mut desc = pk.descriptor.clone();
+    desc.transports.https_mirrors = vec![HttpsMirrorDescriptor {
+        base_url: srv.base_url(),
+        bep19_webseed: true,
+        supports_range: true,
+    }];
+    let (st, cli) = (tdir("jinja_store"), HttpMirrorClient::new());
+    let fetch = || fetch_verified_bundle(&desc, Some(&pk.torrent_bytes), &st, &pcfg(None), &cli);
+    let vdir = fetch().unwrap();
+    let marker = verified_marker_path(&vdir).unwrap();
+    assert!(
+        !vdir.join("verified.json").exists()
+            && marker.is_file()
+            && vdir.join(&je.relative_path).is_file()
+    );
+
+    let np_on = NodePrivacyPolicy {
+        allow_seeding: true,
+        allow_private_ip_mirrors: true,
+        ..Default::default()
+    };
+    let mut reg = SeedingRegistry::default();
+    reg.add_bundle(&desc, &vdir, 6881, true, &np_on).unwrap();
+    let dcfg = ck_dht::DhtPrivacyConfig::local_testnet(true, true, false);
+    let mut boot = ck_dht::CkDhtNode::bind("127.0.0.1:0".parse().unwrap(), dcfg).unwrap();
+    let mut ann = ck_dht::CkDhtNode::bind("127.0.0.1:0".parse().unwrap(), dcfg).unwrap();
+    let bid = &desc.bundle_merkle_blake3;
+    assert!(run_seed_announce_once(&reg, &ann, &[boot.local_addr()])
+        .unwrap()
+        .announced
+        .contains_key(bid));
+    fs::remove_file(&marker).unwrap();
+    assert!(run_seed_announce_once(&reg, &ann, &[boot.local_addr()])
+        .unwrap()
+        .failed
+        .contains_key(bid));
+    fetch().unwrap();
+    assert!(marker.is_file() && !vdir.join("verified.json").exists());
+    // Legacy in-bundle verified.json migrates on cache hit and seed announce; tampered legacy fails closed.
+    let marker_bytes = fs::read(&marker).unwrap();
+    fs::remove_file(&marker).unwrap();
+    fs::write(vdir.join("verified.json"), b"{\"bad\":true}").unwrap();
+    assert!(fetch().is_err() && !marker.exists() && vdir.join("verified.json").is_file());
+    fs::write(vdir.join("verified.json"), &marker_bytes).unwrap();
+    fetch().unwrap();
+    assert!(marker.is_file() && !vdir.join("verified.json").exists());
+    fs::remove_file(&marker).unwrap();
+    fs::write(vdir.join("verified.json"), &marker_bytes).unwrap();
+    assert!(run_seed_announce_once(&reg, &ann, &[boot.local_addr()])
+        .unwrap()
+        .announced
+        .contains_key(bid));
+    assert!(marker.is_file() && !vdir.join("verified.json").exists());
+    reg.remove_bundle(bid, true, Some(&st)).unwrap();
+    assert!(!vdir.exists() && !marker.exists());
+    let _ = (
+        boot.shutdown(),
+        ann.shutdown(),
+        fs::remove_dir_all(&src),
+        fs::remove_dir_all(&st),
+    );
 }

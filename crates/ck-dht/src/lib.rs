@@ -2383,6 +2383,68 @@ impl CkDhtNode {
         Ok(Some(pkt))
     }
 
+    pub fn get_peers_with_bootstrap(
+        &self,
+        btih: &str,
+        bootstrap: &[SocketAddr],
+    ) -> Result<Vec<SocketAddr>, DhtError> {
+        if !bootstrap.is_empty() && self.routing_table_len() == 0 {
+            let _ = self.bootstrap(bootstrap);
+        }
+        if self.routing_table_len() > 0 {
+            let first = self.get_peers(btih, &[]);
+            if matches!(&first, Ok(p) if !p.is_empty()) || bootstrap.is_empty() {
+                return first;
+            }
+            let _ = self.bootstrap(bootstrap);
+            let retry = if self.routing_table_len() > 0 {
+                self.get_peers(btih, &[])
+            } else {
+                first
+            };
+            if matches!(&retry, Ok(p) if !p.is_empty()) {
+                return retry;
+            }
+            return match self.get_peers(btih, bootstrap) {
+                Ok(p) if !p.is_empty() => Ok(p),
+                Ok(empty) => retry.or(Ok(empty)),
+                Err(e) => retry.or(Err(e)),
+            };
+        }
+        self.get_peers(btih, bootstrap)
+    }
+
+    pub fn announce_peer_with_bootstrap(
+        &self,
+        btih: &str,
+        port: u16,
+        bootstrap: &[SocketAddr],
+    ) -> Result<usize, DhtError> {
+        if !bootstrap.is_empty() && self.routing_table_len() == 0 {
+            let _ = self.bootstrap(bootstrap);
+        }
+        if self.routing_table_len() > 0 {
+            let first = self.announce_peer(btih, port, &[]);
+            if matches!(first, Ok(n) if n > 0) || bootstrap.is_empty() {
+                return first;
+            }
+            let _ = self.bootstrap(bootstrap);
+            let retry = if self.routing_table_len() > 0 {
+                self.announce_peer(btih, port, &[])
+            } else {
+                first
+            };
+            if matches!(retry, Ok(n) if n > 0) {
+                return retry;
+            }
+            return match self.announce_peer(btih, port, bootstrap) {
+                Ok(n) if n > 0 => Ok(n),
+                other => retry.or(other),
+            };
+        }
+        self.announce_peer(btih, port, bootstrap)
+    }
+
     pub fn build_libtorrent_handoff(
         &self,
         btih: &str,
@@ -2390,7 +2452,8 @@ impl CkDhtNode {
         ws: Vec<String>,
         listen: impl Into<String>,
     ) -> Result<LibtorrentDhtBridgeConfig, DhtError> {
-        LibtorrentDhtBridgeConfig::new_with_addrs(btih, listen, &self.get_peers(btih, nodes)?, ws)
+        let peers = self.get_peers_with_bootstrap(btih, nodes)?;
+        LibtorrentDhtBridgeConfig::new_with_addrs(btih, listen, &peers, ws)
     }
 
     pub fn shutdown(&mut self) -> Result<(), DhtError> {

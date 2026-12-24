@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import hashlib, importlib.metadata as importlib_metadata, json, math, mmap, os, re, shutil, stat, struct, uuid
+import hashlib, importlib.metadata as importlib_metadata, json, math, mmap, os, re, shutil, stat, struct, tempfile, uuid
 from collections.abc import Iterator, Mapping as MappingABC, Sequence as SequenceABC
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -23,7 +23,7 @@ from ck_core.spdx import (
     SpdxError, _Parser, _ast_has_denied_leaf, _eval_candidates, _tokenize,
     canonicalize_pep503, evaluate_spdx_no_denied_leaves, evaluate_spdx_with_leaves,
 )
-from ck_core.validators import ArtifactValidationError, MAX_TENSOR_NUMEL, SAFETENSORS_DTYPE_BYTES, _max_json_depth, reject_banned_magic_and_polyglots, validate_safetensors_bytes, validate_unpacked_source_tree
+from ck_core.validators import ArtifactValidationError, MAX_SOURCE_FILE_BYTES, MAX_SOURCE_TREE_BYTES, MAX_SOURCE_TREE_FILES, MAX_TENSOR_NUMEL, SAFETENSORS_DTYPE_BYTES, _max_json_depth, reject_banned_magic_and_polyglots, validate_safetensors_bytes, validate_unpacked_source_tree
 from ck_diloco.codec import CodecValidationError, _check_bf16_bytes_finite, decode_safetensors_dict, encode_safetensors_dict, pack_f32_bytes, unpack_f32_bytes
 from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_dict, build_canonical_locators, crockford_encode_timestamp_id, file_digests, pubkey_z32_from_seed, read_apache_license_bytes, read_file_bounded_nofollow, serialize_records_bundle_jsonl, sign_public_record, validate_against_v1_schema, validate_records_bundle_acyclic, verify_dataset_manifest_authority, verify_public_record_strict, write_file_nofollow
 
@@ -67,17 +67,114 @@ class _F32MmapView(SequenceABC):
     def __deepcopy__(self, memo: dict[int, Any]) -> list[float]: return self.to_list()
 
 
+def _fd_on_readonly_mount(fd: int) -> bool:
+    return hasattr(os, "fstatvfs") and bool(os.fstatvfs(fd).f_flag & getattr(os, "ST_RDONLY", 1))
+
+
+def _is_allowed_checkpoint_hardlink(st: os.stat_result, allow_readonly_cas_hardlinks: bool) -> bool:
+    if st.st_nlink <= 1: return True
+    return allow_readonly_cas_hardlinks and stat.S_ISREG(st.st_mode) and (st.st_mode & 0o222) == 0 and ((not hasattr(os, "geteuid")) or st.st_uid == os.geteuid())
+
+
+def _read_checkpoint_file_nofollow(path: Path, *, max_bytes: int, allow_readonly_cas_hardlinks: bool = False) -> tuple[bytes, int]:
+    try: st0 = os.lstat(path)
+    except OSError as exc: raise ValueError(f"cannot lstat {path}: {exc}") from exc
+    if stat.S_ISLNK(st0.st_mode) or not stat.S_ISREG(st0.st_mode) or not _is_allowed_checkpoint_hardlink(st0, allow_readonly_cas_hardlinks) or st0.st_size > max_bytes:
+        raise ValueError(f"disallowed or oversized checkpoint file: {path}")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st0.st_dev, st0.st_ino) or not _is_allowed_checkpoint_hardlink(fst, allow_readonly_cas_hardlinks) or fst.st_size > max_bytes:
+            raise ValueError(f"TOCTOU or disallowed checkpoint file opening {path}")
+        chunks, total = [], 0
+        while chunk := os.read(fd, min(65_536, max_bytes + 1 - total)):
+            total += len(chunk)
+            if total > max_bytes: raise ValueError(f"file {path} exceeded {max_bytes}-byte cap during read")
+            chunks.append(chunk)
+        return b"".join(chunks), int(fst.st_mode)
+    finally: os.close(fd)
+
+
+def _validate_inmemory_source_files(loaded_raw: Mapping[str, bytes], loaded_modes: Mapping[str, int]) -> None:
+    src_rels = sorted(r for r in loaded_raw if r.startswith("src/"))
+    if len(src_rels) > MAX_SOURCE_TREE_FILES: raise ArtifactValidationError(f"unpacked source tree exceeds {MAX_SOURCE_TREE_FILES}-file cap")
+    total_bytes = 0
+    for rel in src_rels:
+        sub_rel, raw = rel[4:], loaded_raw[rel]; validate_relative_path(sub_rel, safe_only=True)
+        if Path(sub_rel).suffix.lower() in BANNED_ARTIFACT_EXTENSIONS: raise ArtifactValidationError(f"banned extension in unpacked source tree: {sub_rel}")
+        if (loaded_modes.get(rel, 0) & 0o111) != 0: raise ArtifactValidationError(f"executable file disallowed: {sub_rel}")
+        if len(raw) > MAX_SOURCE_FILE_BYTES: raise ArtifactValidationError(f"file exceeds {MAX_SOURCE_FILE_BYTES}-byte per-file cap: {sub_rel}")
+        total_bytes += len(raw)
+        if total_bytes > MAX_SOURCE_TREE_BYTES: raise ArtifactValidationError(f"unpacked source tree exceeds {MAX_SOURCE_TREE_BYTES}-byte cap")
+        reject_banned_magic_and_polyglots(raw)
+        if b"\x00" in raw: raise ArtifactValidationError(f"NUL byte rejected in unpacked UTF-8 source file: {sub_rel}")
+        try: raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc: raise ArtifactValidationError(f"invalid UTF-8 in unpacked source file {sub_rel}: {exc}") from exc
+
+
+class _VerifiedPrivateMmapSnapshot:
+    """Owned private temporary-file (or verified ST_RDONLY dup fd) snapshot from single-pass hashing."""
+    def __init__(self, tmp_file: Any | None, expected_size: int, *, ro_fd: int | None = None) -> None:
+        self._tmp_file, self._ro_fd, self.expected_size = tmp_file, ro_fd, expected_size
+    @property
+    def is_ro_mount(self) -> bool: return self._ro_fd is not None
+    def fileno(self) -> int:
+        if self._ro_fd is not None: return self._ro_fd
+        return self._tmp_file.fileno()
+    def close(self) -> None:
+        if self._ro_fd is not None:
+            try: os.close(self._ro_fd)
+            except OSError: pass
+            self._ro_fd = None
+        if self._tmp_file is not None:
+            try: self._tmp_file.close()
+            except OSError: pass
+            self._tmp_file = None
+
+
 class MmapSafetensorsDict(MappingABC):
     """Lazy mmap-backed F32 state-dict view supporting verified checkpoints up to 2 GiB without list OOM."""
-    def __init__(self, path: Path, *, include_prefix: str | None = None, exclude_prefix: str | None = None, strip_prefix: str | None = None, skip_keys: frozenset[str] = frozenset()) -> None:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or not (10 <= st.st_size <= DEFAULT_MAX_TENSOR_BYTES):
-                raise CheckpointError(f"unsafe mmap safetensors target: {path}")
-            self._mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
-        finally:
-            os.close(fd)
+    def __init__(self, path: Path, *, include_prefix: str | None = None, exclude_prefix: str | None = None, strip_prefix: str | None = None, skip_keys: frozenset[str] = frozenset(), allow_readonly_cas_hardlinks: bool = False, _verified_snapshot: _VerifiedPrivateMmapSnapshot | None = None) -> None:
+        if _verified_snapshot is not None:
+            if not isinstance(_verified_snapshot, _VerifiedPrivateMmapSnapshot):
+                raise CheckpointError(f"unsafe private mmap snapshot for {path}")
+            vfd = _verified_snapshot.fileno(); st = os.fstat(vfd)
+            if _verified_snapshot.is_ro_mount:
+                ok_snap = stat.S_ISREG(st.st_mode) and _fd_on_readonly_mount(vfd)
+            else:
+                nlink_ok = (st.st_nlink == 0) if os.name == "posix" else (st.st_nlink in (0, 1))
+                ok_snap = stat.S_ISREG(st.st_mode) and nlink_ok
+            if not ok_snap or st.st_size != _verified_snapshot.expected_size or not (10 <= st.st_size <= DEFAULT_MAX_TENSOR_BYTES):
+                raise CheckpointError(f"unsafe private mmap descriptor for {path}")
+            self._mm = mmap.mmap(vfd, 0, access=mmap.ACCESS_READ)
+        else:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            priv_tmp: Any | None = None
+            try:
+                st = os.fstat(fd); on_ro = _fd_on_readonly_mount(fd)
+                if on_ro:
+                    ro_hl_ok = st.st_nlink <= 1 or _is_allowed_checkpoint_hardlink(st, allow_readonly_cas_hardlinks)
+                    if not stat.S_ISREG(st.st_mode) or not ro_hl_ok or not (10 <= st.st_size <= DEFAULT_MAX_TENSOR_BYTES):
+                        raise CheckpointError(f"unsafe mmap safetensors target: {path}")
+                    self._mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+                else:
+                    # Never mmap a writable-FS inode directly; reject CAS hardlinks on path-open and snapshot single-link files privately.
+                    if allow_readonly_cas_hardlinks or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or not (10 <= st.st_size <= DEFAULT_MAX_TENSOR_BYTES):
+                        raise CheckpointError(f"unsafe mmap safetensors target: {path}")
+                    priv_tmp = tempfile.TemporaryFile()
+                    copied = 0
+                    while chunk := os.read(fd, 262_144):
+                        copied += len(chunk)
+                        if copied > st.st_size: raise CheckpointError(f"TOCTOU size growth reading mmap safetensors target: {path}")
+                        priv_tmp.write(chunk)
+                    priv_tmp.flush()
+                    pst = os.fstat(priv_tmp.fileno())
+                    if copied != st.st_size or pst.st_size != st.st_size or (os.name == "posix" and pst.st_nlink != 0):
+                        raise CheckpointError(f"private mmap snapshot mismatch for {path}")
+                    self._mm = mmap.mmap(priv_tmp.fileno(), 0, access=mmap.ACCESS_READ)
+            finally:
+                os.close(fd)
+                if priv_tmp is not None: priv_tmp.close()
         hdr_len = int(struct.unpack_from("<Q", self._mm, 0)[0]); base = 8 + hdr_len
         hdr = loads_strict_ijson(self._mm[8:base]); self._entries: dict[str, tuple[list[int], int, int]] = {}
         for k, v in hdr.items():
@@ -156,11 +253,11 @@ def _pread_exact(fd: int, n: int, offset: int) -> bytes:
     return b"".join(chunks)
 
 
-def stream_file_digests_nofollow(path: Path, *, max_bytes: int, piece_length: int = 262_144) -> dict[str, Any]:
+def stream_file_digests_nofollow(path: Path, *, max_bytes: int, piece_length: int = 262_144, allow_readonly_cas_hardlinks: bool = False) -> dict[str, Any]:
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or st.st_size > max_bytes:
+        if not stat.S_ISREG(st.st_mode) or not _is_allowed_checkpoint_hardlink(st, allow_readonly_cas_hardlinks) or st.st_size > max_bytes:
             raise ValueError(f"disallowed or oversized file {path} (nlink={st.st_nlink}, size={st.st_size})")
         h = StreamingBep52Hasher(piece_length)
         while chunk := os.read(fd, piece_length):
@@ -170,11 +267,16 @@ def stream_file_digests_nofollow(path: Path, *, max_bytes: int, piece_length: in
     finally: os.close(fd)
 
 
-def _verify_safetensors_file_streaming(path: Path, *, max_bytes: int = DEFAULT_MAX_TENSOR_BYTES, piece_length: int = 262_144) -> tuple[dict[str, Any], dict[str, Any]]:
+def _verify_safetensors_file_streaming(
+    path: Path, *, max_bytes: int = DEFAULT_MAX_TENSOR_BYTES, piece_length: int = 262_144,
+    allow_readonly_cas_hardlinks: bool = False, capture_bytes: bool = False, isolate_mmap_tmp: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    priv_tmp: Any | None = None
+    ro_dup_fd: int | None = None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1 or not (10 <= st.st_size <= max_bytes):
+        if not stat.S_ISREG(st.st_mode) or not _is_allowed_checkpoint_hardlink(st, allow_readonly_cas_hardlinks) or not (10 <= st.st_size <= max_bytes):
             raise ArtifactValidationError(f"invalid safetensors file {path} (nlink={st.st_nlink}, size={st.st_size})")
         size = st.st_size; prefix = _pread_exact(fd, min(size, 65_536), 0); reject_banned_magic_and_polyglots(prefix)
         if size > 65_536 and b"PK\x05\x06" in _pread_exact(fd, min(size, 65_557), max(0, size - 65_557)):
@@ -211,10 +313,17 @@ def _verify_safetensors_file_streaming(path: Path, *, max_bytes: int = DEFAULT_M
             if s0 != cur: raise ArtifactValidationError(f"gap or overlap in safetensors offsets at {name!r}")
             cur = s1
         if cur != data_len: raise ArtifactValidationError(f"safetensors trailing unreferenced bytes ({data_len - cur} B)")
+        captured: bytearray | None = bytearray() if capture_bytes else None
+        if isolate_mmap_tmp:
+            if _fd_on_readonly_mount(fd): ro_dup_fd = os.dup(fd)
+            else: priv_tmp = tempfile.TemporaryFile()
         hasher, file_pos, iv_idx, carry = StreamingBep52Hasher(piece_length), 0, 0, b""
         while chunk := os.read(fd, piece_length):
             if hasher.byte_length + len(chunk) > max_bytes: raise ArtifactValidationError(f"safetensors exceeded {max_bytes}-byte cap")
-            hasher.update(chunk); c_start, c_end = file_pos, file_pos + len(chunk); file_pos = c_end
+            hasher.update(chunk)
+            if captured is not None: captured.extend(chunk)
+            if priv_tmp is not None: priv_tmp.write(chunk)
+            c_start, c_end = file_pos, file_pos + len(chunk); file_pos = c_end
             if c_end <= data_base: continue
             d_off, d_pos = max(0, data_base - c_start), max(0, c_start - data_base)
             while d_off < len(chunk) and iv_idx < len(intervals):
@@ -228,7 +337,19 @@ def _verify_safetensors_file_streaming(path: Path, *, max_bytes: int = DEFAULT_M
                     if carry: raise ArtifactValidationError("unaligned float tail in safetensors stream")
                     iv_idx += 1
         if file_pos != size: raise ArtifactValidationError("TOCTOU file size change during safetensors stream")
-        return hasher.digests(), {"tensor_count": tensor_count, "header_bytes": hdr_len, "data_bytes": data_len, "tensors": {n: (dt, sh) for _, _, dt, n, sh in intervals}}
+        info: dict[str, Any] = {"tensor_count": tensor_count, "header_bytes": hdr_len, "data_bytes": data_len, "tensors": {n: (dt, sh) for _, _, dt, n, sh in intervals}}
+        if captured is not None: info["verified_bytes"] = bytes(captured)
+        if priv_tmp is not None:
+            priv_tmp.flush()
+            if os.fstat(priv_tmp.fileno()).st_size != size: raise ArtifactValidationError("isolated mmap copy size mismatch")
+            info["private_mmap_snapshot"] = _VerifiedPrivateMmapSnapshot(priv_tmp, size); priv_tmp = None
+        elif ro_dup_fd is not None:
+            info["private_mmap_snapshot"] = _VerifiedPrivateMmapSnapshot(None, size, ro_fd=ro_dup_fd); ro_dup_fd = None
+        return hasher.digests(), info
+    except Exception:
+        if priv_tmp is not None: priv_tmp.close()
+        if ro_dup_fd is not None: os.close(ro_dup_fd)
+        raise
     finally: os.close(fd)
 
 
@@ -816,14 +937,14 @@ def save_four_slot_checkpoint(
         raise
 
 
-def _audit_checkpoint_tree(root: Path, expected_paths: set[str], stages: dict[str, bool]) -> None:
+def _audit_checkpoint_tree(root: Path, expected_paths: set[str], stages: dict[str, bool], *, allow_readonly_cas_hardlinks: bool = False) -> None:
     on_disk: set[str] = set()
     for cur, dirs, files in os.walk(root, followlinks=False):
         cpath = Path(cur)
         if any(stat.S_ISLNK(os.lstat(cpath / d).st_mode) for d in dirs): raise CheckpointError("symlink directory disallowed in checkpoint", stages=stages)
         for fname in files:
             fpath = cpath / fname; rel, st = fpath.relative_to(root).as_posix(), os.lstat(fpath)
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1: raise CheckpointError(f"symlink, non-regular, or hardlinked file disallowed in checkpoint: {rel!r}", stages=stages)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or not _is_allowed_checkpoint_hardlink(st, allow_readonly_cas_hardlinks): raise CheckpointError(f"symlink, non-regular, or hardlinked file disallowed in checkpoint: {rel!r}", stages=stages)
             if fpath.suffix.lower() in BANNED_ARTIFACT_EXTENSIONS: raise CheckpointError(f"banned pickle/archive extension in checkpoint bundle: {rel!r}", stages=stages)
             on_disk.add(rel)
     if on_disk != expected_paths: raise CheckpointError(f"checkpoint file inventory mismatch (extra={sorted(on_disk - expected_paths)[:3]}, missing={sorted(expected_paths - on_disk)[:3]})", stages=stages)
@@ -952,6 +1073,7 @@ def load_and_verify_checkpoint(
     expected_parent_checkpoint_blake3: str | None = None,
     expected_parent_coordinator_pubkey: str | None = None,
     materialize_tensors: bool = True,
+    allow_readonly_cas_hardlinks: bool = False,
 ) -> dict[str, Any]:
     stages: dict[str, bool] = {"schema_valid": False, "zero_pickle_verified": False, "bundle_hashes_verified": False, "state_roles_complete": False, "publisher_authorized": False}
     try: manifest_b3 = verify_public_record_strict(manifest); validate_against_v1_schema(manifest, "common-knowledge.checkpoint.v1"); stages["schema_valid"] = True
@@ -966,19 +1088,31 @@ def load_and_verify_checkpoint(
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         raise CheckpointError(f"checkpoint directory missing or symlinked: {checkpoint_dir}", stages=stages)
 
+    private_st_files: dict[str, Any] = {}
     try:
-        _audit_checkpoint_tree(root, {str(e["relative_path"]) for e in manifest["files"]}, stages)
-        verified_entries, loaded_raw, st_headers, computed_digs, total_st_bytes = [], {}, {}, {}, 0
+        _audit_checkpoint_tree(root, {str(e["relative_path"]) for e in manifest["files"]}, stages, allow_readonly_cas_hardlinks=allow_readonly_cas_hardlinks)
+        expected_st_bytes = sum(int(e["byte_length"]) for e in manifest["files"] if e["format"] == "safetensors")
+        want_mmap = materialize_tensors and expected_st_bytes > DEFAULT_MAX_MATERIALIZE_BYTES
+        verified_entries, loaded_raw, loaded_modes, st_headers, verified_st_bytes, computed_digs, total_st_bytes = [], {}, {}, {}, {}, {}, 0
         for entry in manifest["files"]:
             rel = str(entry["relative_path"]); validate_relative_path(rel, safe_only=True)
             if entry["format"] == "safetensors":
-                dig, hinfo = _verify_safetensors_file_streaming(root / rel, max_bytes=DEFAULT_MAX_TENSOR_BYTES)
+                need_capture = (rel == "rng_and_schedule.safetensors") or (materialize_tensors and not want_mmap)
+                dig, hinfo = _verify_safetensors_file_streaming(
+                    root / rel, max_bytes=DEFAULT_MAX_TENSOR_BYTES,
+                    allow_readonly_cas_hardlinks=allow_readonly_cas_hardlinks,
+                    capture_bytes=need_capture, isolate_mmap_tmp=want_mmap,
+                )
+                if "verified_bytes" in hinfo: verified_st_bytes[rel] = hinfo.pop("verified_bytes")
+                if "private_mmap_snapshot" in hinfo: private_st_files[rel] = hinfo.pop("private_mmap_snapshot")
                 st_headers[rel], computed_digs[rel], total_st_bytes = hinfo, dig, total_st_bytes + int(dig["byte_length"])
             else:
-                raw = read_file_bounded_nofollow(root / rel, max_bytes=DEFAULT_MAX_CKPT_FILE_BYTES)
-                loaded_raw[rel], computed_digs[rel] = raw, file_digests(raw, piece_length=262_144)
+                raw, fmode = _read_checkpoint_file_nofollow(root / rel, max_bytes=DEFAULT_MAX_CKPT_FILE_BYTES, allow_readonly_cas_hardlinks=allow_readonly_cas_hardlinks)
+                loaded_raw[rel], loaded_modes[rel], computed_digs[rel] = raw, fmode, file_digests(raw, piece_length=262_144)
             verified_entries.append(dict(entry))
-        if (root / "src").is_dir(): validate_unpacked_source_tree(root / "src", allow_executables=False)
+        if (root / "src").is_dir():
+            if allow_readonly_cas_hardlinks: _validate_inmemory_source_files(loaded_raw, loaded_modes)
+            else: validate_unpacked_source_tree(root / "src", allow_executables=False)
         stages["zero_pickle_verified"] = True
 
         for entry in verified_entries:
@@ -997,7 +1131,7 @@ def load_and_verify_checkpoint(
             raise CheckpointError("missing required model, outer_state, or rng_and_schedule safetensors file", stages=stages)
         inner_rels = {int(r[17:-12]): r for r in st_headers if r.startswith("inner_optim_slot_") and r.endswith(".safetensors")}
         ef_rels = {int(r[19:-12]): r for r in st_headers if r.startswith("sparseloco_ef_slot_") and r.endswith(".safetensors")}
-        _, rng_st_tensors, _ = decode_safetensors_dict(read_file_bounded_nofollow(root / "rng_and_schedule.safetensors", max_bytes=DEFAULT_MAX_CKPT_FILE_BYTES))
+        _, rng_st_tensors, _ = decode_safetensors_dict(verified_st_bytes["rng_and_schedule.safetensors"])
         sched_step, sched_round = struct.unpack("<2q", rng_st_tensors["schedule.counters"][2])
         if sched_step != int(manifest["global_step"]) or sched_round != int(manifest["outer_round"]) or sched_step != int(cursor["global_step"]):
             raise CheckpointError("rng_and_schedule.safetensors counters disagree with manifest/cursor", stages=stages)
@@ -1035,19 +1169,23 @@ def load_and_verify_checkpoint(
         if materialize_tensors:
             use_mmap = total_st_bytes > DEFAULT_MAX_MATERIALIZE_BYTES
             storage_mode = "mmap" if use_mmap else "memory"
-            _ld = (lambda r, **kw: MmapSafetensorsDict(root / r, **kw)) if use_mmap else (lambda r, **kw: _unpack_f32_state_dict(read_file_bounded_nofollow(root / r, max_bytes=DEFAULT_MAX_MATERIALIZE_BYTES)))
+            def _open_mm(r: str, **kw: Any) -> MmapSafetensorsDict:
+                snap = private_st_files.get(r)
+                if snap is None: raise CheckpointError(f"missing verified mmap snapshot for {r!r}", stages=stages)
+                return MmapSafetensorsDict(root / r, allow_readonly_cas_hardlinks=allow_readonly_cas_hardlinks, _verified_snapshot=snap, **kw)
+            _ld = _open_mm if use_mmap else (lambda r, **kw: _unpack_f32_state_dict(verified_st_bytes[r]))
             model_weights, outer_opt = _ld("model.safetensors"), _ld(outer_rel)
             for s_idx, rel in sorted(inner_rels.items()):
                 if use_mmap:
-                    inner_slots[s_idx] = MmapSafetensorsDict(root / rel, exclude_prefix="slot_weight.")
-                    sw_v = MmapSafetensorsDict(root / rel, include_prefix="slot_weight.", strip_prefix="slot_weight.")
+                    inner_slots[s_idx] = _open_mm(rel, exclude_prefix="slot_weight.")
+                    sw_v = _open_mm(rel, include_prefix="slot_weight.", strip_prefix="slot_weight.")
                     if len(sw_v): slot_weights[s_idx] = sw_v
                     else: sw_v.close()
                 else:
                     unp = _ld(rel); inner_slots[s_idx] = {k: v for k, v in unp.items() if not k.startswith("slot_weight.")}
                     if sw_only := {k[12:]: v for k, v in unp.items() if k.startswith("slot_weight.")}: slot_weights[s_idx] = sw_only
             for s_idx, rel in sorted(ef_rels.items()):
-                ef_slots[s_idx] = MmapSafetensorsDict(root / rel, skip_keys=frozenset({"_empty_sentinel"})) if use_mmap else {k: v for k, v in _ld(rel).items() if k != "_empty_sentinel"}
+                ef_slots[s_idx] = _open_mm(rel, skip_keys=frozenset({"_empty_sentinel"})) if use_mmap else {k: v for k, v in _ld(rel).items() if k != "_empty_sentinel"}
         stages["state_roles_complete"] = True
 
         if (project_record is None) and (expected_project_uri is None) and (expected_project_blake3 is None) and (expected_coordinator_pubkey is None):
@@ -1103,5 +1241,9 @@ def load_and_verify_checkpoint(
     except CheckpointError: raise
     except (ArtifactValidationError, CryptoContractError, ValidationError, KeyError, OSError, ValueError, struct.error) as exc:
         raise CheckpointError(f"checkpoint verification failed: {exc}", stages=stages) from exc
+    finally:
+        for tf in private_st_files.values():
+            try: tf.close()
+            except Exception: pass
 
     return {"manifest_blake3": manifest_b3, "publisher_authorized": True, "stages": stages, "tensors_materialized": bool(materialize_tensors), "tensor_storage_mode": storage_mode, "safetensors_headers": st_headers, "safetensors_paths": {rel: root / rel for rel in st_headers}, "model_weights": model_weights, "outer_opt_state": outer_opt, "inner_optim_slots": inner_slots, "slot_weights_slots": slot_weights, "ef_residuals_slots": ef_slots, "rng_state": rng_json, "rng_and_schedule_tensors": rng_st_tensors, "data_stream_cursor": cursor, "trainer_state": trainer_state, "config": config, "prior_records": prior_records, "loaded_raw": loaded_raw}

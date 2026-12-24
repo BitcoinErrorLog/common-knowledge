@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """3-party E2E: loopback TLS Pubky homeserver fixture (or external CK_3PARTY_HOMESERVER_*_URL) + 3 ck-dht nodes + mTLS DiLoCo + Node indexer + Rust ck-p2p/ck-fsm quorum + ck-verifier subprocess."""
 from __future__ import annotations
-import base64, dataclasses, hashlib, json, os, select, shutil, socket, struct, subprocess, sys, time
+import base64, dataclasses, hashlib, json, os, select, socket, struct, subprocess, sys, time
 from pathlib import Path
 from typing import Any
 import blake3, pytest
@@ -158,7 +158,8 @@ def test_three_party_full_lifecycle_partition_and_sticky_fork_recovery(tmp_path:
         # 7. Rust ck-p2p rustls fetch (HTTP 206 Range) + 3 ck-dht nodes + live BEP 52 TCP peer + checkpoint load
         fetch_r = _run_ok([str(ck_p2p), "p2p", "fetch", str(desc_p), "--torrent", str(tor_p), "--store", str(tmp_path / "p3s"), "--transport", "https", "--allow-private-mirror", "--ca-cert", str(pki["ca_cert"])])
         assert "VERIFIED:" in fetch_r.stdout and sum(1 for r in bep19_log if r["status"] == 206 and r["range"] and r["content_range"]) >= 3
-        vdir = Path(fetch_r.stdout.strip().split("VERIFIED:", 1)[1].strip().splitlines()[0]); assert (vdir / "verified.json").is_file()
+        vdir = Path(fetch_r.stdout.strip().split("VERIFIED:", 1)[1].strip().splitlines()[0])
+        assert (vdir.parent / f"{vdir.name}.verified.json").is_file() and not (vdir / "verified.json").exists()
         reg_p = tmp_path / "reg.json"
         _run_ok([str(ck_p2p), "seed", "add", str(desc_p), "--verified-dir", str(vdir), "--registry", str(reg_p), "--port", str(bep52_port), "--allow-seeding", "--ack-ip-exposure"])
         p_d1, p_d2, p_d3 = _free_udp_port(), _free_udp_port(), _free_udp_port()
@@ -168,8 +169,7 @@ def test_three_party_full_lifecycle_partition_and_sticky_fork_recovery(tmp_path:
         d3_r = _run_ok([str(ck_p2p), "seed", "run", "--registry", str(reg_p), "--allow-seeding", "--ack-ip-exposure", "--serve-dht", "--allow-private-mirror", "--bind", f"127.0.0.1:{p_d3}", "--dht-bootstrap", f"127.0.0.1:{p_d1},127.0.0.1:{p_d2}", "--max-cycles", "1"])
         assert len(json.loads(d3_r.stdout)[0]["announced"]) >= 1
         bt_ok, bt_bytes = _verify_bep52_peer(f"127.0.0.1:{bep52_port}", ckpt1_m, allow_loopback=True, timeout_sec=5.0); assert bt_ok and bt_bytes > 0
-        p3_https_dir, p3_bep52_dir = tmp_path / "p3_https", tmp_path / "p3_bep52"
-        shutil.copytree(vdir, p3_https_dir, ignore=shutil.ignore_patterns("verified.json"))
+        p3_https_dir, p3_bep52_dir = vdir, tmp_path / "p3_bep52"
         assert download_bep52_bundle(f"127.0.0.1:{bep52_port}", ckpt1_m, p3_bep52_dir) == bt_bytes
         loaded = load_and_verify_checkpoint(p3_https_dir, ckpt1_m, expected_project_blake3=proj1_b3)
         assert loaded["publisher_authorized"] is True and loaded["trainer_state"]["outer_round"] == 1 and all(loaded["stages"].values())
@@ -198,7 +198,8 @@ def test_three_party_full_lifecycle_partition_and_sticky_fork_recovery(tmp_path:
         _run_ok([str(ck_p2p), "p2p", "pack", str(fckpt_dir), "--piece-length", "16384", "--mirror", f_murl, "--out", str(fdesc_p), "--torrent-out", str(ftor_p)])
         fname_ref[0] = json.loads(fdesc_p.read_text(encoding="utf-8"))["info_name"]
         fvdir = Path(_run_ok([str(ck_p2p), "p2p", "fetch", str(fdesc_p), "--torrent", str(ftor_p), "--store", str(tmp_path / "f_st"), "--transport", "https", "--allow-private-mirror", "--ca-cert", str(pki["ca_cert"])]).stdout.strip().split("VERIFIED:", 1)[1].strip().splitlines()[0])
-        shutil.copytree(fvdir, fckpt_https_dir, ignore=shutil.ignore_patterns("verified.json"))
+        assert (fvdir.parent / f"{fvdir.name}.verified.json").is_file() and not (fvdir / "verified.json").exists()
+        fckpt_https_dir = fvdir
         fb52_s, fb52_st, fb52_t, fb52_p = start_bep52_seeder(fckpt_dir, fckpt); bep52_srvs.append((fb52_s, fb52_st, fb52_t))
         assert download_bep52_bundle(f"127.0.0.1:{fb52_p}", fckpt, fckpt_bep52_dir) > 0
         fckpt_uri, fckpt_b3, ckpt1_b3 = f"pubky://{coord2_pk}{fckpt['signature']['canonical_storage_path']}", blake3.blake3(canonicalize_jcs(fckpt)).hexdigest(), blake3.blake3(canonicalize_jcs(ckpt1_m)).hexdigest()

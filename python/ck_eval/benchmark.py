@@ -24,7 +24,7 @@ from ck_core.paths import (
 )
 from ck_core.spdx import SpdxError, evaluate_spdx
 from ck_eval.mcnemar import MIN_BOOTSTRAP_DRAWS, cluster_bootstrap_ci, exact_mcnemar_test
-from ck_eval.sandbox import SandboxSecurityError, open_regular_nofollow, verify_sandbox_receipt, write_regular_nofollow
+from ck_eval.sandbox import SandboxSecurityError, derive_sandbox_receipt_outcome, open_regular_nofollow, verify_sandbox_receipt, write_regular_nofollow
 
 POOL_A_SIZE, POOL_A_EXECUTED_SIZE, POOL_A_PROTOCOL_SIZE = 60, 30, 30
 POOL_B_SIZE, POOL_B_EXECUTED_SIZE, POOL_B_PROTOCOL_SIZE = 200, 100, 100
@@ -257,8 +257,10 @@ def _verify_arm_receipts(
     patch_arm = patch_ctx.get(arm_name) if isinstance(patch_ctx, Mapping) else None
     for tid in task_ids:
         if (raw := arm_recs.get(tid)) is None: raise EvalGateError(f"missing receipt ({context_length}, {arm_name}, {tid})")
-        try: rec = verify_sandbox_receipt(raw, trusted_verifier_pubkeys)
-        except SandboxSecurityError as exc: raise EvalGateError(f"invalid receipt ({context_length}, {arm_name}, {tid}): {exc}") from exc
+        try:
+            rec = verify_sandbox_receipt(raw, trusted_verifier_pubkeys)
+            exp_pass = int(derive_sandbox_receipt_outcome(rec))
+        except SandboxSecurityError as exc: raise EvalGateError(f"invalid signed receipt ({context_length}, {arm_name}, {tid}): {exc}") from exc
         exp_patch = patch_arm.get(tid) if isinstance(patch_arm, Mapping) else None
         if not (
             rec["task_id"] == tid and rec["arm"] == arm_name and rec["context_length"] == context_length
@@ -266,11 +268,8 @@ def _verify_arm_receipts(
             and rec["oracle_manifest_sha256"] == oracle_sha_by_task[tid]
             and all(rec[k] == arm_identity[k] for k in ("base_model_sha256", "adapter_sha256", "retrieval_pack_sha256", "decoding_config_sha256"))
             and (exp_patch is None or rec["candidate_patch_sha256"] == exp_patch)
-            and not rec["oracle_tamper"] and rec["executed_in_candidate"] and rec["verified_by_verifier"]
-            and rec["evaluator_owned_assertions"] and rec["admin_port_isolated"] and rec["cleanup_ok"]
         ):
             raise EvalGateError(f"receipt binding/identity mismatch for ({context_length}, {arm_name}, {tid})")
-        exp_pass = int(rec["passed"] and rec["verdict"] == "pass" and 0 <= rec["candidate_exit_code"] <= 255 and rec["candidate_exit_code"] != 137 and rec["verifier_exit_code"] == 0 and rec["assertions_run"] >= 1)
         if tid not in arm_map or int(arm_map[tid]) != exp_pass:
             raise EvalGateError(f"outcome ({context_length}, {arm_name}, {tid}) != signed receipt ({exp_pass})")
 
