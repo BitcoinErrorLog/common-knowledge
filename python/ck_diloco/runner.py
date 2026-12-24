@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import copy, math, os, statistics, struct
+import copy, hmac, math, os, secrets, statistics, struct
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -88,11 +88,94 @@ def _apply_delta(theta: Mapping[str, tuple[Sequence[int], Sequence[float]]], del
     return {k: (list(sh), [float(w) - scale * float(d) for w, d in zip(vals, delta[k])]) for k, (sh, vals) in theta.items()}
 
 
+class CanaryCommitReveal:
+    """Coordinator-private commit-reveal Pool-2 canary subset selector preventing pre-submission overfitting."""
+
+    def __init__(self, secret_32b: bytes | None = None) -> None:
+        if secret_32b is not None and (not isinstance(secret_32b, (bytes, bytearray)) or len(secret_32b) != 32):
+            raise ValueError("canary secret_32b must be exactly 32 bytes")
+        self._secret = bytes(secret_32b) if secret_32b is not None else secrets.token_bytes(32)
+
+    def _round_salt(self, round_idx: int) -> bytes:
+        if round_idx < 0:
+            raise ValueError("round_idx must be >= 0")
+        return blake3.blake3(b"ck-canary-salt-v1\x00" + self._secret + struct.pack("<Q", round_idx)).digest(length=32)
+
+    def select_indices(self, round_idx: int, num_windows: int, n_seqs: int) -> tuple[bytes, tuple[int, ...]]:
+        if num_windows < 1 or n_seqs < 1:
+            raise ValueError("num_windows and n_seqs must be >= 1")
+        salt = self._round_salt(round_idx)
+        k = min(int(n_seqs), int(num_windows))
+        selected: list[int] = []
+        seen: set[int] = set()
+        counter = 0
+        while len(selected) < k:
+            raw = blake3.blake3(b"ck-canary-draw-v1\x00" + salt + struct.pack("<QQ", round_idx, counter)).digest(length=64)
+            counter += 1
+            for off in range(0, 64, 8):
+                idx = struct.unpack_from("<Q", raw, off)[0] % num_windows
+                if idx not in seen:
+                    seen.add(idx)
+                    selected.append(idx)
+                    if len(selected) == k:
+                        break
+        return salt, tuple(selected)
+
+    @staticmethod
+    def _commitment_hex(round_idx: int, salt: bytes, indices: Sequence[int]) -> str:
+        body = canonicalize_jcs({"round_idx": int(round_idx), "indices": [int(i) for i in indices]})
+        return blake3.blake3(b"ck-canary-commit-v1\x00" + salt + body).hexdigest()
+
+    def commit(self, round_idx: int, num_windows: int, n_seqs: int) -> dict[str, Any]:
+        salt, indices = self.select_indices(round_idx, num_windows, n_seqs)
+        return {
+            "round_idx": int(round_idx),
+            "n_seqs": len(indices),
+            "num_windows": int(num_windows),
+            "commitment_blake3": self._commitment_hex(round_idx, salt, indices),
+        }
+
+    def reveal(self, round_idx: int, num_windows: int, n_seqs: int) -> dict[str, Any]:
+        salt, indices = self.select_indices(round_idx, num_windows, n_seqs)
+        return {
+            "round_idx": int(round_idx),
+            "n_seqs": len(indices),
+            "num_windows": int(num_windows),
+            "salt_hex": salt.hex(),
+            "indices": list(indices),
+            "commitment_blake3": self._commitment_hex(round_idx, salt, indices),
+        }
+
+    @classmethod
+    def verify_reveal(cls, commitment_doc: Mapping[str, Any], reveal_doc: Mapping[str, Any]) -> bool:
+        try:
+            r_idx = int(commitment_doc["round_idx"])
+            n_seqs = int(commitment_doc["n_seqs"])
+            num_win = int(commitment_doc["num_windows"])
+            exp_c = str(commitment_doc["commitment_blake3"]).lower()
+            if int(reveal_doc["round_idx"]) != r_idx or int(reveal_doc["n_seqs"]) != n_seqs or int(reveal_doc["num_windows"]) != num_win:
+                return False
+            salt_hex = str(reveal_doc["salt_hex"]).lower()
+            if len(salt_hex) != 64:
+                return False
+            salt = bytes.fromhex(salt_hex)
+            raw_idx = reveal_doc["indices"]
+            if not isinstance(raw_idx, list) or len(raw_idx) != n_seqs:
+                return False
+            indices = [int(i) for i in raw_idx]
+            if len(set(indices)) != n_seqs or any(i < 0 or i >= num_win for i in indices):
+                return False
+            act_c = cls._commitment_hex(r_idx, salt, indices)
+            return hmac.compare_digest(act_c, exp_c) and hmac.compare_digest(act_c, str(reveal_doc.get("commitment_blake3", "")).lower())
+        except Exception:
+            return False
+
+
 class NumericalFaultHygieneGate:
     def __init__(self, *, alpha_ema: float = 0.9, g_ema: float | None = None) -> None:
         self.alpha_ema, self.g_ema = alpha_ema, g_ema
 
-    def screen_round(self, *, round_idx: int, theta_prev: Mapping[str, tuple[Sequence[int], Sequence[float]]], peer_deltas: Mapping[int, Mapping[str, Sequence[float]]] | None, peer_tokens: Mapping[int, int], eval_loss_fn: Callable[[Mapping[str, tuple[Sequence[int], Sequence[float]]], Any], float], probe_batch: Any, probe_pool: str = "pool2", outer_lr: float = 0.7, peer_wire_bytes: Mapping[int, bytes] | None = None, wire_codec: SparseLoCoCodec | None = None, wire_mode: str = "sparse", expected_k: int | None = None, assigned_mini_probes: Mapping[int, Any] | None = None) -> HygieneRoundResult:
+    def screen_round(self, *, round_idx: int, theta_prev: Mapping[str, tuple[Sequence[int], Sequence[float]]], peer_deltas: Mapping[int, Mapping[str, Sequence[float]]] | None, peer_tokens: Mapping[int, int], eval_loss_fn: Callable[[Mapping[str, tuple[Sequence[int], Sequence[float]]], Any], float], probe_batch: Any, probe_pool: str = "pool2", outer_lr: float = 0.7, peer_wire_bytes: Mapping[int, bytes] | None = None, wire_codec: SparseLoCoCodec | None = None, wire_mode: str = "sparse", expected_k: int | None = None, assigned_mini_probes: Mapping[int, Any] | None = None, mini_probe_cadence: int = 4) -> HygieneRoundResult:
         if probe_pool != "pool2": raise ValueError(f"LossScore screening probe MUST draw strictly from 'pool2', got {probe_pool!r}")
         if wire_mode not in {"sparse", "dense", "dense_bf16"}: raise ValueError(f"unsupported wire_mode {wire_mode!r}; expected 'sparse', 'dense', or 'dense_bf16'")
         rejected, norms, clean, use_wire = {}, {}, {}, (peer_wire_bytes is not None and wire_codec is not None)
@@ -133,7 +216,8 @@ class NumericalFaultHygieneGate:
         if not math.isfinite(combined_loss) or (combined_loss - base_loss) > 0.02:
             return HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, combined_loss, self.g_ema, ())
         self.g_ema = g_med if self.g_ema is None else (self.alpha_ema * self.g_ema + (1.0 - self.alpha_ema) * float(statistics.median(norms[s] for s in accepted)))
-        wot_flags = [s for s in sorted(accepted.keys()) if assigned_mini_probes and (round_idx % 4 == 0) and s in assigned_mini_probes and ((eval_loss_fn(theta_prev, assigned_mini_probes[s]) - eval_loss_fn(_apply_delta(theta_prev, accepted[s], beta_t), assigned_mini_probes[s])) - loss_scores[s]) <= 0.0]
+        cadence = max(1, int(mini_probe_cadence))
+        wot_flags = [s for s in sorted(accepted.keys()) if assigned_mini_probes and (round_idx % cadence == 0) and s in assigned_mini_probes and ((eval_loss_fn(theta_prev, assigned_mini_probes[s]) - eval_loss_fn(_apply_delta(theta_prev, accepted[s], beta_t), assigned_mini_probes[s])) - loss_scores[s]) <= 0.0]
         return HygieneRoundResult(tuple(sorted(accepted.keys())), rejected, tuple(clipped), loss_scores, agg, False, base_loss, combined_loss, self.g_ema, tuple(wot_flags))
 
 
@@ -160,6 +244,9 @@ class DeterministicTokenStream:
         return out
 
     def probe_batch(self, round_idx: int, *, n_seqs: int = 4) -> list[list[int]]: return [self.get_sequence(round_idx * n_seqs + i) for i in range(n_seqs)]
+
+    def probe_batch_from_indices(self, indices: Sequence[int]) -> list[list[int]]:
+        return [self.get_sequence(int(idx)) for idx in indices]
 
     def build_cursor(self, *, global_step: int, slot_alloc: Mapping[int, int], rng_state: Mapping[str, Any], parent_round_hash: str | None = None) -> dict[str, Any]:
         total_consumed = global_step * self.global_batch_tokens; rem, shard_idx = total_consumed % max(1, len(self.tokens)), 0
@@ -472,7 +559,7 @@ class DiLoCoConfig:
 class DiLoCoRunner:
     """Deterministic 4-slot DiLoCo / SparseLoCo trainer with true per-slot PyTorch AdamW+outer sync, transport/codec pairing, and rollback-safe OuterEF."""
 
-    def __init__(self, config: DiLoCoConfig, stream: DeterministicTokenStream, *, probe_stream: DeterministicTokenStream, churn_schedule: ChurnSchedule | None = None, transport: OuterTransport | None = None, wire_codec: SparseLoCoCodec | None = None, worker_seeds: Mapping[int, bytes] | None = None, coordinator_seed: bytes | None = None, model_weights: Mapping[str, tuple[Sequence[int], Sequence[float]]] | None = None, outer_opt_state: Mapping[str, tuple[Sequence[int], Sequence[float]]] | None = None, inner_optim_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]] | None = None, slot_weights_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]] | None = None, ef_residuals_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]] | None = None, rng_state: dict[str, Any] | None = None, global_step: int = 0, outer_round: int = 0, g_ema: float | None = None, trailing_losses: Sequence[float] = (), round_tokens: Mapping[int, int] | None = None, use_torch_backend: bool = False) -> None:
+    def __init__(self, config: DiLoCoConfig, stream: DeterministicTokenStream, *, probe_stream: DeterministicTokenStream, churn_schedule: ChurnSchedule | None = None, transport: OuterTransport | None = None, wire_codec: SparseLoCoCodec | None = None, worker_seeds: Mapping[int, bytes] | None = None, coordinator_seed: bytes | None = None, model_weights: Mapping[str, tuple[Sequence[int], Sequence[float]]] | None = None, outer_opt_state: Mapping[str, tuple[Sequence[int], Sequence[float]]] | None = None, inner_optim_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]] | None = None, slot_weights_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]] | None = None, ef_residuals_slots: Mapping[int, Mapping[str, tuple[Sequence[int], Sequence[float]]]] | None = None, rng_state: dict[str, Any] | None = None, global_step: int = 0, outer_round: int = 0, g_ema: float | None = None, trailing_losses: Sequence[float] = (), round_tokens: Mapping[int, int] | None = None, use_torch_backend: bool = False, canary_secret: bytes | None = None, mini_probe_cadence: int = 4) -> None:
         if config.sparseloco_k not in VALID_SPARSELOCO_KS: raise ValueError(f"invalid sparseloco_k={config.sparseloco_k}")
         _ = config.effective_microbatch_size
         if probe_stream is None or probe_stream is stream or probe_stream.pool_name != "pool2" or set(probe_stream.shard_paths) & set(stream.shard_paths):
@@ -517,6 +604,12 @@ class DiLoCoRunner:
         self.hygiene, self.trailing_losses, self.last_hygiene_result = NumericalFaultHygieneGate(g_ema=g_ema), list(trailing_losses)[-20:], None
         self.slot_weights = {s: copy.deepcopy(slot_weights_slots[s]) if (slot_weights_slots and s in slot_weights_slots and self._torch_model is None) else copy.deepcopy(self.model_weights) for s in range(n_s)}
         self._round_tokens = {s: int((round_tokens or {}).get(str(s), (round_tokens or {}).get(s, 0))) for s in range(n_s)}
+        self.canary = CanaryCommitReveal(canary_secret)
+        self.mini_probe_cadence = max(1, int(mini_probe_cadence))
+        self.canary_commitments: dict[int, dict[str, Any]] = {}
+        self.canary_reveals: dict[int, dict[str, Any]] = {}
+        self.wot_flag_history: dict[int, tuple[int, ...]] = {}
+        self._round_mini_probes: dict[int, list[list[int]]] = {}
         self.quarantined: bool = False
         self.quarantine_reason: str | None = None
         self._pending_transport_round: int | None = None
@@ -564,7 +657,7 @@ class DiLoCoRunner:
 
     def _capture_round_snapshot(self, **ov: Any) -> dict[str, Any]:
         rng_copy = copy.deepcopy(self.rng_state); self._record_torch_rng(rng_copy)
-        snap: dict[str, Any] = {"global_step": ov.get("global_step", self.global_step), "outer_round": ov.get("outer_round", self.outer_round), "trailing_losses": list(self.trailing_losses), "g_ema": ov.get("g_ema", self.hygiene.g_ema), "round_tokens": dict(ov.get("round_tokens", self._round_tokens)), "rng_state": rng_copy, "last_hygiene_result": copy.deepcopy(ov.get("last_hygiene_result", self.last_hygiene_result))}
+        snap: dict[str, Any] = {"global_step": ov.get("global_step", self.global_step), "outer_round": ov.get("outer_round", self.outer_round), "trailing_losses": list(self.trailing_losses), "g_ema": ov.get("g_ema", self.hygiene.g_ema), "round_tokens": dict(ov.get("round_tokens", self._round_tokens)), "round_mini_probes": copy.deepcopy(ov.get("round_mini_probes", self._round_mini_probes)), "rng_state": rng_copy, "last_hygiene_result": copy.deepcopy(ov.get("last_hygiene_result", self.last_hygiene_result))}
         if self._torch_model is not None:
             tg, ts, tv, te, to = ov.get("torch_global", self._torch_global), ov.get("torch_slot_params", self._torch_slot_params), ov.get("torch_outer_v", self._torch_outer_v), ov.get("torch_ef_slots", self._torch_ef_slots), ov.get("torch_slot_opt", self._torch_slot_opt)
             snap["torch_global"] = {n: t.detach().clone() for n, t in tg.items()}
@@ -578,7 +671,7 @@ class DiLoCoRunner:
         return snap
 
     def _restore_round_snapshot(self, snap: Mapping[str, Any], *, preserve_hygiene_result: bool = False) -> None:
-        self.global_step, self.outer_round, self.trailing_losses, self.hygiene.g_ema, self._round_tokens, self.rng_state = int(snap["global_step"]), int(snap["outer_round"]), list(snap["trailing_losses"]), snap["g_ema"], dict(snap["round_tokens"]), copy.deepcopy(snap["rng_state"])
+        self.global_step, self.outer_round, self.trailing_losses, self.hygiene.g_ema, self._round_tokens, self._round_mini_probes, self.rng_state = int(snap["global_step"]), int(snap["outer_round"]), list(snap["trailing_losses"]), snap["g_ema"], dict(snap["round_tokens"]), copy.deepcopy(snap.get("round_mini_probes", {})), copy.deepcopy(snap["rng_state"])
         if not preserve_hygiene_result: self.last_hygiene_result = copy.deepcopy(snap.get("last_hygiene_result"))
         if self._torch_model is not None:
             self._clear_torch_model_grads()
@@ -788,6 +881,8 @@ class DiLoCoRunner:
                 step = self.global_step + 1; lr = compute_inner_lr(step, warmup_steps=self.config.lr_warmup_steps, total_steps=self.config.total_steps, peak_lr=self.config.peak_lr, min_lr=self.config.min_lr)
                 alloc, s_losses, s_toks = self.step_allocation(step), [], []; batches = self.stream.step_slot_batches(step, alloc)
                 for slot in sorted(alloc.keys()):
+                    if batches[slot]:
+                        self._round_mini_probes.setdefault(slot, list(batches[slot][:2]))
                     if self._torch_model is not None: loss_s = self._torch_inner_adamw_step(slot, batches[slot], lr)
                     else:
                         loss_s, grads_s = self._forward_and_grad(self.slot_weights[slot], batches[slot], compute_grads=True)
@@ -849,9 +944,16 @@ class DiLoCoRunner:
         self.quarantined = True
         self.quarantine_reason = reason
 
+    def _commit_and_prepare_canary(self, round_idx: int) -> tuple[list[list[int]], dict[str, Any]]:
+        n_probe = min(16, self.probe_stream.num_windows) if (self.arch_spec is not None and self.config.seq_len >= 256) else min(2, self.probe_stream.num_windows)
+        self.canary_commitments[round_idx] = self.canary.commit(round_idx, self.probe_stream.num_windows, n_probe)
+        reveal_doc = self.canary.reveal(round_idx, self.probe_stream.num_windows, n_probe)
+        return self.probe_stream.probe_batch_from_indices(reveal_doc["indices"]), reveal_doc
+
     def _perform_outer_sync_torch_fast(self, step: int, active_slots: Sequence[int], use_sl: bool, next_round: int) -> bool:
         torch = self._torch_mod
         beta_ef = self.config.beta_ef if use_sl else 0.0
+        probe_batch, canary_reveal = self._commit_and_prepare_canary(next_round)
         staged_ef: dict[int, dict[str, Any]] = {}
         peer_deltas: dict[int, dict[str, np.ndarray]] = {}
         expected_slot_tokens: dict[int, int] = {}
@@ -912,8 +1014,7 @@ class DiLoCoRunner:
             if norm < floor: rejected[slot] = "stalled_noop"; continue
             norms[slot], clean[slot] = norm, d_arrs
 
-        n_probe = min(16, self.probe_stream.num_windows) if (self.arch_spec is not None and self.config.seq_len >= 256) else min(2, self.probe_stream.num_windows)
-        probe_batch = self.probe_stream.probe_batch(next_round, n_seqs=n_probe)
+        self.canary_reveals[next_round] = canary_reveal
         base_loss = self._torch_eval_loss(self._torch_global, probe_batch)
         if not norms:
             self.last_hygiene_result = HygieneRoundResult((), rejected, (), {}, None, True, base_loss, None, self.hygiene.g_ema, ())
@@ -962,13 +1063,24 @@ class DiLoCoRunner:
             self._enter_quarantine(f"combined_canary_rollback (base={base_loss:.6f}, combined={combined_loss:.6f})")
             return True
 
+        wot_flags: list[int] = []
+        if self._round_mini_probes and (next_round % self.mini_probe_cadence == 0):
+            for slot in sorted(accepted.keys()):
+                mp = self._round_mini_probes.get(slot)
+                if not mp:
+                    continue
+                base_mp = self._torch_eval_loss(self._torch_global, mp)
+                cand_mp = self._torch_eval_loss({k: (self._torch_global[k] - beta_t * torch.from_numpy(accepted[slot][k])) for k in self._torch_global}, mp)
+                if ((base_mp - cand_mp) - loss_scores[slot]) <= 0.0:
+                    wot_flags.append(slot)
+
         new_g_ema = g_med if g_ema is None else (self.hygiene.alpha_ema * g_ema + (1.0 - self.hygiene.alpha_ema) * float(statistics.median(norms[s] for s in accepted)))
         mu = self.config.outer_momentum
         staged_global: dict[str, Any] = {}
         staged_outer_v: dict[str, Any] = {n: t.detach().clone() for n, t in self._torch_outer_v.items()}
         with torch.no_grad():
             for n in self._torch_global:
-                if use_sl or self.config.use_sparseloco:
+                if use_sl:
                     staged_global[n] = self._torch_global[n] - self.config.outer_lr * agg_t[n]
                 else:
                     v_new = mu * staged_outer_v[n] + agg_t[n]
@@ -980,14 +1092,15 @@ class DiLoCoRunner:
         agg_payload: Any = {k: t.detach().cpu().reshape(-1).tolist() for k, t in agg_t.items()} if total_params <= DEFAULT_MAX_MATERIALIZE_PARAMS else {k: t.detach().clone() for k, t in agg_t.items()}
         staged_ef_slots = {s: ({**self._torch_ef_slots[s], **staged_ef[s]} if s in staged_ef else self._torch_ef_slots[s]) for s in self._torch_ef_slots}
         next_rt = {s: 0 for s in range(self.config.logical_worker_slots)}
-        next_hres = HygieneRoundResult(tuple(sorted(accepted.keys())), rejected, tuple(clipped), loss_scores, agg_payload, False, base_loss, combined_loss, new_g_ema, ())
+        next_hres = HygieneRoundResult(tuple(sorted(accepted.keys())), rejected, tuple(clipped), loss_scores, agg_payload, False, base_loss, combined_loss, new_g_ema, tuple(wot_flags))
         # Complete ALL fallible device loads and next-snapshot allocation BEFORE commit_round!
         self._torch_load_params(final_global)
-        next_snap = self._capture_round_snapshot(outer_round=next_round, g_ema=new_g_ema, round_tokens=next_rt, last_hygiene_result=next_hres, torch_global=final_global, torch_slot_params=staged_slots, torch_outer_v=staged_outer_v, torch_ef_slots=staged_ef_slots)
+        next_snap = self._capture_round_snapshot(outer_round=next_round, g_ema=new_g_ema, round_tokens=next_rt, round_mini_probes={}, last_hygiene_result=next_hres, torch_global=final_global, torch_slot_params=staged_slots, torch_outer_v=staged_outer_v, torch_ef_slots=staged_ef_slots)
         if self.transport is not None: self.transport.commit_round(next_round); self._pending_transport_round = None
         self.outer_round, self.hygiene.g_ema = next_round, new_g_ema
         self._torch_global, self._torch_outer_v, self._torch_slot_params, self._torch_ef_slots = final_global, staged_outer_v, staged_slots, staged_ef_slots
-        self._round_tokens, self.last_hygiene_result, self._round_snapshot = next_rt, next_hres, next_snap
+        self._round_tokens, self._round_mini_probes, self.last_hygiene_result, self._round_snapshot = next_rt, {}, next_hres, next_snap
+        self.wot_flag_history[next_round] = tuple(wot_flags)
         return False
 
     def _perform_outer_sync(self, step: int, active_slots: Sequence[int]) -> bool:
@@ -996,6 +1109,7 @@ class DiLoCoRunner:
         if self.transport is not None: self._pending_transport_round = next_round
         try:
             if self._has_real_torch: return self._perform_outer_sync_torch_fast(step, active_slots, use_sl, next_round)
+            probe_batch, canary_reveal = self._commit_and_prepare_canary(next_round)
             beta_ef, peer_deltas, expected_slot_tokens, staged_ef, is_t = (self.config.beta_ef if use_sl else 0.0), {}, {}, {}, (self._torch_model is not None)
             peer_wire: dict[int, bytes] | None = {} if self.transport is not None else None
             g_map = self._t_to_map(self._torch_global) if is_t else self.model_weights
@@ -1028,15 +1142,15 @@ class DiLoCoRunner:
                     if env.tokens_processed != expected_slot_tokens.get(s) or env.round_idx != next_round or env.step != step:
                         raise ValueError(f"slot {s} signed tokens_processed ({env.tokens_processed}) or round/step != coordinator allocation ({expected_slot_tokens.get(s)})")
                 peer_wire, peer_tokens = {s: e.payload for s, e in envelopes.items()}, {s: e.tokens_processed for s, e in envelopes.items()}
-            n_probe = min(16, self.probe_stream.num_windows) if (self.arch_spec is not None and self.config.seq_len >= 256) else min(2, self.probe_stream.num_windows)
+            self.canary_reveals[next_round] = canary_reveal
             eval_fn = (lambda th, b: self._torch_eval_loss(th, b)) if is_t else (lambda th, b: self._forward_and_grad(th, b, compute_grads=False)[0])
-            hres = self.hygiene.screen_round(round_idx=next_round, theta_prev=g_map, peer_deltas=None if peer_wire is not None else peer_deltas, peer_tokens=peer_tokens, eval_loss_fn=eval_fn, probe_batch=self.probe_stream.probe_batch(next_round, n_seqs=n_probe), probe_pool="pool2", outer_lr=self.config.outer_lr, peer_wire_bytes=peer_wire, wire_codec=self.wire_codec, wire_mode="sparse" if use_sl else "dense", expected_k=self.config.sparseloco_k if use_sl else None)
+            hres = self.hygiene.screen_round(round_idx=next_round, theta_prev=g_map, peer_deltas=None if peer_wire is not None else peer_deltas, peer_tokens=peer_tokens, eval_loss_fn=eval_fn, probe_batch=probe_batch, probe_pool="pool2", outer_lr=self.config.outer_lr, peer_wire_bytes=peer_wire, wire_codec=self.wire_codec, wire_mode="sparse" if use_sl else "dense", expected_k=self.config.sparseloco_k if use_sl else None, assigned_mini_probes=self._round_mini_probes, mini_probe_cadence=self.mini_probe_cadence)
             if hres.rolled_back or hres.aggregated_delta is None:
                 self.last_hygiene_result = hres; self._enter_quarantine("hygiene_canary_rollback", preserve_hygiene_result=True); return True
             agg, mu, o_v = hres.aggregated_delta, self.config.outer_momentum, (self._t_to_map(self._torch_outer_v) if is_t else self.outer_opt_state)
             updated_g: dict[str, tuple[list[int], list[float]]] = {}; staged_ov: dict[str, Any] = {}
             for n, (sh, vals) in g_map.items():
-                if use_sl or self.config.use_sparseloco: updated_g[n] = (list(sh), [w - self.config.outer_lr * d for w, d in zip(vals, agg[n])])
+                if use_sl: updated_g[n] = (list(sh), [w - self.config.outer_lr * d for w, d in zip(vals, agg[n])])
                 else:
                     v_new = [mu * vp + d for vp, d in zip(o_v[n][1], agg[n])]
                     staged_ov[n] = self._t_from_vals(v_new, sh) if is_t else (list(sh), v_new)
@@ -1048,17 +1162,18 @@ class DiLoCoRunner:
                 next_ov = {**self._torch_outer_v, **staged_ov}
                 next_ef = {s: ({**self._torch_ef_slots[s], **{n: self._t_from_vals(ev, sh) for n, (sh, ev) in staged_ef[s].items()}} if s in staged_ef else self._torch_ef_slots[s]) for s in self._torch_ef_slots}
                 self._torch_load_params(synced_g)
-                next_snap = self._capture_round_snapshot(outer_round=next_round, round_tokens=next_rt, last_hygiene_result=hres, torch_global=synced_g, torch_slot_params=staged_slots, torch_outer_v=next_ov, torch_ef_slots=next_ef)
+                next_snap = self._capture_round_snapshot(outer_round=next_round, round_tokens=next_rt, round_mini_probes={}, last_hygiene_result=hres, torch_global=synced_g, torch_slot_params=staged_slots, torch_outer_v=next_ov, torch_ef_slots=next_ef)
             else:
                 next_g = synced_g if synced_g is not None else updated_g
                 next_ov = {**self.outer_opt_state, **staged_ov}
                 next_ef = {s: ({**self.ef_residuals_slots[s], **staged_ef[s]} if s in staged_ef else self.ef_residuals_slots[s]) for s in self.ef_residuals_slots}
-                next_snap = self._capture_round_snapshot(outer_round=next_round, round_tokens=next_rt, last_hygiene_result=hres, model_weights=next_g, slot_weights=staged_slots, outer_opt_state=next_ov, ef_residuals_slots=next_ef)
+                next_snap = self._capture_round_snapshot(outer_round=next_round, round_tokens=next_rt, round_mini_probes={}, last_hygiene_result=hres, model_weights=next_g, slot_weights=staged_slots, outer_opt_state=next_ov, ef_residuals_slots=next_ef)
             if self.transport is not None: self.transport.commit_round(next_round); self._pending_transport_round = None
             self.outer_round = next_round
             if is_t: self._torch_outer_v, self._torch_ef_slots, self._torch_global, self._torch_slot_params = next_ov, next_ef, synced_g, staged_slots
             else: self.outer_opt_state, self.ef_residuals_slots, self.model_weights, self.slot_weights = next_ov, next_ef, next_g, staged_slots
-            self._round_tokens, self.last_hygiene_result, self._round_snapshot = next_rt, hres, next_snap
+            self._round_tokens, self._round_mini_probes, self.last_hygiene_result, self._round_snapshot = next_rt, {}, hres, next_snap
+            self.wot_flag_history[next_round] = hres.wot_flags
             return False
         except Exception as exc:
             self._enter_quarantine(f"outer_sync_exception: {exc}", preserve_hygiene_result=False); raise

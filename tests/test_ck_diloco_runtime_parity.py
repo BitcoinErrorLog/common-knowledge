@@ -175,7 +175,8 @@ def test_p1_11_1_slot_binding_replay_bounds_deadlines_ssrf_and_live_hivemind(mon
         tx.send_delta(2, 0, dense_wire, step=125, tokens_processed=131_072, signer_seed_32b=W0_SEED, wire_mode="dense")
         tx.send_delta(3, 0, sparse_wire, step=625, tokens_processed=131_072, signer_seed_32b=W0_SEED, wire_mode="sparse")
         with pytest.raises(TransportError, match="409"): tx.send_delta(1, 0, sparse_wire, step=501, tokens_processed=131_072, signer_seed_32b=W0_SEED, wire_mode="sparse")
-        assert sorted(tx._deltas.keys()) == [2, 3] and all(k[0] >= 2 for k in tx._win.seen_delta_keys) and 1 not in tx._win.finalized_rounds
+        with pytest.raises(TransportError, match="409"): tx.send_delta(4, 0, sparse_wire, step=625, tokens_processed=131_072, signer_seed_32b=W0_SEED, wire_mode="sparse")
+        assert sorted(tx._deltas.keys()) == [2, 3] and all(k[0] >= 2 for k in tx._win.seen_delta_keys) and tx._win.high_water_round == 1 and 1 in tx._win.finalized_rounds
         tx.broadcast_global_model(1, model_st, coordinator_seed_32b=COORD_SEED)
         with pytest.raises(TransportError, match="409"): tx.broadcast_global_model(1, model_st, coordinator_seed_32b=COORD_SEED)
         with pytest.raises(TransportError, match="409"): tx.broadcast_global_model(1_000_000, model_st, coordinator_seed_32b=COORD_SEED)
@@ -425,11 +426,12 @@ def test_p1_11_3_4_5_mmap_resume_wal_fsync_dns_rebind_and_live_bep19_52_parity(t
     srv_weak, url_weak = _serve_bep19_range_mirror(ckpt_dir, tname, weak_etag=True)
     srv_flip, url_flip = _serve_bep19_range_mirror(ckpt_dir, tname, flip_etag=True)
     srv_tamp, url_tamp = _serve_bep19_range_mirror(ckpt_dir, tname, tamper_rel="config.json")
-    peer_ok, stop_ok, addr_ok = _serve_bep52_peer(ckpt_dir, ih_v2)
-    peer_bad, stop_bad, addr_bad = _serve_bep52_peer(ckpt_dir, ih_v2, tamper_rel="model.safetensors")
+    peer_ok, stop_ok, addr_ok, _ = _serve_standard_bep52_bt_peer(ckpt_dir, manifest)
+    peer_bad, stop_bad, addr_bad, _ = _serve_standard_bep52_bt_peer(ckpt_dir, manifest, tamper_rel="model.safetensors")
     try:
-        for bad_u in (url_200, url_weak, url_flip, url_tamp):
+        for bad_u in (url_200, url_weak, url_tamp):
             assert _verify_https_mirror(bad_u, manifest, allow_loopback_http=True, timeout_sec=5.0) == (False, 0)
+        assert _verify_https_mirror(url_flip, manifest, allow_loopback_http=True, timeout_sec=5.0, range_chunk_bytes=16_384) == (False, 0)
         assert _verify_https_mirror(ok_url, manifest, allow_loopback_http=False, timeout_sec=5.0) == (False, 0)
         assert "locator_unavailable" in verify_checkpoint_parity(checkpoint_dir=ckpt_dir, checkpoint_manifest=manifest, dataset_shard_paths=[s1], probe_shard_paths=[s2], reference_trace=ref_trace, resumed_steps=20, expected_coordinator_pubkey=coord_pk, bt_peer_addr=addr_bad, https_mirror_url=ok_url, allow_loopback_http=True)["failure_reasons"]
 
@@ -1359,9 +1361,9 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
     try:
         exp_total = sum(int(f["byte_length"]) for f in fork_m["files"])
         ok_res, ok_bytes = _verify_bep52_peer(addr_ok, fork_m, allow_loopback=True, timeout_sec=10.0)
-        assert ok_res is True and ok_bytes == exp_total and cnt_ok[0] == 2
+        assert ok_res is True and ok_bytes == exp_total and cnt_ok[0] == 1
         early_res, early_bytes = _verify_bep52_peer(addr_early, fork_m, allow_loopback=True, timeout_sec=10.0)
-        assert early_res is True and early_bytes == exp_total and cnt_early[0] == 2
+        assert early_res is True and early_bytes == exp_total and cnt_early[0] == 1
         bad_res, bad_bytes = _verify_bep52_peer(addr_bad, fork_m, allow_loopback=True, timeout_sec=10.0)
         assert bad_res is False and bad_bytes == 0
         flood_res, flood_bytes = _verify_bep52_peer(addr_flood, fork_m, allow_loopback=True, timeout_sec=10.0)

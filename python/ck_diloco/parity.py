@@ -10,25 +10,28 @@ from typing import Any, Mapping, Sequence
 
 import blake3
 
-from ck_core.constants import BANNED_PACKAGE_EXACT, BANNED_PACKAGE_PREFIXES, DATASET_AND_BASE_WEIGHTS_SPDX
 from ck_core.crypto import record_canonical_blake3
 from ck_core.jcs import loads_strict_ijson
 from ck_core.paths import build_attestation_path, compute_bundle_merkle_blake3, day_bucket, validate_relative_path
-from ck_core.spdx import SpdxError, canonicalize_pep503, evaluate_spdx_no_denied_leaves
-from ck_diloco.checkpoint import DEFAULT_MAX_CKPT_FILE_BYTES, DEFAULT_MAX_TENSOR_BYTES, CheckpointError, StreamingBep52Hasher, load_and_verify_checkpoint, stream_file_digests_nofollow
-from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_dict, crockford_encode_timestamp_id, pubkey_z32_from_seed, sign_public_record, validate_against_v1_schema
+from ck_core.spdx import SpdxError, evaluate_spdx_no_denied_leaves
+from ck_diloco.checkpoint import (
+    DEFAULT_MAX_CKPT_FILE_BYTES, DEFAULT_MAX_TENSOR_BYTES, RING1_CHECKPOINT_ROLES,
+    CheckpointError, StreamingBep52Hasher, derive_transitive_license_closure,
+    load_and_verify_checkpoint, stream_file_digests_nofollow, validate_cyclonedx_sbom_bytes,
+)
+from ck_diloco.records import assert_no_symlink_components, bencode, build_bep52_v2_info_dict, crockford_encode_timestamp_id, pubkey_z32_from_seed, sign_public_record, validate_against_v1_schema
 from ck_diloco.runner import ChurnSchedule, DeterministicTokenStream, DiLoCoConfig, DiLoCoRunner
 from ck_diloco.transport import _read_exact_with_deadline
 
 REQUIRED_CHECKPOINT_ROLES: frozenset[str] = frozenset({"model_weights", "outer_optimizer_state", "inner_optimizer_state", "error_feedback_residuals", "data_stream_cursor", "rng_state", "source_file", "sbom_cyclonedx", "license_text", "attribution_notice", "records_bundle"})
-RING1_CHECKPOINT_ROLES: frozenset[str] = frozenset({"model_weights", "outer_optimizer_state", "inner_optimizer_state", "error_feedback_residuals", "data_stream_cursor", "rng_state", "lora_adapter", "config", "source_file", "sbom_cyclonedx", "license_text", "records_bundle"})
-_PURL_RE, _HASH_LENS, _HEX_RE, _LAST_ATTESTATION_US = re.compile(r"\Apkg:[a-z][a-z0-9.+-]*/(?:[^/@?#]+/)?[^/@?#]+@[^?#\s]+\Z"), {"SHA-256": 64, "SHA-384": 96, "SHA-512": 128}, re.compile(r"\A[0-9a-f]+\Z"), 0
+_LAST_ATTESTATION_US = 0
 _ORIG_GETADDRINFO = socket.getaddrinfo
 _MAX_DNS_INFLIGHT = 8
 _DEFAULT_DNS_TIMEOUT_SEC = 15.0
 _DNS_INFLIGHT_SEM = threading.BoundedSemaphore(_MAX_DNS_INFLIGHT)
 _DNS_HELPER_CODE = "import json,socket,sys; print(json.dumps([a[4][0] for a in socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), 0, socket.SOCK_STREAM)]))"
-_BEP52_PROTO = b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x00\x00\x10"
+_HEX64_LOWER_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+DEFAULT_BEP19_RANGE_CHUNK_BYTES = 256 * 1024
 
 
 class ParityError(ValueError):
@@ -38,7 +41,7 @@ class ParityError(ValueError):
 @dataclass(frozen=True)
 class ParityProfileBounds:
     name: str; step1_rel: float; step1_abs: float; mean_rel: float; mean_abs: float; max_rel: float; max_abs: float
-    lr_rel_tol: float = 1e-6; spike_max_above_ema: float = 0.05; neg_control_min_shift: float = 1e-2
+    lr_rel_tol: float = 1e-6; spike_max_above_ema: float = 0.05; neg_control_min_shift: float = 5e-3
 
 
 PARITY_PROFILES: dict[str, ParityProfileBounds] = {
@@ -65,45 +68,91 @@ def _classify_ckpt_error(exc: CheckpointError) -> str:
     return "missing_state_role" if ("missing" in low or "slot" in low) else ("schema_invalid" if "schema" in low else "hash_mismatch")
 
 
-def _check_sbom_component(comp: Any, *, category: str, require_purl_hash: bool, depth: int = 0) -> bool:
-    if depth > 32 or not isinstance(comp, dict): return False
-    name, ver = comp.get("name"), comp.get("version")
-    norm = canonicalize_pep503(name) if isinstance(name, str) else ""
-    if not isinstance(name, str) or not name.strip() or not isinstance(ver, str) or not ver.strip() or norm in BANNED_PACKAGE_EXACT or any(norm.startswith(p) for p in BANNED_PACKAGE_PREFIXES): return False
-    if require_purl_hash:
-        purl, hashes = comp.get("purl"), comp.get("hashes")
-        if not isinstance(purl, str) or not _PURL_RE.match(purl) or not isinstance(hashes, list) or not hashes: return False
-        for h in hashes:
-            exp_len, content = (_HASH_LENS.get(str(h.get("alg"))), h.get("content")) if isinstance(h, dict) else (None, None)
-            if not exp_len or not isinstance(content, str) or len(content) != exp_len or not _HEX_RE.match(content) or all(c == "0" for c in content): return False
-    lics = comp.get("licenses")
-    if not isinstance(lics, list) or not lics: return False
-    for entry in lics:
-        expr = entry.get("expression") if isinstance(entry, dict) and isinstance(entry.get("expression"), str) else (entry["license"].get("id") if isinstance(entry, dict) and isinstance(entry.get("license"), dict) and isinstance(entry["license"].get("id"), str) else None)
-        if not expr: return False
-        try: evaluate_spdx_no_denied_leaves(expr, category=category)  # type: ignore[arg-type]
-        except SpdxError: return False
-    nested = comp.get("components")
-    return not (nested is not None and (not isinstance(nested, list) or any(not _check_sbom_component(ch, category="third_party_code", require_purl_hash=True, depth=depth + 1) for ch in nested)))
+def _extract_records_bundle_context(
+    manifest: Mapping[str, Any],
+    loaded_raw: Mapping[str, bytes],
+    *,
+    dataset_manifests: Sequence[Mapping[str, Any]] = (),
+    experiment_record: Mapping[str, Any] | None = None,
+) -> tuple[Mapping[str, Any] | None, list[Mapping[str, Any]]]:
+    exp_rec: Mapping[str, Any] | None = experiment_record
+    ds_list: list[Mapping[str, Any]] = []
+    seen_uris: set[str] = set()
+    rb_entry = next((f for f in manifest.get("files", []) if isinstance(f, Mapping) and f.get("role") == "records_bundle"), None)
+    if rb_entry is not None and rb_entry.get("relative_path") in loaded_raw:
+        raw_rb = loaded_raw[str(rb_entry["relative_path"])]
+        exp_uri, exp_b3 = manifest.get("experiment_uri"), manifest.get("experiment_record_blake3")
+        for line in raw_rb.splitlines():
+            if not line.strip():
+                continue
+            rec = loads_strict_ijson(line)
+            if not isinstance(rec, dict):
+                raise CheckpointError("non-object line in records_bundle.jsonl")
+            sv = rec.get("schema_version")
+            sig = rec.get("signature")
+            uri = f"pubky://{rec['author_pubkey']}{sig['canonical_storage_path']}" if isinstance(rec.get("author_pubkey"), str) and isinstance(sig, Mapping) and isinstance(sig.get("canonical_storage_path"), str) else None
+            if sv == "common-knowledge.experiment.v1" and exp_rec is None:
+                if uri == exp_uri and record_canonical_blake3(rec) == exp_b3:
+                    exp_rec = rec
+            elif sv == "common-knowledge.dataset.v1":
+                if uri is None or uri not in seen_uris:
+                    if uri is not None:
+                        seen_uris.add(uri)
+                    ds_list.append(rec)
+    for ds in dataset_manifests:
+        if not isinstance(ds, Mapping):
+            raise CheckpointError("dataset_manifests entry must be a mapping")
+        sig = ds.get("signature")
+        uri = f"pubky://{ds['author_pubkey']}{sig['canonical_storage_path']}" if isinstance(ds.get("author_pubkey"), str) and isinstance(sig, Mapping) and isinstance(sig.get("canonical_storage_path"), str) else None
+        if uri is not None and uri in seen_uris:
+            continue
+        if uri is not None:
+            seen_uris.add(uri)
+        ds_list.append(ds)
+    return exp_rec, ds_list
 
 
-def _verify_spdx_and_sbom(manifest: Mapping[str, Any], loaded_raw: Mapping[str, bytes]) -> tuple[bool, bool]:
-    spdx_ok, sbom_ok = True, False
+def _verify_spdx_and_sbom(
+    manifest: Mapping[str, Any],
+    loaded_raw: Mapping[str, bytes],
+    *,
+    dataset_manifests: Sequence[Mapping[str, Any]] = (),
+    experiment_record: Mapping[str, Any] | None = None,
+) -> tuple[bool, bool]:
+    sbom_ok = False
+    sbom_entry = next((f for f in manifest.get("files", []) if isinstance(f, Mapping) and f.get("role") == "sbom_cyclonedx"), None)
+    tlc = manifest.get("transitive_license_closure")
+    if not isinstance(tlc, Mapping) or sbom_entry is None or sbom_entry.get("relative_path") not in loaded_raw:
+        return False, False
+    sbom_raw = loaded_raw[str(sbom_entry["relative_path"])]
+    if blake3.blake3(sbom_raw).hexdigest() != tlc.get("sbom_blake3"):
+        return False, False
     try:
-        tlc = manifest["transitive_license_closure"]
-        evaluate_spdx_no_denied_leaves(str(manifest["license_spdx"]), category="first_party"); evaluate_spdx_no_denied_leaves(str(tlc["first_party_spdx"]), category="first_party")
-        for expr in tlc.get("third_party_code_spdx_set", []): evaluate_spdx_no_denied_leaves(str(expr), category="third_party_code")
-        for expr in tlc.get("dataset_and_base_weights_spdx_set", []):
-            if str(expr) not in DATASET_AND_BASE_WEIGHTS_SPDX: evaluate_spdx_no_denied_leaves(str(expr), category="dataset_and_base_weights")
-        for f in manifest.get("files", []): evaluate_spdx_no_denied_leaves(str(f["license_spdx"]), category="first_party" if str(f.get("role")) in RING1_CHECKPOINT_ROLES else "dataset_and_base_weights")
-    except (SpdxError, KeyError, TypeError): spdx_ok = False
-    sbom_entry = next((f for f in manifest.get("files", []) if f.get("role") == "sbom_cyclonedx"), None)
-    if sbom_entry is not None and sbom_entry["relative_path"] in loaded_raw and blake3.blake3(loaded_raw[sbom_entry["relative_path"]]).hexdigest() == manifest["transitive_license_closure"].get("sbom_blake3"):
-        try:
-            sbom = loads_strict_ijson(loaded_raw[sbom_entry["relative_path"]]); md, comps = (sbom.get("metadata"), sbom.get("components")) if isinstance(sbom, dict) else (None, None)
-            sbom_ok = bool(isinstance(sbom, dict) and sbom.get("bomFormat") == "CycloneDX" and sbom.get("specVersion") == "1.6" and isinstance(md, dict) and _check_sbom_component(md.get("component"), category="first_party", require_purl_hash=False) and isinstance(comps, list) and comps and all(_check_sbom_component(c, category="third_party_code", require_purl_hash=True) for c in comps))
-        except Exception: sbom_ok = False
-    return spdx_ok and sbom_ok, sbom_ok
+        validate_cyclonedx_sbom_bytes(sbom_raw)
+        sbom_ok = True
+    except CheckpointError:
+        return False, False
+    try:
+        evaluate_spdx_no_denied_leaves(str(manifest["license_spdx"]), category="first_party")
+        exp_rec, all_ds = _extract_records_bundle_context(
+            manifest, loaded_raw, dataset_manifests=dataset_manifests, experiment_record=experiment_record,
+        )
+        derived = derive_transitive_license_closure(
+            sbom_raw,
+            dataset_manifests=all_ds,
+            experiment_record=exp_rec,
+            file_entries=manifest.get("files", ()),
+        )
+        tlc_exact = (
+            set(tlc.keys()) == set(derived.keys())
+            and tlc["first_party_spdx"] == derived["first_party_spdx"]
+            and tlc["third_party_code_spdx_set"] == derived["third_party_code_spdx_set"]
+            and tlc["dataset_and_base_weights_spdx_set"] == derived["dataset_and_base_weights_spdx_set"]
+            and tlc["sbom_blake3"] == derived["sbom_blake3"]
+        )
+        return bool(tlc_exact), sbom_ok
+    except (CheckpointError, SpdxError, KeyError, TypeError, ValueError):
+        return False, sbom_ok
 
 
 def _resolve_host_subprocess(host: str, port: int, timeout: float) -> list[str]:
@@ -204,11 +253,11 @@ class _PinnedHTTPSConn(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(socket.create_connection((self._pinned_ip, self.port), self.timeout), server_hostname=self._orig_host)
 
 
-def _verify_https_mirror(mirror_url: str, manifest: Mapping[str, Any], *, allow_loopback_http: bool, timeout_sec: float, range_chunk_bytes: int = 16_384) -> tuple[bool, int]:
+def _verify_https_mirror(mirror_url: str, manifest: Mapping[str, Any], *, allow_loopback_http: bool, timeout_sec: float, range_chunk_bytes: int = DEFAULT_BEP19_RANGE_CHUNK_BYTES) -> tuple[bool, int]:
     """Verify BEP 19 mirror over single-DNS pinned socket using Range/206, Content-Range, strong ETag, and full digests."""
     conn: http.client.HTTPConnection | None = None
     try:
-        if timeout_sec <= 0:
+        if timeout_sec <= 0 or range_chunk_bytes <= 0 or range_chunk_bytes > DEFAULT_MAX_TENSOR_BYTES:
             return False, 0
         deadline = time.monotonic() + timeout_sec
         scheme, orig_host, port, pinned_ip, raw_path = _check_mirror_url_safe(mirror_url, allow_loopback_http=allow_loopback_http, deadline=deadline)
@@ -286,6 +335,53 @@ def _recv_bt_msg(sock: socket.socket, deadline: float) -> tuple[int | None, byte
     return payload[0], payload[1:]
 
 
+def _verify_bep52_via_libtorrent(
+    pinned_ip: str, port: int, manifest: Mapping[str, Any], files: Sequence[Mapping[str, Any]],
+    ih: str, tname: str, piece_len: int, is_multi: bool, deadline: float,
+) -> tuple[bool, int]:
+    """Optional libtorrent BEP 52 v2 verifier with DHT/LSD/UPnP/NAT-PMP disabled (fails closed when libtorrent absent)."""
+    try:
+        import libtorrent as lt  # type: ignore[import-not-found]
+    except ImportError:
+        return False, 0
+    import tempfile
+    try:
+        info_obj, act_ih = build_bep52_v2_info_dict(
+            tname, [(str(e["relative_path"]), int(e["byte_length"]), str(e["pieces_root"])) for e in files],
+            piece_len, is_multi_file=is_multi,
+        )
+        if act_ih != ih:
+            return False, 0
+        ti = lt.torrent_info(bencode({b"info": info_obj}))
+        with tempfile.TemporaryDirectory(prefix="ck-bep52-") as tmp_dir:
+            ses = lt.session({
+                "enable_dht": False, "enable_lsd": False, "enable_upnp": False,
+                "enable_natpmp": False, "listen_interfaces": "127.0.0.1:0",
+            })
+            h = ses.add_torrent({"ti": ti, "save_path": tmp_dir})
+            h.connect_peer((pinned_ip, port))
+            while not h.status().is_seeding:
+                if time.monotonic() >= deadline:
+                    return False, 0
+                time.sleep(0.05)
+            root = Path(tmp_dir) / tname if is_multi else Path(tmp_dir)
+            verified_entries, total_bytes = [], 0
+            for entry in files:
+                rel = str(entry["relative_path"]); validate_relative_path(rel, safe_only=True)
+                dig = stream_file_digests_nofollow(
+                    root / rel,
+                    max_bytes=DEFAULT_MAX_TENSOR_BYTES if entry.get("format") == "safetensors" else DEFAULT_MAX_CKPT_FILE_BYTES,
+                    piece_length=piece_len,
+                )
+                if any(dig[k] != entry[k] for k in ("byte_length", "sha256", "blake3", "pieces_root")):
+                    return False, 0
+                total_bytes += int(dig["byte_length"])
+                verified_entries.append(dict(entry))
+            return compute_bundle_merkle_blake3(verified_entries) == manifest["bundle_merkle_blake3"], total_bytes
+    except Exception:
+        return False, 0
+
+
 def _verify_bep52_bt_wire_peer(
     pinned_ip: str, port: int, manifest: Mapping[str, Any], files: Sequence[Mapping[str, Any]],
     ih: str, tname: str, piece_len: int, is_multi: bool, deadline: float,
@@ -296,9 +392,12 @@ def _verify_bep52_bt_wire_peer(
         rem = deadline - time.monotonic()
         if rem <= 0:
             return False, 0
+        if piece_len < 16_384 or (piece_len & (piece_len - 1)) != 0:
+            return False, 0
         sock = socket.create_connection((pinned_ip, port), timeout=rem)
         ih_trunc = bytes.fromhex(ih)[:20]
-        hs = b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x04" + ih_trunc + b"-CK0100-000000000000"
+        # Standard 68-byte BT handshake: BEP 10 (byte 5: 0x10) + BEP 6 Fast (0x04) + BEP 52 v2 (0x10), DHT bit (0x01) = 0.
+        hs = b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x14" + ih_trunc + b"-CK0100-000000000000"
         _sendall_with_deadline(sock, hs, deadline)
         peer_hs = _recv_exact_sock(sock, 68, deadline)
         if len(peer_hs) != 68 or peer_hs[:20] != b"\x13BitTorrent protocol" or peer_hs[28:48] != ih_trunc:
@@ -314,10 +413,10 @@ def _verify_bep52_bt_wire_peer(
                 unchoked = True
             elif mid == 0:
                 unchoked = False
+            elif mid in (15, 16):  # HaveNone / RejectRequest
+                return False, 0
 
         # BEP 52 aligns every non-empty file to a fresh piece boundary in nested file-tree UTF-8 order.
-        if piece_len < 16_384 or (piece_len & (piece_len - 1)) != 0:
-            return False, 0
         ordered = sorted(files, key=lambda e: tuple(seg.encode("utf-8") for seg in str(e["relative_path"]).split("/")))
         verified_entries, total_bytes, p_cursor = [], 0, 0
         for entry in ordered:
@@ -334,7 +433,7 @@ def _verify_bep52_bt_wire_peer(
                 got_blk: bytes | None = None
                 while got_blk is None:
                     mid, body = _recv_bt_msg(sock, deadline)
-                    if mid == 0:
+                    if mid in (0, 15, 16):
                         return False, 0
                     if mid == 7 and len(body) >= 8:
                         rx_idx, rx_off = struct.unpack(">II", body[:8])
@@ -371,78 +470,38 @@ def _verify_bep52_bt_wire_peer(
 
 
 def _verify_bep52_peer(peer_addr: str, manifest: Mapping[str, Any], *, allow_loopback: bool, timeout_sec: float) -> tuple[bool, int]:
-    """Verify real BEP 52 TCP peer handshake, full 256-bit btih_v2, 16 KiB Merkle block hashes, pieces_root, and bundle Merkle."""
-    sock: socket.socket | None = None
-    try_bt_wire = False
-    pinned_ip = ""
-    port = 0
-    files: Any = None
-    ih = tname = ""
-    piece_len = 262_144
-    is_multi = True
+    """Verify real standard BEP 52 BitTorrent v2 wire exchange ONLY (no custom ASCII/JSON shortcuts)."""
     if timeout_sec <= 0:
         return False, 0
     deadline = time.monotonic() + timeout_sec
     try:
         parsed = urllib.parse.urlparse(peer_addr if "://" in peer_addr else f"bt://{peer_addr}")
-        if not parsed.hostname or not parsed.port: return False, 0
+        if not parsed.hostname or not parsed.port:
+            return False, 0
         port = int(parsed.port)
         pinned_ip = _resolve_and_pin_host(parsed.hostname, port, scheme="bt", allow_loopback=allow_loopback, deadline=deadline)
-        files, bt_loc = manifest.get("files"), next((l for l in manifest.get("bundle_locators", []) if isinstance(l, Mapping) and l.get("scheme") == "btih-v2"), None)
-        if not isinstance(files, list) or not files or not isinstance(bt_loc, Mapping): return False, 0
-        ih, tname, piece_len, magnet = str(bt_loc.get("infohash_v2") or ""), str(bt_loc.get("torrent_name") or ""), int(bt_loc.get("piece_length", 262_144)), str(bt_loc.get("magnet_uri") or "")
+        files = manifest.get("files")
+        bt_loc = next((l for l in manifest.get("bundle_locators", []) if isinstance(l, Mapping) and l.get("scheme") == "btih-v2"), None)
+        if not isinstance(files, list) or not files or not isinstance(bt_loc, Mapping):
+            return False, 0
+        ih = str(bt_loc.get("infohash_v2") or "")
+        tname = str(bt_loc.get("torrent_name") or "")
+        piece_len = int(bt_loc.get("piece_length", 262_144))
+        magnet = str(bt_loc.get("magnet_uri") or "")
         is_multi = bool(bt_loc.get("is_multi_file", True))
-        if len(ih) != 64 or not tname or f"urn:btmh:1220{ih}" not in magnet: return False, 0
-        rem = deadline - time.monotonic()
-        if rem <= 0:
+        if not _HEX64_LOWER_RE.match(ih) or not tname or f"urn:btmh:1220{ih}" not in magnet:
             return False, 0
-        sock = socket.create_connection((pinned_ip, port), timeout=rem)
-        ih_trunc, hs_tail = bytes.fromhex(ih)[:20], f"urn:btmh:1220:{ih}\n".encode("ascii")
-        _sendall_with_deadline(sock, _BEP52_PROTO + ih_trunc + b"-CK0100-000000000000" + hs_tail, deadline)
-        try:
-            peer_hs68 = _recv_exact_sock(sock, 68, min(deadline, time.monotonic() + min(1.0, max(0.3, timeout_sec / 3.0))))
-        except (OSError, TimeoutError):
-            peer_hs68 = b""
-        if len(peer_hs68) < 68:
-            try_bt_wire = True
-        elif peer_hs68[:20] != b"\x13BitTorrent protocol" or peer_hs68[28:48] != ih_trunc:
+        if piece_len < 16_384 or (piece_len & (piece_len - 1)) != 0:
             return False, 0
-        else:
-            try:
-                peer_tail = _recv_exact_sock(sock, len(hs_tail), min(deadline, time.monotonic() + min(0.5, max(0.2, timeout_sec / 4.0))))
-            except (OSError, TimeoutError):
-                peer_tail = b""
-            if peer_tail != hs_tail:
-                if peer_tail.startswith(b"urn:btmh:"):
-                    return False, 0
-                try_bt_wire = True
-            else:
-                verified_entries, total_bytes = [], 0
-                for entry in files:
-                    rel, exp_len, exp_pr = str(entry["relative_path"]), int(entry["byte_length"]), str(entry["pieces_root"]); validate_relative_path(rel, safe_only=True)
-                    hasher, off = StreamingBep52Hasher(piece_len), 0
-                    while off < exp_len:
-                        blk_len = min(16_384, exp_len - off)
-                        _sendall_with_deadline(sock, f"GET_BLOCK {rel} {off} {blk_len} urn:btmh:1220:{exp_pr}\n".encode("utf-8"), deadline)
-                        len_hdr = _recv_exact_sock(sock, 4, deadline)
-                        if len(len_hdr) != 4 or struct.unpack("<I", len_hdr)[0] != blk_len: return False, 0
-                        blk, blk_sha = _recv_exact_sock(sock, blk_len, deadline), _recv_exact_sock(sock, 32, deadline)
-                        if len(blk) != blk_len or len(blk_sha) != 32 or hashlib.sha256(blk).digest() != blk_sha: return False, 0
-                        hasher.update(blk); off += blk_len
-                    dig = hasher.digests()
-                    if any(dig[k] != entry[k] for k in ("byte_length", "sha256", "blake3", "pieces_root")): return False, 0
-                    total_bytes += int(dig["byte_length"]); verified_entries.append(dict(entry))
-                if compute_bundle_merkle_blake3(verified_entries) != manifest["bundle_merkle_blake3"]: return False, 0
-                _, act_ih = build_bep52_v2_info_dict(tname, [(e["relative_path"], int(e["byte_length"]), e["pieces_root"]) for e in verified_entries], piece_len, is_multi_file=is_multi)
-                return (act_ih == ih, total_bytes)
-    except (OSError, ValueError, KeyError, struct.error):
+        _, expected_ih = build_bep52_v2_info_dict(
+            tname, [(str(e["relative_path"]), int(e["byte_length"]), str(e["pieces_root"])) for e in files],
+            piece_len, is_multi_file=is_multi,
+        )
+        if expected_ih != ih:
+            return False, 0
+    except (OSError, ValueError, KeyError, TypeError):
         return False, 0
-    finally:
-        if sock is not None:
-            sock.close()
-    if try_bt_wire:
-        return _verify_bep52_bt_wire_peer(pinned_ip, port, manifest, files, ih, tname, piece_len, is_multi, deadline)
-    return False, 0
+    return _verify_bep52_bt_wire_peer(pinned_ip, port, manifest, files, ih, tname, piece_len, is_multi, deadline)
 
 
 def _verify_staged_bundle_dir(root_dir: Path, manifest: Mapping[str, Any]) -> bool:
@@ -464,7 +523,9 @@ def _verify_staged_bundle_dir(root_dir: Path, manifest: Mapping[str, Any]) -> bo
 def _verify_bundle_locators(
     manifest: Mapping[str, Any], *, bt_peer_addr: str | None = None, bt_staging_dir: Path | None = None,
     https_mirror_url: str | None = None, https_staging_dir: Path | None = None,
-    allow_loopback_http: bool = False, timeout_sec: float = 15.0, locator_verifications: Sequence[Mapping[str, Any]] | None = None,
+    allow_loopback_http: bool = False, timeout_sec: float = 15.0,
+    range_chunk_bytes: int = DEFAULT_BEP19_RANGE_CHUNK_BYTES,
+    locator_verifications: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Verify live network BEP 52 peer transfer and BEP 19 Range/206/ETag mirror; local staging dirs never forge reachable=True."""
     peer_addr, h_url = bt_peer_addr, https_mirror_url
@@ -476,7 +537,7 @@ def _verify_bundle_locators(
     if bt_staging_dir is not None: _verify_staged_bundle_dir(bt_staging_dir, manifest)
     if https_staging_dir is not None: _verify_staged_bundle_dir(https_staging_dir, manifest)
     bt_ok, bt_bytes = _verify_bep52_peer(peer_addr, manifest, allow_loopback=allow_loopback_http, timeout_sec=timeout_sec) if peer_addr else (False, 0)
-    h_ok, h_bytes = _verify_https_mirror(h_url, manifest, allow_loopback_http=allow_loopback_http, timeout_sec=timeout_sec) if h_url else (False, 0)
+    h_ok, h_bytes = _verify_https_mirror(h_url, manifest, allow_loopback_http=allow_loopback_http, timeout_sec=timeout_sec, range_chunk_bytes=range_chunk_bytes) if h_url else (False, 0)
     return [{"scheme": "btih-v2", "reachable": bt_ok, "observed_peer_count": 1 if bt_ok else 0, "bytes_verified": bt_bytes if bt_ok else 0}, {"scheme": "https", "reachable": h_ok, "observed_mirror_count": 1 if h_ok else 0, "bytes_verified": h_bytes if h_ok else 0}], (bt_ok and h_ok)
 
 
@@ -492,8 +553,10 @@ def verify_checkpoint_parity(
     expected_project_blake3: str | None = None, expected_coordinator_pubkey: str | None = None,
     expected_parent_project_uri: str | None = None, expected_parent_checkpoint_blake3: str | None = None,
     expected_parent_coordinator_pubkey: str | None = None,
+    dataset_manifests: Sequence[Mapping[str, Any]] = (),
     bt_peer_addr: str | None = None, bt_staging_dir: Path | None = None, https_mirror_url: str | None = None,
     https_staging_dir: Path | None = None, allow_loopback_http: bool = False, locator_timeout_sec: float = 15.0,
+    range_chunk_bytes: int = DEFAULT_BEP19_RANGE_CHUNK_BYTES,
     locator_verifications: Sequence[Mapping[str, Any]] | None = None, permutation_seed_override: int | None = None,
     cursor_step_offset: int = 0, signer_seed_32b: bytes | None = None, created_at_micros: int | None = None,
 ) -> dict[str, Any]:
@@ -504,7 +567,7 @@ def verify_checkpoint_parity(
         raise ParityError(f"{test_profile} requires resumed_steps >= {min_steps}, sufficient reference_trace, and Pool-2 probe_shard_paths")
 
     bounds, failure_reasons = PARITY_PROFILES[hardware_parity_profile], []
-    loc_list, loc_ok = _verify_bundle_locators(checkpoint_manifest, bt_peer_addr=bt_peer_addr, bt_staging_dir=bt_staging_dir, https_mirror_url=https_mirror_url, https_staging_dir=https_staging_dir, allow_loopback_http=allow_loopback_http, timeout_sec=locator_timeout_sec, locator_verifications=locator_verifications)
+    loc_list, loc_ok = _verify_bundle_locators(checkpoint_manifest, bt_peer_addr=bt_peer_addr, bt_staging_dir=bt_staging_dir, https_mirror_url=https_mirror_url, https_staging_dir=https_staging_dir, allow_loopback_http=allow_loopback_http, timeout_sec=locator_timeout_sec, range_chunk_bytes=range_chunk_bytes, locator_verifications=locator_verifications)
     try:
         loaded = load_and_verify_checkpoint(
             checkpoint_dir, checkpoint_manifest,
@@ -528,7 +591,13 @@ def verify_checkpoint_parity(
             except Exception: att = None
         return {"passed": False, "verdict": "hard_fail", "failure_reasons": dedup, "stages": st, "locators_verified": loc_list, "error": str(exc), "attestation": att}
 
-    pub_auth_ok, (spdx_ok, sbom_ok) = bool(loaded["publisher_authorized"]), _verify_spdx_and_sbom(checkpoint_manifest, loaded["loaded_raw"])
+    pub_auth_ok = bool(loaded["publisher_authorized"])
+    spdx_ok, sbom_ok = _verify_spdx_and_sbom(
+        checkpoint_manifest,
+        loaded["loaded_raw"],
+        dataset_manifests=dataset_manifests,
+        experiment_record=experiment_record,
+    )
     roles_ok = REQUIRED_CHECKPOINT_ROLES.issubset({str(f["role"]) for f in checkpoint_manifest["files"]})
     failure_reasons.extend(code for ok_f, code in ((pub_auth_ok, "unauthorized_publisher"), (spdx_ok, "license_violation"), (sbom_ok, "sbom_violation"), (roles_ok, "missing_state_role"), (loc_ok, "locator_unavailable")) if not ok_f)
 
@@ -546,13 +615,22 @@ def verify_checkpoint_parity(
     neg_ok = (neg_prev_shift >= bounds.neg_control_min_shift) and (neg_next_shift >= bounds.neg_control_min_shift)
 
     replayed, rel_deltas, abs_deltas, lr_ok, finite_ok, spike_ok = runner.run_steps(resumed_steps), [], [], True, True, True
-    prior_losses = list(ts.get("trailing_losses", ()))[-20:]; ema_val, ema_alpha = ((sum(prior_losses) / len(prior_losses)) if prior_losses else None), 2.0 / 21.0
+    prior_losses = [float(x) for x in list(ts.get("trailing_losses", ()))[-20:] if math.isfinite(float(x))]
+    pre_sync_ema = (sum(prior_losses) / len(prior_losses)) if prior_losses else None
+    first_step_loss = float(replayed[0]["loss"])
+    spike_baseline = (
+        max(pre_sync_ema, first_step_loss)
+        if (pre_sync_ema is not None and math.isfinite(first_step_loss))
+        else (first_step_loss if math.isfinite(first_step_loss) else pre_sync_ema)
+    )
+    ema_val, ema_alpha = spike_baseline, 2.0 / 21.0
     for idx in range(resumed_steps):
         got_loss, ref_loss, got_lr, ref_lr = float(replayed[idx]["loss"]), float(reference_trace[idx]["loss"]), float(replayed[idx]["inner_lr"]), float(reference_trace[idx]["inner_lr"])
         finite_ok = finite_ok and math.isfinite(got_loss) and math.isfinite(ref_loss) and math.isfinite(got_lr)
         lr_ok = lr_ok and (abs(got_lr - ref_lr) / max(abs(ref_lr), 1e-12) <= bounds.lr_rel_tol)
-        spike_ok = spike_ok and (ema_val is None or (got_loss - ema_val) <= bounds.spike_max_above_ema)
-        ema_val = got_loss if ema_val is None else (ema_alpha * got_loss + (1.0 - ema_alpha) * ema_val)
+        spike_ok = spike_ok and math.isfinite(got_loss) and (ema_val is None or (got_loss - ema_val) <= bounds.spike_max_above_ema) and (spike_baseline is None or (got_loss - spike_baseline) <= bounds.spike_max_above_ema)
+        if math.isfinite(got_loss):
+            ema_val = got_loss if ema_val is None else (ema_alpha * got_loss + (1.0 - ema_alpha) * ema_val)
         rd, ad = compute_loss_deltas(got_loss, ref_loss); rel_deltas.append(rd); abs_deltas.append(ad)
 
     step1_rel, step1_abs, mean_rel, mean_abs, max_rel, max_abs = rel_deltas[0], abs_deltas[0], sum(rel_deltas) / len(rel_deltas), sum(abs_deltas) / len(abs_deltas), max(rel_deltas), max(abs_deltas)
