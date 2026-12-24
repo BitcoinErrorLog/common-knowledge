@@ -6,6 +6,8 @@
 
 - [Website](https://ck.tools/): Open datasets, distributed training, evaluation, sharing and local execution.
 - [Quickstart](https://ck.tools/#quickstart): Hardware checks, verified HTTPS downloads with the Rust ck-p2p binary, LoRA planning, CPU merges and local serving.
+- [Verified proofs](https://ck.tools/#proofs): Measured 4-GPU cross-continent WAN pretraining (27.46x SparseLoCo wire compression, live node-kill survival, bit-exact Step-1 parity), 320-task (260 sealed) fail-closed Qwen3 4B evaluation and 4-VM Track C Credible-Exit disconnect drill (7/7 live gates; 3 gate receipts, C-06 approval and 24 sandbox receipts verifiable offline in git).
+- [Proof reports and signed manifests](https://github.com/BitcoinErrorLog/common-knowledge/tree/main/docs/proofs): Offline-verifiable Ed25519 manifests, CycloneDX 1.6 SBOMs and reproduction commands.
 - [Technical FAQ](https://ck.tools/faq): Peer discovery, Pubky, Credible Exit, licensing, governance and offline use.
 - [Full reference](https://ck.tools/llms-full.txt): Current CLI examples, network design, license boundaries and all questions and answers.
 - [Source code and specifications](https://github.com/BitcoinErrorLog/common-knowledge): Apache-2.0.

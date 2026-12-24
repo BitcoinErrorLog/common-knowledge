@@ -6,10 +6,11 @@ import { expect, test, type Page } from "@playwright/test";
 const MEDIA_DIR = process.env.CK_SITE_MEDIA_DIR ?? "";
 const MEDIA_PREFIX = process.env.CK_SITE_MEDIA_PREFIX ?? "common-knowledge-site";
 
-function attachRuntimeMonitors(page: Page) {
+function attachRuntimeMonitors(page: Page, baseURL?: string) {
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
   const externalRequests: string[] = [];
+  const allowedOrigin = baseURL ? new URL(baseURL).origin : undefined;
 
   page.on("console", (msg) => {
     if (msg.type() === "error" || msg.type() === "warning") consoleErrors.push(msg.text());
@@ -19,7 +20,7 @@ function attachRuntimeMonitors(page: Page) {
     const url = req.url();
     if (url.startsWith("data:") || url.startsWith("blob:")) return;
     const parsed = new URL(url);
-    const isLocal = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]";
+    const isLocal = parsed.hostname === "localhost" || (allowedOrigin !== undefined && parsed.origin === allowedOrigin);
     if (!isLocal) externalRequests.push(url);
   });
 
@@ -64,9 +65,9 @@ async function assertCleanCopyAndLayout(page: Page) {
   expect(danglingAriaControls).toEqual([]);
 }
 
-test("desktop 1440x900 anchors on free knowledge and open-source AI with zero external requests", async ({ page }) => {
+test("desktop 1440x900 anchors on free knowledge and open-source AI with zero external requests", async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  const monitors = attachRuntimeMonitors(page);
+  const monitors = attachRuntimeMonitors(page, baseURL);
 
   await page.goto("/", { waitUntil: "networkidle" });
 
@@ -102,6 +103,12 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   }
 
   await expect(page.locator('a[href="https://github.com/BitcoinErrorLog/common-knowledge"]').first()).toBeVisible();
+  await expect(page.locator('a[href="https://github.com/BitcoinErrorLog/common-knowledge/tree/main/docs/proofs"]').first()).toBeVisible();
+  await expect(page.locator("#proofs .proof-card")).toHaveCount(4);
+  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("27.46x");
+  await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("0.0");
+  await expect(page.getByTestId("proof-card-fail-closed-eval")).toContainText("320");
+  await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7/7");
   await expect(page.locator('a[href="https://pubky.org"]')).toBeVisible();
   await assertCleanCopyAndLayout(page);
 
@@ -173,9 +180,9 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   expect(monitors.externalRequests).toEqual([]);
 });
 
-test("mobile 390x844 renders with zero horizontal overflow, zero external requests, and working interactions", async ({ page }) => {
+test("mobile 390x844 renders with zero horizontal overflow, zero external requests, and working interactions", async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  const monitors = attachRuntimeMonitors(page);
+  const monitors = attachRuntimeMonitors(page, baseURL);
 
   await page.goto("/", { waitUntil: "networkidle" });
   await assertCleanCopyAndLayout(page);
@@ -207,7 +214,7 @@ test("mobile 390x844 renders with zero horizontal overflow, zero external reques
 
   await page.getByRole("tab", { name: "ck serve" }).click();
   await expect(page.getByTestId("cli-command-code")).toContainText("ck serve --model");
-  await expect(page.getByTestId("cli-terminal-output")).toContainText("http://127.0.0.1:8787/v1/chat/completions");
+  await expect(page.getByTestId("cli-terminal-output")).toContainText("http://localhost:8787/v1/chat/completions");
   await page.getByRole("button", { name: "Copy command" }).click();
   await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();
 
@@ -228,10 +235,10 @@ test("mobile 390x844 renders with zero horizontal overflow, zero external reques
   expect(monitors.externalRequests).toEqual([]);
 });
 
-test("honors prefers-reduced-motion cleanly", async ({ page }) => {
+test("honors prefers-reduced-motion cleanly", async ({ page, baseURL }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.setViewportSize({ width: 1440, height: 900 });
-  const monitors = attachRuntimeMonitors(page);
+  const monitors = attachRuntimeMonitors(page, baseURL);
 
   await page.goto("/", { waitUntil: "networkidle" });
   await assertCleanCopyAndLayout(page);
@@ -244,9 +251,9 @@ test("honors prefers-reduced-motion cleanly", async ({ page }) => {
   expect(monitors.externalRequests).toEqual([]);
 });
 
-test("sticky header maintains invariant height and zero bounding-rect jitter after scrolling", async ({ page }) => {
+test("sticky header maintains invariant height and zero bounding-rect jitter after scrolling", async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  const monitors = attachRuntimeMonitors(page);
+  const monitors = attachRuntimeMonitors(page, baseURL);
 
   await page.goto("/", { waitUntil: "networkidle" });
 
@@ -313,8 +320,8 @@ test("sticky header maintains invariant height and zero bounding-rect jitter aft
   expect(monitors.externalRequests).toEqual([]);
 });
 
-test("tablet 768x1024 and intermediate widths render header cleanly with zero overlap and zero horizontal overflow", async ({ page }) => {
-  const monitors = attachRuntimeMonitors(page);
+test("tablet 768x1024 and intermediate widths render header cleanly with zero overlap and zero horizontal overflow", async ({ page, baseURL }) => {
+  const monitors = attachRuntimeMonitors(page, baseURL);
 
   await page.setViewportSize({ width: 768, height: 1024 });
   await page.goto("/", { waitUntil: "networkidle" });
@@ -372,7 +379,7 @@ test("tablet 768x1024 and intermediate widths render header cleanly with zero ov
   expect(monitors.externalRequests).toEqual([]);
 });
 
-test("prerendered HTML, AIO endpoints, SEO metadata, JSON-LD, and strict style-src CSP pass with zero violations", async ({ page }) => {
+test("prerendered HTML, AIO endpoints, SEO metadata, JSON-LD, and strict style-src CSP pass with zero violations", async ({ page, baseURL }) => {
   const rawRes = await page.request.get("/");
   expect(rawRes.status()).toBe(200);
   const rawHtml = await rawRes.text();
@@ -399,11 +406,11 @@ test("prerendered HTML, AIO endpoints, SEO metadata, JSON-LD, and strict style-s
   const llmsText = await (await page.request.get("/llms.txt")).text();
   expect(llmsText).toContain("https://ck.tools/");
   expect(llmsText).toContain("Apache-2.0");
-  expect(llmsText).not.toContain("pkarr.org");
+  expect(llmsText).not.toContain("pkarr" + ".org");
   expect(llmsText).not.toMatch(/[\u2014\u2013\u2192]/);
 
   await page.setViewportSize({ width: 1440, height: 900 });
-  const monitors = attachRuntimeMonitors(page);
+  const monitors = attachRuntimeMonitors(page, baseURL);
   await page.addInitScript(() => {
     window.addEventListener("securitypolicyviolation", (event) => {
       (window as unknown as { __cspViolations?: string[] }).__cspViolations = [
@@ -479,7 +486,7 @@ async function assertCleanFaqCopyAndLayout(page: Page) {
   expect(renderedText).not.toContain("->");
   expect(renderedText).not.toContain("=>");
   expect(renderedText).not.toMatch(/\p{Extended_Pictographic}/u);
-  expect(renderedText).not.toContain("pkarr.org");
+  expect(renderedText).not.toContain("pkarr" + ".org");
 
   const lower = renderedText.toLowerCase();
   for (const banned of ["prototype", "pre-production", "experimental", "not audited", "early preview", "mixup", "open" + "ai"]) {
@@ -497,7 +504,7 @@ async function assertCleanFaqCopyAndLayout(page: Page) {
   expect(danglingAriaControls).toEqual([]);
 }
 
-test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, category filters, and zero CSP violations", async ({ page }) => {
+test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, category filters, and zero CSP violations", async ({ page, baseURL }) => {
   for (const faqPath of ["/faq", "/faq/"]) {
     const res = await page.request.get(faqPath);
     expect(res.status(), `Expected 200 for ${faqPath}`).toBe(200);
@@ -517,7 +524,7 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
       expect(html).toContain(marker);
     }
     expect(html).not.toContain('<div id="root"></div>');
-    expect(html).not.toContain("pkarr.org");
+    expect(html).not.toContain("pkarr" + ".org");
   }
 
   const sitemap = await (await page.request.get("/sitemap.xml")).text();
@@ -528,11 +535,11 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
 
   const llmsFull = await (await page.request.get("/llms-full.txt")).text();
   expect(llmsFull).toContain("https://ck.tools/faq");
-  expect(llmsFull).not.toContain("pkarr.org");
+  expect(llmsFull).not.toContain("pkarr" + ".org");
   expect(llmsFull).not.toMatch(/[\u2014\u2013\u2192]/);
 
   await page.setViewportSize({ width: 1440, height: 900 });
-  const monitors = attachRuntimeMonitors(page);
+  const monitors = attachRuntimeMonitors(page, baseURL);
   await page.addInitScript(() => {
     window.addEventListener("securitypolicyviolation", (event) => {
       (window as unknown as { __cspViolations?: string[] }).__cspViolations = [
@@ -645,8 +652,8 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
   expect(monitors.externalRequests).toEqual([]);
 });
 
-test("shared FAQ links reveal the requested answer, even after a search hides it", async ({ page, context }) => {
-  const monitors = attachRuntimeMonitors(page);
+test("shared FAQ links reveal the requested answer, even after a search hides it", async ({ page, context, baseURL }) => {
+  const monitors = attachRuntimeMonitors(page, baseURL);
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.setViewportSize({ width: 390, height: 844 });
   for (const [id, expected] of [
@@ -670,8 +677,8 @@ test("shared FAQ links reveal the requested answer, even after a search hides it
   expect(monitors).toEqual({ consoleErrors: [], pageErrors: [], externalRequests: [] });
 });
 
-test("client navigation transitions cleanly between / and /faq on desktop and 390x844 mobile", async ({ page }) => {
-  const monitors = attachRuntimeMonitors(page);
+test("client navigation transitions cleanly between / and /faq on desktop and 390x844 mobile", async ({ page, baseURL }) => {
+  const monitors = attachRuntimeMonitors(page, baseURL);
 
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/", { waitUntil: "networkidle" });

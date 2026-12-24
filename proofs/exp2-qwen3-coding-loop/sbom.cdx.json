@@ -1,0 +1,106 @@
+{
+  "bomFormat": "CycloneDX",
+  "components": [
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "dd6d52b15553ee3b3eeaea866ca03ade0be91bc17d41d6c034f6abd5b8cb2a15"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "pubky-docs-corpus",
+      "purl": "pkg:generic/pubky-docs-corpus@0.20.0",
+      "type": "library",
+      "version": "0.20.0"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d1a2f1a80b7cc5dc2ea6314a417e2575758897cdb1c6ebfa6530592eb4390b3e"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "pubky-docs-bm25",
+      "purl": "pkg:generic/pubky-docs-bm25@0.20.0",
+      "type": "library",
+      "version": "0.20.0"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "qwen3-4b-tokenizer",
+      "purl": "pkg:generic/qwen3-4b-tokenizer@4b",
+      "type": "library",
+      "version": "4b"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "55ea2e1f63c4d90eebefb9965b274696baf7adfcf69190609368b3f5c47db7f4"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "ck-bm25-retrieve",
+      "purl": "pkg:generic/ck-bm25-retrieve@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "28c7e9027b06eed73396d3bffce8a3686fe0082ec54ff44141fca92fd6acb51d"
+        }
+      ],
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "name": "agent-skills-smoke-20",
+      "purl": "pkg:generic/agent-skills-smoke-20@0.20.0",
+      "type": "library",
+      "version": "0.20.0"
+    }
+  ],
+  "metadata": {
+    "component": {
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "name": "ck-exp2-v1",
+      "type": "application",
+      "version": "0.1.0"
+    },
+    "timestamp": "2026-12-22T18:06:14Z"
+  },
+  "serialNumber": "urn:uuid:52c190cc-842c-58a9-95aa-0f3ce2e5240d",
+  "specVersion": "1.6",
+  "version": 1
+}

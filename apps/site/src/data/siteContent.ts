@@ -2,6 +2,7 @@
 
 export const SITE_URL = "https://ck.tools";
 export const GITHUB_REPO_URL = "https://github.com/BitcoinErrorLog/common-knowledge";
+export const GITHUB_PROOFS_URL = `${GITHUB_REPO_URL}/tree/main/docs/proofs`;
 export const PUBKY_ORG_URL = "https://pubky.org";
 
 export const ARCHITECTURE_NODES = [
@@ -84,7 +85,7 @@ export const CLI_COMMANDS: CliCommandSpec[] = [
     outputLines: [
       { text: "Runtime:    llama.cpp" },
       { text: "Context:    8,192 tokens" },
-      { text: "Endpoint:   http://127.0.0.1:8787/v1/chat/completions", tone: "accent" },
+      { text: "Endpoint:   http://localhost:8787/v1/chat/completions", tone: "accent" },
       { text: "Access:     Local machine only", tone: "success" },
     ],
   },
@@ -129,4 +130,67 @@ export const THREE_RINGS = [
   ["Core & weights", "First-party code, specifications and trained weights use Apache-2.0. You can study, modify, redistribute and use them commercially under its terms."],
   ["Dependencies & data", "Third-party libraries and datasets retain their licenses. SPDX checks, lockfiles and attribution records keep the inputs auditable."],
   ["Optional acceleration", "Hardware-specific vendor bridges stay outside the core. Default builds and recovery bundles don’t require proprietary GPU plugins."],
+];
+
+export interface VerifiedProofCard {
+  id: string;
+  category: string;
+  metric: string;
+  metricLabel: string;
+  title: string;
+  summary: string;
+  facts: string[];
+  linkLabel: string;
+  href: string;
+}
+
+export const VERIFIED_PROOFS: VerifiedProofCard[] = [
+  {
+    id: "wan-pretraining",
+    category: "Distributed pretraining",
+    metric: "27.46x",
+    metricLabel: "SparseLoCo wire compression",
+    title: "Cross-continent training over home uplinks",
+    summary:
+      "Four operator and consumer GPUs across the US, South Korea and Canada trained a 150M-parameter model over shaped residential links (7.56 to 8.50 Mbps), compressing per-slot updates from 298.1 MB to 10.9 MB using SparseLoCo k=128.",
+    facts: ["5.58 GiB consumer VRAM", "7.56 to 8.50 Mbps uplinks", "4 GPUs (US, KR, CA)"],
+    linkLabel: "Read Experiment 1 report",
+    href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-1-150m-wan.md`,
+  },
+  {
+    id: "churn-and-parity",
+    category: "Fault tolerance & parity",
+    metric: "0.0",
+    metricLabel: "Step-1 replay delta",
+    title: "Live node-kill survival and bit-exact replay",
+    summary:
+      "When a consumer worker was killed mid-round at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step, welcomed a cold-cache rejoin at step 625 and reproduced step-750 checkpoints across 20 GPU continuation steps.",
+    facts: ["22/21/21 post-kill split", "6.03e-6 20-step mean delta", "7.75 GB BEP 52 & BEP 19 verified"],
+    linkLabel: "Inspect signed manifests",
+    href: `${GITHUB_REPO_URL}/tree/main/proofs/exp1-150m-wan`,
+  },
+  {
+    id: "fail-closed-eval",
+    category: "Fail-closed benchmarks",
+    metric: "320",
+    metricLabel: "Evaluation tasks (260 sealed)",
+    title: "Governance that ships retrieval when adapters miss latency",
+    summary:
+      "Across 320 tasks (60 dev, 260 sealed holdouts) in a two-container isolated verifier suite, the Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but incurred +21.64% decode overhead, so the gate shipped a signed offline BM25 docs bundle instead.",
+    facts: ["+20.5 pp accuracy lift", "15% latency cap enforced", "1,182-chunk BM25 pack"],
+    linkLabel: "Read Experiment 2 report",
+    href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md`,
+  },
+  {
+    id: "credible-exit-bundles",
+    category: "Credible Exit drill",
+    metric: "7/7",
+    metricLabel: "Live disconnect gates passed",
+    title: "Verified exit across four severed hosts",
+    summary:
+      "Under kernel nftables severance with zero upstream bytes, independent hosts recovered 10.05 GB over BitTorrent v2 and HTTPS mirrors, verified 20-step checkpoint parity, crawled a fork and reproduced air-gapped Qwen3 4B evaluation (10/20 vs 9/20 published).",
+    facts: ["3 gate receipts offline in git", "19/20 task-level match", "24/24 signed verifier receipts"],
+    linkLabel: "Read Track C report",
+    href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/track-c-credible-exit.md`,
+  },
 ];

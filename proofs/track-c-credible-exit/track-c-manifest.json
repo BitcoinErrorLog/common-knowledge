@@ -1,0 +1,75 @@
+{
+  "schema_version": "common-knowledge.track-c-proof-index.v1",
+  "pinned_commit": "4ed411de15a2d40f24ee3f0e294ec16e6978b2e8",
+  "drill_run_nonce": "ba1ea201c1fc442691bd94be42c0e91cdd6024a2383271e3a2dbffb32cb52643",
+  "bundle_signed_at": 1798122449934716,
+  "verdict": "PASS",
+  "gates_passed": 7,
+  "gates_total": 7,
+  "signers": {
+    "drill_runner": "njjdq9gffwowsgbcp6bxr3gdhbfstfsqi594xf6rgznaugys81yo",
+    "observer_approval": "ynnawciaef9txenu47ns1xjgqdnu5rpw7nsoo5ceakdhafd69cxy",
+    "observer_isolation_runner": "9qo4stfucegz6913h7txruki6p4ghcd14myfnqf9pmgpzzq98q9y",
+    "c07_sandbox_verifier": "bwkgjka65d8mttkbq15zxj6dxr56wchw6pphu9ouxzim8o41d9jo"
+  },
+  "host_isolation_attestations_jcs_blake3": {
+    "clean_exit": "14ceea52d0f402b7e697eea7e612f52a2b45586750052eb70612c78b98139133",
+    "observer": "96cd87700a14bcef68d2cbf807d4ba73292cbc8f387b9159883729f0db20de2e"
+  },
+  "gates": {
+    "C-01": {
+      "recorded_at": 1798111222707677,
+      "bundled_jcs_blake3": "8b8019f759fc21f3ace8afcd178b0461939d5bbe1a30fb38e54c0a964c7c6393",
+      "committed_file": null,
+      "omission_reason": "embeds ephemeral VM IPv4 nftables snapshot"
+    },
+    "C-02": {
+      "recorded_at": 1798114154137734,
+      "bundled_jcs_blake3": "a3f856bd47c380f062b378bf556c42cb196fc9e3312e6fa55bc9c7b9964b77d0",
+      "committed_file": null,
+      "omission_reason": "embeds ephemeral community mirror IPv4 endpoints"
+    },
+    "C-03": {
+      "recorded_at": 1798115266347046,
+      "bundled_jcs_blake3": "e47abc8be6a5d38667e439a55bbfb8530a03d2acf446ed1f67917d2468625523",
+      "committed_file": "bound_c03_receipt.json"
+    },
+    "C-04": {
+      "recorded_at": 1798115272314034,
+      "bundled_jcs_blake3": "f86af8b25d32dbc7dcfa72e82b4110bc7dfcd697846d8f94a9fb88f1ea09e743",
+      "committed_file": "bound_c04_receipt.json"
+    },
+    "C-05": {
+      "recorded_at": 1798115314866876,
+      "bundled_jcs_blake3": "9add1ffea14dedf6f630e8d78916e86802b97c254515b1a29752ea7f4edf6375",
+      "committed_file": null,
+      "omission_reason": "embeds ephemeral community mirror IPv4 endpoints"
+    },
+    "C-06": {
+      "recorded_at": 1798117309271342,
+      "bundled_jcs_blake3": "99e4ccfa29f660678ebb22fdacafe7254849f660c26b92b43b17bc004ad8380c",
+      "committed_file": null,
+      "committed_sub_artifact": "c06_observer_approval.json",
+      "observer_approval_jcs_blake3": "8a8a1e404929548684f5a6995ec241787de162de49f6a06d66946816d3fb4a14",
+      "omission_reason": "full receipt embeds ephemeral mirror IPv4 in fork chain URLs"
+    },
+    "C-07": {
+      "recorded_at": 1798122431642776,
+      "bundled_jcs_blake3": "3ae830166b76d972a1b49fe9b1b1b3b24adcf4f3800867d5864330a4c668429e",
+      "committed_file": "bound_c07_receipt.json",
+      "canonical_task_receipts_file": "c07_task_receipts_canonical.json",
+      "canonical_task_receipts_jcs_blake3": "3a4a370d9f375ce12c6ba90849e9826a96ba5f8afefcd3e3c2e665b522badf5e"
+    }
+  },
+  "c07_summary": {
+    "ctx_4096_tasks": 20,
+    "multi_ctx_probes": 4,
+    "clean_exit_pass_count": 10,
+    "ts_pass_count": 8,
+    "rust_pass_count": 2,
+    "published_pass_count": 9,
+    "abs_pass_delta": 1,
+    "exact_task_matches": 19,
+    "canonical_sandbox_receipts_verified": 24
+  }
+}

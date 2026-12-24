@@ -122,9 +122,10 @@ export const FAQ_ITEMS: FaqItem[] = [
     question: "How can GPUs train together over home internet connections?",
     paragraphs: [
       "With `DiLoCo`, a worker takes many local training steps before sending an update. For example, a run can use 125 or 500 local steps per round rather than synchronizing at every step.",
-      "`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. The savings depend on the model, update size and connection speed.",
+      "`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. In Experiment 1 across four cross-continent GPUs on shaped residential uplinks (7.56 to 8.50 Mbps), `SparseLoCo k=128` delivered 27.46x wire byte compression (298.1 MB to 10.9 MB per slot) while keeping consumer VRAM at 5.58 GiB.",
     ],
     tags: ["DiLoCo", "SparseLoCo", "top-k + Error Feedback", "Bandwidth"],
+    links: [{ label: "Read Experiment 1 proof report", href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-1-150m-wan.md` }],
   },
   {
     id: "volunteer-gpu-drops-mid-round",
@@ -142,9 +143,10 @@ export const FAQ_ITEMS: FaqItem[] = [
     question: "Can I train domain-specific adapters, RAG corpora, or post-training stages as well as base models?",
     paragraphs: [
       "Yes. Common Knowledge runs base pretraining (`ck diloco`), distributed or single-GPU SFT and preference post-training (`ck lora`), deterministic float64 CPU adapter merging (`ck merge` using `dare_ties` with minimum retained energy guardrails), verifiable `.tok16` datasets, bundled offline `BM25` knowledge packs (`ck bm25`), and deterministic `GGUF` packaging inside one signed provenance graph.",
-      "Under `OL10` and `OL12`, candidate LoRA adapters must prove statistically significant paired gains and bounded decode latency over `base + docs` on held-out evaluations; when retrieval alone wins or matches, Common Knowledge ships a signed `documentation_bundle` `ReleaseRecord` rather than adding unnecessary adapter overhead.",
+      "Under `OL10` and `OL12`, candidate LoRA adapters must prove statistically significant paired gains and bounded decode latency over `base + docs` on held-out evaluations. In Experiment 2 across 320 evaluation tasks (260 sealed holdouts), the candidate adapter cleared accuracy (+20.5 pp) and non-regression floors but incurred +21.64% unmerged decode latency overhead (above the 15% cap), so the gate shipped a signed `documentation_bundle` `ReleaseRecord` with an offline 1,182-chunk BM25 retrieval pack instead.",
     ],
     tags: ["ck diloco", "ck lora", "ck merge", "BM25 Packs", "GGUF Packaging"],
+    links: [{ label: "Read Experiment 2 proof report", href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md` }],
   },
   {
     id: "why-no-native-token-or-blockchain",

@@ -8,6 +8,7 @@ import { Header } from "./components/Header";
 import { HeroArchitecture } from "./components/HeroArchitecture";
 import { ArrowIcon, BrandMark } from "./components/Icons";
 import { ThreeRingsSection } from "./components/ThreeRingsSection";
+import { VerifiedProofsSection } from "./components/VerifiedProofsSection";
 import { FAQ_PAGE_META } from "./data/faqContent";
 import { GITHUB_REPO_URL, PRODUCT_PILLARS, PUBKY_ORG_URL, SITE_URL } from "./data/siteContent";
 import { normalizeRoute, parseInternalHref, scrollToTarget } from "./lib/router";
@@ -106,6 +107,7 @@ export function App({ initialPath }: AppProps) {
             </section>
             <CredibleExitExplorer />
             <ThreeRingsSection />
+            <VerifiedProofsSection />
             <section className="section" aria-labelledby="faq-callout-heading">
               <div className="container callout">
                 <h2 id="faq-callout-heading">How does it <em>all fit together?</em></h2>
@@ -123,6 +125,7 @@ export function App({ initialPath }: AppProps) {
             <BrandMark /> Common Knowledge
           </a>
           <nav aria-label="Footer navigation">
+            <a href="/#proofs" onClick={(event) => navigate("/#proofs", event)}>Proofs</a>
             <a href="/#open-source" onClick={(event) => navigate("/#open-source", event)}>Apache-2.0</a>
             <a href="/faq" onClick={(event) => navigate("/faq", event)}>FAQ</a>
             <a href={PUBKY_ORG_URL}>Pubky</a>
