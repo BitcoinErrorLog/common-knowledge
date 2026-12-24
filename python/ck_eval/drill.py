@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import ipaddress, math, re
+import copy, hmac, ipaddress, math, re, secrets, time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -23,6 +23,8 @@ from ck_eval.benchmark import resolve_schemas_dir
 
 OPERATOR_APPROVAL_SIG_DOMAIN = b"common-knowledge-fork-approval-v1\x00"
 HOST_ISOLATION_SIG_DOMAIN = b"common-knowledge-host-isolation-v1\x00"
+DRILL_GATE_RECEIPT_SIG_DOMAIN = b"common-knowledge-drill-gate-receipt-v1\x00"
+DRILL_BUNDLE_SIG_DOMAIN = b"common-knowledge-drill-bundle-v1\x00"
 
 SYNONYM_DOMAINS: tuple[str, ...] = (
     "homeserver.pubky.app", "nexus.pubky.app", "nexus-scout.pubky.app",
@@ -70,6 +72,16 @@ _CHAIN_SCHEMA_MAP: dict[str, str] = {
     "new_dataset": "common-knowledge.dataset.v1.schema.json",
 }
 _DOMAIN_RE, _DIGEST_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z"), re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_DRILL_NONCE_RE = re.compile(r"\A[0-9a-f]{32,128}\Z")
+_GATE_SIG_KEYS: frozenset[str] = frozenset({"alg", "signer", "canonicalization", "sig"})
+_BUNDLE_SIG_KEYS: frozenset[str] = frozenset({
+    "schema_version", "c01_attestation_blake3", "drill_run_nonce", "signed_at",
+    "gate_digests", "alg", "signer", "canonicalization", "sig",
+})
+_BOUND_GATES: tuple[str, ...] = ("C-02", "C-03", "C-04", "C-05", "C-06", "C-07")
+MAX_FUTURE_SKEW_MICROS: int = 60 * 1_000_000
+DEFAULT_MAX_DRILL_AGE_SECONDS: int = 86_400
 
 
 class DrillContractError(ValueError):
@@ -767,6 +779,130 @@ def verify_fork_record_and_observer_approval(
     return (not errors), errors
 
 
+def compute_host_isolation_attestation_blake3(attestation: Mapping[str, Any]) -> str:
+    """Compute canonical BLAKE3 digest over a closed-world signed HostIsolationAttestation."""
+    if not isinstance(attestation, Mapping) or set(attestation.keys()) != _HOST_ISO_KEYS:
+        raise DrillContractError("HostIsolationAttestation failed closed-world schema key check")
+    return blake3.blake3(canonicalize_jcs(dict(attestation))).hexdigest()
+
+
+def _sign_gate_receipt(gid: str, gate_body: Mapping[str, Any], runner_seed_hex: str) -> dict[str, Any]:
+    seed = bytes.fromhex(runner_seed_hex)
+    signer = z32_encode(ed25519_pubkey_from_seed(seed))
+    unsigned = {k: v for k, v in gate_body.items() if k != "gate_signature"}
+    sig = b64url_encode_nopad(
+        ed25519_sign(seed, DRILL_GATE_RECEIPT_SIG_DOMAIN + gid.encode("ascii") + b"\x00" + canonicalize_jcs(unsigned))
+    )
+    return {"alg": "Ed25519", "signer": signer, "canonicalization": "JCS-RFC8785", "sig": sig}
+
+
+def _verify_gate_signature(
+    gid: str,
+    gate_body: Mapping[str, Any],
+    trusted_drill_runner_pubkeys: frozenset[str] | set[str],
+) -> tuple[bool, str | None]:
+    sig_obj = gate_body.get("gate_signature")
+    if not isinstance(sig_obj, Mapping) or set(sig_obj.keys()) != _GATE_SIG_KEYS:
+        return False, f"{gid}: malformed gate_signature envelope"
+    signer = sig_obj.get("signer")
+    if (
+        sig_obj.get("alg") != "Ed25519"
+        or sig_obj.get("canonicalization") != "JCS-RFC8785"
+        or not isinstance(signer, str)
+        or signer not in trusted_drill_runner_pubkeys
+    ):
+        return False, f"{gid}: untrusted or invalid gate_signature signer/alg"
+    try:
+        unsigned = {k: v for k, v in gate_body.items() if k != "gate_signature"}
+        ed25519_verify_strict(
+            z32_decode(signer, 32),
+            decode_canonical_ed25519_sig(str(sig_obj["sig"])),
+            DRILL_GATE_RECEIPT_SIG_DOMAIN + gid.encode("ascii") + b"\x00" + canonicalize_jcs(unsigned),
+        )
+    except Exception as exc:
+        return False, f"{gid}: gate_signature Ed25519 verification failed: {exc}"
+    return True, None
+
+
+def compute_c01_receipt_blake3(c1_receipt: Mapping[str, Any]) -> str:
+    """Compute canonical BLAKE3 digest over the full signed C-01 receipt (outer claims + signature)."""
+    if not isinstance(c1_receipt, Mapping) or "gate_signature" not in c1_receipt:
+        raise DrillContractError("C-01 receipt must be a mapping containing gate_signature")
+    return blake3.blake3(canonicalize_jcs(dict(c1_receipt))).hexdigest()
+
+
+def bind_drill_receipts(
+    receipts: Mapping[str, Any],
+    *,
+    runner_seed_hex: str | None = None,
+    drill_run_nonce: str | None = None,
+    gate_timestamps: Mapping[str, int] | None = None,
+    signed_at: int | None = None,
+) -> dict[str, Any]:
+    """Cryptographically bind and sign Track C C-01..C-07 receipts + mandatory bundle_signature."""
+    if not isinstance(receipts, Mapping) or not isinstance(receipts.get("C-01"), Mapping):
+        raise DrillContractError("receipts must be a mapping containing C-01")
+    out: dict[str, Any] = copy.deepcopy(dict(receipts))
+    c1 = out["C-01"]
+    host_iso_b3 = compute_host_isolation_attestation_blake3(c1.get("host_isolation_attestation") or {})
+    base_ts = c1["host_isolation_attestation"].get("captured_at")
+    if not _is_int(base_ts) or base_ts < MIN_TIMESTAMP_MICROS:
+        raise DrillContractError("C-01 host_isolation_attestation.captured_at must be valid Unix micros")
+
+    nonce = secrets.token_hex(32) if drill_run_nonce is None else drill_run_nonce
+    if not isinstance(nonce, str) or not _DRILL_NONCE_RE.match(nonce):
+        raise DrillContractError("drill_run_nonce must be 32..128 lowercase hex characters")
+
+    ts_map = dict(gate_timestamps or {})
+    c1_ts = ts_map.get("C-01", base_ts)
+    if not _is_int(c1_ts) or c1_ts < base_ts:
+        raise DrillContractError("C-01 recorded_at must be integer >= host_isolation_attestation.captured_at")
+    c1["host_isolation_attestation_blake3"] = host_iso_b3
+    c1["drill_run_nonce"] = nonce
+    c1["recorded_at"] = c1_ts
+    c1.pop("gate_signature", None)
+    if runner_seed_hex is not None:
+        c1["gate_signature"] = _sign_gate_receipt("C-01", c1, runner_seed_hex)
+    c01_signed_b3 = blake3.blake3(canonicalize_jcs(dict(c1))).hexdigest()
+    prev_ts = c1_ts
+
+    for gid in _BOUND_GATES:
+        sec = out.get(gid)
+        if not isinstance(sec, dict):
+            raise DrillContractError(f"receipts missing gate object {gid}")
+        gts = ts_map.get(gid, prev_ts + 1_000_000)
+        if not _is_int(gts) or gts < prev_ts:
+            raise DrillContractError(f"{gid} recorded_at ({gts!r}) must be monotonically >= {prev_ts}")
+        sec["c01_attestation_blake3"] = c01_signed_b3
+        sec["drill_run_nonce"] = nonce
+        sec["recorded_at"] = gts
+        sec.pop("gate_signature", None)
+        prev_ts = gts
+        if runner_seed_hex is not None:
+            sec["gate_signature"] = _sign_gate_receipt(gid, sec, runner_seed_hex)
+
+    if runner_seed_hex is not None:
+        seed = bytes.fromhex(runner_seed_hex)
+        signer = z32_encode(ed25519_pubkey_from_seed(seed))
+        bundle_ts = prev_ts if signed_at is None else signed_at
+        if not _is_int(bundle_ts) or bundle_ts < prev_ts:
+            raise DrillContractError(f"bundle signed_at ({bundle_ts!r}) must be integer >= {prev_ts}")
+        gate_digests = {gid: blake3.blake3(canonicalize_jcs(out[gid])).hexdigest() for gid in REQUIRED_GATES}
+        unsigned_bundle = {
+            "schema_version": "common-knowledge.drill-bundle-sig.v1",
+            "c01_attestation_blake3": c01_signed_b3,
+            "drill_run_nonce": nonce,
+            "signed_at": bundle_ts,
+            "gate_digests": gate_digests,
+            "alg": "Ed25519",
+            "signer": signer,
+            "canonicalization": "JCS-RFC8785",
+        }
+        sig = b64url_encode_nopad(ed25519_sign(seed, DRILL_BUNDLE_SIG_DOMAIN + canonicalize_jcs(unsigned_bundle)))
+        out["bundle_signature"] = {**unsigned_bundle, "sig": sig}
+    return out
+
+
 def _check_bools(section: Mapping[str, Any], keys: Sequence[str], errs: list[str], prefix: str) -> None:
     for k in keys:
         if section.get(k) is not True:
@@ -778,8 +914,12 @@ def verify_drill_receipts(
     trusted_drill_runner_pubkeys: frozenset[str] | set[str],
     authorized_observer_pubkeys: frozenset[str] | set[str],
     schemas_dir: Path | None = None,
+    expected_drill_run_nonce: str | None = None,
+    max_age_seconds: int | None = None,
+    now_micros: int | None = None,
+    allow_historical_replay: bool = False,
 ) -> DrillScorecard:
-    """Fail-closed Track C C-01..C-07 verifier requiring signed HostIsolationAttestation and signed OperatorForkApproval."""
+    """Fail-closed Track C C-01..C-07 verifier enforcing signed C-01 outer claims, mandatory bundle_signature, live nonce/freshness by default, and per-gate Ed25519 signatures."""
     if not isinstance(receipts, Mapping):
         return DrillScorecard(False, {g: False for g in REQUIRED_GATES}, {"root": ["receipts must be an object"]})
     try:
@@ -789,6 +929,11 @@ def verify_drill_receipts(
 
     gate_pass: dict[str, bool] = {}
     gate_errs: dict[str, list[str]] = {}
+    c1_state: dict[str, Any] = {"c01_b3": None, "nonce": None, "captured_at": None, "prev_ts": None, "c1_recorded_at": None}
+    bundle_errs: list[str] = []
+    freshness_errs: list[str] = []
+    bundle_verified = False
+    bundle_signed_at: int | None = None
 
     def _run_gate(gid: str, fn: Any) -> None:
         errs: list[str] = []
@@ -805,14 +950,136 @@ def verify_drill_receipts(
         ports = set(c1["blocked_ports_enforced"]) if isinstance(c1.get("blocked_ports_enforced"), list) else set()
         if missing := sorted(set(REQUIRED_BLOCKED_PORTS) - ports):
             e.append(f"C-01: missing default-drop ports {missing}")
+        att = c1.get("host_isolation_attestation") or {}
         ok_iso, iso_e = verify_host_isolation_attestation(
-            c1.get("host_isolation_attestation") or {}, config=config,
-            trusted_drill_runner_pubkeys=trusted_drill_runner_pubkeys,
+            att, config=config, trusted_drill_runner_pubkeys=trusted_drill_runner_pubkeys,
         )
+        cap_at: int | None = None
         if not ok_iso:
             e.extend(f"C-01: {m}" for m in iso_e)
+        else:
+            host_iso_b3 = compute_host_isolation_attestation_blake3(att)
+            cap_at = int(att["captured_at"])
+            c1_state["captured_at"] = cap_at
+            decl_b3 = c1.get("host_isolation_attestation_blake3")
+            if not isinstance(decl_b3, str) or not _HEX64_RE.match(decl_b3) or not hmac.compare_digest(decl_b3, host_iso_b3):
+                e.append("C-01: missing or mismatched host_isolation_attestation_blake3")
+
+        rec_ts = c1.get("recorded_at")
+        if not _is_int(rec_ts) or rec_ts < MIN_TIMESTAMP_MICROS:
+            e.append("C-01: missing or invalid integer recorded_at timestamp")
+        elif cap_at is not None and rec_ts < cap_at:
+            e.append("C-01: recorded_at must be integer >= host_isolation_attestation.captured_at")
+        else:
+            c1_state["prev_ts"] = rec_ts
+            c1_state["c1_recorded_at"] = rec_ts
+
+        nonce = c1.get("drill_run_nonce")
+        if not isinstance(nonce, str) or not _DRILL_NONCE_RE.match(nonce):
+            e.append("C-01: missing or malformed drill_run_nonce (requires 32..128 lowercase hex)")
+        else:
+            c1_state["nonce"] = nonce
+
+        if "gate_signature" not in c1:
+            e.append("C-01: missing mandatory Ed25519 gate_signature over full C-01 outer claims")
+        else:
+            ok_gs, gs_err = _verify_gate_signature("C-01", c1, trusted_drill_runner_pubkeys)
+            if not ok_gs:
+                e.append(gs_err or "C-01: invalid gate_signature")
+            elif ok_iso:
+                c1_state["c01_b3"] = blake3.blake3(canonicalize_jcs(dict(c1))).hexdigest()
+
+    def _verify_bundle_sig() -> None:
+        nonlocal bundle_verified, bundle_signed_at
+        bsig = receipts.get("bundle_signature")
+        if bsig is None:
+            bundle_errs.append("bundle_signature: missing mandatory top-level Ed25519 bundle_signature")
+            return
+        if not isinstance(bsig, Mapping) or set(bsig.keys()) != _BUNDLE_SIG_KEYS:
+            bundle_errs.append("bundle_signature: failed closed-world schema key check")
+            return
+        if bsig.get("schema_version") != "common-knowledge.drill-bundle-sig.v1" or bsig.get("alg") != "Ed25519" or bsig.get("canonicalization") != "JCS-RFC8785":
+            bundle_errs.append("bundle_signature: invalid schema_version, alg, or canonicalization")
+            return
+        signer = bsig.get("signer")
+        if not isinstance(signer, str) or signer not in trusted_drill_runner_pubkeys:
+            bundle_errs.append(f"bundle_signature: untrusted signer {signer!r}")
+            return
+        exp_b3, exp_nonce, cap_at = c1_state["c01_b3"], c1_state["nonce"], c1_state["captured_at"]
+        if exp_b3 is None or not isinstance(bsig.get("c01_attestation_blake3"), str) or not hmac.compare_digest(bsig["c01_attestation_blake3"], exp_b3):
+            bundle_errs.append("bundle_signature: c01_attestation_blake3 mismatch")
+            return
+        if exp_nonce is None or not isinstance(bsig.get("drill_run_nonce"), str) or not hmac.compare_digest(bsig["drill_run_nonce"], exp_nonce):
+            bundle_errs.append("bundle_signature: drill_run_nonce mismatch")
+            return
+        s_at = bsig.get("signed_at")
+        c1_rec = c1_state["c1_recorded_at"]
+        if not _is_int(s_at) or cap_at is None or s_at < cap_at or (c1_rec is not None and s_at < c1_rec):
+            bundle_errs.append("bundle_signature: signed_at must be integer >= C-01 captured_at and recorded_at")
+            return
+        gdigs = bsig.get("gate_digests")
+        if not isinstance(gdigs, Mapping) or set(gdigs.keys()) != set(REQUIRED_GATES):
+            bundle_errs.append("bundle_signature: gate_digests must cover exact gates C-01..C-07")
+            return
+        for gid in REQUIRED_GATES:
+            sec = receipts.get(gid)
+            if not isinstance(sec, Mapping):
+                bundle_errs.append(f"bundle_signature: missing gate {gid} for digest binding")
+                return
+            actual_d = blake3.blake3(canonicalize_jcs(dict(sec))).hexdigest()
+            exp_d = gdigs.get(gid)
+            if not isinstance(exp_d, str) or not _HEX64_RE.match(exp_d) or not hmac.compare_digest(actual_d, exp_d):
+                bundle_errs.append(f"bundle_signature: tampered gate digest mismatch for {gid}")
+                return
+        try:
+            unsigned_bundle = {k: v for k, v in bsig.items() if k != "sig"}
+            ed25519_verify_strict(
+                z32_decode(signer, 32),
+                decode_canonical_ed25519_sig(str(bsig["sig"])),
+                DRILL_BUNDLE_SIG_DOMAIN + canonicalize_jcs(unsigned_bundle),
+            )
+        except Exception as exc:
+            bundle_errs.append(f"bundle_signature: Ed25519 verification failed: {exc}")
+            return
+        bundle_verified = True
+        bundle_signed_at = s_at
+
+    def _verify_bound_gate_header(gid: str, sec: Mapping[str, Any], e: list[str]) -> None:
+        exp_b3, exp_nonce, cap_at, prev_ts = c1_state["c01_b3"], c1_state["nonce"], c1_state["captured_at"], c1_state["prev_ts"]
+        got_b3 = sec.get("c01_attestation_blake3")
+        if exp_b3 is None:
+            e.append(f"{gid}: cannot bind c01_attestation_blake3 because signed C-01 verification failed")
+        elif not isinstance(got_b3, str) or not _HEX64_RE.match(got_b3) or not hmac.compare_digest(got_b3, exp_b3):
+            e.append(f"{gid}: missing or mismatched c01_attestation_blake3")
+
+        got_nonce = sec.get("drill_run_nonce")
+        if exp_nonce is None or not isinstance(got_nonce, str) or not _DRILL_NONCE_RE.match(got_nonce) or not hmac.compare_digest(got_nonce, exp_nonce):
+            e.append(f"{gid}: missing or mismatched drill_run_nonce")
+
+        rec_ts = sec.get("recorded_at")
+        if not _is_int(rec_ts) or rec_ts < MIN_TIMESTAMP_MICROS:
+            e.append(f"{gid}: missing or invalid integer recorded_at timestamp")
+        else:
+            if cap_at is not None and rec_ts < cap_at:
+                e.append(f"{gid}: recorded_at ({rec_ts}) precedes C-01 captured_at ({cap_at})")
+            if prev_ts is not None and rec_ts < prev_ts:
+                e.append(f"{gid}: non-monotonic recorded_at ({rec_ts} < {prev_ts})")
+            else:
+                c1_state["prev_ts"] = rec_ts
+            if bundle_signed_at is not None and rec_ts > bundle_signed_at:
+                e.append(f"{gid}: recorded_at ({rec_ts}) exceeds bundle_signature.signed_at ({bundle_signed_at})")
+
+        if "gate_signature" not in sec:
+            e.append(f"{gid}: missing mandatory Ed25519 gate_signature")
+        else:
+            ok_gs, gs_err = _verify_gate_signature(gid, sec, trusted_drill_runner_pubkeys)
+            if not ok_gs:
+                e.append(gs_err or f"{gid}: invalid gate_signature")
+        if not bundle_verified:
+            e.append(f"{gid}: mandatory top-level bundle_signature missing or invalid")
 
     def _c2(c2: Mapping[str, Any], e: list[str]) -> None:
+        _verify_bound_gate_header("C-02", c2, e)
         _check_bools(c2, ("indexer_crawl_verified", "cold_start_manifest_verified", "strict_ed25519_jcs_verified"), e, "C-02")
         if c2.get("libtorrent_enable_dht") is not False: e.append("C-02: libtorrent enable_dht must be false")
         if not (_is_int(c2.get("hermetic_dht_seeder_count")) and c2["hermetic_dht_seeder_count"] >= 2): e.append("C-02: hermetic_dht_seeder_count >= 2 required")
@@ -820,14 +1087,17 @@ def verify_drill_receipts(
         if c2.get("synonym_relays_contacted") != 0: e.append("C-02: synonym_relays_contacted must be 0")
 
     def _c3(c3: Mapping[str, Any], e: list[str]) -> None:
+        _verify_bound_gate_header("C-03", c3, e)
         _check_bools(c3, ("bt_v2_retrieved", "https_bep19_mirror_retrieved", "bt_https_byte_identical", "one_byte_corruption_rejected", "exp1_bundle_complete", "exp2_bundle_complete"), e, "C-03")
 
     def _c4(c4: Mapping[str, Any], e: list[str]) -> None:
+        _verify_bound_gate_header("C-04", c4, e)
         _check_bools(c4, ("pieces_root_verified", "sha256_blake3_verified", "bundle_merkle_verified", "zero_pickle_verified", "sbom_verified"), e, "C-04")
         if c4.get("banned_extensions_count") != 0 or c4.get("ol9_spdx_violations") != 0:
             e.append("C-04: banned_extensions_count and ol9_spdx_violations must be 0")
 
     def _c5(c5: Mapping[str, Any], e: list[str]) -> None:
+        _verify_bound_gate_header("C-05", c5, e)
         _check_bools(c5, ("a_v3_passed", "a_v4_passed"), e, "C-05")
         if not (_is_finite_num(c5.get("a_v4_neg_prev_shift")) and float(c5["a_v4_neg_prev_shift"]) >= 1e-2): e.append("C-05: A-V4-NEG (s-1) >= 1e-2 required")
         if not (_is_finite_num(c5.get("a_v4_neg_next_shift")) and float(c5["a_v4_neg_next_shift"]) >= 1e-2): e.append("C-05: A-V4-NEG (s+1) >= 1e-2 required")
@@ -844,6 +1114,7 @@ def verify_drill_receipts(
                     e.append(f"C-05: {prof} {mk} outside [0, {lim}]")
 
     def _c6(c6: Mapping[str, Any], e: list[str]) -> None:
+        _verify_bound_gate_header("C-06", c6, e)
         _check_bools(c6, ("open_reg_signup_without_synonym", "pkarr_published_via_ck_dht"), e, "C-06")
         ok_fk, fk_e = verify_fork_record_and_observer_approval(
             c6.get("fork_record") or {}, c6.get("observer_approval") or {},
@@ -853,6 +1124,7 @@ def verify_drill_receipts(
         if not ok_fk: e.extend(f"C-06: {m}" for m in fk_e)
 
     def _c7(c7: Mapping[str, Any], e: list[str]) -> None:
+        _verify_bound_gate_header("C-07", c7, e)
         _check_bools(c7, ("air_gapped_network_none", "internal_bridge_isolated", "zero_external_sockets", "zero_account_login_prompts", "bundled_bm25_prompt_reconstructed", "admin_port_6288_unreachable_from_candidate", "postgres_5432_unreachable_from_candidate"), e, "C-07")
         ctxs = set(c7["context_lengths_verified"]) if isinstance(c7.get("context_lengths_verified"), list) else set()
         if not {2048, 4096, 8192}.issubset(ctxs): e.append("C-07: must verify {2048, 4096, 8192}")
@@ -862,6 +1134,61 @@ def verify_drill_receipts(
         elif abs(sp - pp) > 1:
             e.append(f"C-07: smoke_pass_count ({sp}) diverges from published_pass_count ({pp}) by > 1")
 
-    for gid, fn in (("C-01", _c1), ("C-02", _c2), ("C-03", _c3), ("C-04", _c4), ("C-05", _c5), ("C-06", _c6), ("C-07", _c7)):
+    _run_gate("C-01", _c1)
+    _verify_bundle_sig()
+    for gid, fn in (("C-02", _c2), ("C-03", _c3), ("C-04", _c4), ("C-05", _c5), ("C-06", _c6), ("C-07", _c7)):
         _run_gate(gid, fn)
-    return DrillScorecard(all(gate_pass.get(g, False) for g in REQUIRED_GATES), gate_pass, {k: v for k, v in gate_errs.items() if v})
+
+    if not isinstance(allow_historical_replay, bool):
+        freshness_errs.append("allow_historical_replay must be a boolean")
+        hist_opt_in = False
+    else:
+        hist_opt_in = allow_historical_replay
+
+    if expected_drill_run_nonce is None:
+        if not hist_opt_in:
+            freshness_errs.append(
+                "missing expected_drill_run_nonce (pass expected_drill_run_nonce or explicit allow_historical_replay=True for static historical fixtures)"
+            )
+    elif not isinstance(expected_drill_run_nonce, str) or not _DRILL_NONCE_RE.match(expected_drill_run_nonce):
+        freshness_errs.append("expected_drill_run_nonce must be 32..128 lowercase hex characters")
+    elif c1_state["nonce"] is None or not hmac.compare_digest(c1_state["nonce"], expected_drill_run_nonce):
+        freshness_errs.append("drill_run_nonce does not match expected_drill_run_nonce (replay rejected)")
+
+    effective_max_age = (
+        (DEFAULT_MAX_DRILL_AGE_SECONDS if max_age_seconds is None else max_age_seconds)
+        if not hist_opt_in
+        else max_age_seconds
+    )
+    if effective_max_age is not None:
+        if not _is_int(effective_max_age) or effective_max_age < 0:
+            freshness_errs.append("max_age_seconds must be a non-negative integer")
+        else:
+            ref_now = int(time.time() * 1_000_000) if now_micros is None else now_micros
+            if not _is_int(ref_now) or ref_now < MIN_TIMESTAMP_MICROS:
+                freshness_errs.append("now_micros must be a valid Unix microsecond timestamp")
+            else:
+                max_age_us = effective_max_age * 1_000_000
+                cap_at = c1_state["captured_at"]
+                if cap_at is None or (ref_now - cap_at) > max_age_us:
+                    freshness_errs.append(f"C-01 captured_at exceeds max_age_seconds={effective_max_age} (stale bundle rejected)")
+                elif cap_at > ref_now + MAX_FUTURE_SKEW_MICROS:
+                    freshness_errs.append("C-01 captured_at exceeds future clock-skew tolerance (60s)")
+                if bundle_signed_at is None or (ref_now - bundle_signed_at) > max_age_us:
+                    freshness_errs.append(f"bundle_signature.signed_at exceeds max_age_seconds={effective_max_age} (stale bundle rejected)")
+                elif bundle_signed_at > ref_now + MAX_FUTURE_SKEW_MICROS:
+                    freshness_errs.append("bundle_signature.signed_at exceeds future clock-skew tolerance (60s)")
+
+    all_errs = {k: v for k, v in gate_errs.items() if v}
+    if bundle_errs:
+        all_errs["bundle_signature"] = bundle_errs
+    if freshness_errs:
+        all_errs["freshness"] = freshness_errs
+    return DrillScorecard(
+        all(gate_pass.get(g, False) for g in REQUIRED_GATES) and not bundle_errs and not freshness_errs,
+        gate_pass,
+        all_errs,
+    )
+
+
+verify_drill_report = verify_drill_receipts

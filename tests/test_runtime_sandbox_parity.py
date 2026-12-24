@@ -295,12 +295,22 @@ def test_sandbox_podman_tmpfs_u_flag_and_security_invariants(tmp_path: Path) -> 
     od, mp, pd = tmp_path / "oracle", tmp_path / "oracle.sha256.json", tmp_path / "patch"
     (od / "maintenance").mkdir(parents=True)
     (od / "maintenance" / "verify.mjs").write_text("console.log('ok');\n", encoding="utf-8")
+    (od / "verifier_assertions.json").write_text(json.dumps({
+        "schema_version": 1, "task_id": "net-parity-2", "expected_exit_code": 0,
+        "assertions_run": 2, "required_files": ["maintenance/verify.mjs"], "require_admin_loopback": True,
+    }) + "\n", encoding="utf-8")
     mp.write_text("{}", encoding="utf-8"); pd.mkdir()
+    vk = tmp_path / "verdict.key"; vk.write_text("a" * 64 + "\n", encoding="utf-8"); os.chmod(vk, 0o400)
 
-    net_plan = build_sandbox_plan(SandboxConfig("net-parity-1", "pubky_testnet", "rust", od), oracle_manifest_path=mp, staged_patch_dir=pd)
+    net_plan = build_sandbox_plan(
+        SandboxConfig("net-parity-1", "pubky_testnet", "rust", od),
+        oracle_manifest_path=mp, staged_patch_dir=pd, verdict_key_path=vk,
+        candidate_patch_sha256="b" * 64, candidate_image_digest=IMG_DIGEST,
+    )
     assert net_plan.network_create_cmd and "--internal" in net_plan.network_create_cmd and net_plan.verifier_cmd is not None
+    assert net_plan.verifier_verdict_emit_cmd is not None and "--evaluate" in net_plan.verifier_verdict_emit_cmd
     ver_tmpfs, cand_tmpfs = _tmpfs_args(net_plan.verifier_cmd), _tmpfs_args(net_plan.candidate_cmd)
-    assert len(ver_tmpfs) == 4 and len(cand_tmpfs) == 3
+    assert len(ver_tmpfs) == 5 and len(cand_tmpfs) == 3
 
     for mount in (*ver_tmpfs, *cand_tmpfs):
         assert "uid=" not in mount and "gid=" not in mount and ":rw," in mount and "nosuid" in mount and "nodev" in mount and "size=" in mount
@@ -308,6 +318,8 @@ def test_sandbox_podman_tmpfs_u_flag_and_security_invariants(tmp_path: Path) -> 
     assert not any("/var/lib/postgresql/data" in m for m in ver_tmpfs)
     assert any(m.startswith("/run/postgresql:") and "noexec" in m and m.endswith(",U") for m in ver_tmpfs)
     assert any(m.startswith("/var/lib/pubky-testnet:") and "noexec" in m and m.endswith(",U") for m in ver_tmpfs)
+    assert any(m.startswith("/run/ck-verdict:") and "noexec" in m and "mode=0700" in m and m.endswith(",U") for m in ver_tmpfs)
+    assert not any("/run/ck-verdict" in m for m in cand_tmpfs)
     assert any(m.startswith("/workspace/work:") and m.endswith(",U") for m in cand_tmpfs)
     assert any(m.startswith("/workspace/target:") and m.endswith(",U") for m in cand_tmpfs)
     for cmd, uid in ((net_plan.verifier_cmd, VERIFIER_UID), (net_plan.candidate_cmd, CANDIDATE_UID)):
@@ -317,16 +329,40 @@ def test_sandbox_podman_tmpfs_u_flag_and_security_invariants(tmp_path: Path) -> 
     cpu_plan = build_sandbox_plan(SandboxConfig("cpu-parity-1", "pure_cpu", "typescript", od), oracle_manifest_path=mp, staged_patch_dir=pd)
     assert cpu_plan.verifier_cmd is None and cpu_plan.candidate_cmd[cpu_plan.candidate_cmd.index("--network") + 1] == "none"
 
+    emit_script = REPO_ROOT / "containers" / "ck-verifier" / "emit_verdict.py"
+    sim_verdict_dir = tmp_path / "sim-verdict"; sim_verdict_dir.mkdir(mode=0o700)
+    sim_state: dict[str, str] = {}
+
     def _sim(cmd: list[str], _t: int) -> tuple[int, bytes, bytes]:
-        return (0, (IMG_DIGEST + "\n").encode("utf-8"), b"") if cmd[:3] == ["podman", "image", "inspect"] else (0, b"ok", b"")
+        if cmd[:3] == ["podman", "image", "inspect"]:
+            return 0, (IMG_DIGEST + "\n").encode("utf-8"), b""
+        if cmd[:3] == ["podman", "run", "--detach"]:
+            for i, tok in enumerate(cmd):
+                if tok == "-v" and i + 1 < len(cmd):
+                    spec = cmd[i + 1]
+                    if spec.endswith(":/run/ck-verdict-key/verdict.key:ro"):
+                        sim_state["key"] = spec.split(":", 1)[0]
+                    elif spec.endswith(":/opt/ck/oracle:ro"):
+                        sim_state["oracle"] = spec.split(":", 1)[0]
+            return 0, b"ver-id\n", b""
+        if cmd[:2] == ["podman", "exec"] and "/usr/local/bin/ck-verifier-emit-verdict.py" in cmd:
+            idx = cmd.index("/usr/local/bin/ck-verifier-emit-verdict.py")
+            mapped = [
+                sim_state["oracle"] if tok == "/opt/ck/oracle" else
+                sim_state["key"] if tok == "/run/ck-verdict-key/verdict.key" else
+                str(sim_verdict_dir / "verdict.json") if tok == "/run/ck-verdict/verdict.json" else tok
+                for tok in cmd[idx + 1 :]
+            ]
+            proc = subprocess.run([sys.executable, str(emit_script), *mapped], capture_output=True, check=False)
+            return proc.returncode, proc.stdout, proc.stderr
+        return 0, b"ok", b""
 
     rec = execute_sandbox_plan(
         SandboxConfig("net-parity-2", "pubky_testnet", "typescript", od),
-        example_id="ex-parity-1", patch_bytes=b"export const x = 1;\n", verifier_signing_seed_hex=VERIFIER_SEED, runner=_sim,
-        verifier_verdict_fn=lambda sec, _pl, _rc: {"ck_verifier_v1": True, "task_id": "net-parity-2", "passed": True, "assertions_run": 2, "verdict_hmac": compute_verdict_hmac(sec, task_id="net-parity-2", passed=True, assertions_run=2)},
-        readiness_delay_sec=0.0,
+        example_id="ex-parity-1", patch_bytes=b"export const x = 1;\n", verifier_signing_seed_hex=VERIFIER_SEED,
+        runner=_sim, readiness_delay_sec=0.0,
     )
-    assert rec.passed is True and rec.oracle_tamper is False and rec.admin_port_isolated is True
+    assert rec.passed is True and rec.assertions_run == 2 and rec.oracle_tamper is False and rec.admin_port_isolated is True
     verify_sandbox_receipt(rec, {VERIFIER_PUBKEY})
 
 
@@ -397,14 +433,16 @@ def test_serve_seatbelt_zero_outbound_and_live_socket_isolation(tmp_path: Path, 
     monkeypatch.undo()
 
     # Positive controls for valid Linux bwrap and unshare launch_serve plans (mirroring detect_egress_wrapper output).
+    tpl_path, tpl_sha = ensure_pinned_chat_template(tmp_path / "ck_tpl")
+    tpl_meta = {"chat_template_path": str(tpl_path), "chat_template_sha256": tpl_sha}
     seen_runs: list[list[str]] = []
     monkeypatch.setattr(serve_mod.subprocess, "run", lambda argv, **kw: (seen_runs.append(list(argv)), type("P", (), {"returncode": 0})())[1])
-    bw_ok_argv = ["/usr/bin/bwrap", "--unshare-net", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--ro-bind", "/usr", "/usr", "--bind", str(tmp_path), str(tmp_path), "--die-with-parent", "--", sys.executable, "--host", "127.0.0.1", "--port", "8787"]
-    un_ok_argv = ["/usr/bin/unshare", "-r", "-n", "-m", "-p", "-f", "--kill-child=SIGKILL", "--mount-proc", "--", "/bin/sh", "-c", serve_mod._UNSHARE_MOUNT_CMD_RUN_TMP, "--", sys.executable, "--host", "127.0.0.1", "--port", "8787"]
-    un_direct_argv = ["/usr/bin/unshare", "-rnmpf", "--mount-proc", "--", sys.executable, "--host", "127.0.0.1", "--port", "8787"]
-    assert launch_serve({**bw_base, "_exec_argv": bw_ok_argv}) == 0
-    assert launch_serve({**un_base, "_exec_argv": un_ok_argv}) == 0
-    assert launch_serve({**un_base, "_exec_argv": un_direct_argv}) == 0
+    bw_ok_argv = ["/usr/bin/bwrap", "--unshare-net", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--ro-bind", "/usr", "/usr", "--bind", str(tmp_path), str(tmp_path), "--die-with-parent", "--", sys.executable, "--host", "127.0.0.1", "--port", "8787", "--chat-template-file", str(tpl_path)]
+    un_ok_argv = ["/usr/bin/unshare", "-r", "-n", "-m", "-p", "-f", "--kill-child=SIGKILL", "--mount-proc", "--", "/bin/sh", "-c", serve_mod._UNSHARE_MOUNT_CMD_RUN_TMP, "--", sys.executable, "--host", "127.0.0.1", "--port", "8787", "--chat-template-file", str(tpl_path)]
+    un_direct_argv = ["/usr/bin/unshare", "-rnmpf", "--mount-proc", "--", sys.executable, "--host", "127.0.0.1", "--port", "8787", "--chat-template-file", str(tpl_path)]
+    assert launch_serve({**bw_base, **tpl_meta, "_exec_argv": bw_ok_argv}) == 0
+    assert launch_serve({**un_base, **tpl_meta, "_exec_argv": un_ok_argv}) == 0
+    assert launch_serve({**un_base, **tpl_meta, "_exec_argv": un_direct_argv}) == 0
     assert seen_runs == [bw_ok_argv, un_ok_argv, un_direct_argv]
     monkeypatch.undo()
 
@@ -461,7 +499,8 @@ def test_serve_seatbelt_zero_outbound_and_live_socket_isolation(tmp_path: Path, 
             assert launch_serve({
                 "egress_isolated": True, "egress_isolation_kind": "sandbox-exec",
                 "host": "127.0.0.1", "port": 8787, "_llama_bin": sys.executable,
-                "_exec_argv": [sb, "-p", MACOS_SANDBOX_PROFILE, sys.executable, "-c", live_probe, str(lo_probe_port)],
+                **tpl_meta,
+                "_exec_argv": [sb, "-p", MACOS_SANDBOX_PROFILE, sys.executable, "-c", live_probe, str(lo_probe_port), "--chat-template-file", str(tpl_path)],
                 "_exec_env": {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
             }) == 0
         finally:

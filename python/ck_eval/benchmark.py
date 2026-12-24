@@ -270,7 +270,7 @@ def _verify_arm_receipts(
             and rec["evaluator_owned_assertions"] and rec["admin_port_isolated"] and rec["cleanup_ok"]
         ):
             raise EvalGateError(f"receipt binding/identity mismatch for ({context_length}, {arm_name}, {tid})")
-        exp_pass = int(rec["passed"] and rec["verdict"] == "pass" and rec["candidate_exit_code"] == 0 and rec["verifier_exit_code"] == 0 and rec["assertions_run"] >= 1)
+        exp_pass = int(rec["passed"] and rec["verdict"] == "pass" and 0 <= rec["candidate_exit_code"] <= 255 and rec["candidate_exit_code"] != 137 and rec["verifier_exit_code"] == 0 and rec["assertions_run"] >= 1)
         if tid not in arm_map or int(arm_map[tid]) != exp_pass:
             raise EvalGateError(f"outcome ({context_length}, {arm_name}, {tid}) != signed receipt ({exp_pass})")
 

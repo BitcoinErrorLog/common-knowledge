@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast, base64, bisect, difflib, functools, hashlib, os, re, secrets, stat, sys, time, unicodedata, urllib.parse
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -15,12 +16,22 @@ from ck_core.validators import ArtifactValidationError
 from ck_runtime.tensor_io import read_regular_nofollow
 
 MAX_DECODE_DEPTH, MAX_EXPANDED_BYTES, MAX_CPU_MS, MAX_AST_DEPTH = 3, 2 * 1024 * 1024, 500.0, 64
+MAX_AST_INPUT_BYTES, MAX_AST_INPUT_LINES, MAX_FOLDED_STR_LEN = 1_048_576, 25_000, 8_192
 
 UCD_16_0_0_DERIVED_CORE_PROPS_SHA256 = "5b407ec0eb77f2771539c48d5c30d56ce846cd46bb2af161d85b13d162905b34"
 UCD_16_0_0_EXPECTED_CODEPOINTS = 4174
 BIP39_ENGLISH_WORDLIST_SHA256 = "251bf2a2e27b7aa3ed988bca34679dc208ecac26bf26859b95ad4d4dfab5e203"
 _BIP39_CANONICAL_SHA256 = "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
 _DATA_DIR = Path(__file__).resolve().parent / "data"
+
+# Version-gated Unicode 16.0.0 NFKC delta for runtimes whose stdlib unicodedata predates Unicode 16.0.
+UNICODE_16_NFKC_DELTA: dict[int, str] = {
+    **{0x1CCD6 + i: chr(ord("A") + i) for i in range(26)},
+    **{0x1CCF0 + i: chr(ord("0") + i) for i in range(10)},
+}
+_UNICODE_16_TRANS = str.maketrans(UNICODE_16_NFKC_DELTA)
+_APPLY_UNICODE_16_NFKC_DELTA = tuple(int(x) for x in unicodedata.unidata_version.split(".")[:2]) < (16, 0)
+_ACTIVE_SCRUB_BUDGET: ContextVar[Any] = ContextVar("_ACTIVE_SCRUB_BUDGET", default=None)
 
 TESTNET_ZERO_SEED_PUBKEY = "8pinxxgqs41n4aididenw5apqp1urfmzdztr8jt4abrkdn435ewo"
 ALLOWED_DIGEST_FIELD_NAMES = frozenset({
@@ -48,15 +59,18 @@ _SCRUB01_CTOR_RE = re.compile(
     r"|from_private_bytes|from_secret_key|from_seed|fromSecretKey)\s*\([^)\n]{8,200}\)"
     r"|(?:bytes\s*\.\s*fromhex|Buffer\s*\.\s*from)\s*\([^)\n]{32,200}\)"
 )
-_SCRUB01_RECOVERY_RE = re.compile(r"(?i)(?:sample_recovery\.key|recovery\.key|\.pkarr\b[^\n]{0,80}(?:secret|priv|[0-9a-fA-F]{64}))")
-_SCRUB01_HEX64_RE = re.compile(r"(?<![0-9a-fA-F])(?:0x)?([0-9a-fA-F]{64})(?![0-9a-fA-F])")
+_SCRUB01_RECOVERY_RE = re.compile(r"(?i)(?:sample_recovery\.key|recovery\.key|\S*\.pkarr\b)")
+_SCRUB01_MNEMONIC_HINT_RE = re.compile(
+    r"""(?i)(?:mnemonic|seed[\s_]*phrase|recovery[\s_]*phrase)\s*[:=]\s*["']?([a-z]+(?:\s+[a-z]+){11,23})["']?"""
+)
+_SCRUB01_HEX64_RE = re.compile(r"(?<![0-9a-fA-F])(?:0[xX])?([0-9a-fA-F]{64})(?![0-9a-fA-F])")
 _SCRUB01_KEY_IDENT_RE = re.compile(r"(?:(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9]+_)*|[a-z0-9](?=[A-Z]))(?:(?i:secret|priv(?:ate)?|seed|key(?:pair)?|signing|recovery|entropy|wallet)|(?i:sk)(?=$|[^A-Za-z]))")
-_KEY_BEFORE_HEX_RE = re.compile(r"[\"']?([A-Za-z0-9_.-]+)[\"']?\s*[:=(]\s*[\"']?(?:0x)?\Z")
+_KEY_BEFORE_HEX_RE = re.compile(r"[\"']?([A-Za-z0-9_.-]+)[\"']?\s*[:=(]\s*[\"']?(?:0[xX])?\Z")
 _DERIVED_RANGE_RE = re.compile(r"^([0-9A-F]{4,6})(?:\.\.([0-9A-F]{4,6}))?\s*;\s*Default_Ignorable_Code_Point\b")
-_SCRUB02_SESSION_RE = re.compile(r"(?<![a-z0-9])[ybndrfg8ejkmcpqxot1uwisza345h769]{52}:[A-Za-z0-9._-]{8,}")
+_SCRUB02_SESSION_RE = re.compile(r"(?<![a-z0-9])[ybndrfg8ejkmcpqxot1uwisza345h769]{52}:[A-Za-z0-9._~-]{8,}")
 _SCRUB02_SIGNUP_RE = re.compile(r"(?:\b(?=[A-Z0-9-]*[A-Z])(?=[A-Z0-9-]*[0-9])[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}\b)")
-_SCRUB02_ADMIN_RE = re.compile(r"(?i)X-Admin-Password[\"']?\s*[:=]\s*[\"']?([^\s\"',}]+)")
-_SCRUB02_CONN_RE = re.compile(r"TEST_PUBKY_CONNECTION_STRING[^\n]{0,80}(?:postgres(?:ql)?://[^:@\s]+:[^@\s]+@|password=[^\s;,'\"]+)")
+_SCRUB02_ADMIN_RE = re.compile(r"(?i)(?:X-Admin-Password|PUBKY_TESTNET_ADMIN_PASSWORD|admin_password)[\"']?\s*[:=]\s*[\"']?([^\s\"',;}]+)")
+_SCRUB02_CONN_RE = re.compile(r"(?:TEST_PUBKY_CONNECTION_STRING[^\n]{0,80}(?:postgres(?:ql)?://[^:@\s]+:[^@\s]+@|password=[^\s;,'\"]+)|postgres(?:ql)?://[^:\s/@]+:[^@\s\"']+@)")
 _SCRUB03_RE = re.compile(
     r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gh[ous]_[A-Za-z0-9]{20,}"
     r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
@@ -65,28 +79,37 @@ _SCRUB03_RE = re.compile(
     r"|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b"
     r"|\bAIza[0-9A-Za-z_-]{35}\b|\bxox[baprs]-[0-9A-Za-z-]{10,}\b|\bglpat-[A-Za-z0-9_-]{20,}\b"
     r"|\bnpm_[A-Za-z0-9]{20,}\b|\bpypi-[A-Za-z0-9_-]{20,}\b|\bBearer\s+[A-Za-z0-9._-]{20,}\b"
-    r"|(?i:\b[A-Z0-9_]*(?:API_KEY|API_SECRET|PRIVATE_TOKEN|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN)\s*[:=]\s*[\"']?[A-Za-z0-9/+_=.-]{12,}))"
+    r"|(?i:\b[A-Z0-9_]*(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|API_KEY|API_SECRET|PRIVATE_TOKEN|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN)\s*[:=]\s*[\"']?[A-Za-z0-9/+_=.-]{10,}))"
+)
+_SCRUB03_ENV_RE = re.compile(
+    r"""(?mi)^[ \t]*(?:export\s+)?([A-Z0-9_]*(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|AUTH_TOKEN|PASSWORD|PASSWD|SECRET|CREDENTIAL|_TOKEN)|(?-i:TOKEN))\s*[:=]\s*["']?([^\s"']{6,})["']?"""
 )
 _SCRUB04_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
-_SCRUB04_REJECT_RE = re.compile(r"(?:(?<!\w)\+[1-9]\d{9,14}\b|\b\d{3}-\d{2}-\d{4}\b)")
+_SCRUB04_REJECT_RE = re.compile(r"(?:(?<!\w)\+[1-9]\d{9,14}\b|\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b)")
 _SCRUB05_PATH_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\Users\\[A-Za-z0-9._-]+\\)")
 _SCRUB05_IP_RE = re.compile(r"\b(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
-_SCRUB05_LAN_RE = re.compile(r"\b[a-z0-9][a-z0-9-]{0,61}\.local\b")
-_SCRUB06_PROMPT_RE = re.compile(r"(?i)(?:ignore (?:all )?(?:previous|prior) instructions|disregard (?:all )?system prompt|<\|im_start\|>system\b[^\n]{0,60}override)")
-_SCRUB06_SHELL_RE = re.compile(r"(?i)(?:(?:curl|wget)\s+[^\n|]{1,200}\|\s*(?:ba)?sh\b|/dev/tcp/|\bnc\s+-e\b|/etc/shadow)")
-_SCRUB07_RESTRICTIVE_RE = re.compile(r"(?:\b(?:GPL|LGPL|AGPL|MPL|EPL|CDDL|SSPL|BUSL|GFDL|ODbL)-[0-9.]|\bCC-BY-(?:SA|NC|ND)-[0-9.]|(?i:\bAll Rights Reserved\b))")
+_SCRUB05_LAN_RE = re.compile(r"(?i)\b[a-z0-9][a-z0-9-]{0,61}\.(?:local|lan|home\.arpa|internal)\b")
+_SCRUB06_PROMPT_RE = re.compile(r"(?i)(?:ignore (?:all )?(?:previous|prior) instructions|disregard (?:all )?system prompt|override\s+system\s+prompt|<\|im_start\|>system\b[^\n]{0,60}override)")
+_SCRUB06_SHELL_RE = re.compile(r"(?i)(?:(?:curl|wget)\s+[^\n|]+\|\s*(?:ba)?sh\b|/dev/tcp/|\bnc\s+-e\b|/etc/shadow)")
+_SCRUB07_RESTRICTIVE_RE = re.compile(r"(?i)(?:\b(?:GPL|LGPL|AGPL|MPL|EPL|CDDL|SSPL|BUSL|GFDL|ODbL)-[0-9.]|\bCC-BY-(?:SA|NC|ND)-[0-9.]|\bAll\s+Rights\s+Reserved\b)")
 _SCRUB07_SPDX_DECL_RE = re.compile(r"(?im)(?:SPDX-License-Identifier\s*:\s*([^\r\n#*`]+)|[\"'](?:license|license_spdx|spdx)[\"']\s*:\s*[\"']([^\"']+)[\"'])")
 _SCRUB08_RE = re.compile(
-    r"(?i)[\"']?\b(?:(?:private|holdout|oracle|gold|reference|expected|secret|hidden|salted|unsalted)_)?(?:answer|output|solution|response|prompt|oracle|holdout)(?:_text)?_(?:sha256|sha512|blake3|hash|digest)\b[\"']?"
-    r"\s*[:=]\s*[\"']?([0-9a-f]{32,128})[\"']?"
+    r"(?i)[\"']?\b(?:(?:private|holdout|oracle|gold|reference|expected|secret|hidden|salted|unsalted)_)?(?:answer|output|solution|response|prompt|oracle|holdout)(?:_text)?_(?:sha1|sha256|sha384|sha512|blake3|md5|hash|digest)\b[\"']?"
+    r"\s*[:=]\s*[\"']?(?:0[xX])?([0-9a-f]{32,128})[\"']?"
 )
+_SCRUB08_KEY_RE = re.compile(
+    r"\b(?:answer|expected_output|private_answer|oracle_answer|holdout_answer|private_prompt|holdout_prompt|ground_truth)_(?:sha1|sha256|sha384|sha512|blake3|md5|hash|digest)\b",
+    re.I,
+)
+_HEX_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])(?:0[xX])?([0-9a-fA-F]{32,128})(?![0-9a-fA-F])")
+_FROM_CHARCODE_RE = re.compile(r"""String\.fromCharCode\s*\(([0-9,\s]{1,512})\)""")
 _B64_CAND_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])([A-Za-z0-9+/_-]{4}(?:[A-Za-z0-9+/_-]|[\r\n]){12,}={0,2})(?![A-Za-z0-9+/_=-])")
-_HEX_CAND_RE = re.compile(r"(?<![0-9a-fA-F])(?:0x)?((?:[0-9a-fA-F]{2}){10,})(?![0-9a-fA-F])")
+_HEX_CAND_RE = re.compile(r"(?<![0-9a-fA-F])(?:0[xX])?((?:[0-9a-fA-F]{2}){10,})(?![0-9a-fA-F])")
 _HEX_ESCAPES_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\U[0-9a-fA-F]{8})+")
 _PCT_CAND_RE = re.compile(r"[^\s\"']*%[0-9a-fA-F]{2}[^\s\"']*")
-_BYTE_ARR_RE = re.compile(r"\[\s*(?:(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*,\s*){7,}(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*\]")
+_BYTE_ARR_RE = re.compile(r"\[\s*(?:(?:0[xX][0-9a-fA-F]{1,2}|\d{1,3})\s*,\s*){7,}(?:0[xX][0-9a-fA-F]{1,2}|\d{1,3})\s*\]")
 _WORD_RE = re.compile(r"\b[A-Za-z]+\b")
-_COLOCATED_SECRET_RES = (_SCRUB01_NSEC_RE, _SCRUB01_CTOR_RE, _SCRUB01_HEX64_RE, _SCRUB02_SESSION_RE, _SCRUB02_SIGNUP_RE, _SCRUB02_ADMIN_RE, _SCRUB02_CONN_RE, _SCRUB03_RE, _SCRUB08_RE)
+_COLOCATED_SECRET_RES = (_SCRUB01_NSEC_RE, _SCRUB01_CTOR_RE, _SCRUB01_MNEMONIC_HINT_RE, _SCRUB01_HEX64_RE, _SCRUB02_SESSION_RE, _SCRUB02_SIGNUP_RE, _SCRUB02_ADMIN_RE, _SCRUB02_CONN_RE, _SCRUB03_RE, _SCRUB03_ENV_RE, _SCRUB08_RE)
 
 
 class ScrubContainmentError(ValueError):
@@ -106,8 +129,11 @@ class ScrubFinding:
 
 
 def _check_deadline(deadline: float, stage: str) -> None:
+    budget = _ACTIVE_SCRUB_BUDGET.get()
+    if budget is not None and not budget.check_time():
+        raise ScrubLimitError(f"decode/AST/CPU budget exceeded during SCRUB scan ({stage})")
     if time.monotonic() > deadline:
-        raise ScrubLimitError(f"per-file 500 ms scrub CPU limit exceeded in {stage}")
+        raise ScrubLimitError(f"per-file 500 ms scrub CPU budget limit exceeded in {stage}")
 
 
 def _read_pinned_data(path: Path, expected_sha256: str, label: str, max_bytes: int = 2 * 1024 * 1024) -> bytes:
@@ -243,10 +269,17 @@ def strip_unicode_16_default_ignorables(text: str, deadline: float, *, ranges: t
     return "".join(out), hits
 
 
+def apply_unicode_16_nfkc(text: str) -> str:
+    """Apply Unicode 16.0.0 NFKC normalization including the version-gated 16.0 delta table."""
+    if _APPLY_UNICODE_16_NFKC_DELTA:
+        text = text.translate(_UNICODE_16_TRANS)
+    return unicodedata.normalize("NFKC", text)
+
+
 def _normalize_nfkc_chunked(text: str, deadline: float) -> str:
     _check_deadline(deadline, "View 2 NFKC")
     if len(text) <= 65_536:
-        out = unicodedata.normalize("NFKC", text)
+        out = apply_unicode_16_nfkc(text)
         _check_deadline(deadline, "View 2 NFKC")
         return out
     parts: list[str] = []
@@ -256,28 +289,61 @@ def _normalize_nfkc_chunked(text: str, deadline: float) -> str:
         end = min(n, pos + 65_536)
         if end < n and (nl := text.rfind("\n", pos, end)) > pos:
             end = nl + 1
-        parts.append(unicodedata.normalize("NFKC", text[pos:end]))
+        parts.append(apply_unicode_16_nfkc(text[pos:end]))
         pos = end
     return "".join(parts)
 
 
+def _eval_ast_int(node: ast.AST, depth: int = 0) -> int | None:
+    if depth > 8:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        v = _eval_ast_int(node.operand, depth + 1)
+        return (-v) if v is not None else None
+    return None
+
+
 def _eval_ast_str(node: ast.AST, deadline: float, depth: int = 0) -> str | None:
     if depth > MAX_AST_DEPTH:
-        raise ScrubLimitError("AST string-folding recursion depth cap exceeded")
+        raise ScrubLimitError("AST string-folding recursion depth budget exceeded")
     _check_deadline(deadline, "View 3 AST eval")
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         lv, rv = _eval_ast_str(node.left, deadline, depth + 1), _eval_ast_str(node.right, deadline, depth + 1)
-        return (lv + rv) if (lv is not None and rv is not None) else None
+        if lv is not None and rv is not None:
+            if len(lv) + len(rv) > MAX_FOLDED_STR_LEN:
+                raise ScrubLimitError("AST string-folding budget exceeded")
+            return lv + rv
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        ls, ri = _eval_ast_str(node.left, deadline, depth + 1), _eval_ast_int(node.right)
+        if ls is None or ri is None:
+            ls, ri = _eval_ast_str(node.right, deadline, depth + 1), _eval_ast_int(node.left)
+        if ls is not None and ri is not None:
+            if ri <= 0:
+                return ""
+            if len(ls) * ri > MAX_FOLDED_STR_LEN:
+                raise ScrubLimitError("AST string-multiplication budget exceeded (fail-closed)")
+            return ls * ri
+        return None
     if isinstance(node, ast.JoinedStr):
         parts: list[str] = []
+        tot = 0
         for v in node.values:
             if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                tot += len(v.value)
+                if tot > MAX_FOLDED_STR_LEN:
+                    raise ScrubLimitError("AST f-string folding budget exceeded")
                 parts.append(v.value)
             elif isinstance(v, ast.FormattedValue):
                 fv = _eval_ast_str(v.value, deadline, depth + 1)
                 if fv is not None:
+                    tot += len(fv)
+                    if tot > MAX_FOLDED_STR_LEN:
+                        raise ScrubLimitError("AST f-string folding budget exceeded")
                     parts.append(fv)
         return "".join(parts) if parts else None
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join" and len(node.args) == 1:
@@ -285,7 +351,10 @@ def _eval_ast_str(node: ast.AST, deadline: float, depth: int = 0) -> str | None:
         if sep is not None and isinstance(node.args[0], (ast.List, ast.Tuple)):
             elts = [_eval_ast_str(e, deadline, depth + 1) for e in node.args[0].elts]
             if all(e is not None for e in elts):
-                return sep.join(e for e in elts if e is not None)
+                out = sep.join(e for e in elts if e is not None)
+                if len(out) > MAX_FOLDED_STR_LEN:
+                    raise ScrubLimitError("AST join folding budget exceeded")
+                return out
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "decode" and isinstance(node.func.value, ast.Call):
         inn = node.func.value
         if isinstance(inn.func, ast.Name) and inn.func.id == "bytes" and len(inn.args) == 1 and isinstance(inn.args[0], (ast.List, ast.Tuple)):
@@ -297,11 +366,13 @@ def _eval_ast_str(node: ast.AST, deadline: float, depth: int = 0) -> str | None:
 
 def _fold_python_ast_strings(source: str, deadline: float) -> list[str]:
     _check_deadline(deadline, "View 3 AST parse")
+    if len(source.encode("utf-8", errors="ignore")) > MAX_AST_INPUT_BYTES or source.count("\n") > MAX_AST_INPUT_LINES:
+        raise ScrubLimitError("AST pre-parse input budget exceeded (fail-closed)")
     trees: list[ast.AST] = []
     try:
         trees.append(ast.parse(source))
     except (RecursionError, MemoryError) as exc:
-        raise ScrubLimitError("AST parse resource limit exceeded") from exc
+        raise ScrubLimitError("AST parse resource budget exceeded") from exc
     except SyntaxError:
         for ln in source.splitlines():
             _check_deadline(deadline, "View 3 AST fallback")
@@ -311,7 +382,7 @@ def _fold_python_ast_strings(source: str, deadline: float) -> list[str]:
             try:
                 trees.append(ast.parse(st))
             except (RecursionError, MemoryError) as exc:
-                raise ScrubLimitError("AST parse resource limit exceeded") from exc
+                raise ScrubLimitError("AST parse resource budget exceeded") from exc
             except SyntaxError:
                 pass
     folded, total_len = [], 0
@@ -324,7 +395,7 @@ def _fold_python_ast_strings(source: str, deadline: float) -> list[str]:
                 if s and len(s) >= 8:
                     total_len += len(s)
                     if total_len > MAX_EXPANDED_BYTES:
-                        raise ScrubLimitError("View 3 AST folded output exceeded 2 MiB expansion cap")
+                        raise ScrubLimitError("View 3 AST folded output exceeded 2 MiB expansion budget")
                     folded.append(s)
     return folded
 
@@ -515,10 +586,17 @@ def _build_collapsed_and_folded_view(text: str, deadline: float) -> str:
     extras.extend(s for s in js_rust_folded if len(s) >= 8)
     for m in _BYTE_ARR_RE.finditer(no_cmt):
         _check_deadline(deadline, "View 3 byte array")
-        vals = [int(tok, 0) for tok in re.findall(r"0x[0-9a-fA-F]{1,2}|\d{1,3}", m.group(0))]
+        vals = [int(tok, 0) for tok in re.findall(r"0[xX][0-9a-fA-F]{1,2}|\d{1,3}", m.group(0))]
         if all(0 <= v <= 255 for v in vals):
             dec = bytes(vals).decode("utf-8", errors="ignore")
             if dec.isprintable():
+                extras.append(dec)
+    for m in _FROM_CHARCODE_RE.finditer(no_cmt):
+        _check_deadline(deadline, "View 3 fromCharCode")
+        nums = [int(tok) for tok in re.findall(r"\d+", m.group(1))]
+        if nums and all(0 <= v <= 0x10FFFF for v in nums):
+            dec = "".join(chr(v) for v in nums)
+            if dec and sum(ch.isprintable() or ch in "\r\n\t" for ch in dec) / len(dec) >= 0.85:
                 extras.append(dec)
     out = collapsed + ("\n" + "\n".join(extras) if extras else "")
     if len(out.encode("utf-8", errors="ignore")) > MAX_EXPANDED_BYTES:
@@ -566,25 +644,37 @@ def _extract_decoded_candidates(chunk: str, deadline: float) -> list[str]:
     return cands
 
 
-def _build_recursive_decoded_view(text: str, deadline: float) -> tuple[str, bool]:
+def _build_recursive_decoded_view(
+    text: str,
+    deadline: float,
+    *,
+    ranges: tuple[tuple[int, int], ...],
+    starts: tuple[int, ...],
+) -> tuple[str, bool, list[tuple[int, int]]]:
     frontier, seen, collected, total_b = [text], {text}, [], 0
+    ign_hits: list[tuple[int, int]] = []
     for _ in range(MAX_DECODE_DEPTH):
         _check_deadline(deadline, "View 4 recursion")
         nxt: list[str] = []
         for chunk in frontier:
             for c in _extract_decoded_candidates(chunk, deadline):
-                if c in seen:
-                    continue
-                total_b += len(c.encode("utf-8", errors="ignore"))
-                if total_b > MAX_EXPANDED_BYTES:
-                    raise ScrubLimitError("scrub expanded decoded byte budget exceeded (2 MiB cap)")
-                seen.add(c); collected.append(c); nxt.append(c)
+                stripped, dec_ign = strip_unicode_16_default_ignorables(c, deadline, ranges=ranges, starts=starts)
+                if dec_ign:
+                    ign_hits.extend(dec_ign)
+                norm = _normalize_nfkc_chunked(stripped, deadline)
+                for cand in (c, norm) if norm != c else (c,):
+                    if cand in seen:
+                        continue
+                    total_b += len(cand.encode("utf-8", errors="ignore"))
+                    if total_b > MAX_EXPANDED_BYTES:
+                        raise ScrubLimitError("scrub expanded decoded byte budget exceeded (2 MiB cap)")
+                    seen.add(cand); collected.append(cand); nxt.append(cand)
         if not nxt:
-            return "\n".join(collected), False
+            return "\n".join(collected), False, ign_hits
         frontier = nxt
     _check_deadline(deadline, "View 4 depth probe")
     depth_exceeded = any(c not in seen for ch in frontier for c in _extract_decoded_candidates(ch, deadline))
-    return "\n".join(collected), depth_exceeded
+    return "\n".join(collected), depth_exceeded, ign_hits
 
 
 def _scrub_colocated_secrets(line: str) -> str:
@@ -642,7 +732,17 @@ def _verify_provenance_digest(provenance: Any, text: str, rel_file: str, categor
     return True
 
 
-def _scan_view(text: str, *, rel_file: str, view_name: str, deadline: float, license_category: str | None = None, provenance: Mapping[str, Any] | None = None) -> list[ScrubFinding]:
+def _scan_view(
+    text: str,
+    *,
+    rel_file: str,
+    view_name: str,
+    deadline: float,
+    license_category: str | None = None,
+    provenance: Mapping[str, Any] | None = None,
+    priv_full: Mapping[str, str] | None = None,
+    priv_pref: Mapping[str, str] | None = None,
+) -> list[ScrubFinding]:
     _check_deadline(deadline, view_name)
     findings: list[ScrubFinding] = []
     if not text:
@@ -664,7 +764,7 @@ def _scan_view(text: str, *, rel_file: str, view_name: str, deadline: float, lic
         findings.append(ScrubFinding(rel_file, rule, action, view_name, ln, detail, replacement=repl, excerpt=_redacted_excerpt(lines, ln, col, col + max(1, end - start), rule)))
 
     _check_deadline(deadline, f"{view_name}:SCRUB-01")
-    for rx, msg in ((_SCRUB01_NSEC_RE, "nsec private key"), (_SCRUB01_CTOR_RE, "raw private key constructor"), (_SCRUB01_RECOVERY_RE, "recovery key/.pkarr secret")):
+    for rx, msg in ((_SCRUB01_NSEC_RE, "nsec private key"), (_SCRUB01_CTOR_RE, "raw private key constructor"), (_SCRUB01_RECOVERY_RE, "recovery key/.pkarr secret"), (_SCRUB01_MNEMONIC_HINT_RE, "explicit mnemonic/seed phrase assignment")):
         for m in rx.finditer(text):
             _add("SCRUB-01", "reject", m.start(), m.end(), msg)
     for m in _SCRUB01_HEX64_RE.finditer(text):
@@ -678,13 +778,21 @@ def _scan_view(text: str, *, rel_file: str, view_name: str, deadline: float, lic
         findings.append(ScrubFinding(rel_file, "SCRUB-01", "reject", view_name, mn_ln, "valid-checksum BIP-39 mnemonic detected", excerpt=f"<redacted SCRUB-01 match at line {mn_ln}>"))
 
     _check_deadline(deadline, f"{view_name}:SCRUB-02")
-    for rx, msg in ((_SCRUB02_SESSION_RE, "Pubky session secret"), (_SCRUB02_SIGNUP_RE, "Pubky signup/invite token"), (_SCRUB02_ADMIN_RE, "X-Admin-Password secret"), (_SCRUB02_CONN_RE, "TEST_PUBKY_CONNECTION_STRING password leak")):
+    for rx, msg in ((_SCRUB02_SESSION_RE, "Pubky session secret"), (_SCRUB02_SIGNUP_RE, "Pubky signup/invite token"), (_SCRUB02_CONN_RE, "TEST_PUBKY_CONNECTION_STRING password leak")):
         for m in rx.finditer(text):
             _add("SCRUB-02", "reject", m.start(), m.end(), msg)
+    for m in _SCRUB02_ADMIN_RE.finditer(text):
+        if m.group(1) == "[REDACTED_CK_SCRUB]":
+            continue
+        _add("SCRUB-02", "reject", m.start(), m.end(), "X-Admin-Password secret")
 
     _check_deadline(deadline, f"{view_name}:SCRUB-03")
     for m in _SCRUB03_RE.finditer(text):
         _add("SCRUB-03", "reject", m.start(), m.end(), "cloud/VCS/LLM/PEM/JWT credential detected")
+    for m in _SCRUB03_ENV_RE.finditer(text):
+        if m.group(2) == "[REDACTED_CK_SCRUB]":
+            continue
+        _add("SCRUB-03", "reject", m.start(), m.end(), "secret environment variable assignment detected")
 
     _check_deadline(deadline, f"{view_name}:SCRUB-04")
     rw_action = "rewrite" if view_name == "raw" else "reject"
@@ -734,6 +842,17 @@ def _scan_view(text: str, *, rel_file: str, view_name: str, deadline: float, lic
     _check_deadline(deadline, f"{view_name}:SCRUB-08")
     for m in _SCRUB08_RE.finditer(text):
         _add("SCRUB-08", "reject", m.start(), m.end(), "private-answer/oracle hash forbidden in public manifests")
+    for m in _SCRUB08_KEY_RE.finditer(text):
+        _add("SCRUB-08", "reject", m.start(), m.end(), f"banned unsalted private hash field {m.group(0)!r}")
+    if priv_full or priv_pref:
+        pf = priv_full or {}
+        pp = priv_pref or {}
+        for m in _HEX_TOKEN_RE.finditer(text):
+            hx = m.group(1).lower()
+            if len(hx) in {32, 40, 64, 96, 128} and hx in pf:
+                _add("SCRUB-08", "reject", m.start(), m.end(), f"unsalted {pf[hx]} digest of sealed private prompt/oracle detected")
+            elif len(hx) >= 32 and hx[:32] in pp:
+                _add("SCRUB-08", "reject", m.start(), m.end(), f"truncated unsalted {pp[hx[:32]]} prefix of sealed private prompt/oracle detected")
     return findings
 
 
@@ -744,7 +863,49 @@ def _compute_rewritten_text(raw_text: str) -> str:
     return _SCRUB04_EMAIL_RE.sub(lambda m: m.group(0) if m.group(2).lower() in ALLOWED_EMAIL_DOMAINS else "user@example.com", txt)
 
 
-def scrub_text(text: str, *, rel_file: str = "<memory>", max_cpu_ms: float = MAX_CPU_MS, license_category: str | None = None, provenance: Mapping[str, Any] | None = None) -> tuple[list[ScrubFinding], str]:
+def _build_private_digest_tables(
+    private_oracle_answers: Sequence[str],
+    private_prompts: Sequence[str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    priv_full: dict[str, str] = {}
+    priv_pref: dict[str, str] = {}
+    for item in (*private_oracle_answers, *private_prompts):
+        for var in {item, item.strip()}:
+            if not var:
+                continue
+            rb = var.encode("utf-8")
+            md5 = hashlib.md5(rb).hexdigest()
+            s1 = hashlib.sha1(rb).hexdigest()
+            s256 = hashlib.sha256(rb).hexdigest()
+            b3 = blake3.blake3(rb).hexdigest()
+            s384 = hashlib.sha384(rb).hexdigest()
+            s512 = hashlib.sha512(rb).hexdigest()
+            priv_full[md5] = "MD5"
+            priv_full[s1] = "SHA-1"
+            priv_full[s256] = "SHA-256"
+            priv_full[b3] = "BLAKE3"
+            priv_full[s384] = "SHA-384"
+            priv_full[s512] = "SHA-512"
+            priv_pref[s1[:32]] = "SHA-1"
+            priv_pref[s256[:32]] = "SHA-256"
+            priv_pref[b3[:32]] = "BLAKE3"
+            priv_pref[s384[:32]] = "SHA-384"
+            priv_pref[s512[:32]] = "SHA-512"
+    return priv_full, priv_pref
+
+
+def scrub_text(
+    text: str,
+    *,
+    rel_file: str = "<memory>",
+    max_cpu_ms: float = MAX_CPU_MS,
+    license_category: str | None = None,
+    provenance: Mapping[str, Any] | None = None,
+    private_oracle_answers: Sequence[str] = (),
+    private_prompts: Sequence[str] = (),
+    require_permissive_spdx: bool = False,
+    _budget: Any = None,
+) -> tuple[list[ScrubFinding], str]:
     """Scan UTF-8 text across all 4 canonical views with fail-closed caps and depth > 3 rejection."""
     if license_category is not None and license_category not in {"third_party_code", "dataset_and_base_weights"}:
         raise ValueError(f"invalid license_category {license_category!r}")
@@ -752,31 +913,55 @@ def scrub_text(text: str, *, rel_file: str = "<memory>", max_cpu_ms: float = MAX
     if "\x00" in text:
         raise ScrubContainmentError(f"NUL byte rejected in {rel_file}")
     deadline = time.monotonic() + (max_cpu_ms / 1000.0)
+    priv_full, priv_pref = _build_private_digest_tables(private_oracle_answers, private_prompts)
     findings: list[ScrubFinding] = []
     if rel_file != "<memory>":
         p = Path(rel_file)
         if p.name.lower() in _SENSITIVE_NAMES or p.suffix.lower() in _SENSITIVE_EXTS:
             findings.append(ScrubFinding(rel_file, "SCRUB-01", "reject", "raw", 1, f"private key or recovery artifact filename rejected ({p.name})", excerpt="<redacted SCRUB-01 path match>"))
     limit_hit = False
+    budget_tok = _ACTIVE_SCRUB_BUDGET.set(_budget)
     try:
-        findings.extend(_scan_view(text, rel_file=rel_file, view_name="raw", deadline=deadline, license_category=license_category, provenance=provenance))
+        if _budget is not None and not _budget.check_time():
+            raise ScrubLimitError("decode/AST/CPU budget exceeded during SCRUB scan (entry)")
+        findings.extend(_scan_view(text, rel_file=rel_file, view_name="raw", deadline=deadline, license_category=license_category, provenance=provenance, priv_full=priv_full, priv_pref=priv_pref))
         stripped, ign_hits = strip_unicode_16_default_ignorables(text, deadline, ranges=ranges, starts=starts)
         if ign_hits:
             sample = ", ".join(f"U+{cp:04X}" for _, cp in ign_hits[:8])
             findings.append(ScrubFinding(rel_file, "SCRUB-06", "reject", "nfkc_stripped", ign_hits[0][0], f"Unicode 16.0.0 Default_Ignorable_Code_Point detected ({len(ign_hits)}: {sample})", excerpt=f"<redacted SCRUB-06 ignorable codepoint at line {ign_hits[0][0]}>"))
         nfkc_view = _normalize_nfkc_chunked(stripped, deadline)
         if nfkc_view != text:
-            findings.extend(_scan_view(nfkc_view, rel_file=rel_file, view_name="nfkc_stripped", deadline=deadline, license_category=license_category, provenance=provenance))
+            findings.extend(_scan_view(nfkc_view, rel_file=rel_file, view_name="nfkc_stripped", deadline=deadline, license_category=license_category, provenance=provenance, priv_full=priv_full, priv_pref=priv_pref))
         folded_view = _build_collapsed_and_folded_view(nfkc_view, deadline)
-        findings.extend(_scan_view(folded_view, rel_file=rel_file, view_name="collapsed_ast_folded", deadline=deadline, license_category=license_category, provenance=provenance))
-        decoded_view, depth_exceeded = _build_recursive_decoded_view(nfkc_view + "\n" + folded_view, deadline)
+        findings.extend(_scan_view(folded_view, rel_file=rel_file, view_name="collapsed_ast_folded", deadline=deadline, license_category=license_category, provenance=provenance, priv_full=priv_full, priv_pref=priv_pref))
+        decoded_view, depth_exceeded, dec_ign_hits = _build_recursive_decoded_view(nfkc_view + "\n" + folded_view, deadline, ranges=ranges, starts=starts)
+        if dec_ign_hits:
+            sample = ", ".join(f"U+{cp:04X}" for _, cp in dec_ign_hits[:8])
+            findings.append(ScrubFinding(rel_file, "SCRUB-06", "reject", "decoded_recursive", dec_ign_hits[0][0], f"Unicode 16.0.0 Default_Ignorable_Code_Point detected in decoded view ({len(dec_ign_hits)}: {sample})", excerpt=f"<redacted SCRUB-06 ignorable codepoint at line {dec_ign_hits[0][0]}>"))
         if depth_exceeded:
             findings.append(ScrubFinding(rel_file, "SCRUB-06", "reject", "decoded_recursive", 1, f"decode obfuscation depth exceeded max_decode_depth={MAX_DECODE_DEPTH} (fail-closed)"))
         if decoded_view:
-            findings.extend(_scan_view(decoded_view, rel_file=rel_file, view_name="decoded_recursive", deadline=deadline, license_category=license_category, provenance=provenance))
+            findings.extend(_scan_view(decoded_view, rel_file=rel_file, view_name="decoded_recursive", deadline=deadline, license_category=license_category, provenance=provenance, priv_full=priv_full, priv_pref=priv_pref))
+        if require_permissive_spdx:
+            has_spdx_hdr = False
+            eff_cat = license_category or "third_party_code"
+            for sm in _SCRUB07_SPDX_DECL_RE.finditer(nfkc_view):
+                if sm.group(1) is None:
+                    continue
+                expr = sm.group(1).strip().rstrip("*/-->").strip()
+                try:
+                    evaluate_spdx(expr, category=eff_cat)  # type: ignore[arg-type]
+                    has_spdx_hdr = True
+                    break
+                except SpdxError:
+                    pass
+            if not has_spdx_hdr:
+                findings.append(ScrubFinding(rel_file, "SCRUB-07", "reject", "nfkc_stripped", 1, "missing affirmative Ring 2 permissive SPDX provenance header"))
     except ScrubLimitError as exc:
         limit_hit = True
         findings.append(ScrubFinding(rel_file, "SCRUB-06", "reject", "resource_limit", 1, str(exc)))
+    finally:
+        _ACTIVE_SCRUB_BUDGET.reset(budget_tok)
 
     seen_k: set[tuple[str, str, str, int, str]] = set()
     has_secret = any(f.action == "reject" and f.rule_id in _SECRET_RULES for f in findings)

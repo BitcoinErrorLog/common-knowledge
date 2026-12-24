@@ -10,10 +10,14 @@ PG_USER="${CK_PG_USER:-ck_verifier}"
 TESTNET_DIR="${CK_TESTNET_DIR:-/var/lib/pubky-testnet}"
 ORACLE_DIR="${CK_ORACLE_DIR:-/opt/ck/oracle}"
 ORACLE_MANIFEST="${CK_ORACLE_MANIFEST:-/opt/ck/oracle.sha256.json}"
+VERDICT_DIR="${CK_VERDICT_DIR:-/run/ck-verdict}"
 PG_PORT="${CK_PG_PORT:-5432}"
 
 [ "${CK_ADMIN_BIND:-127.0.0.1:6288}" = "127.0.0.1:6288" ] || { echo "FATAL: CK_ADMIN_BIND must be 127.0.0.1:6288" >&2; exit 64; }
 [ -r "${ORACLE_MANIFEST}" ] || { echo "FATAL: missing oracle manifest ${ORACLE_MANIFEST}" >&2; exit 65; }
+[ -d "${VERDICT_DIR}" ] && [ ! -L "${VERDICT_DIR}" ] && [ -w "${VERDICT_DIR}" ] || { echo "FATAL: ${VERDICT_DIR} must be a writable non-symlink directory for UID 1001" >&2; exit 64; }
+VERDICT_KEY_FILE="${CK_VERDICT_KEY_FILE:-/run/ck-verdict-key/verdict.key}"
+[ -f "${VERDICT_KEY_FILE}" ] && [ ! -L "${VERDICT_KEY_FILE}" ] && [ -r "${VERDICT_KEY_FILE}" ] || { echo "FATAL: verdict key file ${VERDICT_KEY_FILE} unreadable or unsafe for UID 1001" >&2; exit 65; }
 
 # Fail-closed TOCTOU-free SHA-256 + mandatory BLAKE3 verification over /opt/ck/oracle.
 python3 - "${ORACLE_DIR}" "${ORACLE_MANIFEST}" <<'PY'

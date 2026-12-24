@@ -45,13 +45,14 @@ COPY --from=py-wheel-builder /opt/ck/pydeps /opt/ck/pydeps
 COPY --from=pubky-builder /usr/local/bin/pubky-testnet /usr/local/bin/pubky-testnet
 COPY entrypoint.sh /usr/local/bin/ck-verifier-entrypoint.sh
 COPY smoke-check.sh /usr/local/bin/ck-verifier-smoke-check.sh
+COPY emit_verdict.py /usr/local/bin/ck-verifier-emit-verdict.py
 
 RUN set -eu; apk add --no-cache ca-certificates curl openssl python3; \
     addgroup -g 1001 -S ck_verifier; adduser -u 1001 -S -G ck_verifier -H -s /sbin/nologin ck_verifier; \
-    mkdir -p /opt/ck/oracle /var/lib/ck-pgdata /run/postgresql /var/lib/pubky-testnet; \
-    chown -R 1001:1001 /opt/ck /var/lib/ck-pgdata /run/postgresql /var/lib/pubky-testnet; \
-    chmod 0700 /var/lib/ck-pgdata /var/lib/pubky-testnet; chmod 0775 /run/postgresql; \
-    chmod 0555 /opt/ck/oracle /usr/local/bin/pubky-testnet /usr/local/bin/ck-verifier-entrypoint.sh /usr/local/bin/ck-verifier-smoke-check.sh; \
+    mkdir -p /opt/ck/oracle /var/lib/ck-pgdata /run/postgresql /var/lib/pubky-testnet /run/ck-verdict /run/ck-verdict-key; \
+    chown -R 1001:1001 /opt/ck /var/lib/ck-pgdata /run/postgresql /var/lib/pubky-testnet /run/ck-verdict /run/ck-verdict-key; \
+    chmod 0700 /var/lib/ck-pgdata /var/lib/pubky-testnet /run/ck-verdict /run/ck-verdict-key; chmod 0775 /run/postgresql; \
+    chmod 0555 /opt/ck/oracle /usr/local/bin/pubky-testnet /usr/local/bin/ck-verifier-entrypoint.sh /usr/local/bin/ck-verifier-smoke-check.sh /usr/local/bin/ck-verifier-emit-verdict.py; \
     python3 -c 'import datetime,hashlib,json,shutil,uuid; from pathlib import Path; \
 allow={"Apache-2.0","MIT","BSD-2-Clause","BSD-3-Clause","ISC","0BSD","Zlib","Unicode-3.0","BSL-1.0","PostgreSQL","PSF-2.0","curl","CC0-1.0 OR Apache-2.0"}; \
 items=[("pubky-testnet","0.20.0","pkg:cargo/pubky-testnet@0.20.0","MIT","/usr/local/bin/pubky-testnet"),("postgresql","18","pkg:generic/postgresql@18","PostgreSQL",shutil.which("postgres")),("nodejs","24","pkg:generic/nodejs@24","MIT","/usr/local/bin/node"),("python","3.12","pkg:generic/python@3.12","PSF-2.0",shutil.which("python3")),("curl","8","pkg:generic/curl@8","curl",shutil.which("curl")),("blake3","1.0.12","pkg:pypi/blake3@1.0.12","CC0-1.0 OR Apache-2.0",str(next(Path("/opt/ck/pydeps/blake3").glob("*.so"))))]; \

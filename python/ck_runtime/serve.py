@@ -3,11 +3,18 @@
 
 from __future__ import annotations
 
-import hashlib, http.client, json, os, re, secrets, shutil, socket, stat, subprocess, sys, tempfile, threading, urllib.parse
+import hashlib, hmac, http.client, json, os, re, secrets, shutil, socket, stat, subprocess, sys, tempfile, threading, urllib.parse
 from pathlib import Path
 from typing import Any, Sequence
 
 from ck_core.validators import ArtifactValidationError, validate_gguf_bytes
+from ck_runtime.chat_template import (
+    ChatTemplateIntegrityError,
+    PINNED_QWEN3_CHAT_TEMPLATE,
+    QWEN3_CK_V1_TEMPLATE_PATH as _BUNDLED_QWEN3_TEMPLATE_PATH,
+    QWEN3_CK_V1_TEMPLATE_SHA256,
+    load_qwen3_ck_v1_template,
+)
 from ck_runtime.fit import VALID_QWEN3_CONTEXTS
 from ck_runtime.tensor_io import assert_no_symlink_components, atomic_write_bytes, parse_gguf_header, read_regular_nofollow
 
@@ -17,62 +24,8 @@ _SEATBELT_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 MAX_SUN_PATH_BYTES = 100
 _VALID_EGRESS_KINDS = frozenset({"bwrap", "unshare", "sandbox-exec"})
 
-PINNED_QWEN3_CHAT_TEMPLATE = (
-    "{%- for message in messages %}\n"
-    "    {%- set content = '' %}\n"
-    "    {%- if message['content'] is defined and message['content'] is not none %}\n"
-    "        {%- if message['content'] is string %}\n"
-    "            {%- set content = message['content'] %}\n"
-    "        {%- else %}\n"
-    "            {%- set content = message['content'] | tojson %}\n"
-    "        {%- endif %}\n"
-    "    {%- endif %}\n"
-    "    {%- if message['role'] == 'tool' %}\n"
-    "        {%- if loop.first or messages[loop.index0 - 1]['role'] != 'tool' %}\n"
-    "            {{- '<|im_start|>user' }}\n"
-    "        {%- endif %}\n"
-    "        {{- '\\n<tool_response>\\n' }}{{- content }}{{- '\\n</tool_response>' }}\n"
-    "        {%- if loop.last or messages[loop.index0 + 1]['role'] != 'tool' %}\n"
-    "            {{- '<|im_end|>\\n' }}\n"
-    "        {%- endif %}\n"
-    "    {%- elif message['role'] == 'assistant' %}\n"
-    "        {{- '<|im_start|>assistant\\n' }}{{- content }}\n"
-    "        {%- if message['tool_calls'] is defined and message['tool_calls'] %}\n"
-    "            {%- for tool_call in message['tool_calls'] %}\n"
-    "                {%- if (loop.first and content) or (not loop.first) %}\n"
-    "                    {{- '\\n' }}\n"
-    "                {%- endif %}\n"
-    "                {%- if tool_call['function'] is defined and tool_call['function'] %}\n"
-    "                    {%- set tool_call = tool_call['function'] %}\n"
-    "                {%- endif %}\n"
-    "                {{- '<tool_call>\\n{\"name\": ' }}{{- tool_call['name'] | tojson }}{{- ', \"arguments\": ' }}\n"
-    "                {%- if tool_call['arguments'] is defined and tool_call['arguments'] is not none %}\n"
-    "                    {%- if tool_call['arguments'] is string %}\n"
-    "                        {{- tool_call['arguments'] }}\n"
-    "                    {%- else %}\n"
-    "                        {{- tool_call['arguments'] | tojson }}\n"
-    "                    {%- endif %}\n"
-    "                {%- else %}\n"
-    "                    {{- '{}' }}\n"
-    "                {%- endif %}\n"
-    "                {{- '}\\n</tool_call>' }}\n"
-    "            {%- endfor %}\n"
-    "        {%- endif %}\n"
-    "        {{- '<|im_end|>\\n' }}\n"
-    "    {%- else %}\n"
-    "        {{- '<|im_start|>' }}{{- message['role'] }}{{- '\\n' }}{{- content }}{{- '<|im_end|>\\n' }}\n"
-    "    {%- endif %}\n"
-    "{%- endfor %}\n"
-    "{%- if add_generation_prompt %}\n"
-    "    {{- '<|im_start|>assistant\\n' }}\n"
-    "    {%- if enable_thinking is defined and enable_thinking is false %}\n"
-    "        {{- '<think>\\n\\n</think>\\n\\n' }}\n"
-    "    {%- endif %}\n"
-    "{%- endif -%}\n"
-)
-# Hardcoded literal SHA-256 pin (never derived dynamically at runtime).
-PINNED_QWEN3_TEMPLATE_SHA256 = "ffde5de800fda830bd60bd8bb0173bfca009bc31a51ebf46adcf926c698b6ad3"
-_BUNDLED_QWEN3_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "qwen3-ck-v1.jinja"
+# Canonical alias pointing to the single shared qwen3-ck-v1.jinja SHA-256 pin.
+PINNED_QWEN3_TEMPLATE_SHA256 = QWEN3_CK_V1_TEMPLATE_SHA256
 MACOS_SANDBOX_PROFILE = "(version 1)(allow default)(deny network-outbound)"
 _BWRAP_MINIMAL_RO = ("/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d")
 _FORBIDDEN_RO_DIRS = frozenset({Path("/"), Path("/home"), Path("/Users"), Path("/etc"), Path("/var"), Path("/run"), Path("/tmp"), Path("/proc"), Path("/dev")})
@@ -215,19 +168,15 @@ def ensure_server_api_token(ck_home: Path) -> tuple[str, Path]:
     return tok, token_path
 
 
-def ensure_pinned_chat_template(ck_home: Path, *, expected_sha256: str = PINNED_QWEN3_TEMPLATE_SHA256) -> tuple[Path, str]:
+def ensure_pinned_chat_template(ck_home: Path, *, expected_sha256: str = QWEN3_CK_V1_TEMPLATE_SHA256) -> tuple[Path, str]:
     """Verify and atomically materialize Common Knowledge's hardcoded SHA-256-pinned Qwen3 chat template."""
-    raw = PINNED_QWEN3_CHAT_TEMPLATE.encode("utf-8")
-    if _BUNDLED_QWEN3_TEMPLATE_PATH.exists() or _BUNDLED_QWEN3_TEMPLATE_PATH.is_symlink():
-        try:
-            bundled = read_regular_nofollow(_BUNDLED_QWEN3_TEMPLATE_PATH, check_hardlink=True)
-        except ArtifactValidationError as exc:
-            raise ServeSecurityError(str(exc)) from exc
-        if bundled != raw or hashlib.sha256(bundled).hexdigest() != expected_sha256:
-            raise ServeSecurityError(f"bundled chat template SHA-256 {hashlib.sha256(bundled).hexdigest()} != pinned {expected_sha256}")
-    mem_digest = hashlib.sha256(raw).hexdigest()
-    if mem_digest != expected_sha256:
-        raise ServeSecurityError(f"in-memory chat template SHA-256 {mem_digest} != pinned {expected_sha256}")
+    try:
+        tpl_text, bundled_digest = load_qwen3_ck_v1_template(_BUNDLED_QWEN3_TEMPLATE_PATH, expected_sha256=expected_sha256)
+    except (ChatTemplateIntegrityError, ArtifactValidationError) as exc:
+        raise ServeSecurityError(str(exc)) from exc
+    raw = tpl_text.encode("utf-8")
+    if hashlib.sha256(raw).hexdigest() != bundled_digest:
+        raise ServeSecurityError(f"in-memory chat template SHA-256 mismatch != pinned {expected_sha256}")
     tpl_dir = _ensure_owner_only_dir(_ensure_owner_only_dir(ck_home / "runtime") / "templates")
     tpl_path = tpl_dir / "qwen3-ck-v1.jinja"
     try:
@@ -710,6 +659,7 @@ def launch_serve(plan: dict[str, Any]) -> int:
     allow_unix_host = plan.get("bridge_mode") == "af_unix_netns" and isinstance(plan.get("unix_socket_path"), str)
     unix_host = str(plan["unix_socket_path"]) if allow_unix_host else None
     child_args = exec_argv[cmd_idx + 1 :]
+    tpl_args: list[str] = []
     idx = 0
     while idx < len(child_args):
         arg = child_args[idx]
@@ -735,12 +685,52 @@ def launch_serve(plan: dict[str, Any]) -> int:
             continue
         if arg == "--api-key" or arg.startswith("--api-key="):
             raise ServeSecurityError("cleartext --api-key on argv rejected; use --api-key-file")
+        if arg == "--chat-template" or arg.startswith("--chat-template="):
+            raise ServeSecurityError("inline --chat-template override rejected; use pinned --chat-template-file")
+        if arg == "--chat-template-file" or arg.startswith("--chat-template-file="):
+            if arg == "--chat-template-file":
+                if idx + 1 >= len(child_args):
+                    raise ServeSecurityError("missing --chat-template-file value in serve argv")
+                tpl_args.append(child_args[idx + 1]); idx += 2
+            else:
+                tpl_args.append(arg.split("=", 1)[1]); idx += 1
+            continue
         idx += 1
 
     raw_env = plan.get("_exec_env")
     if not isinstance(raw_env, dict):
         raise ServeSecurityError("launch_serve requires dict _exec_env")
     exec_env = {str(k): str(v) for k, v in raw_env.items() if str(k) not in _STRIPPED_ENV_KEYS}
+    if "LLAMA_ARG_CHAT_TEMPLATE" in exec_env:
+        raise ServeSecurityError("LLAMA_ARG_CHAT_TEMPLATE env override rejected; use pinned --chat-template-file")
+    if len(tpl_args) > 1:
+        raise ServeSecurityError("duplicate --chat-template-file flags in serve argv rejected")
+    plan_tpl = plan.get("chat_template_path") if plan.get("chat_template_path") is not None else plan.get("chat_template_file")
+    plan_tpl_sha = plan.get("chat_template_sha256")
+    env_tpl = exec_env.get("LLAMA_ARG_CHAT_TEMPLATE_FILE")
+    if not isinstance(plan_tpl_sha, str) or not hmac.compare_digest(plan_tpl_sha, QWEN3_CK_V1_TEMPLATE_SHA256):
+        raise ServeSecurityError(f"chat_template_sha256 missing or mismatched in serve plan: {plan_tpl_sha!r}")
+    if not tpl_args:
+        raise ServeSecurityError("serve plan missing mandatory --chat-template-file in argv")
+    tpl_val = tpl_args[0]
+    if plan_tpl is None or tpl_val != str(plan_tpl):
+        raise ServeSecurityError(f"--chat-template-file mismatch: argv={tpl_val!r} != plan={plan_tpl!r}")
+    if env_tpl is not None and env_tpl != tpl_val:
+        raise ServeSecurityError(f"LLAMA_ARG_CHAT_TEMPLATE_FILE mismatch: env={env_tpl!r} != argv={tpl_val!r}")
+    tpl_p = Path(tpl_val)
+    try:
+        assert_no_symlink_components(tpl_p)
+        p_st = os.lstat(tpl_p.parent)
+        f_st = os.lstat(tpl_p)
+        if not stat.S_ISDIR(p_st.st_mode) or (p_st.st_mode & 0o022) != 0:
+            raise ServeSecurityError(f"chat template directory must not be group/world-writable: {tpl_p.parent}")
+        if (f_st.st_mode & 0o022) != 0:
+            raise ServeSecurityError(f"chat template file must not be group/world-writable: {tpl_p}")
+        if hasattr(os, "getuid") and (p_st.st_uid != os.getuid() or f_st.st_uid != os.getuid()):
+            raise ServeSecurityError(f"foreign-owned chat template path rejected: {tpl_p}")
+        load_qwen3_ck_v1_template(tpl_p, expected_sha256=QWEN3_CK_V1_TEMPLATE_SHA256)
+    except (ChatTemplateIntegrityError, ArtifactValidationError, OSError) as exc:
+        raise ServeSecurityError(f"launch_serve chat template verification failed: {exc}") from exc
     if "LLAMA_ARG_HOST" in exec_env:
         eh = exec_env["LLAMA_ARG_HOST"]
         if not ((allow_unix_host and eh == unix_host) or (is_strict_loopback_host(eh) and eh == host)):

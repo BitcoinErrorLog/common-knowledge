@@ -13,6 +13,14 @@ import blake3, jsonschema
 from ck_core.constants import BANNED_ARTIFACT_EXTENSIONS
 from ck_core.jcs import loads_strict_ijson
 from ck_core.validators import ArtifactValidationError, PURE_TRAINING_GGML_TYPES, validate_gguf_bytes, validate_safetensors_bytes
+from ck_runtime.chat_template import (
+    ChatTemplateIntegrityError,
+    PINNED_QWEN3_CHAT_TEMPLATE,
+    QWEN3_CK_V1_TEMPLATE_PATH,
+    QWEN3_CK_V1_TEMPLATE_SHA256,
+    load_qwen3_ck_v1_template,
+    render_qwen3_ck_v1_messages,
+)
 from ck_runtime.fit import VALID_QWEN3_CONTEXTS, discover_accel_plugins, evaluate_fit
 from ck_runtime.tensor_io import (GGUF_TYPE_BOOL, GGUF_TYPE_FLOAT32, GGUF_TYPE_STRING, GGUF_TYPE_UINT32, TensorData, assert_no_symlink_components, atomic_write_bytes, canonical_adapter_sha256, canonical_layer_base_from_lora_name, file_digests, fsync_dir, gguf_to_peft_lora_name, parse_gguf_header, parse_safetensors_header_prefix, peft_to_gguf_lora_name, read_gguf_tensors, read_regular_nofollow, read_safetensors, tensor_from_floats, tensor_from_ints, tensor_to_f64_list, write_gguf_v3, write_safetensors)
 
@@ -20,8 +28,7 @@ EXIT_PURE_Q4_FAILURE, EXIT_ENGINE_MISSING = 21, 127
 ALL7_GGUF_MODULES = ("attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down")
 ALL7_HF_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
 PAGED_ADAMW_8BIT_DTYPES = {"state1": "U8", "state2": "U8", "absmax1": "F32", "absmax2": "F32", "qmap1": "F32", "qmap2": "F32", "step": "I64"}
-PINNED_QWEN3_CHAT_TEMPLATE = "{%- for message in messages -%}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}"
-QWEN3_CHAT_TEMPLATE_SHA256 = "ff2b1046f133c1769b31955fe3db8a3ce41e7f26a8664f78e2f14efe3661e669"
+QWEN3_CHAT_TEMPLATE_SHA256 = QWEN3_CK_V1_TEMPLATE_SHA256
 _THINK_RE, _ASSISTANT_SPAN_RE = re.compile(r"<think>[\s\S]*?</think>\s*"), re.compile(r"<\|im_start\|>assistant\n([\s\S]*?)<\|im_end\|>")
 _HEX64_RE, _SAFE_CHILD_RE = re.compile(r"\A[0-9a-f]{64}\Z"), re.compile(r"\A[A-Za-z0-9._-]+\Z")
 _RNG_ALLOWED_KEYS, _CONTRACTIONS = frozenset({"python_rng", "numpy_rng", "torch_cpu_rng", "device_rng", "dataloader_rng"}), frozenset({"'s", "'t", "'re", "'ve", "'m", "'ll", "'d"})
@@ -224,8 +231,12 @@ def _encode_bpe(text: str, tok: tuple[dict[str, int], dict[tuple[str, str], int]
     return ids
 
 
-def prepare_sft_dataset(jsonl_path: Path, *, n_ctx: int, overflow_policy: str = "fail", thinking_mode: str = "preserve", seed: int = 202601, val_fraction: float = 0.05, out_dir: Path | None = None, tokenizer_path: Path | None = None, expected_tokenizer_sha256: str | None = None, chat_template_sha256: str = QWEN3_CHAT_TEMPLATE_SHA256) -> dict[str, Any]:
-    if hashlib.sha256(PINNED_QWEN3_CHAT_TEMPLATE.encode("utf-8")).hexdigest() != chat_template_sha256 or overflow_policy not in {"fail", "pack"} or thinking_mode not in {"preserve", "strip", "require"} or tokenizer_path is None or expected_tokenizer_sha256 is None:
+def prepare_sft_dataset(jsonl_path: Path, *, n_ctx: int, overflow_policy: str = "fail", thinking_mode: str = "preserve", seed: int = 202601, val_fraction: float = 0.05, out_dir: Path | None = None, tokenizer_path: Path | None = None, expected_tokenizer_sha256: str | None = None, chat_template_sha256: str = QWEN3_CK_V1_TEMPLATE_SHA256) -> dict[str, Any]:
+    try:
+        load_qwen3_ck_v1_template(QWEN3_CK_V1_TEMPLATE_PATH, expected_sha256=chat_template_sha256)
+    except ChatTemplateIntegrityError as exc:
+        raise LoraGateError("gate3", str(exc)) from exc
+    if overflow_policy not in {"fail", "pack"} or thinking_mode not in {"preserve", "strip", "require"} or tokenizer_path is None or expected_tokenizer_sha256 is None:
         raise LoraGateError("gate3", "Gate 3 requires pinned tokenizer_path, expected_tokenizer_sha256, template, and valid policies")
     tok, cache = _load_pinned_bpe_tokenizer(tokenizer_path, expected_tokenizer_sha256), {}
     lines = [ln for ln in _read_nf(jsonl_path, "gate3").decode("utf-8", errors="strict").splitlines() if ln.strip()]
@@ -238,8 +249,19 @@ def prepare_sft_dataset(jsonl_path: Path, *, n_ctx: int, overflow_policy: str = 
             raise LoraGateError("gate3", f"SFT line {idx + 1} must be JSON object")
         if isinstance(row.get("text"), str):
             txt = str(row["text"])
-        elif isinstance(row.get("messages"), list) and all(isinstance(m, Mapping) and "role" in m and "content" in m for m in row["messages"]):
-            txt = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in row["messages"])
+        elif isinstance(row.get("messages"), list) and all(
+            isinstance(m, Mapping) and isinstance(m.get("role"), str) and ("content" in m or bool(m.get("tool_calls")))
+            for m in row["messages"]
+        ):
+            try:
+                txt = render_qwen3_ck_v1_messages(
+                    row["messages"],
+                    add_generation_prompt=False,
+                    template_path=QWEN3_CK_V1_TEMPLATE_PATH,
+                    expected_sha256=chat_template_sha256,
+                )
+            except ChatTemplateIntegrityError as exc:
+                raise LoraGateError("gate3", str(exc)) from exc
         else:
             raise LoraGateError("gate3", "SFT row must contain 'text' or valid 'messages'")
         spans = _ASSISTANT_SPAN_RE.findall(txt)

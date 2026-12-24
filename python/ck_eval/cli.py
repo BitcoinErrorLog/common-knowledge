@@ -66,7 +66,17 @@ def _drill_config_from_json(path: str) -> DrillConfig:
 
 def _cmd_sandbox_plan(args: argparse.Namespace) -> int:
     cfg = SandboxConfig(task_id=args.task_id, task_mode=args.mode, language=args.language, oracle_dir=Path(args.oracle_dir), sdk_lane=args.sdk_lane, network_name=args.network_name, admin_bind=args.admin_bind)
-    try: plan = build_sandbox_plan(cfg, oracle_manifest_path=Path(args.oracle_manifest), staged_patch_dir=Path(args.staged_patch_dir), eval_command=args.eval_cmd or ("node", "/opt/ck/oracle/maintenance/verify.mjs", "--json"))
+    try:
+        plan = build_sandbox_plan(
+            cfg,
+            oracle_manifest_path=Path(args.oracle_manifest),
+            staged_patch_dir=Path(args.staged_patch_dir),
+            verdict_key_path=Path(args.verdict_key) if args.verdict_key else None,
+            candidate_patch_sha256=args.candidate_patch_sha256,
+            candidate_image_digest=args.candidate_image_digest,
+            inspection_only=args.inspection_only,
+            eval_command=args.eval_cmd or ("node", "/opt/ck/oracle/maintenance/verify.mjs", "--json"),
+        )
     except SandboxSecurityError as exc: print(f"REJECTED: {exc}", file=sys.stderr); return 2
     _emit_json(plan.to_dict()); return 0
 
@@ -86,11 +96,18 @@ def _cmd_sandbox_oracle(args: argparse.Namespace) -> int:
 
 def _cmd_sandbox_quarantine(args: argparse.Namespace) -> int:
     try:
+        priv_answers: list[str] = []
+        if args.private_answers_file:
+            raw_priv = _load_json_safe(args.private_answers_file)
+            if not isinstance(raw_priv, list) or not all(isinstance(x, str) for x in raw_priv):
+                raise ValueError("--private-answers-file must be a JSON array of strings")
+            priv_answers = raw_priv
         res = evaluate_synthetic_batch(
             submissions=_load_json_safe(args.submissions), receipts_by_id=_load_json_safe(args.receipts),
             trusted_verifier_pubkeys=frozenset(args.trusted_verifier_pubkey),
             quarantine_path=Path(args.quarantine_out), selection_report_path=Path(args.selection_report_out),
             sealed_reference_texts=_load_json_safe(args.sealed_refs),
+            private_oracle_answers=priv_answers,
         )
     except (SandboxSecurityError, ValueError) as exc: print(f"REJECTED: {exc}", file=sys.stderr); return 2
     _emit_json(res); return 0
@@ -176,7 +193,15 @@ def _cmd_drill_verify_drops(args: argparse.Namespace) -> int:
 def _cmd_drill_verify_receipts(args: argparse.Namespace) -> int:
     try: cfg, receipts = _drill_config_from_json(args.config), _load_json_safe(args.receipts)
     except (ValueError, KeyError, SandboxSecurityError, DrillContractError) as exc: print(f"REJECTED: {exc}", file=sys.stderr); return 2
-    sc = verify_drill_receipts(receipts, config=cfg, trusted_drill_runner_pubkeys=frozenset(args.trusted_drill_runner_pubkey), authorized_observer_pubkeys=frozenset(args.authorized_observer_pubkey))
+    sc = verify_drill_receipts(
+        receipts,
+        config=cfg,
+        trusted_drill_runner_pubkeys=frozenset(args.trusted_drill_runner_pubkey),
+        authorized_observer_pubkeys=frozenset(args.authorized_observer_pubkey),
+        expected_drill_run_nonce=args.expected_nonce,
+        max_age_seconds=args.max_age_seconds,
+        allow_historical_replay=args.allow_historical_replay,
+    )
     _emit_json(sc.to_dict()); return 0 if sc.passed else 2
 
 
@@ -190,7 +215,7 @@ def register_subparsers(sub: argparse._SubParsersAction[Any]) -> None:
     sb = sub.add_parser("eval-sandbox", help="Rootless two-container sandbox planner, oracle verifier, and Case C quarantine")
     sb_sub = sb.add_subparsers(dest="sandbox_cmd", required=True)
     sp = sb_sub.add_parser("plan", help="Emit hardened rootless Podman command plan")
-    for fl, kw in (("--task-id", {"required": True}), ("--mode", {"choices": ("pure_cpu", "pubky_testnet"), "default": "pubky_testnet"}), ("--language", {"choices": ("typescript", "rust", "python"), "default": "typescript"}), ("--oracle-dir", {"required": True}), ("--oracle-manifest", {"required": True}), ("--staged-patch-dir", {"required": True}), ("--sdk-lane", {"choices": (CANONICAL_SDK_BASELINE, LEGACY_SDK_LANE), "default": CANONICAL_SDK_BASELINE}), ("--network-name", {"default": "ck-eval-net"}), ("--admin-bind", {"default": "127.0.0.1:6288"}), ("--eval-cmd", {"nargs": "*", "default": None})):
+    for fl, kw in (("--task-id", {"required": True}), ("--mode", {"choices": ("pure_cpu", "pubky_testnet"), "default": "pubky_testnet"}), ("--language", {"choices": ("typescript", "rust", "python"), "default": "typescript"}), ("--oracle-dir", {"required": True}), ("--oracle-manifest", {"required": True}), ("--staged-patch-dir", {"required": True}), ("--sdk-lane", {"choices": (CANONICAL_SDK_BASELINE, LEGACY_SDK_LANE), "default": CANONICAL_SDK_BASELINE}), ("--network-name", {"default": "ck-eval-net"}), ("--admin-bind", {"default": "127.0.0.1:6288"}), ("--verdict-key", {"default": None}), ("--candidate-patch-sha256", {"default": ""}), ("--candidate-image-digest", {"default": ""}), ("--inspection-only", {"action": "store_true"}), ("--eval-cmd", {"nargs": "*", "default": None})):
         sp.add_argument(fl, **kw)  # type: ignore[arg-type]
     sp.set_defaults(func=_cmd_sandbox_plan)
 
@@ -198,7 +223,7 @@ def register_subparsers(sub: argparse._SubParsersAction[Any]) -> None:
     so.add_argument("--oracle-dir", required=True); so.add_argument("--expected", default=None); so.set_defaults(func=_cmd_sandbox_oracle)
 
     sq = sb_sub.add_parser("quarantine", help="Enforce signed receipts, mandatory --sealed-refs, 4-view scrub, and Case C quarantine")
-    for fl, kw in (("--submissions", {"required": True}), ("--receipts", {"required": True}), ("--trusted-verifier-pubkey", {"action": "append", "required": True}), ("--sealed-refs", {"required": True}), ("--quarantine-out", {"required": True}), ("--selection-report-out", {"required": True})):
+    for fl, kw in (("--submissions", {"required": True}), ("--receipts", {"required": True}), ("--trusted-verifier-pubkey", {"action": "append", "required": True}), ("--sealed-refs", {"required": True}), ("--private-answers-file", {"default": None}), ("--quarantine-out", {"required": True}), ("--selection-report-out", {"required": True})):
         sq.add_argument(fl, **kw)  # type: ignore[arg-type]
     sq.set_defaults(func=_cmd_sandbox_quarantine)
 
@@ -241,4 +266,7 @@ def register_subparsers(sub: argparse._SubParsersAction[Any]) -> None:
     dr_vr = dr_sub.add_parser("verify-receipts", help="Verify Track C C-01..C-07 scorecard with signed attestations and observer approval")
     dr_vr.add_argument("--config", required=True); dr_vr.add_argument("--receipts", required=True)
     dr_vr.add_argument("--trusted-drill-runner-pubkey", action="append", required=True); dr_vr.add_argument("--authorized-observer-pubkey", action="append", required=True)
+    dr_vr.add_argument("--expected-nonce", default=None, help="Require bundle drill_run_nonce to match this fresh external run nonce")
+    dr_vr.add_argument("--max-age-seconds", type=int, default=None, help="Require C-01 captured_at and bundle signed_at to be within this age window (seconds)")
+    dr_vr.add_argument("--allow-historical-replay", action="store_true", help="Explicit opt-in to verify archived historical drill bundles without live nonce/age bounds")
     dr_vr.set_defaults(func=_cmd_drill_verify_receipts)

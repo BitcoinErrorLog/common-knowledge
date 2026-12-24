@@ -15,8 +15,9 @@ from ck_core.crypto import b64url_encode_nopad, ed25519_pubkey_from_seed, ed2551
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_eval.drill import (
     ALL_BLOCKED_DOMAINS, REQUIRED_BLOCKED_PORTS, REQUIRED_COLD_CACHE_DIRS, REQUIRED_GATES,
-    DrillConfig, build_signed_fork_record, build_signed_host_isolation_attestation,
-    build_signed_operator_fork_approval, generate_step0_script, parse_nft_json_counters,
+    DrillConfig, bind_drill_receipts, build_signed_fork_record,
+    build_signed_host_isolation_attestation, build_signed_operator_fork_approval,
+    generate_step0_script, parse_nft_json_counters,
     verify_drill_receipts, verify_host_isolation_attestation,
 )
 
@@ -155,15 +156,18 @@ def _valid_full_receipts(cfg: DrillConfig) -> tuple[dict[str, Any], str]:
     cold_cache = {"cache_dirs": {d: {"empty": True, "file_count": 0} for d in REQUIRED_COLD_CACHE_DIRS}, "baked_weights_present": False, "baked_eval_fixtures_present": False, "synonym_tokens_present": False, "hf_tokens_present": False, "proxy_env_cleared": True, "container_image_digests": ["sha256:" + "a" * 64]}
     host_iso = build_signed_host_isolation_attestation(runner_seed_hex=RUNNER_SEED, captured_at=1_797_778_900_000_000, step0_dns_snapshot=dns_snap, sysctl_disable_ipv6=0, nft_drop_proof=nft_proof, cold_cache_attestation=cold_cache)
 
-    receipts = {
-        "C-01": {"dnsmasq_sinkhole_verified": True, "blocked_ports_enforced": list(REQUIRED_BLOCKED_PORTS), "host_isolation_attestation": host_iso},
-        "C-02": {"indexer_crawl_verified": True, "cold_start_manifest_verified": True, "strict_ed25519_jcs_verified": True, "libtorrent_enable_dht": False, "hermetic_dht_seeder_count": 2, "public_mainline_seeder_count": 2, "synonym_relays_contacted": 0},
-        "C-03": {"bt_v2_retrieved": True, "https_bep19_mirror_retrieved": True, "bt_https_byte_identical": True, "one_byte_corruption_rejected": True, "exp1_bundle_complete": True, "exp2_bundle_complete": True},
-        "C-04": {"pieces_root_verified": True, "sha256_blake3_verified": True, "bundle_merkle_verified": True, "zero_pickle_verified": True, "banned_extensions_count": 0, "ol9_spdx_violations": 0, "sbom_verified": True},
-        "C-05": {"a_v3_passed": True, "a_v4_passed": True, "a_v4_neg_prev_shift": 0.04, "a_v4_neg_next_shift": 0.05, "resumed_steps": 20, "lr_rel_diff": 0.0, "max_loss_spike": 0.001, "nan_or_inf_count": 0, "hardware_parity_profile": "same_arch_deterministic", "step1_rel": 1e-6, "step1_abs": 2e-6, "mean_rel": 5e-5, "mean_abs": 1e-4, "max_rel": 2e-4, "max_abs": 5e-4},
-        "C-06": {"open_reg_signup_without_synonym": True, "pkarr_published_via_ck_dht": True, "fork_record": fork_rec, "observer_approval": approval, "record_chain": chain},
-        "C-07": {"air_gapped_network_none": True, "internal_bridge_isolated": True, "zero_external_sockets": True, "zero_account_login_prompts": True, "bundled_bm25_prompt_reconstructed": True, "context_lengths_verified": [2048, 4096, 8192], "agent_skills_smoke_task_count": 20, "smoke_pass_count": 15, "published_pass_count": 15, "admin_port_6288_unreachable_from_candidate": True, "postgres_5432_unreachable_from_candidate": True},
-    }
+    receipts = bind_drill_receipts(
+        {
+            "C-01": {"dnsmasq_sinkhole_verified": True, "blocked_ports_enforced": list(REQUIRED_BLOCKED_PORTS), "host_isolation_attestation": host_iso},
+            "C-02": {"indexer_crawl_verified": True, "cold_start_manifest_verified": True, "strict_ed25519_jcs_verified": True, "libtorrent_enable_dht": False, "hermetic_dht_seeder_count": 2, "public_mainline_seeder_count": 2, "synonym_relays_contacted": 0},
+            "C-03": {"bt_v2_retrieved": True, "https_bep19_mirror_retrieved": True, "bt_https_byte_identical": True, "one_byte_corruption_rejected": True, "exp1_bundle_complete": True, "exp2_bundle_complete": True},
+            "C-04": {"pieces_root_verified": True, "sha256_blake3_verified": True, "bundle_merkle_verified": True, "zero_pickle_verified": True, "banned_extensions_count": 0, "ol9_spdx_violations": 0, "sbom_verified": True},
+            "C-05": {"a_v3_passed": True, "a_v4_passed": True, "a_v4_neg_prev_shift": 0.04, "a_v4_neg_next_shift": 0.05, "resumed_steps": 20, "lr_rel_diff": 0.0, "max_loss_spike": 0.001, "nan_or_inf_count": 0, "hardware_parity_profile": "same_arch_deterministic", "step1_rel": 1e-6, "step1_abs": 2e-6, "mean_rel": 5e-5, "mean_abs": 1e-4, "max_rel": 2e-4, "max_abs": 5e-4},
+            "C-06": {"open_reg_signup_without_synonym": True, "pkarr_published_via_ck_dht": True, "fork_record": fork_rec, "observer_approval": approval, "record_chain": chain},
+            "C-07": {"air_gapped_network_none": True, "internal_bridge_isolated": True, "zero_external_sockets": True, "zero_account_login_prompts": True, "bundled_bm25_prompt_reconstructed": True, "context_lengths_verified": [2048, 4096, 8192], "agent_skills_smoke_task_count": 20, "smoke_pass_count": 15, "published_pass_count": 15, "admin_port_6288_unreachable_from_candidate": True, "postgres_5432_unreachable_from_candidate": True},
+        },
+        runner_seed_hex=RUNNER_SEED,
+    )
     return receipts, obs_pk
 
 
@@ -177,7 +181,15 @@ def test_step0_host_isolation_enforces_full_dns_snapshot_daddr_sets_and_dynamic_
     assert parse_nft_json_counters(_nft_snapshot("output", "ck_output_blocked_v4", 5, ["198.51.100.10"], [], include_match=False)) == {}
 
     receipts, obs_pk = _valid_full_receipts(cfg)
-    sc = verify_drill_receipts(receipts, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk})
+    # Default verification fails closed on whole-bundle replay without live nonce/freshness or explicit historical opt-in.
+    sc_default = verify_drill_receipts(receipts, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk})
+    assert sc_default.passed is False and "freshness" in sc_default.errors
+
+    sc = verify_drill_receipts(
+        receipts, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk},
+        expected_drill_run_nonce=receipts["C-01"]["drill_run_nonce"], max_age_seconds=300,
+        now_micros=receipts["bundle_signature"]["signed_at"] + 10_000_000,
+    )
     assert sc.passed is True and all(sc.gates[g] is True for g in REQUIRED_GATES)
 
     host_iso = receipts["C-01"]["host_isolation_attestation"]
@@ -218,14 +230,14 @@ def test_c06_resolves_fork_lineage_verifies_blake3_and_cli_strict_bool(tmp_path:
     # OL17-7c: Missing/unresolvable fork_lineage ForkRecord URI MUST fail closed!
     no_lin = copy.deepcopy(receipts)
     no_lin["C-06"]["record_chain"]["lineage_records"] = {}
-    sc_no_lin = verify_drill_receipts(no_lin, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk})
+    sc_no_lin = verify_drill_receipts(no_lin, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}, allow_historical_replay=True)
     assert sc_no_lin.gates["C-06"] is False and any("unresolvable" in e for e in sc_no_lin.errors["C-06"])
 
     # OL17-7c: Tampered ancestor ForkRecord (digest/signature mismatch) MUST fail closed!
     bad_lin = copy.deepcopy(receipts)
     anc_uri = next(iter(bad_lin["C-06"]["record_chain"]["lineage_records"]))
     bad_lin["C-06"]["record_chain"]["lineage_records"][anc_uri]["rationale"] = "Tampered ancestor rationale"
-    sc_bad_lin = verify_drill_receipts(bad_lin, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk})
+    sc_bad_lin = verify_drill_receipts(bad_lin, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}, allow_historical_replay=True)
     assert sc_bad_lin.gates["C-06"] is False and any("digest" in e or "signature" in e or "payload_blake3" in e for e in sc_bad_lin.errors["C-06"])
 
     # OL17-7c: Validly signed ForkRecord whose fork_lineage fork_record_blake3 disagrees with resolved ancestor MUST fail closed!
@@ -237,16 +249,16 @@ def test_c06_resolves_fork_lineage_verifies_blake3_and_cli_strict_bool(tmp_path:
     fr_bad = _resign(fr_bad, fork_seed, fr_bad["signature"]["canonical_storage_path"])
     wrong_h["C-06"]["fork_record"] = fr_bad
     wrong_h["C-06"]["observer_approval"] = build_signed_operator_fork_approval(observer_seed_hex=obs_seed, fork_record=fr_bad, approved_at=1_797_779_100_000_000)
-    sc_wrong_h = verify_drill_receipts(wrong_h, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk})
+    sc_wrong_h = verify_drill_receipts(wrong_h, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}, allow_historical_replay=True)
     assert sc_wrong_h.gates["C-06"] is False and any("digest/URI mismatch" in e for e in sc_wrong_h.errors["C-06"])
 
     # Missing new_release or bad attestation resumed_steps (<20) MUST fail closed!
     no_rel = copy.deepcopy(receipts); no_rel["C-06"]["record_chain"].pop("new_release")
-    assert verify_drill_receipts(no_rel, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}).gates["C-06"] is False
+    assert verify_drill_receipts(no_rel, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}, allow_historical_replay=True).gates["C-06"] is False
 
     bad_steps = copy.deepcopy(receipts)
     bad_steps["C-06"]["record_chain"]["new_attestation"]["checks"]["continuation_test"]["resumed_steps"] = 5
-    assert verify_drill_receipts(bad_steps, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}).gates["C-06"] is False
+    assert verify_drill_receipts(bad_steps, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}, allow_historical_replay=True).gates["C-06"] is False
 
     cfg_dict = {
         "orig_coordinator_ipv4": cfg.orig_coordinator_ipv4, "orig_homeserver_ipv4s": list(cfg.orig_homeserver_ipv4s),
@@ -259,5 +271,8 @@ def test_c06_resolves_fork_lineage_verifies_blake3_and_cli_strict_bool(tmp_path:
     ok_cp.write_text(json.dumps(cfg_dict))
     rp.write_text(json.dumps(receipts))
     assert ck_cli_main(["drill", "verify-receipts", "--config", str(bad_cp), "--receipts", str(rp), "--trusted-drill-runner-pubkey", RUNNER_PK, "--authorized-observer-pubkey", obs_pk]) == 2
-    assert ck_cli_main(["drill", "verify-receipts", "--config", str(ok_cp), "--receipts", str(rp), "--trusted-drill-runner-pubkey", RUNNER_PK, "--authorized-observer-pubkey", obs_pk]) == 0
+    assert ck_cli_main(["drill", "verify-receipts", "--config", str(ok_cp), "--receipts", str(rp), "--trusted-drill-runner-pubkey", RUNNER_PK, "--authorized-observer-pubkey", obs_pk]) == 2
+    bare_out = json.loads(capsys.readouterr().out)
+    assert bare_out["passed"] is False and "freshness" in bare_out["errors"]
+    assert ck_cli_main(["drill", "verify-receipts", "--config", str(ok_cp), "--receipts", str(rp), "--trusted-drill-runner-pubkey", RUNNER_PK, "--authorized-observer-pubkey", obs_pk, "--allow-historical-replay"]) == 0
     assert json.loads(capsys.readouterr().out)["passed"] is True

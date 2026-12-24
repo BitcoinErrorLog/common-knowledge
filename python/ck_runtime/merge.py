@@ -3,12 +3,19 @@
 
 from __future__ import annotations
 
-import json, math, os, re
+import contextlib, json, math, os, re, sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
-for _blas_env in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS"):
+from ck_runtime import (
+    SINGLE_THREAD_BLAS_ENV_VARS,
+    _NUMPY_IMPORTED_BEFORE_CK_RUNTIME,
+    _PREIMPORT_BLAS_ENV,
+    _PREIMPORT_BLAS_MODULES,
+)
+
+for _blas_env in SINGLE_THREAD_BLAS_ENV_VARS:
     os.environ[_blas_env] = "1"
 
 import blake3, jsonschema, numpy as np
@@ -41,12 +48,146 @@ MERGE_MANIFEST_SCHEMA: dict[str, Any] = {
 _MERGE_VALIDATOR = jsonschema.Draft202012Validator(MERGE_MANIFEST_SCHEMA)
 
 
-class MergeConfigError(ValueError):
+class MergeConfigError(RuntimeError, ValueError):
     exit_code: int = EXIT_CLI_PARSE
 
 
 class EnergyFloorError(ValueError):
     exit_code: int = EXIT_ENERGY_FLOOR
+
+
+def _load_threadpoolctl() -> Any | None:
+    try:
+        import threadpoolctl  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return threadpoolctl
+
+
+def _probe_numpy_blas_backend_name() -> str:
+    try:
+        cfg = np.__config__.show(mode="dicts")
+        if isinstance(cfg, dict):
+            deps = cfg.get("Build Dependencies")
+            if isinstance(deps, dict):
+                blas = deps.get("blas")
+                if isinstance(blas, dict) and isinstance(blas.get("name"), str):
+                    return blas["name"].strip().lower()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def verify_single_thread_blas(
+    *,
+    check_preimport: bool = True,
+    _threadpoolctl_clamped: bool = False,
+) -> dict[str, Any]:
+    """Verify deterministic single-thread BLAS env vars, threadpoolctl BLAS pools, and loaded Torch settings."""
+    env_snapshot: dict[str, str | None] = {}
+    for var in SINGLE_THREAD_BLAS_ENV_VARS:
+        val = os.environ.get(var)
+        env_snapshot[var] = val
+        if val != "1":
+            raise MergeConfigError(f"deterministic merge requires {var}=1, got {val!r}")
+
+    backend = _probe_numpy_blas_backend_name()
+    tpctl = _load_threadpoolctl()
+    tpctl_active = tpctl is not None
+    tpctl_proven_single = False
+    if tpctl is not None:
+        infos = tpctl.threadpool_info()
+        bad_pools = [
+            f"{p.get('internal_api', p.get('user_api', 'blas'))}={p.get('num_threads')}"
+            for p in infos
+            if not (
+                isinstance(p.get("num_threads"), int)
+                and not isinstance(p.get("num_threads"), bool)
+                and p.get("num_threads") == 1
+            )
+        ]
+        if bad_pools:
+            raise MergeConfigError(f"active BLAS/OpenMP threadpool exceeds 1 thread: {', '.join(bad_pools)}")
+        blas_pools = [p for p in infos if p.get("user_api") == "blas"]
+        uncontrollable_backend = ("accelerate" in backend) or ("veclib" in backend) or (backend == "unknown")
+        backend_matched = True
+        for expected_api in ("openblas", "mkl", "blis"):
+            if expected_api in backend:
+                backend_matched = any(str(p.get("internal_api", "")).lower() == expected_api for p in blas_pools)
+                break
+        tpctl_proven_single = (not uncontrollable_backend) and bool(blas_pools) and backend_matched
+
+    runtime_probe = "env_pinned_preimport"
+    if check_preimport and _NUMPY_IMPORTED_BEFORE_CK_RUNTIME:
+        # Any pre-import value != "1" (including unset None) lets a multithreaded BLAS pool initialize before ck_runtime pins env.
+        bad_pre = {k: v for k, v in _PREIMPORT_BLAS_ENV.items() if v != "1"}
+        if bad_pre:
+            if _threadpoolctl_clamped and tpctl_proven_single:
+                runtime_probe = "threadpoolctl_clamped"
+            elif tpctl_proven_single:
+                runtime_probe = "threadpoolctl_verified"
+            else:
+                mods = ",".join(_PREIMPORT_BLAS_MODULES) or "numpy"
+                raise MergeConfigError(
+                    f"{mods} was imported before single-thread BLAS pinning with unset/non-1 env {bad_pre!r} "
+                    f"and active BLAS threadpool could not be proven == 1 via threadpoolctl (backend={backend}); "
+                    "set all 6 BLAS thread env vars to 1 before importing numpy/scipy "
+                    "or use deterministic_single_thread_blas() with threadpoolctl on OpenBLAS/MKL/BLIS"
+                )
+
+    torch_mod = sys.modules.get("torch")
+    torch_threads: int | None = None
+    torch_det: bool | None = None
+    if torch_mod is not None:
+        torch_threads = int(torch_mod.get_num_threads())
+        torch_det = bool(torch_mod.are_deterministic_algorithms_enabled())
+        if torch_threads != 1:
+            raise MergeConfigError(f"deterministic merge requires torch.get_num_threads()==1, got {torch_threads}")
+        if not torch_det:
+            raise MergeConfigError("deterministic merge requires torch.use_deterministic_algorithms(True)")
+
+    return {
+        "env": env_snapshot,
+        "threadpoolctl_active": tpctl_active,
+        "runtime_blas_probe": runtime_probe,
+        "torch_loaded": torch_mod is not None,
+        "torch_num_threads": torch_threads,
+        "torch_deterministic_algorithms": torch_det,
+    }
+
+
+def enforce_single_thread_blas(
+    *,
+    check_preimport: bool = True,
+    _threadpoolctl_clamped: bool = False,
+) -> dict[str, Any]:
+    """Enforce and verify single-thread BLAS environment variables and deterministic Torch settings."""
+    for var in SINGLE_THREAD_BLAS_ENV_VARS:
+        os.environ[var] = "1"
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        torch_mod.set_num_threads(1)
+        torch_mod.use_deterministic_algorithms(True)
+    return verify_single_thread_blas(
+        check_preimport=check_preimport,
+        _threadpoolctl_clamped=_threadpoolctl_clamped,
+    )
+
+
+@contextlib.contextmanager
+def deterministic_single_thread_blas(*, check_preimport: bool = True) -> Iterator[dict[str, Any]]:
+    """Context manager enforcing single-thread BLAS/OpenMP/Torch determinism for bit-reproducible merges."""
+    tpctl = _load_threadpoolctl()
+    with contextlib.ExitStack() as stack:
+        clamped = False
+        if tpctl is not None:
+            stack.enter_context(tpctl.threadpool_limits(limits=1))
+            clamped = True
+        status = enforce_single_thread_blas(
+            check_preimport=check_preimport,
+            _threadpoolctl_clamped=clamped,
+        )
+        yield status
 
 
 def parse_min_energy(raw: str | float) -> float:
@@ -342,7 +483,8 @@ def householder_qr_q(mat: Sequence[Sequence[float]]) -> list[list[float]]:
 
 
 def _exact_svd_lapack_np(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    return np.linalg.svd(np.ascontiguousarray(mat, dtype=np.float64), full_matrices=False)
+    with deterministic_single_thread_blas():
+        return np.linalg.svd(np.ascontiguousarray(mat, dtype=np.float64), full_matrices=False)
 
 
 def exact_svd_lapack_f64(mat: Sequence[Sequence[float]] | np.ndarray) -> tuple[list[list[float]], list[float], list[list[float]]]:
@@ -351,13 +493,14 @@ def exact_svd_lapack_f64(mat: Sequence[Sequence[float]] | np.ndarray) -> tuple[l
 
 
 def _hmt_randomized_svd_np(mat: np.ndarray, r_out: int, merge_seed_hex: str, layer_name: str, *, q: int = 2, p: int = 16) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    omega = _generate_hmt_omega_np(mat.shape[1], r_out + p, merge_seed_hex, layer_name)
-    mat_t = np.ascontiguousarray(mat.T)
-    q_mat = _householder_qr_q_np(_kbn_matmul_f64(mat, omega))
-    for _ in range(q):
-        q_mat = _householder_qr_q_np(_kbn_matmul_f64(mat, _householder_qr_q_np(_kbn_matmul_f64(mat_t, q_mat))))
-    u_b, s_vals, vh = _exact_svd_lapack_np(_kbn_matmul_f64(np.ascontiguousarray(q_mat.T), mat))
-    return _kbn_matmul_f64(q_mat, u_b), s_vals, vh
+    with deterministic_single_thread_blas():
+        omega = _generate_hmt_omega_np(mat.shape[1], r_out + p, merge_seed_hex, layer_name)
+        mat_t = np.ascontiguousarray(mat.T)
+        q_mat = _householder_qr_q_np(_kbn_matmul_f64(mat, omega))
+        for _ in range(q):
+            q_mat = _householder_qr_q_np(_kbn_matmul_f64(mat, _householder_qr_q_np(_kbn_matmul_f64(mat_t, q_mat))))
+        u_b, s_vals, vh = _exact_svd_lapack_np(_kbn_matmul_f64(np.ascontiguousarray(q_mat.T), mat))
+        return _kbn_matmul_f64(q_mat, u_b), s_vals, vh
 
 
 def hmt_randomized_svd_f64(mat: Sequence[Sequence[float]] | np.ndarray, r_out: int, merge_seed_hex: str, layer_name: str, *, q: int = 2, p: int = 16) -> tuple[list[list[float]], list[float], list[list[float]]]:
@@ -393,6 +536,11 @@ def _kbn_frobenius_sq_f64(arr: np.ndarray, *, divisor: float | None = None) -> f
 
 
 def refactor_delta_to_lora_f64(delta: Sequence[Sequence[float]] | np.ndarray, *, out_rank: int, min_energy: float, merge_seed_hex: str, layer_name: str, svd_mode: str = "auto") -> tuple[TensorData, TensorData, dict[str, Any]]:
+    with deterministic_single_thread_blas():
+        return _refactor_delta_to_lora_f64_inner(delta, out_rank=out_rank, min_energy=min_energy, merge_seed_hex=merge_seed_hex, layer_name=layer_name, svd_mode=svd_mode)
+
+
+def _refactor_delta_to_lora_f64_inner(delta: Sequence[Sequence[float]] | np.ndarray, *, out_rank: int, min_energy: float, merge_seed_hex: str, layer_name: str, svd_mode: str = "auto") -> tuple[TensorData, TensorData, dict[str, Any]]:
     min_energy = parse_min_energy(min_energy)
     if out_rank < 1:
         raise MergeConfigError(f"out_rank must be >= 1, got {out_rank}")
@@ -664,6 +812,17 @@ def _stream_merged_model(indexed: Sequence[AdapterIndex], sorted_w: Sequence[flo
 
 
 def merge_adapters(adapter_paths: Sequence[Path], out_dir: Path, *, weights: Sequence[float] | None = None, method: str = "dare_ties", out_rank: int | None = None, density: float = 0.5, drop_rate: float = 0.1, merge_lambda: float = 1.0, merge_seed_hex: str = "0" * 64, min_energy: float = MIN_ENERGY_FLOOR, svd_mode: str = "auto", output_kind: str = "adapter", base_gguf_path: Path | None = None, base_safetensors_path: Path | None = None, allow_dequant_merge: bool = False) -> dict[str, Any]:
+    with deterministic_single_thread_blas():
+        return _merge_adapters_inner(
+            adapter_paths, out_dir, weights=weights, method=method, out_rank=out_rank,
+            density=density, drop_rate=drop_rate, merge_lambda=merge_lambda, merge_seed_hex=merge_seed_hex,
+            min_energy=min_energy, svd_mode=svd_mode, output_kind=output_kind,
+            base_gguf_path=base_gguf_path, base_safetensors_path=base_safetensors_path,
+            allow_dequant_merge=allow_dequant_merge,
+        )
+
+
+def _merge_adapters_inner(adapter_paths: Sequence[Path], out_dir: Path, *, weights: Sequence[float] | None = None, method: str = "dare_ties", out_rank: int | None = None, density: float = 0.5, drop_rate: float = 0.1, merge_lambda: float = 1.0, merge_seed_hex: str = "0" * 64, min_energy: float = MIN_ENERGY_FLOOR, svd_mode: str = "auto", output_kind: str = "adapter", base_gguf_path: Path | None = None, base_safetensors_path: Path | None = None, allow_dequant_merge: bool = False) -> dict[str, Any]:
     min_energy = parse_min_energy(min_energy)
     if method not in {"linear", "ties", "dare_ties"} or output_kind not in {"adapter", "merged-model"} or not adapter_paths or not (math.isfinite(drop_rate) and 0.0 <= drop_rate < 1.0) or not (math.isfinite(density) and 0.0 < density <= 1.0) or not (math.isfinite(merge_lambda) and merge_lambda > 0.0) or not _HEX64_RE.match(merge_seed_hex):
         raise MergeConfigError("invalid merge options, numeric domain, or merge_seed_hex")
