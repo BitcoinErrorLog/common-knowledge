@@ -2,82 +2,99 @@
 
 # Experiment 1 Proof Report: 150M 4-GPU Cross-Continent WAN Distributed Pretraining
 
-- **Date Completed:** December 23, 2026 (ET)
+- **Date Completed:** December 24, 2026 (ET) (post-fix rerun); December 23, 2026 (ET) (Stage 2 pre-fix baseline and live churn proof)
 - **Model:** `149,059,584`-parameter `CKLlamaQKNormForCausalLM` (`olmicro-qk-norm`, `bf16`, `2048` context, `32,768` vocab, `Apache-2.0`)
-- **Dataset:** Permissive Common Pile v0.1 `.tok16` (`uint16_le`) shards (`393,216,000` scheduled Pool 1 cursor tokens; `50,331,648` sealed Pool 3 evaluation tokens)
+- **Dataset:** Permissive Common Pile v0.1 `.tok16` (`uint16_le`) shards (`393,216,000` Pool 1 training tokens; `50,331,648` sealed Pool 3 evaluation tokens)
 - **Signed Manifests:** [`proofs/exp1-150m-wan/`](../../proofs/exp1-150m-wan/)
 - **Scope:** Protocol and fault-tolerance engineering validation at 150M-parameter / 750-step scale (not frontier-scale pretraining).
-- **Run Pin:** `b694ef19861d05e9a867825e960f6781bf4a83dd` (with post-run DiLoCo outer-momentum and parity calibrations landed in PR #33, commit `ec896f7`; post-fix 4-GPU rerun tracked openly)
+- **Run Pin:** `0c82e6750431c466bd21a94b2d0edcaf785b3961` (exact commit signed inside the live rerun manifests; includes PR #33 dense-warmup outer Nesterov momentum restoration plus the coordinate-wise non-zero 2D SparseLoCo peer aggregation fix in `python/ck_diloco/`)
 
 ## 1. Cross-Continent Traffic-Shaped Cloud GPU Topology
 
-Experiment 1 ran across four geographically distributed Ubuntu 22.04 cloud Linux KVM GPUs (two unthrottled US nodes and two nodes traffic-shaped with Linux `tc` to simulate asymmetrical home uplinks) with Ring 3 host CUDA isolation (`OL9`):
+The post-fix rerun (`E1-SL-125-97-750-rerun`) executed across four cross-continent **traffic-shaped cloud GPUs (2 unthrottled + 2 shaped)** running Ubuntu Linux with Ring 3 host CUDA isolation (`OL9`):
 
 | Role (Logical Slot) | GPU (`VRAM`) | Region | Peak VRAM (`CUDA` / `nvidia-smi`) | Network Profile |
 | --- | --- | --- | :---: | --- |
-| `op1` (Slot 0 + Coordinator + Control + Parity) | RTX 3090 (`24 GB`) | Nevada, US | `5.58 / 6.72 GiB` (Run A), `12.42 / 13.35 GiB` (Run B) | Unthrottled cloud WAN |
-| `op2` (Slot 1) | RTX 3090 (`24 GB`) | Washington, US | `5.58 / 6.72 GiB` | Unthrottled cloud WAN |
-| `cons1` (Slot 2) | RTX 3060 (`12 GB`) | South Korea (`KR`) | `5.58 / 6.55 GiB` | `tc htb` `20 Mbit` + `netem` `40 ms +/- 10 ms`, `0.2%` loss + TCP BBR (simulating home uplink) |
-| `cons2` (Slot 3) | RTX 3060 (`12 GB`) | Quebec, Canada (`CA`) | `5.58 / 6.53 GiB` | `tc htb` `20 Mbit` + `netem` `40 ms +/- 10 ms`, `0.2%` loss + TCP BBR (simulating home uplink) |
+| `op1` (Slot 0 + Coordinator + Eval + Parity) | NVIDIA A10 (`24 GB`) | Illinois, US | `12.42 / 13.76 GiB` (`grad_ckpt=false`, `mb=4`) | Unthrottled cloud WAN |
+| `op2` (Slot 1) | RTX 3090 (`24 GB`) | China (`CN`) | `12.42 / 13.42 GiB` (`grad_ckpt=false`, `mb=4`) | Unthrottled cloud WAN |
+| `cons1` (Slot 2) | RTX 3090 (`24 GB`) | Nevada, US | `12.42 / 13.42 GiB` (`grad_ckpt=false`, `mb=4`) | Linux `tc tbf` `20 Mbit` upload cap (simulating asymmetrical home uplink) |
+| `cons2` (Slot 3) | RTX 3090 (`24 GB`) | Japan (`JP`) | `12.42 / 13.42 GiB` (`grad_ckpt=false`, `mb=4`) | Linux `tc tbf` `20 Mbit` upload cap (simulating asymmetrical home uplink) |
 
 - **Open-source purity (`OL9`):** Host CUDA PyTorch remained strictly out-of-tree in Ring 3, with zero `nvidia-*` components in repository lockfiles or the published CycloneDX 1.6 SBOM ([`proofs/exp1-150m-wan/cyclonedx-sbom.json`](../../proofs/exp1-150m-wan/cyclonedx-sbom.json)).
-- **Measured traffic-shaped upload goodput (`tc_probes` in `benchmark_result.json`):** Live `16 MiB` (`16,777,216 B`) TCP upload probes on the two `tc`-shaped cloud nodes measured **`7.56 Mbps`** (`17.762 s`, `cons1`) and **`8.50 Mbps`** (`15.792 s`, `cons2`). Peak consumer VRAM stayed at **`5.58 GiB` CUDA** (`6.55 GiB` `nvidia-smi`), comfortably below the `12 GiB` consumer ceiling.
+- **Measured traffic-shaped upload goodput (`tc_probes` in `benchmark_result.json`):** Live `16 MiB` (`16,777,216 B`) TCP upload probes on the two `tc`-shaped cloud nodes measured **`19.07 Mbps`** (`7.038 s`, `cons1`) and **`17.82 Mbps`** (`7.533 s`, `cons2`).
+- **Consumer `12 GB` VRAM envelope (Stage 2 baseline):** Because all four rerun nodes had `24 GB` GPUs, the rerun ran with `grad_ckpt=false` (`12.42 GiB` CUDA peak, matching the single-GPU AdamW control). The initial Stage 2 run (`b694ef19`, pinned in `pre_fix_stage2_baseline` inside `benchmark_result.json`) separately verified the consumer `12 GB` RTX 3060 envelope at **`5.58 GiB` CUDA** (`6.55 GiB` `nvidia-smi`) with gradient checkpointing enabled over two `tc`-shaped cloud GPUs (`7.56` and `8.50 Mbps` measured probes).
 
-## 2. Run A (`E1-SL-125-97-750`): 6-Round WAN Training, SparseLoCo, Live `SIGKILL`, and Cold Rejoin
+## 2. Post-Fix Run A (`E1-SL-125-97-750-rerun`): Dense-Warmup Nesterov and Support-Normalized SparseLoCo
 
-Run A trained across `750` global steps (`524,288` global tokens/step, `H = 125` inner steps per outer round, `6` outer rounds) over real WAN `SafetensorsHTTPTransport` with per-slot Ed25519 signatures and `BLAKE3`/`SHA-256` payload checks (all round figures below come directly from [`proofs/exp1-150m-wan/benchmark_result.json`](../../proofs/exp1-150m-wan/benchmark_result.json)):
+The post-fix rerun trained across the exact same `750` global steps (`524,288` global tokens/step, `H = 125` inner steps per outer round, `6` outer rounds, `393,216,000` Pool 1 tokens, `ef_warmup = 500`, `outer_lr = 0.7`, `outer_momentum = 0.9`, `beta_ef = 0.95`, `SparseLoCo k = 128`) over real WAN `SafetensorsHTTPTransport` with per-slot Ed25519 signatures and `BLAKE3`/`SHA-256` payload checks. All round figures below come directly from [`proofs/exp1-150m-wan/benchmark_result.json`](../../proofs/exp1-150m-wan/benchmark_result.json):
 
-| Round (Steps) | Wire Codec (`Bytes / Slot`) | Accepted Slots | Accepted Tokens / Slot | `sync_total_sec` | Rotating Pool 2 Probe Loss (Base to Combined) | `g_ema` |
-| :---: | --- | :---: | --- | ---: | :---: | ---: |
-| `R1` (`1..125`) | Dense BF16 (`298,143,744 B`) | `[0, 1, 2, 3]` | `16,384,000` each | `2,468.74 s` | `10.5437` to `6.6949` (`-3.8487`) | `32.2864` |
-| `R2` (`126..250`) | Dense BF16 (`298,143,744 B`) | `[0, 1, 2, 3]` | `16,384,000` each | `2,733.29 s` | `6.4612` to `5.4556` (`-1.0056`) | `33.9412` |
-| `R3` (`251..375`) | Dense BF16 (`298,143,744 B`) | `[0, 1, 2, 3]` | `16,384,000` each | `2,982.72 s` | `5.4543` to `4.8699` (`-0.5843`) | `36.7036` |
-| `R4` (`376..500`) | Dense BF16 (`298,143,744 B`) | `[0, 1, 2, 3]` | `16,384,000` each | `2,691.86 s` | `4.5576` to `3.8547` (`-0.7029`) | `39.2506` |
-| **`R5` (`501..625`, Churn)** | **SparseLoCo `k=128` (`10,855,680 B`)** | **`[0, 1, 2]`** | **`19,578,880 / 19,046,400 / 19,046,400`** | **`1,447.52 s`** | **`3.9125` to `3.7728` (`-0.1397`)** | **`38.0274`** |
-| **`R6` (`626..750`, Rejoin)** | **SparseLoCo `k=128` (`10,855,680 B`)** | **`[0, 1, 2, 3]`** | **`16,384,000` each** | **`2,104.11 s`** | **`4.2639` to `4.1450` (`-0.1189`)** | **`38.1533`** |
+| Round (Steps) | Wire Codec (`Bytes / Slot`) | Outer Rule (`outer_v` L2 Norm) | Accepted Slots (`Tokens / Slot`) | `sync_total_sec` | Rotating Pool 2 Probe Loss (Base to Combined) | Pre-Fix Stage 2 Combined |
+| :---: | --- | --- | :---: | ---: | :---: | ---: |
+| `R1` (`1..125`) | Dense BF16 (`298,143,744 B`) | Nesterov `mu=0.9` (`30.80`) | `[0, 1, 2, 3]` (`16,384,000`) | `1,000.34 s` | `10.5436` to `6.4210` (`-4.1227`) | `6.6949` |
+| `R2` (`126..250`) | Dense BF16 (`298,143,744 B`) | Nesterov `mu=0.9` (`54.90`) | `[0, 1, 2, 3]` (`16,384,000`) | `1,022.51 s` | `6.1276` to `5.3711` (`-0.7565`) | `5.4556` |
+| `R3` (`251..375`) | Dense BF16 (`298,143,744 B`) | Nesterov `mu=0.9` (`75.20`) | `[0, 1, 2, 3]` (`16,384,000`) | `1,025.76 s` | `5.3588` to `4.6132` (`-0.7456`) | `4.8699` |
+| `R4` (`376..500`) | Dense BF16 (`298,143,744 B`) | Nesterov `mu=0.9` (`88.12`) | `[0, 1, 2, 3]` (`16,384,000`) | `1,023.75 s` | `4.2573` to `3.4968` (`-0.7605`) | `3.8547` |
+| **`R5` (`501..625`)** | **SparseLoCo `k=128` (`10,855,680 B`)** | **Non-zero 2D mean, EF (`88.12`)** | **`[0, 1, 2, 3]` (`16,384,000`)** | **`996.44 s`** | **`3.4640` to `3.2196` (`-0.2445`)** | **`3.7728`** |
+| **`R6` (`626..750`)** | **SparseLoCo `k=128` (`10,855,680 B`)** | **Non-zero 2D mean, EF (`88.12`)** | **`[0, 1, 2, 3]` (`16,384,000`)** | **`1,513.11 s`** | **`3.8699` to `3.6572` (`-0.2127`)** | **`4.1450`** |
 
-- **`SparseLoCo k=128` wire compression:** Switching from dense BF16 (`298,143,744 B/slot`) to `SparseLoCo k=128` (`10,855,680 B/slot`) delivered **`27.46x` wire byte compression** (`298,143,744 / 10,855,680 = 27.4643x`, verified directly in `benchmark_result.json`). *(Off-git operational worker logs on `cons1` additionally recorded trans-Pacific upload wall time dropping from `337.11 s` in Round 1 to `20.12 s` in Round 5, a `16.8x` upload speedup; those per-transfer timings live in the operational run log rather than the signed JSON receipt.)*
-- **Live `SIGKILL` survival at step `560` and exact token accounting:** `cons2` (`slot 3`) was terminated mid-round with `SIGKILL` at step `560`. The coordinator detected the **`15.35 s`** heartbeat timeout (`churn_events` in `benchmark_result.json`) and deterministically reassigned the remaining `65` post-kill steps (`561..625`) across surviving slots `{0: 22, 1: 21, 2: 21}` microbatches (`524,288` exact tokens/step, zero dropped or duplicated tokens after reassignment). Because `slot 3` was killed before round submission, its `60` pre-kill steps (`501..560`, `60 * 131,072 = 7,864,320` tokens) were excluded from the Round 5 outer average: accepted Round 5 slot tokens sum to `57,671,680` (`110` global-step equivalents: `slot 0 = 19,578,880`, `slot 1 = 19,046,400`, `slot 2 = 19,046,400`), and accepted slot tokens across all six rounds sum to `385,351,680`, while the deterministic `.tok16` global data-stream cursor advanced across all `750` scheduled global steps (`393,216,000` cursor tokens).
-- **Cold-cache rejoin at step `625`:** `cons2` wiped its local cache, restarted cold, downloaded Round 5 weights plus its checkpointed `slot 3` state, rejoined Round 6 at balanced `{16, 16, 16, 16}` microbatches with positive Pool 2 `LossScore` (`+0.039542`), committed `4/4` quorum, and produced canonical 4-slot checkpoint `step_000000000750`:
-  - Total bundle bytes: `7,752,447,095 B` (`7.75 GB`, all 11 required state roles, zero `pickle`)
-  - Canonical `bundle_merkle_blake3`: `5fe076721a3b17474d15a2855a21d7970a808c89da49f71d1418a738d0a39342`
-  - Final step-750 training loss: `3.7546` (zero rejected slots, zero clipped slots)
+- **Two landed `ck_diloco` convergence fixes exercised live:**
+  1. **Dense-warmup outer Nesterov momentum (PR #33, `ec896f7`):** In Stage 2 (`b694ef19`), `outer_state.safetensors` held only `141 B` (`1` tensor) because outer Nesterov momentum was bypassed throughout Rounds `1..4`. In this rerun, `outer_v` accumulated cleanly across all four dense rounds (`30.80` to `88.12` L2 norm) and persisted as a full **`596,260,508 B` (`200`-tensor)** `outer_state.safetensors` inside the canonical 4-slot checkpoint `step_000000000750`.
+  2. **Coordinate-wise non-zero 2D SparseLoCo peer aggregation (`python/ck_diloco/`):** Standard token-weighted dense averaging over sparse top-`k` DCT-2D peer payloads silently scales down any coordinate selected by fewer than `N` peers (up to `0.25x` on 4 slots when peers select disjoint top-`k` frequencies). Switching 2D SparseLoCo aggregation to `coordinate_nonzero_token_weighted_mean` (dividing each selected coordinate by the token weight of peers that actually transmitted it, while retaining full-quorum averaging for dense 1D tensors) boosted Rounds 5 and 6 Pool 2 delta from `-0.1397` / `-0.1189` (pre-fix) to **`-0.2445`** / **`-0.2127`**.
+- **`SparseLoCo k=128` wire compression:** Switching from dense BF16 (`298,143,744 B/slot`) to `SparseLoCo k=128` (`10,855,680 B/slot`) delivered **`27.46x` wire byte compression** (`298,143,744 / 10,855,680 = 27.4643x`, verified directly in `benchmark_result.json`). *(Off-git operational worker logs additionally recorded `cons1` upload wall time dropping from `135.69..136.16 s` in dense Rounds 1..4 to `5.13..5.21 s` in sparse Rounds 5..6, a `26.1x` speedup, and `cons2` trans-Pacific upload wall time dropping from `136.72..150.53 s` to `5.88..5.91 s`, a `23.2x..25.6x` speedup.)*
+- **Canonical 4-slot checkpoint `step_000000000750`:**
+  - Total bundle bytes: **`8,348,884,166 B` (`8.35 GB`)** across all `11` required state roles, zero `pickle`, including full `596.3 MB` FP32 `outer_state.safetensors`
+  - Canonical `bundle_merkle_blake3`: `87f7912e5bdad1921ef038c00ee71452fc781ffafb3a2005822ef2a30a97e9da`
+  - Final step-750 training loss: `3.5273` (`4/4` quorum on every round, `0` rejected slots, `0` clipped slots)
 
-## 3. Single-Site Control (`E1-CTRL-750`) and Honest Sealed Pool 3 Evaluation
+## 3. Single-Site Control (`E1-CTRL-750`) and Apples-to-Apples Sealed Pool 3 Evaluation
 
-Run B trained single-site AdamW on `op1` (`RTX 3090`, `16,053.74 s` elapsed, **`24,493.73 tok/s`** overall average over `393,216,000` tokens, `12.42 GiB` peak CUDA VRAM) from the exact same genesis checkpoint `step_000000000000` over the exact same Pool 1 stream and cosine schedule. Both checkpoints were evaluated once across all `24,576` sealed Pool 3 sequences (`50,331,648` tokens):
+Both the post-fix 4-GPU checkpoint and the saved single-GPU AdamW control (`model_ctrl_750.safetensors`, `SHA-256 = 212af9e53fb96e95bc00cd7df2535207321d014407f57d9c94cf81706e769a15`, trained from identical genesis `step_000000000000` over identical Pool 1 tokens and cosine LR schedule on an RTX 3090 in `16,053.74 s`, `24,493.73 tok/s`) were evaluated across all `24,576` sealed Pool 3 sequences (`50,331,648` tokens):
 
 | Run | Mode | Sealed Pool 3 Mean Cross-Entropy | Sealed Pool 3 Perplexity | Relative Gap vs Control (2,000-Bootstrap 95% CI) |
 | --- | --- | ---: | ---: | :---: |
-| `E1-CTRL-750` (Run B) | Single-site AdamW (`op1`) | `3.118078` | `22.6029` | Baseline |
-| `E1-SL-125-97-750` (Run A) | 4-GPU WAN DiLoCo + SparseLoCo + live churn/rejoin | `4.013080` | `55.3170` | `+144.73%` (`[+144.07%, +145.40%]`) |
+| `E1-CTRL-750` (Run B) | Single-site synchronous AdamW (`524k` tok/step) | `3.118078` | **`22.6029`** | Baseline |
+| `E1-SL-125-97-750` (Stage 2 pre-fix, `b694ef19`) | 4-GPU WAN DiLoCo + SparseLoCo (pre-fix, with live churn) | `4.013080` | `55.3170` | `+144.73%` (`[+144.07%, +145.40%]`) |
+| **`E1-SL-125-97-750-rerun` (Post-fix, `0c82e675`)** | **4-GPU WAN DiLoCo + SparseLoCo (Nesterov + non-zero 2D mean)** | **`3.465582`** | **`31.9951` (`32.0`)** | **`+41.55%` (`[+41.41%, +41.69%]`)** |
 
-- **Candid root cause and landed fix:** In the pinned pre-hardening run (`b694ef19`), `python/ck_diloco/runner.py` bypassed outer Nesterov momentum (`mu = 0.9`) whenever `use_sparseloco = True`, including throughout the 500-step dense warmup rounds (`Rounds 1..4`). That damped every outer step by `0.7x` with `mu = 0.0` across a `750`-step (`12.5%`) early horizon, whereas canonical DiLoCo/SparseLoCo relies on outer Nesterov momentum to match single-site AdamW convergence speed. Per [`docs/spec/phase-0-harnesses.md`](../spec/phase-0-harnesses.md) Section 2.8, `A-PPL-H125` is a research/codec-selection gate published candidly rather than waived. Dense-warmup outer Nesterov momentum restoration was subsequently landed in PR #33 (`ec896f7`).
+- **Measured improvement:** The two `ck_diloco` fixes lowered sealed Pool 3 perplexity by **`-23.32` PPL points** (`-0.5475` cross-entropy nats), cutting the pre-fix `+144.73%` gap down to **`+41.55%`** (`-103.18` percentage points, eliminating `71.3%` of the pre-fix gap).
+- **Why `32.0` still trails `22.6` at `750` steps (`H = 125`):**
+  1. **Synchronous vs. infrequently synced replica updates:** Single-GPU AdamW performs `750` consecutive full-batch (`524,288` tokens/step) global updates. At `H = 125`, 4-GPU DiLoCo runs four isolated `131,072`-token/step replicas for `125` local steps before each outer sync (already opening a `+0.357` cross-entropy gap inside Round 1 before Sync 1), executing only **`6` outer rounds total** across the `750`-step (`12.5%` of `6,000`) window.
+  2. **Cold error-feedback transition on Rounds 5 and 6:** Rounds 1..4 run dense outer Nesterov (`mu = 0.9`). Rounds 5 and 6 enter SparseLoCo with a fresh zeroed error-feedback residual (`beta_ef = 0.95`, relaxation time constant `tau = 20` rounds) and `outer_nesterov_applied = false` (per SparseLoCo design, where error feedback replaces outer Nesterov). Only `2` sparse rounds elapse by step `750`, far short of the `48`-round (`6,000`-step) steady-state horizon where SparseLoCo matches dense DiLoCo.
+  3. **Strict apples-to-apples discipline:** We intentionally kept `750` steps and `H = 125` fixed rather than running hyperparameter sweeps or shortening `H`, so the comparison against Stage 2 (`55.3`) and the synchronous control (`22.6`) remains directly comparable. Per [`docs/spec/phase-0-harnesses.md`](../spec/phase-0-harnesses.md) Section 2.8, `A-PPL-H125` (`<= 1.5%`) is a research/codec-selection target reported candidly (`passes_a_ppl_h125_1_5pct: false` at step `750`) rather than waived.
 
-## 4. 20-Step 4-Slot `ck parity` Replay and Pre-PR-#33 Attestation Status
+## 4. 20-Step 4-Slot `ck parity` Replay, Full `8.35 GB` `BEP 52` + `BEP 19` Proof, and Negative Controls
 
-Unmodified Ring 1 `ck_diloco.parity.verify_checkpoint_parity` executed a `20`-step 4-slot GPU continuation (`steps 751..770`, `10,485,760` tokens, `same_arch_deterministic`, reference trace in [`proofs/exp1-150m-wan/parity_reference_trace_751_770.json`](../../proofs/exp1-150m-wan/parity_reference_trace_751_770.json)):
+Unmodified Ring 1 `ck_diloco.parity.verify_checkpoint_parity` executed a `20`-step 4-slot GPU continuation (`steps 751..770`, `10,485,760` tokens, `same_arch_deterministic`, reference trace in [`proofs/exp1-150m-wan/parity_reference_trace_751_770.json`](../../proofs/exp1-150m-wan/parity_reference_trace_751_770.json)) against both a live standard `BEP 52` BitTorrent v2 TCP seeder and a live `BEP 19` HTTP `Range`/`206`/`ETag` mirror, followed by three tampered negative controls:
 
-| Parity Gate | Measured Value (`benchmark_result.json`) | Bound (`same_arch_deterministic`) | Pre-PR-#33 Receipt |
+| Parity Gate | Measured Value (`benchmark_result.json`) | Bound (`same_arch_deterministic`) | Live Receipt |
 | --- | --- | --- | :---: |
-| `A-V1_spdx_sbom` & `A-V3_bundle_hashes` | `0` `OL9` violations, valid CycloneDX 1.6 SBOM, exact `7.75 GB` hashes and Merkle root | Exact | **PASS** |
-| `publisher_authorized` & `state_roles_complete` | Strict RFC 8032 Ed25519 + all `11` required state roles present | `true` | **PASS** |
-| `A-V4_step1` (`rel` / `abs`) | **`0.0`** / **`0.0`** (bit-exact) | `<= 1e-5` / `<= 5e-5` | **PASS** |
+| `A-V1_spdx_sbom` & `A-V3_bundle_hashes` | `0` `OL9` violations, valid CycloneDX 1.6 SBOM, exact `8.35 GB` (`8,348,884,166 B`) hashes and Merkle root | Exact | **PASS** |
+| `publisher_authorized` & `state_roles_complete` | Strict RFC 8032 Ed25519 + all `11` required state roles present (including `596.3 MB` `outer_state.safetensors`) | `true` | **PASS** |
+| `locators_verified` (`btih-v2` & `https`) | Both `btih-v2` and `https` verified all **`8,348,884,166 B`** (`8.35 GB`) end to end | Both `true` | **PASS** |
+| `A-V4_step1` (`rel` / `abs`) | **`0.0`** / **`0.0`** (bit-exact Step-751 loss `3.458484`) | `<= 1e-5` / `<= 5e-5` | **PASS** |
+| `A-V4-NEG_off_by_one` | `s-1 = 0.01232`, `s+1 = 0.01534` | Both `>= 0.01` | **PASS** |
 | `A-V6-LR` | Exact cosine LR match across all `20` steps | `rel_diff <= 1e-6` | **PASS** |
-| `A-V6-20_mean` (`rel` / `abs`) | **`6.03e-6`** / **`2.39e-5`** (`16x` tighter than bound) | `<= 1e-4` / `<= 5e-4` | **PASS** |
-| `A-V6-20_max` (`rel` / `abs`) | **`1.59e-5`** / **`6.31e-5`** (`31x` tighter than bound) | `<= 5e-4` / `<= 2e-3` | **PASS** |
-| `locators_verified` (`btih-v2` / `https`) | `btih-v2` verified (`7,752,447,095 B`); uncalibrated `16 KiB` `https` timed out | Both `true` | **FAIL** (`locator_unavailable`) |
-| `A-V4-NEG_off_by_one` & `finite_and_no_spike` | `s-1 = 0.01684`, `s+1 = 0.00896`; loss `4.0058` to `3.8866` overall (with mini-batch fluctuations, `0` `NaN`/`Inf`) | Pre-PR-#33 uncalibrated thresholds | **FAIL** (`loss_divergence`) |
+| `A-V6-20_mean` (`rel` / `abs`) | **`5.40e-6`** / **`1.88e-5`** (`18.5x` tighter than bound) | `<= 1e-4` / `<= 5e-4` | **PASS** |
+| `A-V6-20_max` (`rel` / `abs`) | **`9.35e-6`** / **`3.27e-5`** (`53x` tighter than bound) | `<= 5e-4` / `<= 2e-3` | **PASS** |
+| `finite_and_no_spike` | `0` `NaN`/`Inf`; loss `3.4585` to `3.4379` overall (`<= +0.0309` above `pre_sync_ema = 3.5288`), but step `765` (`3.5597`) hit `+0.0727` above dipped running EMA after easy shard at step `754` (`3.3771`) | `<= 0.05` above running EMA | **FAIL** (`loss_divergence`) |
 
-- **Candid attestation status and PR #33 calibrations:** Because the signed [`reproduction_attestation.json`](../../proofs/exp1-150m-wan/reproduction_attestation.json) was emitted by pinned pre-hardening commit `b694ef19`, its top-level verdict is **`hard_fail`** (`failure_reasons: ["locator_unavailable", "loss_divergence"]`). PR #33 (`ec896f7`) subsequently fixed all three 150M-scale calibration bugs, and Track C [`C-03`/`C-04`/`C-05`](track-c-credible-exit.md) verified both live `BEP 52` + `BEP 19` retrieval over all `7,752,447,095 B` and a passing 20-step 4-slot `ck parity` run:
-  1. Raised default `BEP 19` Range verification chunk size from `16 KiB` to `256 KiB` so `7.75 GB` checkpoints do not issue `ceil(7,752,447,095 / 16,384) = 473,172` tiny Range round-trips.
-  2. Calibrated `A-V4-NEG` off-by-one shift floor to `0.005` (`5e-3`, `10x` above `5e-4` replay tolerance) for `524,288`-token batches (`s-1 = 0.01684`, `s+1 = 0.00896` versus resumed max delta `6.31e-5`).
-  3. Anchored post-outer-sync `finite_and_no_spike` against `max(pre_sync_ema, first_step_loss)` (`step 751 = 4.0058` decreasing overall to `step 770 = 3.8866` across normal mini-batch fluctuations, zero `NaN`/`Inf`).
+- **Tampered negative controls (`3/3` fail-closed `hard_fail`, pinned in `parity_negative_controls` in `benchmark_result.json`):**
+  1. `cursor_step_offset_plus_1`: `hard_fail` (`step1_abs_loss_delta = 0.01534`)
+  2. `wrong_permutation_seed` (`99999` vs `34521`): `hard_fail` (`step1_abs_loss_delta = 0.04496`)
+  3. `tampered_bundle_file_1byte` (1-byte flip in `trainer_state.json`): `hard_fail` (`hash_mismatch`: cryptographic digest mismatch)
+- **Candid attestation status (`10/11` gates passed, real-corpus EMA calibration finding):** Compared with Stage 2 (`b694ef19`, which failed `locators_verified`, `A-V4-NEG_off_by_one`, and `finite_and_no_spike`), PR #33's fixes passed both full **`8.35 GB` `BEP 52` + `BEP 19` locator verification** and **`A-V4-NEG_off_by_one`**, bringing live parity to `10/11` passing gates with `5.40e-6` mean relative delta. The verbatim signed [`reproduction_attestation.json`](../../proofs/exp1-150m-wan/reproduction_attestation.json) still emits `verdict: "hard_fail"` (`failure_reasons: ["loss_divergence"]`) solely because Common Pile v0.1's natural batch-to-batch variance (`std ~ 0.045`; trailing steps `731..750` span `3.457..3.594`) caused an easy shard at `step 754` (`3.3771`, `-0.1518` below `pre_sync_ema`) to drag the running 20-step EMA down to `3.4870` before a normal harder shard at `step 765` (`3.5597`, still below `step 737 = 3.5945` and only `+0.0309` above `pre_sync_ema`) exceeded the fixed `0.05` single-step EMA threshold by `+0.0227`. We publish the verbatim signed receipt without waiving or altering the threshold retroactively.
 
-## 5. Published Signed Artifacts and Digests
+## 5. Stage 2 Live Mid-Round `SIGKILL` Survival and Cold-Cache Rejoin Provenance
 
-- Checkpoint `BEP 52` `infohash_v2`: `c8557f2990ac8a6c522661ecafe029bdbdfedebc9f5ddee6c929331f43775ddd`
-- Release `BEP 52` `infohash_v2`: `abc66284be4eb7b65491331c781a4275cd839c7ab65d4dc4f3de2aceadbbf6cc`
+Live mid-round node-kill survival and the `12 GB` consumer VRAM envelope were verified in the initial Stage 2 4-GPU run (`b694ef19`, whose summary and signed digests are cross-referenced in `pre_fix_stage2_baseline` inside `benchmark_result.json` and in Track C [`C-02`/`C-04`/`C-05`](track-c-credible-exit.md)):
+
+- **Mid-round `SIGKILL` at step `560`:** `cons2` (`slot 3`) was terminated with `SIGKILL` during SparseLoCo Round 5. The coordinator detected the **`15.35 s`** heartbeat timeout and deterministically reassigned the remaining `65` post-kill steps (`561..625`) across surviving slots `{0: 22, 1: 21, 2: 21}` microbatches (`524,288` exact tokens/step, zero dropped or duplicated tokens after reassignment).
+- **Cold-cache rejoin at step `625`:** `cons2` wiped its local cache, downloaded Round 5 weights plus its checkpointed `slot 3` state, rejoined Round 6 at balanced `{16, 16, 16, 16}` microbatches with positive Pool 2 `LossScore` (`+0.039542`), and committed `4/4` quorum on checkpoint `5fe076721a3b17474d15a2855a21d7970a808c89da49f71d1418a738d0a39342` (`7.75 GB`).
+
+## 6. Published Signed Artifacts and Digests
+
+- Post-fix Checkpoint `BEP 52` `infohash_v2`: `e413fba13785997cc183c8d8ddedfc260e4cf0e910126341b9ba48aede101ef5`
+- Post-fix Release `BEP 52` `infohash_v2`: `eb45286b1423d3adea7b85306c29efc4b052c7e484edc9714c86d3970fb208f0`
 - Pinned 98-shard `DatasetManifest` `BLAKE3` (`154,814 B`, travels in full bundle): `522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e`
 - Verifiable offline manifests in [`proofs/exp1-150m-wan/`](../../proofs/exp1-150m-wan/):
   - [`project_record.json`](../../proofs/exp1-150m-wan/project_record.json), [`experiment_record.json`](../../proofs/exp1-150m-wan/experiment_record.json), [`checkpoint_manifest.json`](../../proofs/exp1-150m-wan/checkpoint_manifest.json), [`release_record.json`](../../proofs/exp1-150m-wan/release_record.json), [`reproduction_attestation.json`](../../proofs/exp1-150m-wan/reproduction_attestation.json)
