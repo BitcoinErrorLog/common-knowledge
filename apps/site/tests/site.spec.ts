@@ -104,7 +104,7 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   await expect(page.locator('a[href="https://github.com/BitcoinErrorLog/common-knowledge"]').first()).toBeVisible();
   await expect(page.locator('a[href="https://github.com/BitcoinErrorLog/common-knowledge/tree/main/docs/proofs"]').first()).toBeVisible();
   await expect(page.locator("#proofs .proof-card")).toHaveCount(4);
-  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("16.8x");
+  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("27.46x");
   await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("0.0");
   await expect(page.getByTestId("proof-card-fail-closed-eval")).toContainText("320");
   await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7/7");
@@ -213,7 +213,7 @@ test("mobile 390x844 renders with zero horizontal overflow, zero external reques
 
   await page.getByRole("tab", { name: "ck serve" }).click();
   await expect(page.getByTestId("cli-command-code")).toContainText("ck serve --model");
-  await expect(page.getByTestId("cli-terminal-output")).toContainText("http://127.0.0.1:8787/v1/chat/completions");
+  await expect(page.getByTestId("cli-terminal-output")).toContainText("http://localhost:8787/v1/chat/completions");
   await page.getByRole("button", { name: "Copy command" }).click();
   await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();
 
