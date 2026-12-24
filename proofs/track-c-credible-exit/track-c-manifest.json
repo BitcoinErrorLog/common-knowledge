@@ -6,6 +6,10 @@
   "verdict": "PASS",
   "gates_passed": 7,
   "gates_total": 7,
+  "bound_bundle_file": "track_c_bound_receipts.json",
+  "bound_bundle_jcs_blake3": "2aef89c29677a3ac023f7cbe3fd1cd8f0fc7c21008a4a6d5a0335fcee85c910a",
+  "drill_config_file": "clean-exit_drill_config.json",
+  "drill_config_jcs_blake3": "9e99f398a069ef635795774651a5754586d895f9ac4b555225b1e59edb64e852",
   "signers": {
     "drill_runner": "njjdq9gffwowsgbcp6bxr3gdhbfstfsqi594xf6rgznaugys81yo",
     "observer_approval": "ynnawciaef9txenu47ns1xjgqdnu5rpw7nsoo5ceakdhafd69cxy",
@@ -20,14 +24,13 @@
     "C-01": {
       "recorded_at": 1798111222707677,
       "bundled_jcs_blake3": "8b8019f759fc21f3ace8afcd178b0461939d5bbe1a30fb38e54c0a964c7c6393",
-      "committed_file": null,
-      "omission_reason": "embeds ephemeral VM IPv4 nftables snapshot"
+      "standalone_jcs_blake3": "a7c5b3729b9f1dd1a7603beb4f9218abdc2300130a59dda1d3aa5197b2f495de",
+      "committed_file": "bound_c01_receipt.json"
     },
     "C-02": {
       "recorded_at": 1798114154137734,
       "bundled_jcs_blake3": "a3f856bd47c380f062b378bf556c42cb196fc9e3312e6fa55bc9c7b9964b77d0",
-      "committed_file": null,
-      "omission_reason": "embeds ephemeral community mirror IPv4 endpoints"
+      "committed_file": "bound_c02_receipt.json"
     },
     "C-03": {
       "recorded_at": 1798115266347046,
@@ -42,23 +45,22 @@
     "C-05": {
       "recorded_at": 1798115314866876,
       "bundled_jcs_blake3": "9add1ffea14dedf6f630e8d78916e86802b97c254515b1a29752ea7f4edf6375",
-      "committed_file": null,
-      "omission_reason": "embeds ephemeral community mirror IPv4 endpoints"
+      "committed_file": "bound_c05_receipt.json"
     },
     "C-06": {
       "recorded_at": 1798117309271342,
       "bundled_jcs_blake3": "99e4ccfa29f660678ebb22fdacafe7254849f660c26b92b43b17bc004ad8380c",
-      "committed_file": null,
+      "committed_file": "bound_c06_receipt.json",
       "committed_sub_artifact": "c06_observer_approval.json",
-      "observer_approval_jcs_blake3": "8a8a1e404929548684f5a6995ec241787de162de49f6a06d66946816d3fb4a14",
-      "omission_reason": "full receipt embeds ephemeral mirror IPv4 in fork chain URLs"
+      "observer_approval_jcs_blake3": "8a8a1e404929548684f5a6995ec241787de162de49f6a06d66946816d3fb4a14"
     },
     "C-07": {
       "recorded_at": 1798122431642776,
       "bundled_jcs_blake3": "3ae830166b76d972a1b49fe9b1b1b3b24adcf4f3800867d5864330a4c668429e",
       "committed_file": "bound_c07_receipt.json",
       "canonical_task_receipts_file": "c07_task_receipts_canonical.json",
-      "canonical_task_receipts_jcs_blake3": "3a4a370d9f375ce12c6ba90849e9826a96ba5f8afefcd3e3c2e665b522badf5e"
+      "canonical_task_receipts_jcs_blake3": "3a4a370d9f375ce12c6ba90849e9826a96ba5f8afefcd3e3c2e665b522badf5e",
+      "canonical_task_receipts_pin_blake3": "03ef09e6db02cd9b762368b622027763c2ccba686bec0a2a68c9205585add2a2"
     }
   },
   "c07_summary": {

@@ -6,21 +6,22 @@
 - **Model:** `149,059,584`-parameter `CKLlamaQKNormForCausalLM` (`olmicro-qk-norm`, `bf16`, `2048` context, `32,768` vocab, `Apache-2.0`)
 - **Dataset:** Permissive Common Pile v0.1 `.tok16` (`uint16_le`) shards (`393,216,000` scheduled Pool 1 cursor tokens; `50,331,648` sealed Pool 3 evaluation tokens)
 - **Signed Manifests:** [`proofs/exp1-150m-wan/`](../../proofs/exp1-150m-wan/)
-- **Run Pin:** `b694ef19861d05e9a867825e960f6781bf4a83dd` (with post-run DiLoCo and parity calibrations landed in PR #33, commit `ec896f7`)
+- **Scope:** Protocol and fault-tolerance engineering validation at 150M-parameter / 750-step scale (not frontier-scale pretraining).
+- **Run Pin:** `b694ef19861d05e9a867825e960f6781bf4a83dd` (with post-run DiLoCo outer-momentum and parity calibrations landed in PR #33, commit `ec896f7`; post-fix 4-GPU rerun tracked openly)
 
-## 1. Cross-Continent 4-GPU Linux KVM Topology and Residential WAN Shaping
+## 1. Cross-Continent Traffic-Shaped Cloud GPU Topology
 
-Experiment 1 ran across four geographically distributed Ubuntu 22.04 Linux KVM virtual machines with Ring 3 host CUDA isolation (`OL9`):
+Experiment 1 ran across four geographically distributed Ubuntu 22.04 cloud Linux KVM GPUs (two unthrottled US nodes and two nodes traffic-shaped with Linux `tc` to simulate asymmetrical home uplinks) with Ring 3 host CUDA isolation (`OL9`):
 
 | Role (Logical Slot) | GPU (`VRAM`) | Region | Peak VRAM (`CUDA` / `nvidia-smi`) | Network Profile |
 | --- | --- | --- | :---: | --- |
-| `op1` (Slot 0 + Coordinator + Control + Parity) | RTX 3090 (`24 GB`) | Nevada, US | `5.58 / 6.72 GiB` (Run A), `12.42 / 13.35 GiB` (Run B) | Unshaped operator WAN |
-| `op2` (Slot 1) | RTX 3090 (`24 GB`) | Washington, US | `5.58 / 6.72 GiB` | Unshaped operator WAN |
-| `cons1` (Slot 2) | RTX 3060 (`12 GB`) | South Korea (`KR`) | `5.58 / 6.55 GiB` | `tc htb` `20 Mbit` + `netem` `40 ms +/- 10 ms`, `0.2%` loss + TCP BBR |
-| `cons2` (Slot 3) | RTX 3060 (`12 GB`) | Quebec, Canada (`CA`) | `5.58 / 6.53 GiB` | `tc htb` `20 Mbit` + `netem` `40 ms +/- 10 ms`, `0.2%` loss + TCP BBR |
+| `op1` (Slot 0 + Coordinator + Control + Parity) | RTX 3090 (`24 GB`) | Nevada, US | `5.58 / 6.72 GiB` (Run A), `12.42 / 13.35 GiB` (Run B) | Unthrottled cloud WAN |
+| `op2` (Slot 1) | RTX 3090 (`24 GB`) | Washington, US | `5.58 / 6.72 GiB` | Unthrottled cloud WAN |
+| `cons1` (Slot 2) | RTX 3060 (`12 GB`) | South Korea (`KR`) | `5.58 / 6.55 GiB` | `tc htb` `20 Mbit` + `netem` `40 ms +/- 10 ms`, `0.2%` loss + TCP BBR (simulating home uplink) |
+| `cons2` (Slot 3) | RTX 3060 (`12 GB`) | Quebec, Canada (`CA`) | `5.58 / 6.53 GiB` | `tc htb` `20 Mbit` + `netem` `40 ms +/- 10 ms`, `0.2%` loss + TCP BBR (simulating home uplink) |
 
 - **Open-source purity (`OL9`):** Host CUDA PyTorch remained strictly out-of-tree in Ring 3, with zero `nvidia-*` components in repository lockfiles or the published CycloneDX 1.6 SBOM ([`proofs/exp1-150m-wan/cyclonedx-sbom.json`](../../proofs/exp1-150m-wan/cyclonedx-sbom.json)).
-- **Measured residential upload goodput (`tc_probes` in `benchmark_result.json`):** Live `16 MiB` (`16,777,216 B`) TCP upload probes measured **`7.56 Mbps`** (`17.762 s`, `cons1`) and **`8.50 Mbps`** (`15.792 s`, `cons2`). Peak consumer VRAM stayed at **`5.58 GiB` CUDA** (`6.55 GiB` `nvidia-smi`), comfortably below the `12 GiB` consumer ceiling.
+- **Measured traffic-shaped upload goodput (`tc_probes` in `benchmark_result.json`):** Live `16 MiB` (`16,777,216 B`) TCP upload probes on the two `tc`-shaped cloud nodes measured **`7.56 Mbps`** (`17.762 s`, `cons1`) and **`8.50 Mbps`** (`15.792 s`, `cons2`). Peak consumer VRAM stayed at **`5.58 GiB` CUDA** (`6.55 GiB` `nvidia-smi`), comfortably below the `12 GiB` consumer ceiling.
 
 ## 2. Run A (`E1-SL-125-97-750`): 6-Round WAN Training, SparseLoCo, Live `SIGKILL`, and Cold Rejoin
 

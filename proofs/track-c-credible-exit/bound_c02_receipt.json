@@ -1,0 +1,111 @@
+{
+  "c01_attestation_blake3": "8b8019f759fc21f3ace8afcd178b0461939d5bbe1a30fb38e54c0a964c7c6393",
+  "cold_start_manifest_verified": true,
+  "dht_evidence": {
+    "ck-exp1-c05-ckpt": {
+      "btih_v2": "646f9327f8babb0df8363eb33fadc0f759de50ee1bdc3b963e146ce859308d14",
+      "hermetic_peers": [
+        "5.222.173.28:51413",
+        "5.222.191.217:51413"
+      ],
+      "info_name": "ck-acec304cd21f23fb",
+      "public_peers": [
+        "5.222.173.28:51413",
+        "5.222.191.217:51413"
+      ]
+    },
+    "ck-exp1-c05-v1": {
+      "btih_v2": "2e24a6619f14a360bf10d55a22e2e994a7c699abfe89e417f22d2f97f8ad8e4f",
+      "hermetic_peers": [
+        "5.222.173.28:51413",
+        "5.222.191.217:51413"
+      ],
+      "info_name": "ck-7cd0425621d5e446",
+      "public_peers": [
+        "5.222.173.28:51413",
+        "5.222.191.217:51413"
+      ]
+    },
+    "ck-exp1-v1-step750": {
+      "btih_v2": "25c867d8db24f6e00a386d3d8c240366e891d37f8a3007f85bfb785522938207",
+      "hermetic_peers": [
+        "5.222.173.28:51413",
+        "5.222.191.217:51413"
+      ],
+      "info_name": "ck-5fe076721a3b1747",
+      "public_peers": [
+        "5.222.173.28:51413",
+        "5.222.191.217:51413"
+      ]
+    },
+    "ck-exp2-v1": {
+      "btih_v2": "8e483b1e0d5008a841982464a4fe41029a8713d5083f5d425ebf28ee5aca28dd",
+      "hermetic_peers": [
+        "5.222.173.28:51413",
+        "5.222.191.217:51413"
+      ],
+      "info_name": "ck-d1f9c82a07bc41ad",
+      "public_peers": [
+        "5.222.173.28:51413",
+        "5.222.191.217:51413"
+      ]
+    },
+    "ck-exp2-weights": {
+      "btih_v2": "82908d3602e373a29c1bf452bac9ec8ffc8580c4f98e43da255fcc9c22261388",
+      "hermetic_peers": [
+        "5.222.173.28:51413",
+        "5.222.191.217:51413"
+      ],
+      "info_name": "ck-f7aced1e8c51ffc3",
+      "public_peers": [
+        "5.222.173.28:51413",
+        "5.222.191.217:51413"
+      ]
+    }
+  },
+  "drill_run_nonce": "ba1ea201c1fc442691bd94be42c0e91cdd6024a2383271e3a2dbffb32cb52643",
+  "fortification1_staged_exp1_merkle_preserved": "5fe076721a3b17474d15a2855a21d7970a808c89da49f71d1418a738d0a39342",
+  "gate_id": "C-02",
+  "gate_signature": {
+    "alg": "Ed25519",
+    "canonicalization": "JCS-RFC8785",
+    "sig": "gfWeos6ANF958ioXlx45FB-v6UEOgVG-c_jWV0HTDXxzrbU_gak4XbZDyET1Bs-Rvvg6loYa76hB_Riec85nDQ",
+    "signer": "njjdq9gffwowsgbcp6bxr3gdhbfstfsqi594xf6rgznaugys81yo"
+  },
+  "hermetic_dht_seeder_count": 2,
+  "host_isolation_attestation_blake3": "14ceea52d0f402b7e697eea7e612f52a2b45586750052eb70612c78b98139133",
+  "indexer_crawl_verified": true,
+  "indexer_verified_records": [
+    {
+      "blake3": "aa4d9d0e68671f93aa4f0c8d252960863e3a2ecc0af72dc421405a9bc601fbd3",
+      "etag": "\"qk2dDmhnH5OqTwyNJSlghj46LswK9y3EIUBam8YB+9M=\"",
+      "path": "/pub/common-knowledge/v1/projects/ck-track-c-formal-exp1.json",
+      "schema": "common-knowledge.project.v1"
+    },
+    {
+      "blake3": "00b36f2b600a3112cf05bf80194b7a9ad78fc91f9355305c0b4fb9e1a7b5570c",
+      "etag": "\"ALNvK2AKMRLPBb+AGUt6mtePyR+TVTBcC0+54ae1Vww=\"",
+      "path": "/pub/common-knowledge/v1/experiments/ck-track-c-formal-exp1/00366QW1W8B6E.json",
+      "schema": "common-knowledge.experiment.v1"
+    },
+    {
+      "blake3": "7d8203098bea1092372f1773001cc98c6a9606ef1c932a3932aaae4523d11127",
+      "etag": "\"fYIDCYvqEJI3LxdzABzJjGqWBu8ckyo5MqquRSPRESc=\"",
+      "path": "/pub/common-knowledge/v1/checkpoints/ck-track-c-formal-exp1/00366QW1W8B6E/s000000000000/00366QW1W8B6Y.json",
+      "schema": "common-knowledge.checkpoint.v1"
+    },
+    {
+      "blake3": "1a89f8542323d844e03f037cfb2208200ff36ea51cb38c4b87b8f0d0f65e2d59",
+      "etag": "\"Gon4VCMj2ETgPwN8+yIIIA/zbqUcs4xLh7jw0PZeLVk=\"",
+      "path": "/pub/common-knowledge/v1/checkpoints/ck-track-c-formal-exp1/00366QW1W8B6E/s000000000000/00366QW1W8B7J.json",
+      "schema": "common-knowledge.checkpoint.v1"
+    }
+  ],
+  "libtorrent_enable_dht": false,
+  "public_mainline_seeder_count": 2,
+  "recorded_at": 1798114154137734,
+  "recorded_at_hint": 1798114154137734,
+  "rehearsal_mode": false,
+  "strict_ed25519_jcs_verified": true,
+  "synonym_relays_contacted": 0
+}

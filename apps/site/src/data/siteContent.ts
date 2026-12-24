@@ -3,6 +3,7 @@
 export const SITE_URL = "https://ck.tools";
 export const GITHUB_REPO_URL = "https://github.com/BitcoinErrorLog/common-knowledge";
 export const GITHUB_PROOFS_URL = `${GITHUB_REPO_URL}/tree/main/docs/proofs`;
+export const GITHUB_VERIFY_URL = `${GITHUB_REPO_URL}/blob/main/docs/VERIFY.md`;
 export const PUBKY_ORG_URL = "https://pubky.org";
 
 export const ARCHITECTURE_NODES = [
@@ -150,10 +151,10 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     category: "Distributed pretraining",
     metric: "27.46x",
     metricLabel: "SparseLoCo wire compression",
-    title: "Cross-continent training over home uplinks",
+    title: "Cross-continent run on traffic-shaped cloud GPUs",
     summary:
-      "Four operator and consumer GPUs across the US, South Korea and Canada trained a 150M-parameter model over shaped residential links (7.56 to 8.50 Mbps), compressing per-slot updates from 298.1 MB to 10.9 MB using SparseLoCo k=128.",
-    facts: ["5.58 GiB consumer VRAM", "7.56 to 8.50 Mbps uplinks", "4 GPUs (US, KR, CA)"],
+      "A 750-step 150M-parameter protocol run across four cloud GPUs (2 unthrottled, 2 Linux tc-shaped to 7.56 to 8.50 Mbps simulating asymmetrical home uplinks) compressed updates from 298.1 MB to 10.9 MB per slot. Validation perplexity ended at 55.3 vs 22.6 single-GPU control (hard_fail) due to a dense-warmup outer-momentum bug fixed in PR #33; the post-fix 4-GPU rerun is tracked openly.",
+    facts: ["55.3 vs 22.6 ppl (pre-fix hard_fail)", "2 unthrottled + 2 tc-shaped GPUs", "5.58 GiB consumer VRAM"],
     linkLabel: "Read Experiment 1 report",
     href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-1-150m-wan.md`,
   },
@@ -162,10 +163,10 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     category: "Fault tolerance & parity",
     metric: "0.0",
     metricLabel: "Step-1 replay delta",
-    title: "Live node-kill survival and bit-exact replay",
+    title: "Mid-round node-kill survival and replay parity",
     summary:
-      "When a consumer worker was killed mid-round at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step, welcomed a cold-cache rejoin at step 625 and reproduced step-750 checkpoints across 20 GPU continuation steps.",
-    facts: ["22/21/21 post-kill split", "6.03e-6 20-step mean delta", "7.75 GB BEP 52 & BEP 19 verified"],
+      "When a traffic-shaped worker was killed mid-round at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step, welcomed a cold-cache rejoin at step 625 and reproduced step-750 checkpoints across 20 GPU continuation steps.",
+    facts: ["22/21/21 post-kill split", "6.03e-6 20-step mean delta", "7.75 GB BEP 52 & BEP 19 checked"],
     linkLabel: "Inspect signed manifests",
     href: `${GITHUB_REPO_URL}/tree/main/proofs/exp1-150m-wan`,
   },
@@ -174,9 +175,9 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     category: "Fail-closed benchmarks",
     metric: "320",
     metricLabel: "Evaluation tasks (260 sealed)",
-    title: "Governance that ships retrieval when adapters miss latency",
+    title: "Release gate that ships retrieval when adapters miss latency",
     summary:
-      "Across 320 tasks (60 dev, 260 sealed holdouts) in a two-container isolated verifier suite, the Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but incurred +21.64% decode overhead, so the gate shipped a signed offline BM25 docs bundle instead.",
+      "Across 320 paired coding tasks (60 dev, 260 sealed holdouts) in a two-container isolated verifier suite, the Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but incurred +21.64% decode overhead, so the gate shipped a signed offline BM25 docs bundle instead.",
     facts: ["+20.5 pp accuracy lift", "15% latency cap enforced", "1,182-chunk BM25 pack"],
     linkLabel: "Read Experiment 2 report",
     href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md`,
@@ -185,11 +186,11 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     id: "credible-exit-bundles",
     category: "Credible Exit drill",
     metric: "7/7",
-    metricLabel: "Live disconnect gates passed",
-    title: "Verified exit across four severed hosts",
+    metricLabel: "Disconnect checks passed",
+    title: "Offline fork and recovery across four severed hosts",
     summary:
-      "Under kernel nftables severance with zero upstream bytes, independent hosts recovered 10.05 GB over BitTorrent v2 and HTTPS mirrors, verified 20-step checkpoint parity, crawled a fork and reproduced air-gapped Qwen3 4B evaluation (10/20 vs 9/20 published).",
-    facts: ["3 gate receipts offline in git", "19/20 task-level match", "24/24 signed verifier receipts"],
+      "Under kernel nftables severance with zero upstream bytes, independent hosts recovered 10.05 GB over BitTorrent v2 and HTTPS mirrors, checked 20-step checkpoint parity, crawled a fork and reproduced air-gapped Qwen3 4B evaluation (10/20 vs 9/20 published).",
+    facts: ["7/7 gate receipts offline in git", "19/20 task-level match", "24/24 signed verifier receipts"],
     linkLabel: "Read Track C report",
     href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/track-c-credible-exit.md`,
   },

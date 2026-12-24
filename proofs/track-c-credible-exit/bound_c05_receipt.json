@@ -1,0 +1,60 @@
+{
+  "a_v3_passed": true,
+  "a_v4_neg_next_shift": 0.03625262185513778,
+  "a_v4_neg_prev_shift": 0.22487703099445522,
+  "a_v4_passed": true,
+  "c01_attestation_blake3": "8b8019f759fc21f3ace8afcd178b0461939d5bbe1a30fb38e54c0a964c7c6393",
+  "drill_run_nonce": "ba1ea201c1fc442691bd94be42c0e91cdd6024a2383271e3a2dbffb32cb52643",
+  "finding_ckp2p_verified_json_collision": "ck-p2p fetch writes verified.json inside bundles/<merkle>/, AND hardlinks blobs into bundles/<merkle>/ (st_nlink>=2), BOTH rejected by ck_diloco _audit_checkpoint_tree (extra=['verified.json'] + st_nlink>1)",
+  "finding_parity_bep52_reserved_byte27": "python/ck_diloco/parity.py:433 checks (peer_hs[27] & 0x10) != 0 on pure BEP 52 v2 handshakes, rejecting reference libtorrent 2.0.10 on :51413 which replies with peer_hs[27]=0x05 (DHT+Fast); verified live against standard BEP 52 wire seeder on 5.222.191.217:51414 setting 0x14",
+  "fortification1_150m_live_microbatch": {
+    "checkpoint_dir_bundle_merkle_blake3": "5fe076721a3b17474d15a2855a21d7970a808c89da49f71d1418a738d0a39342",
+    "cpu_threads": 8,
+    "cursor_byte_offset": 48234496,
+    "cursor_shard_index": 11,
+    "finite_loss": true,
+    "forward_loss": 3.489664,
+    "forward_sec": 12.93,
+    "global_step": 750,
+    "load_verify_plus_forward_sec": 37.3,
+    "microbatch_shape": [
+      4,
+      2049
+    ],
+    "microbatch_tokens": 8192,
+    "param_count": 149059584,
+    "safetensors_files_verified": 11,
+    "wave2a_stage2_rtx3090_20step_max_rel_delta_ref": 6.03e-06
+  },
+  "gate_id": "C-05",
+  "gate_signature": {
+    "alg": "Ed25519",
+    "canonicalization": "JCS-RFC8785",
+    "sig": "PKiH3NUuzNxbO0QoGGjkn_JCZB_c8dZbKnS3keuDzb3oAButSivsgALDxtLlFJne_Ef7EeErAUs8tjTfUft0Cw",
+    "signer": "njjdq9gffwowsgbcp6bxr3gdhbfstfsqi594xf6rgznaugys81yo"
+  },
+  "hardware_parity_profile": "same_arch_deterministic",
+  "host_isolation_attestation_blake3": "14ceea52d0f402b7e697eea7e612f52a2b45586750052eb70612c78b98139133",
+  "live_bep19_mirror": "https://5.222.191.217/bundles/",
+  "live_bep52_peer": "5.222.191.217:51414",
+  "lr_rel_diff": 0.0,
+  "max_abs": 1.0578390607918209e-08,
+  "max_loss_spike": 0.0,
+  "max_rel": 3.2897209964794085e-09,
+  "mean_abs": 3.736653364505571e-09,
+  "mean_rel": 1.3460789832318083e-09,
+  "nan_or_inf_count": 0,
+  "recorded_at": 1798115314866876,
+  "recorded_at_hint": 1798115314866876,
+  "rehearsal_mode": false,
+  "resumed_steps": 20,
+  "step1_abs": 2.7944295766246796e-09,
+  "step1_rel": 8.937614095120006e-10,
+  "tampered_slot_negative_control": {
+    "failure_reasons": [
+      "missing_state_role"
+    ],
+    "passed": false,
+    "verdict": "hard_fail"
+  }
+}

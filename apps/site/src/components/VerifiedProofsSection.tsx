@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { GITHUB_PROOFS_URL, VERIFIED_PROOFS } from "../data/siteContent";
+import { GITHUB_PROOFS_URL, GITHUB_VERIFY_URL, VERIFIED_PROOFS } from "../data/siteContent";
 
 export function VerifiedProofsSection() {
   return (
@@ -7,10 +7,19 @@ export function VerifiedProofsSection() {
       <div className="container">
         <div className="section-header">
           <div>
-            <p className="eyebrow">Verified proofs</p>
-            <h2 id="proofs-heading">Measured on <em>real hardware.</em></h2>
+            <p className="eyebrow">Signed benchmarks</p>
+            <h2 id="proofs-heading">Measured runs and <em>open manifests.</em></h2>
             <p className="intro">
-              Every claim below links to signed manifests, CycloneDX software bills of materials and offline verification tests you can run on a fresh clone.
+              Ed25519 signatures and BLAKE3 digests prove tamper-evident authorship and artifact integrity, not independent third-party validation. Re-check every manifest offline or reproduce a run on your own hardware using{" "}
+              <a
+                className="text-link"
+                href={GITHUB_VERIFY_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                docs/VERIFY.md
+              </a>
+              . Phase 0 runs validate protocol and fault-tolerance engineering at 150M and 4B scale rather than frontier-scale pretraining.
             </p>
           </div>
           <a
@@ -35,7 +44,7 @@ export function VerifiedProofsSection() {
               </div>
               <h3>{proof.title}</h3>
               <p>{proof.summary}</p>
-              <ul className="proof-facts" aria-label={`${proof.title} verified measurements`}>
+              <ul className="proof-facts" aria-label={`${proof.title} benchmark measurements`}>
                 {proof.facts.map((fact) => (
                   <li key={fact}>{fact}</li>
                 ))}

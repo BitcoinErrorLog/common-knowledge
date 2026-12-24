@@ -51,6 +51,7 @@ async function assertCleanCopyAndLayout(page: Page) {
   expect(renderedText).not.toMatch(/\b[0-9a-f]{64}\b/i);
   expect(renderedText).not.toMatch(/\bkid\b/i);
   expect(renderedText).not.toMatch(/common-knowledge\.[a-z-]+\.v1/);
+  expect(renderedText).not.toMatch(/\b(?:OL\d+|Case [AC]|SCRUB-0\d|A-V4-NEG|C-0[1-7])\b/);
   expect(lower).not.toContain("mixup");
   expect(lower).not.toContain("open" + "ai");
 
@@ -104,11 +105,17 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
 
   await expect(page.locator('a[href="https://github.com/BitcoinErrorLog/common-knowledge"]').first()).toBeVisible();
   await expect(page.locator('a[href="https://github.com/BitcoinErrorLog/common-knowledge/tree/main/docs/proofs"]').first()).toBeVisible();
+  await expect(page.locator('a[href="https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/VERIFY.md"]').first()).toBeVisible();
+  await expect(page.locator("#proofs")).toContainText("Signed benchmarks");
+  await expect(page.locator("#proofs")).toContainText("Measured runs and open manifests.");
   await expect(page.locator("#proofs .proof-card")).toHaveCount(4);
   await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("27.46x");
+  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("55.3 vs 22.6");
+  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("traffic-shaped cloud GPUs");
   await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("0.0");
   await expect(page.getByTestId("proof-card-fail-closed-eval")).toContainText("320");
   await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7/7");
+  await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7/7 gate receipts offline in git");
   await expect(page.locator('a[href="https://pubky.org"]')).toBeVisible();
   await assertCleanCopyAndLayout(page);
 
@@ -487,6 +494,7 @@ async function assertCleanFaqCopyAndLayout(page: Page) {
   expect(renderedText).not.toContain("=>");
   expect(renderedText).not.toMatch(/\p{Extended_Pictographic}/u);
   expect(renderedText).not.toContain("pkarr" + ".org");
+  expect(renderedText).not.toMatch(/\b(?:OL\d+|Case [AC]|SCRUB-0\d|A-V4-NEG|C-0[1-7])\b/);
 
   const lower = renderedText.toLowerCase();
   for (const banned of ["prototype", "pre-production", "experimental", "not audited", "early preview", "mixup", "open" + "ai"]) {
@@ -660,7 +668,7 @@ test("shared FAQ links reveal the requested answer, even after a search hides it
     ["how-do-ai-agents-participate", "documentation_bundle"],
     ["what-network-metadata-is-visible", "--ack-ip-exposure"],
     ["what-if-a-signing-key-is-compromised", "PublisherDelegation"],
-    ["can-i-trust-search-results", "Case C"],
+    ["can-i-trust-search-results", "Conflict quarantine"],
   ]) {
     await page.goto(`/faq#${id}`);
     const answer = page.getByTestId(`faq-item-${id}`);
