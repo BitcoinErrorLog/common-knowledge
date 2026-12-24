@@ -1,0 +1,1807 @@
+{
+  "c01_attestation_blake3": "8b8019f759fc21f3ace8afcd178b0461939d5bbe1a30fb38e54c0a964c7c6393",
+  "chain_verification": {
+    "errors": [],
+    "ok": true
+  },
+  "drill_run_nonce": "ba1ea201c1fc442691bd94be42c0e91cdd6024a2383271e3a2dbffb32cb52643",
+  "finding_ck_core_serde_json_float_roundtrip": "crates/ck-core/Cargo.toml:20 omits serde_json float_roundtrip feature, causing 1-ULP float drift on 2.7944295766246796e-9 / 3.2897209964794085e-9 and Rust payload_blake3 mismatch against valid Python/JS RFC 8785 signatures",
+  "fork_ckpt_btih_v2": "e11b5f915abf351735968454f1d8fae2b7054b3f007d1ddaaf9316e8d6d844eb",
+  "fork_ckpt_merkle": "3bb3e841668e397a6929a949b61e71a89cf6781a78f3d6e9ea68d14787d2e33f",
+  "fork_pubkey": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo",
+  "fork_record": {
+    "author_pubkey": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo",
+    "created_at": 1798116876075033,
+    "fork_lineage": [],
+    "inherited_checkpoint_locators": [
+      {
+        "infohash_v2": "b93c6b1af6f28584cf90538120c258bf39aaa686e7cd4c1f82ae215de0401ab1",
+        "is_multi_file": true,
+        "magnet_uri": "magnet:?xt=urn:btmh:1220b93c6b1af6f28584cf90538120c258bf39aaa686e7cd4c1f82ae215de0401ab1&dn=ck-track-c-formal-exp1-step-000000000008",
+        "piece_length": 262144,
+        "scheme": "btih-v2",
+        "torrent_name": "ck-track-c-formal-exp1-step-000000000008",
+        "web_seeds": [
+          "https://5.222.191.217/bundles/"
+        ]
+      },
+      {
+        "bep19_webseed": true,
+        "mirror_operator": "exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho",
+        "scheme": "https",
+        "supports_range": true,
+        "url": "https://5.222.191.217/bundles/ck-track-c-formal-exp1-step-000000000008/"
+      }
+    ],
+    "license_spdx": "Apache-2.0",
+    "new_checkpoint_blake3": "d21e39c73019d2a2600a731a269d10a25d6c62a9d1b75ee0e253272f8e120578",
+    "new_checkpoint_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/checkpoints/ck-track-c-formal-fork/00366R5NN6ZWJ/s000000000000/00366R5NN6ZZ2.json",
+    "new_experiment_blake3": "efc786cdf09899287f8fc00bc750e12a765448bd78026ce01e3cac5fbd22ffad",
+    "new_experiment_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/experiments/ck-track-c-formal-fork/00366R5NN6ZWJ.json",
+    "new_project_blake3": "0566a6cc454f6f0df3c06606348897a684bf48bf87fe0d593d90a87f868642e5",
+    "new_project_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/projects/ck-track-c-formal-fork.json",
+    "parent_bundle_merkle_blake3": "acec304cd21f23fb652397133a6a778c86ef440569014fb3d0ae9142f973ad7c",
+    "parent_checkpoint_blake3": "1a89f8542323d844e03f037cfb2208200ff36ea51cb38c4b87b8f0d0f65e2d59",
+    "parent_checkpoint_uri": "pubky://exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho/pub/common-knowledge/v1/checkpoints/ck-track-c-formal-exp1/00366QW1W8B6E/s000000000000/00366QW1W8B7J.json",
+    "parent_experiment_blake3": "00b36f2b600a3112cf05bf80194b7a9ad78fc91f9355305c0b4fb9e1a7b5570c",
+    "parent_experiment_uri": "pubky://exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho/pub/common-knowledge/v1/experiments/ck-track-c-formal-exp1/00366QW1W8B6E.json",
+    "parent_global_step": 8,
+    "parent_project_blake3": "aa4d9d0e68671f93aa4f0c8d252960863e3a2ecc0af72dc421405a9bc601fbd3",
+    "parent_project_slug": "ck-track-c-formal-exp1",
+    "parent_project_uri": "pubky://exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho/pub/common-knowledge/v1/projects/ck-track-c-formal-exp1.json",
+    "rationale": "Wave 3B Track C formal credible-exit disconnect drill on 4ed411de.",
+    "reason_code": "credible_exit_drill",
+    "schema_version": "common-knowledge.fork.v1",
+    "signature": {
+      "alg": "Ed25519",
+      "canonical_storage_path": "/pub/common-knowledge/v1/forks/ck-track-c-formal-exp1/00366R5NN701J.json",
+      "canonicalization": "JCS-RFC8785",
+      "payload_blake3": "601822d741bee3421000e1d45a7e93d26231624b99d38d575a81cfebef0b36c2",
+      "sig": "HtK58uqleSAvuR3KfMmB40hzU9m0VGn5G8Z1xlUH-jbVWqYDGW2JQHmCJFSmKdOgvsK8-ckyw-PpT2AsdrouAw",
+      "signer": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo"
+    },
+    "timestamp_id": "00366R5NN701J"
+  },
+  "fork_record_published": true,
+  "fork_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/forks/ck-track-c-formal-exp1/00366R5NN701J.json",
+  "gate_id": "C-06",
+  "gate_signature": {
+    "alg": "Ed25519",
+    "canonicalization": "JCS-RFC8785",
+    "sig": "IOl-YL1o6KFsz6NVfpoIxLgCMPnH11oEuCW1MEd3GOVHI1HHE5FN7muNRN6CMCZai07Dj_o5qmDIW1BugTZeDw",
+    "signer": "njjdq9gffwowsgbcp6bxr3gdhbfstfsqi594xf6rgznaugys81yo"
+  },
+  "homeserver_pubkey": "xwmxq5dpjahdu153bxfkf7bq3ue85qjapjs7o975ye44pnx3bn4y",
+  "host_isolation_attestation_blake3": "14ceea52d0f402b7e697eea7e612f52a2b45586750052eb70612c78b98139133",
+  "observer_approval": {
+    "approved_at": 1798117309064857,
+    "approved_fork_blake3": "6c09bd381dea1bcc65bbb04e1ac1913a17b390babf6dc96113034f91c843154f",
+    "approved_fork_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/forks/ck-track-c-formal-exp1/00366R5NN701J.json",
+    "explicit_operator_approval": true,
+    "observer_pubkey": "ynnawciaef9txenu47ns1xjgqdnu5rpw7nsoo5ceakdhafd69cxy",
+    "observer_state_after": "FORKED",
+    "observer_state_before": "PAUSED",
+    "pkarr_resolved_independently": true,
+    "schema_version": "common-knowledge.fork-approval.v1",
+    "signature": {
+      "alg": "Ed25519",
+      "canonicalization": "JCS-RFC8785",
+      "sig": "EurnSxl4ekQvrhuBqWM7GcA7rgAAtU4Dtx0A-gwhWVWh4ObD62A8eO4q7A41_4dhD0DJZ0TvPEK3-JUIEaD8CQ",
+      "signer": "ynnawciaef9txenu47ns1xjgqdnu5rpw7nsoo5ceakdhafd69cxy"
+    },
+    "silent_paykit_transfer": false,
+    "synonym_relays_used": false
+  },
+  "observer_host_isolation_attestation_blake3": "96cd87700a14bcef68d2cbf807d4ba73292cbc8f387b9159883729f0db20de2e",
+  "observer_indexer_result": {
+    "pending_count": 0,
+    "records_indexed": 10,
+    "rejected": [],
+    "rejected_count": 0,
+    "results": [
+      {
+        "accepted": true,
+        "action": "indexed_record",
+        "label": "parent_project",
+        "reason": null
+      },
+      {
+        "accepted": true,
+        "action": "indexed_record",
+        "label": "parent_experiment",
+        "reason": null
+      },
+      {
+        "accepted": true,
+        "action": "indexed_record",
+        "label": "parent_genesis_checkpoint",
+        "reason": null
+      },
+      {
+        "accepted": true,
+        "action": "indexed_record",
+        "label": "parent_checkpoint",
+        "reason": null
+      },
+      {
+        "accepted": true,
+        "action": "indexed_record",
+        "label": "new_project",
+        "reason": null
+      },
+      {
+        "accepted": true,
+        "action": "indexed_record",
+        "label": "new_experiment",
+        "reason": null
+      },
+      {
+        "accepted": true,
+        "action": "indexed_record",
+        "label": "new_checkpoint",
+        "reason": null
+      },
+      {
+        "accepted": true,
+        "action": "indexed_record",
+        "label": "new_attestation",
+        "reason": null
+      },
+      {
+        "accepted": true,
+        "action": "indexed_record",
+        "label": "fork_record",
+        "reason": null
+      },
+      {
+        "accepted": true,
+        "action": "indexed_record",
+        "label": "new_release",
+        "reason": null
+      }
+    ]
+  },
+  "observer_pkarr_fork": {
+    "encoded_dns_bytes": 139,
+    "homeserver_z32": "xwmxq5dpjahdu153bxfkf7bq3ue85qjapjs7o975ye44pnx3bn4y",
+    "pubkey_z32": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo",
+    "seq": 1798116840610207,
+    "ttl": 3600
+  },
+  "observer_pkarr_verifier": {
+    "encoded_dns_bytes": 139,
+    "homeserver_z32": "xwmxq5dpjahdu153bxfkf7bq3ue85qjapjs7o975ye44pnx3bn4y",
+    "pubkey_z32": "fja1ntw5n3d7k5yn45bsj3bcwbxdixq8urhf7tym115dp8f3iany",
+    "seq": 1798116859315486,
+    "ttl": 3600
+  },
+  "observer_pubkey": "ynnawciaef9txenu47ns1xjgqdnu5rpw7nsoo5ceakdhafd69cxy",
+  "observer_rust_fsm_probe": "{\"allowance_ended\":true,\"auto_follow_quorum_bound_to_new_checkpoint_uri\":true,\"final_fork_target_uri\":\"pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/forks/ck-track-c-formal-exp1/00366R5NN701J.json\",\"ok\":true,\"parent_checkpoint_blake3\":\"1a89f8542323d844e03f037cfb2208200ff36ea51cb38c4b87b8f0d0f65e2d59\",\"parent_experiment_blake3\":\"00b36f2b600a3112cf05bf80194b7a9ad78fc91f9355305c0b4fb9e1a7b5570c\",\"parent_project_blake3\":\"aa4d9d0e68671f93aa4f0c8d252960863e3a2ecc0af72dc421405a9bc601fbd3\",\"pause_only_rejected\":true,\"transitions\":[{\"action\":\"(FinishStepHaltPublish, Defer, SeedVerified)\",\"state\":\"WARNING\",\"tick\":1},{\"action\":\"(Halt, Suspend, SeedVerified)\",\"state\":\"PAUSED\",\"tick\":2},{\"silent_fork_blocked\":true,\"state\":\"PAUSED\",\"tick\":3},{\"action\":\"(SwitchToFork, EmitAllowanceEnd, SeedExitAndFork)\",\"state\":\"FORKED\",\"tick\":4},{\"action\":\"(SwitchToFork, EmitAllowanceEnd, SeedExitAndFork)\",\"state\":\"FORKED\",\"sticky_forked_preserved\":true,\"tick\":5}],\"unmet_quorum_rejected\":true,\"verified_fork_uri\":\"pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/forks/ck-track-c-formal-exp1/00366R5NN701J.json\",\"verified_new_checkpoint_uri\":\"pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/checkpoints/ck-track-c-formal-fork/00366R5NN6ZWJ/s000000000000/00366R5NN6ZZ2.json\",\"verifier_pkarr_homeserver_z32\":\"xwmxq5dpjahdu153bxfkf7bq3ue85qjapjs7o975ye44pnx3bn4y\"}",
+  "observer_rwe_seal": {
+    "forked_out": "SEALED: 1496 next=3",
+    "opened_state": "FORKED",
+    "paused_err": "",
+    "paused_out": "SEALED: 1303 next=2",
+    "paused_rc": 0,
+    "rollback_rejected_err": "ERROR: sealed rollback",
+    "rollback_rejected_rc": 2
+  },
+  "observer_state_after": "FORKED",
+  "observer_state_before": "PAUSED",
+  "open_reg_signup_without_synonym": true,
+  "operator_approval": {
+    "approved_at": 1798117309064857,
+    "approved_fork_blake3": "6c09bd381dea1bcc65bbb04e1ac1913a17b390babf6dc96113034f91c843154f",
+    "approved_fork_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/forks/ck-track-c-formal-exp1/00366R5NN701J.json",
+    "explicit_operator_approval": true,
+    "observer_pubkey": "ynnawciaef9txenu47ns1xjgqdnu5rpw7nsoo5ceakdhafd69cxy",
+    "observer_state_after": "FORKED",
+    "observer_state_before": "PAUSED",
+    "pkarr_resolved_independently": true,
+    "schema_version": "common-knowledge.fork-approval.v1",
+    "signature": {
+      "alg": "Ed25519",
+      "canonicalization": "JCS-RFC8785",
+      "sig": "EurnSxl4ekQvrhuBqWM7GcA7rgAAtU4Dtx0A-gwhWVWh4ObD62A8eO4q7A41_4dhD0DJZ0TvPEK3-JUIEaD8CQ",
+      "signer": "ynnawciaef9txenu47ns1xjgqdnu5rpw7nsoo5ceakdhafd69cxy"
+    },
+    "silent_paykit_transfer": false,
+    "synonym_relays_used": false
+  },
+  "pause_only_default_respected": true,
+  "pkarr_published_via_ck_dht": true,
+  "pkarr_resolved_without_synonym_relay": true,
+  "record_chain": {
+    "new_attestation": {
+      "author_pubkey": "fja1ntw5n3d7k5yn45bsj3bcwbxdixq8urhf7tym115dp8f3iany",
+      "checks": {
+        "bundle_hashes_verified": true,
+        "continuation_test": {
+          "executed": true,
+          "hardware_parity_profile": "same_arch_deterministic",
+          "hardware_profile": "cpu-deterministic-v1",
+          "max_abs_loss_delta": 0.0,
+          "max_rel_loss_delta": 0.0,
+          "mean_abs_loss_delta": 0.0,
+          "mean_rel_loss_delta": 0.0,
+          "passed": true,
+          "reported_loss": 2.48786174892,
+          "reproduced_loss": 2.48786174892,
+          "resumed_steps": 20,
+          "step1_abs_loss_delta": 0.0,
+          "step1_rel_loss_delta": 0.0,
+          "test_profile": "launch_gate"
+        },
+        "locators_verified": [
+          {
+            "bytes_verified": 840669,
+            "observed_peer_count": 2,
+            "reachable": true,
+            "scheme": "btih-v2"
+          },
+          {
+            "bytes_verified": 840669,
+            "observed_mirror_count": 1,
+            "reachable": true,
+            "scheme": "https"
+          }
+        ],
+        "publisher_authorized": true,
+        "sbom_verified": true,
+        "spdx_transitive_clean": true,
+        "state_roles_complete": true,
+        "zero_pickle_verified": true
+      },
+      "created_at": 1798116876075023,
+      "day_bucket": "d20261224",
+      "failure_reasons": [],
+      "project_slug": "ck-track-c-formal-fork",
+      "project_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/projects/ck-track-c-formal-fork.json",
+      "schema_version": "common-knowledge.attestation.v1",
+      "signature": {
+        "alg": "Ed25519",
+        "canonical_storage_path": "/pub/common-knowledge/v1/attestations/ck-track-c-formal-fork/d20261224/00366R5NN700Y.json",
+        "canonicalization": "JCS-RFC8785",
+        "payload_blake3": "5fff54f79bf20cd7d35c994c7cc8a8265749dc8ec19250bd98e02eaad0f15917",
+        "sig": "K-zvnhPYRuttQpKKS8obv_8Dckg5xeGFtE2wbqrfH1ahdc6m9W0eZ-fvlJpGvRdkhaL7-X4nn2cKWCHGiwqWBA",
+        "signer": "fja1ntw5n3d7k5yn45bsj3bcwbxdixq8urhf7tym115dp8f3iany"
+      },
+      "target_bundle_merkle_blake3": "3bb3e841668e397a6929a949b61e71a89cf6781a78f3d6e9ea68d14787d2e33f",
+      "target_record_blake3": "d21e39c73019d2a2600a731a269d10a25d6c62a9d1b75ee0e253272f8e120578",
+      "target_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/checkpoints/ck-track-c-formal-fork/00366R5NN6ZWJ/s000000000000/00366R5NN6ZZ2.json",
+      "timestamp_id": "00366R5NN700Y",
+      "verdict": "pass"
+    },
+    "new_checkpoint": {
+      "author_pubkey": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo",
+      "bundle_locators": [
+        {
+          "infohash_v2": "336db0bfd9b8b68867f137e964c5cc23b1aee6084412ff25e280cd6173be4992",
+          "is_multi_file": true,
+          "magnet_uri": "magnet:?xt=urn:btmh:1220336db0bfd9b8b68867f137e964c5cc23b1aee6084412ff25e280cd6173be4992&dn=ck-track-c-formal-fork-step-000000000028",
+          "piece_length": 262144,
+          "scheme": "btih-v2",
+          "torrent_name": "ck-track-c-formal-fork-step-000000000028",
+          "web_seeds": [
+            "https://5.222.191.217/bundles/"
+          ]
+        },
+        {
+          "bep19_webseed": true,
+          "mirror_operator": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo",
+          "scheme": "https",
+          "supports_range": true,
+          "url": "https://5.222.191.217/bundles/ck-track-c-formal-fork-step-000000000028/"
+        }
+      ],
+      "bundle_merkle_blake3": "3bb3e841668e397a6929a949b61e71a89cf6781a78f3d6e9ea68d14787d2e33f",
+      "checkpoint_id": "00366R5NN6ZZ2",
+      "checkpoint_seq": 1,
+      "code_commit_sha": "4ed411de15a2d40f24ee3f0e294ec16e6978b2e8",
+      "created_at": 1798116876074993,
+      "data_stream_cursor": {
+        "byte_offset": 1792,
+        "dataset_manifest_blake3": "522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e",
+        "global_batch_tokens": 32,
+        "global_step": 28,
+        "global_tokens_consumed": 896,
+        "permutation_seed": 34521,
+        "schema_version": "1.0.0",
+        "shard_index": 0,
+        "worker_slot_cursors": [
+          {
+            "microbatches_assigned": 1,
+            "rng_state_blake3": "5b682bf93cc5ff7cd13dd25e5457c20b4a8d1181539a45361429fc08f60e371c",
+            "shard_index": 0,
+            "slot_index": 0,
+            "token_offset": 896
+          },
+          {
+            "microbatches_assigned": 1,
+            "rng_state_blake3": "53469e516e4e46ab9b9b8a5413ed0d4151c60524e1893dfad6de0fa83698258f",
+            "shard_index": 0,
+            "slot_index": 1,
+            "token_offset": 904
+          },
+          {
+            "microbatches_assigned": 1,
+            "rng_state_blake3": "962fcd06df5330f2d8675d1d9d70b94eebe278487c47b68701f4489da01389fc",
+            "shard_index": 0,
+            "slot_index": 2,
+            "token_offset": 912
+          },
+          {
+            "microbatches_assigned": 1,
+            "rng_state_blake3": "a143ad8ce1801f588e9e8659e79ce0aa7fad0c8a643d7d143d583c0372d40547",
+            "shard_index": 0,
+            "slot_index": 3,
+            "token_offset": 920
+          }
+        ]
+      },
+      "dataset_manifest_blake3": "522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e",
+      "experiment_id": "00366R5NN6ZWJ",
+      "experiment_record_blake3": "efc786cdf09899287f8fc00bc750e12a765448bd78026ce01e3cac5fbd22ffad",
+      "experiment_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/experiments/ck-track-c-formal-fork/00366R5NN6ZWJ.json",
+      "files": [
+        {
+          "blake3": "4edfb1796bcd8fbb3a957c96da5513a5061554f1fd151bfff793218d942c5de0",
+          "byte_length": 459,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "69a2a6312e7ee467612bbe3a8e4ad2a179db8ad412bfc6fb1e816ad9bd1a280b",
+          "relative_path": "config.json",
+          "role": "config",
+          "sha256": "69a2a6312e7ee467612bbe3a8e4ad2a179db8ad412bfc6fb1e816ad9bd1a280b"
+        },
+        {
+          "blake3": "03fbb61567295773e4782064665c22e6094fda48f92a0931dc3379183a101549",
+          "byte_length": 931,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "25b2adffb97bc11e13370667266f7edb181c29aff816cd56d4ef5d639130a77a",
+          "relative_path": "data_stream_cursor.json",
+          "role": "data_stream_cursor",
+          "sha256": "25b2adffb97bc11e13370667266f7edb181c29aff816cd56d4ef5d639130a77a"
+        },
+        {
+          "blake3": "f343c51815d3b7c6b3f9272a551e060e147074fdc5e6cdbb312bb8e9206ebd96",
+          "byte_length": 16505,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "deaa0bb3286a50141682528c6ae1d57f87e83dc4ce2070231a8ada622a557eb2",
+          "relative_path": "inner_optim_slot_0.safetensors",
+          "role": "inner_optimizer_state",
+          "sha256": "1a688d590947e14e8e7c9a4697cdf2bf05614db64ff165c9ec56b1eaf9e874c7",
+          "tensor_count": 10
+        },
+        {
+          "blake3": "dda239cf9d8f8ff34868a3553eeb17871e9a2a78a12a5dde3d1f8526b6608dca",
+          "byte_length": 16505,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "e75dedbe19a47f11e6dadae6f9857ebe2c91c97467d2b8d9f03b49169f054b97",
+          "relative_path": "inner_optim_slot_1.safetensors",
+          "role": "inner_optimizer_state",
+          "sha256": "344901d5bdb7581672d7a2697e97219bb2fc5c869893da963c3879003b9d3178",
+          "tensor_count": 10
+        },
+        {
+          "blake3": "be3f520aa988ff1668d5f6472f360df04fbacb4ae76f1515382e6a3a70fe997c",
+          "byte_length": 16505,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "598d94f0a8a0080eb1986d4ba4ec1cf42b1d3d50de9a13af1d34b97f2208bc7f",
+          "relative_path": "inner_optim_slot_2.safetensors",
+          "role": "inner_optimizer_state",
+          "sha256": "ced4bb690825b1e4d72f2a8f5afb2eac8bc916923ece367bbd9f1c803f10f137",
+          "tensor_count": 10
+        },
+        {
+          "blake3": "e3dad039a1a041af0eb9283925b3496fbf76874fe1152d6fcad361e54e8685eb",
+          "byte_length": 16505,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "ab4c42a064f6835b211f7862b88376df9973d2635aa3596c6a980b0d8e96cefb",
+          "relative_path": "inner_optim_slot_3.safetensors",
+          "role": "inner_optimizer_state",
+          "sha256": "01a39f85871ad1eec8f0a54207958941b13d80737ff1377643a61492c880994a",
+          "tensor_count": 10
+        },
+        {
+          "blake3": "94c4eb7005475b652eccbc980919e056ae09f2f3e285c611826df4d925f2abcb",
+          "byte_length": 73,
+          "format": "jsonl",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "67d17b5958207b705dc570951963016e660ac69c007324290b0420309eb8a530",
+          "relative_path": "meta/ATTRIBUTIONS.jsonl",
+          "role": "attribution_notice",
+          "sha256": "67d17b5958207b705dc570951963016e660ac69c007324290b0420309eb8a530"
+        },
+        {
+          "blake3": "0811abf37f9ba150e3510da1e926df761668846477598d5e8ef93f08218172a2",
+          "byte_length": 11325,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "af784d229e04724f27f4d649a1cb20097083b7a74cbec3644daec765149cd4c9",
+          "relative_path": "meta/LICENSE",
+          "role": "license_text",
+          "sha256": "af784d229e04724f27f4d649a1cb20097083b7a74cbec3644daec765149cd4c9"
+        },
+        {
+          "blake3": "982ac7720f202ffe4b6262c468b1882228287484621b49ed8376353e7565f162",
+          "byte_length": 70,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "7cdf398fe26b07b0683868fe56f480d1612d36df5e3e0ffcbe3ffad4fbe2ab7d",
+          "relative_path": "meta/NOTICE",
+          "role": "attribution_notice",
+          "sha256": "7cdf398fe26b07b0683868fe56f480d1612d36df5e3e0ffcbe3ffad4fbe2ab7d"
+        },
+        {
+          "blake3": "e9410a2e69ba0aa6c028561f0d3ce1909fcf593a979eeb4f7d4aaf60eff857f0",
+          "byte_length": 3515,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "3baf7f7d99dfb42b872b8608fd888f5422f716d6c8995dbc86e9fe4c88738bdd",
+          "relative_path": "meta/cyclonedx-sbom.json",
+          "role": "sbom_cyclonedx",
+          "sha256": "3baf7f7d99dfb42b872b8608fd888f5422f716d6c8995dbc86e9fe4c88738bdd"
+        },
+        {
+          "blake3": "7810e3337706ba60fbd6acb9a527d85f66b9c924d6fe3956902927aed05cbfdc",
+          "byte_length": 182240,
+          "format": "jsonl",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "e615efead0a25c38a654cde602a1c89fdea50dd586db99117f7648e71d2d673b",
+          "relative_path": "meta/records_bundle.jsonl",
+          "role": "records_bundle",
+          "sha256": "763f4298657390777f6a0caf19a82bbd3103e31bd6f54514f57fa73bf4b7327e"
+        },
+        {
+          "blake3": "d4bd4a6777f6173c8649233e98a327bdcf3453fa8f8d8a5e80d99b1dd6da9d5c",
+          "byte_length": 5497,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "ba081e6d09e84abbdcf8d3eaeb5a332c4f51a65762bc59af0c63832166d14b7c",
+          "relative_path": "model.safetensors",
+          "role": "model_weights",
+          "sha256": "ba081e6d09e84abbdcf8d3eaeb5a332c4f51a65762bc59af0c63832166d14b7c",
+          "tensor_count": 3
+        },
+        {
+          "blake3": "3971fb86f8726fbc72a9054a7214635c7ef7837b8d9dcda735506fccaa000d53",
+          "byte_length": 5505,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "8e4ee478417a20a265eb733057d893f5f0848f7e3cbc972a71d86b38466e395a",
+          "relative_path": "outer_state.safetensors",
+          "role": "outer_optimizer_state",
+          "sha256": "8e4ee478417a20a265eb733057d893f5f0848f7e3cbc972a71d86b38466e395a",
+          "tensor_count": 3
+        },
+        {
+          "blake3": "7df8863b9644a708ec5568e71bdf348e7572aa99f0b03f768600c7d3c8c3cc72",
+          "byte_length": 419,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "b39cffc28b3bcdd8384defcef6d43537bab3d2d00e27256026f5e98f03ab4c44",
+          "relative_path": "rng_and_schedule.safetensors",
+          "role": "rng_state",
+          "sha256": "b39cffc28b3bcdd8384defcef6d43537bab3d2d00e27256026f5e98f03ab4c44",
+          "tensor_count": 4
+        },
+        {
+          "blake3": "d4d85fda43f79878fd949a2357809bc21ff4920b0eb8aba805843ee58df905b3",
+          "byte_length": 158,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "f472e6d6ca387e149e584ed3a2baa040a5c70118fd9cfae7817ecb0b896b62e1",
+          "relative_path": "rng_state.json",
+          "role": "rng_state",
+          "sha256": "f472e6d6ca387e149e584ed3a2baa040a5c70118fd9cfae7817ecb0b896b62e1"
+        },
+        {
+          "blake3": "716390673365d2aa33eedb6853d87cc0f053111c054b5a4acc4cd33ac07aafb5",
+          "byte_length": 5367,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "2ef2eaa1006d4091a8c415c8214e33d42cafbd725a1a5f4e558afcd6db39a788",
+          "relative_path": "sparseloco_ef_slot_0.safetensors",
+          "role": "error_feedback_residuals",
+          "sha256": "2ef2eaa1006d4091a8c415c8214e33d42cafbd725a1a5f4e558afcd6db39a788",
+          "tensor_count": 2
+        },
+        {
+          "blake3": "db5e82441aac12e321c90dc45aff7b1eac4b5e77c82eab235330ac7fd310b4c7",
+          "byte_length": 5367,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "e8e6a79fb403781636d718e0914e6d1734872d2b1be6071e772abdfb9852d5f0",
+          "relative_path": "sparseloco_ef_slot_1.safetensors",
+          "role": "error_feedback_residuals",
+          "sha256": "e8e6a79fb403781636d718e0914e6d1734872d2b1be6071e772abdfb9852d5f0",
+          "tensor_count": 2
+        },
+        {
+          "blake3": "9461c4e9210aca159d0aa57f5b4b8136a3de61af705376bff29d194dc6863334",
+          "byte_length": 5367,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "789093445bf672601ff81cbfac206fb3c4d4394d7dfed75c38441fe03c866b43",
+          "relative_path": "sparseloco_ef_slot_2.safetensors",
+          "role": "error_feedback_residuals",
+          "sha256": "789093445bf672601ff81cbfac206fb3c4d4394d7dfed75c38441fe03c866b43",
+          "tensor_count": 2
+        },
+        {
+          "blake3": "b5f018b7585675b32126d271c1a29c3e2aaea83cbe9ee45f5e367a2de9e73a2d",
+          "byte_length": 5367,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "445c33cd2e63fbddd8d19d54829fc98452c6760570b0ba4096de11ae39a0f102",
+          "relative_path": "sparseloco_ef_slot_3.safetensors",
+          "role": "error_feedback_residuals",
+          "sha256": "445c33cd2e63fbddd8d19d54829fc98452c6760570b0ba4096de11ae39a0f102",
+          "tensor_count": 2
+        },
+        {
+          "blake3": "223e152feac5e0565aeee15c27a55e3c3f17ccf2a8a17a015cf52a4841840d13",
+          "byte_length": 3521,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "04ab790868ebeb0cfb7a592f8825c58d8340693afe3c503176da0c09509a0f91",
+          "relative_path": "src/ck_diloco/__init__.py",
+          "role": "source_file",
+          "sha256": "04ab790868ebeb0cfb7a592f8825c58d8340693afe3c503176da0c09509a0f91"
+        },
+        {
+          "blake3": "76eea68267082d43cce375458013a02564d4a09eb3f5b1c901ed5801073161f9",
+          "byte_length": 83248,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "69fe83ec4cec46a2194a1718d2651d6853f0e141857ef01706568cb91e193a7d",
+          "relative_path": "src/ck_diloco/checkpoint.py",
+          "role": "source_file",
+          "sha256": "b0f9103ce7d885948a5239c65ed6e2d96abdd25e88ad4bfca5fc89011fef0d04"
+        },
+        {
+          "blake3": "2a6530bdfaa35d115c170714966362c002535ef0d1194f95dfb7d31c1b02f0da",
+          "byte_length": 18544,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "b372735f5253adee693db5e36fbe08b154de4a4d49f7bc8c491bb4d44695ff0a",
+          "relative_path": "src/ck_diloco/cli.py",
+          "role": "source_file",
+          "sha256": "5aeeb7070bfc1b04eb303cfe2eee0f7cdd73b08e2177e19f3e57f3b9e6b516b9"
+        },
+        {
+          "blake3": "8f22434682441d8bbfc76778db95728097b866c45224957e2c04124388e9fd2a",
+          "byte_length": 43683,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "5a5143f48d563bf5448771a48df097721fa5366788493636a438eb3e1fd1c5ae",
+          "relative_path": "src/ck_diloco/codec.py",
+          "role": "source_file",
+          "sha256": "a701d38c9f946bf3bb431ce8fbcfbd330c4a699c0ddd4116668501a58cbabb70"
+        },
+        {
+          "blake3": "bdb433c436c63441782d26203d0f4ef7440de89b5d5b6be1dea82da4b59359d4",
+          "byte_length": 46181,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "7391f9216784f55867a9ccda26f9ad6bedd910725632ff2d00e15b6ab6f03ffc",
+          "relative_path": "src/ck_diloco/daemon.py",
+          "role": "source_file",
+          "sha256": "2a83280020a0006efda92195a54d3a2d444f84bdb024b56d8e22b3c1c0aa1d79"
+        },
+        {
+          "blake3": "fd1adca08154016c389abc6b56e7bc45b169467daed07780c05091e836798979",
+          "byte_length": 45499,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "7d08a74bb415f7aefce10058e00066004e254239510fca017e42077cbdc352aa",
+          "relative_path": "src/ck_diloco/parity.py",
+          "role": "source_file",
+          "sha256": "374be27f8634ab20c5b2f549033b7f95cce40d6890dfd0541495ad86f0c5cd71"
+        },
+        {
+          "blake3": "a85fb3fd4284882015ba02fdbfa1101e5d62a556136f4e06886e6f326bca9607",
+          "byte_length": 36801,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "6b0965fa0108702100165ad9e1135c3bdd7f26897358c0d5831817f2d7fa89f6",
+          "relative_path": "src/ck_diloco/records.py",
+          "role": "source_file",
+          "sha256": "e71e9947a5e174a7ae49fbaae3cd2b54af40e2552c881b1f6835f56ae1664253"
+        },
+        {
+          "blake3": "0cebd10eb101dbef53016de3767d4f2853df415efc58540aecaf4b7442844203",
+          "byte_length": 108214,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "8eeebbf699bf88d54724fbda3749a6d4ec61a68ce024c0d16c5eb7ea5c9d0316",
+          "relative_path": "src/ck_diloco/runner.py",
+          "role": "source_file",
+          "sha256": "23e69f6641133f7b5a74eb2b8e46ba1623ef5e9805bc362a5cd6810aa6fd478b"
+        },
+        {
+          "blake3": "cfced91131b04e9ec7bda6d9df7acf2f223a5ca9d01692e780cf727011d83a05",
+          "byte_length": 14905,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "d88c017e41c2387859db5225e46fd5c3db80c9d0ba71df8695bf2102e9de754b",
+          "relative_path": "src/ck_diloco/sparseloco.py",
+          "role": "source_file",
+          "sha256": "d88c017e41c2387859db5225e46fd5c3db80c9d0ba71df8695bf2102e9de754b"
+        },
+        {
+          "blake3": "8f77d63bd50f2c527041a7ce70dfa8d0fa95b2bd9e5b98d9e48c219da862deea",
+          "byte_length": 45901,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "a7997f2d6758a4298fec6d1df72ed147e0356b464d258c42a27a9596610f7893",
+          "relative_path": "src/ck_diloco/spdx_gate.py",
+          "role": "source_file",
+          "sha256": "045f18c7ef7b731f5881bc771c9bef4c1c4dbcc2388eff9fb7f21131605eb321"
+        },
+        {
+          "blake3": "d3d25e99c0057a3cf0aa6bca3d486572d4813a592a2aec90410756d2e96eb2d0",
+          "byte_length": 95833,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "0ae3b0fdbd654e19638a198e082623dcd39c04035ff142cc3585179d666871fd",
+          "relative_path": "src/ck_diloco/transport.py",
+          "role": "source_file",
+          "sha256": "74db2c0f1f3f6562f362e71064f2e2e7518753a89e225bae7932874c429d469f"
+        },
+        {
+          "blake3": "b8d452506284221a65e50ab0db5e22096b3ffc8308fc4c030f8f451a31c8afb5",
+          "byte_length": 116,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "a37b48339b1b874b76d6fd09f8750c96c68f6d5930a18a36742f92585d657e37",
+          "relative_path": "tokenizer.json",
+          "role": "tokenizer",
+          "sha256": "a37b48339b1b874b76d6fd09f8750c96c68f6d5930a18a36742f92585d657e37"
+        },
+        {
+          "blake3": "44e096b241da85e928df6563a1083acdaa14cf908b419eae586695ad230a9c50",
+          "byte_length": 543,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "cb5a1a1a9c41e3a6dbbd2a64a259771341ffd420c4074370498c293f53b4a115",
+          "relative_path": "trainer_state.json",
+          "role": "config",
+          "sha256": "cb5a1a1a9c41e3a6dbbd2a64a259771341ffd420c4074370498c293f53b4a115"
+        }
+      ],
+      "global_step": 28,
+      "included_contributions": [],
+      "license_spdx": "Apache-2.0",
+      "metrics": {
+        "inner_lr": 0.03445288237343632,
+        "outer_lr": 0.7,
+        "train_loss": 2.312105206417405
+      },
+      "outer_round": 5,
+      "parent_bundle_merkle_blake3": "acec304cd21f23fb652397133a6a778c86ef440569014fb3d0ae9142f973ad7c",
+      "parent_checkpoint_blake3": "1a89f8542323d844e03f037cfb2208200ff36ea51cb38c4b87b8f0d0f65e2d59",
+      "parent_checkpoint_uri": "pubky://exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho/pub/common-knowledge/v1/checkpoints/ck-track-c-formal-exp1/00366QW1W8B6E/s000000000000/00366QW1W8B7J.json",
+      "project_record_blake3": "0566a6cc454f6f0df3c06606348897a684bf48bf87fe0d593d90a87f868642e5",
+      "project_slug": "ck-track-c-formal-fork",
+      "project_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/projects/ck-track-c-formal-fork.json",
+      "rng_state_summary": {
+        "cross_device_deterministic": true,
+        "file_path": "rng_and_schedule.safetensors",
+        "format": "safetensors",
+        "seed_base": 34521
+      },
+      "schema_version": "common-knowledge.checkpoint.v1",
+      "signature": {
+        "alg": "Ed25519",
+        "canonical_storage_path": "/pub/common-knowledge/v1/checkpoints/ck-track-c-formal-fork/00366R5NN6ZWJ/s000000000000/00366R5NN6ZZ2.json",
+        "canonicalization": "JCS-RFC8785",
+        "payload_blake3": "637bf952d19defc3fac192aa814dd4852f9f0a7373d02629b65ea0b8aa252e2a",
+        "sig": "d3AoCc-Kw-TJgq1fFqo1m2-ggTINRI-BXYg1YQ6WggB__8hL8bkbs3VpQczZoN34UqeS84Wn8nMJ341cTihOAA",
+        "signer": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo"
+      },
+      "step_bucket": "s000000000000",
+      "tokens_consumed": 896,
+      "transitive_license_closure": {
+        "dataset_and_base_weights_spdx_set": [
+          "Apache-2.0",
+          "ODC-By-1.0"
+        ],
+        "first_party_spdx": "Apache-2.0",
+        "sbom_blake3": "e9410a2e69ba0aa6c028561f0d3ce1909fcf593a979eeb4f7d4aaf60eff857f0",
+        "third_party_code_spdx_set": [
+          "Apache-2.0",
+          "BSD-3-Clause",
+          "MIT",
+          "PSF-2.0"
+        ]
+      }
+    },
+    "new_experiment": {
+      "author_pubkey": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo",
+      "code_pin": {
+        "commit_sha": "b694ef19861d05e9a867825e960f6781bf4a83dd",
+        "first_party_license_spdx": "Apache-2.0",
+        "lockfile_blake3": "05578295b90e53b6d52d780a2a32bfffab5dba7d06a001eca014c82b4cd11d6c",
+        "repository_url": "https://github.com/BitcoinErrorLog/common-knowledge",
+        "sbom_blake3": "05578295b90e53b6d52d780a2a32bfffab5dba7d06a001eca014c82b4cd11d6c",
+        "sbom_format": "cyclonedx-1.6-json",
+        "source_bundle_locators": [
+          {
+            "infohash_v2": "ab1cd641462dbd92869c48bd5c735e8de0f4ddaa950d85aa334347d16735766f",
+            "is_multi_file": true,
+            "piece_length": 262144,
+            "scheme": "btih-v2",
+            "torrent_name": "ck-src"
+          },
+          {
+            "bep19_webseed": true,
+            "scheme": "https",
+            "supports_range": true,
+            "url": "https://mirror.example.org/ck/src/"
+          }
+        ]
+      },
+      "coordinator_pubkey": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo",
+      "created_at": 1798116876074953,
+      "credible_exit": {
+        "checkpoint_cadence_sec": 3600,
+        "checkpoint_cadence_steps": 125,
+        "grace_window_sec": 1800,
+        "hardware_parity_profile": "same_arch_deterministic",
+        "max_20step_max_abs_loss_delta": 0.002,
+        "max_20step_max_rel_loss_delta": 0.0005,
+        "max_20step_mean_abs_loss_delta": 0.0005,
+        "max_20step_mean_rel_loss_delta": 0.0001,
+        "max_manifest_staleness_sec": 3600,
+        "max_step1_abs_loss_delta": 5e-05,
+        "max_step1_rel_loss_delta": 1e-05,
+        "min_independent_mirrors_k": 2,
+        "min_wot_attestations_m": 1,
+        "required_state_roles": [
+          "model_weights",
+          "outer_optimizer_state",
+          "inner_optimizer_state",
+          "error_feedback_residuals",
+          "data_stream_cursor",
+          "rng_state",
+          "source_file",
+          "sbom_cyclonedx",
+          "license_text",
+          "attribution_notice",
+          "records_bundle"
+        ]
+      },
+      "dataset_manifest_ref": {
+        "blake3": "522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e",
+        "byte_length": 154813,
+        "dataset_urn": "urn:common-knowledge:dataset:4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/ck-exp1-150m/VSR2CHCFZCJ3JTDKNFCNYJHVA4",
+        "locators": [
+          {
+            "infohash_v2": "ab1cd641462dbd92869c48bd5c735e8de0f4ddaa950d85aa334347d16735766f",
+            "is_multi_file": false,
+            "piece_length": 16384,
+            "scheme": "btih-v2",
+            "single_file_pieces_root": "62f8fbff3a223afdebb3e938d8cfb449925c7f5562e40e1722284390eb336f4e",
+            "torrent_name": "dataset_manifest.json"
+          },
+          {
+            "bep19_webseed": true,
+            "scheme": "https",
+            "supports_range": true,
+            "url": "https://mirror.example.org/ck/datasets/dataset_manifest.json"
+          }
+        ],
+        "manifest_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/datasets/ck-exp1-150m/VSR2CHCFZCJ3JTDKNFCNYJHVA4.json",
+        "record_blake3": "522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e",
+        "sha256": "a8ebd515dded74bcc137650dce80d5ba8925d2775db14f88fff9b73879b419d1"
+      },
+      "experiment_id": "00366R5NN6ZWJ",
+      "hyperparameters": {
+        "compression": {
+          "error_feedback": true,
+          "scheme": "sparseloco_topk",
+          "topk_ratio": 0.03125
+        },
+        "global_batch_tokens": 524288,
+        "inner_lr": 0.0006,
+        "inner_optimizer": "adamw",
+        "inner_steps_h": 125,
+        "logical_worker_slots": 4,
+        "outer_lr": 0.7,
+        "outer_momentum": 0.9,
+        "outer_optimizer": "nesterov",
+        "total_steps": 6000
+      },
+      "license_spdx": "Apache-2.0",
+      "model_architecture": {
+        "base_model_license_spdx": "Apache-2.0",
+        "context_length": 2048,
+        "dtype": "bf16",
+        "family": "olmicro-qk-norm",
+        "max_position_embeddings": 2048,
+        "parameter_count": 149059584,
+        "vocab_size": 32768
+      },
+      "name": "exp1-track-c-formal-fork",
+      "project_record_blake3": "0566a6cc454f6f0df3c06606348897a684bf48bf87fe0d593d90a87f868642e5",
+      "project_slug": "ck-track-c-formal-fork",
+      "project_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/projects/ck-track-c-formal-fork.json",
+      "schema_version": "common-knowledge.experiment.v1",
+      "signature": {
+        "alg": "Ed25519",
+        "canonical_storage_path": "/pub/common-knowledge/v1/experiments/ck-track-c-formal-fork/00366R5NN6ZWJ.json",
+        "canonicalization": "JCS-RFC8785",
+        "payload_blake3": "6a6db41372b0249cda7f8c01f985f4562a253544c196b35e6b4680b49a7b98f7",
+        "sig": "pyPiR1azWuFMO71cz2VOucXQYSeYGKXBH3UWjfymbRxJJ-uQKNhyGpic_rbXgFLk3Q8GG2-XODW-QCJBPbkJBg",
+        "signer": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo"
+      },
+      "training_mode": "sparseloco"
+    },
+    "new_project": {
+      "author_pubkey": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo",
+      "code_repository": {
+        "commit_sha": "b694ef19861d05e9a867825e960f6781bf4a83dd",
+        "first_party_license_spdx": "Apache-2.0",
+        "url": "https://github.com/BitcoinErrorLog/common-knowledge"
+      },
+      "created_at": 1798116876074943,
+      "credible_exit_defaults": {
+        "checkpoint_cadence_sec": 3600,
+        "grace_window_sec": 1800,
+        "hardware_parity_profile": "same_arch_deterministic",
+        "max_20step_max_abs_loss_delta": 0.002,
+        "max_20step_max_rel_loss_delta": 0.0005,
+        "max_20step_mean_abs_loss_delta": 0.0005,
+        "max_20step_mean_rel_loss_delta": 0.0001,
+        "max_manifest_staleness_sec": 3600,
+        "max_step1_abs_loss_delta": 5e-05,
+        "max_step1_rel_loss_delta": 1e-05,
+        "min_independent_mirrors_k": 2,
+        "min_wot_attestations_m": 1
+      },
+      "description": "149,059,584-parameter CKLlamaQKNormForCausalLM distributed SparseLoCo benchmark on OL9 permissive Common Pile v0.1.",
+      "license_policy": {
+        "allow_non_commercial": false,
+        "allow_pickle": false,
+        "dataset_and_base_weights_spdx": [
+          "Apache-2.0",
+          "MIT",
+          "BSD-3-Clause",
+          "CC0-1.0",
+          "PDM-1.0",
+          "CC-BY-3.0",
+          "CC-BY-4.0",
+          "ODC-By-1.0"
+        ],
+        "first_party_code_and_weights_spdx": "Apache-2.0",
+        "ring3_accel_plugin_isolated": true,
+        "third_party_code_spdx": [
+          "Apache-2.0",
+          "MIT",
+          "BSD-3-Clause"
+        ]
+      },
+      "name": "Common Knowledge Wave 3B Track C Independent Fork",
+      "project_slug": "ck-track-c-formal-fork",
+      "schema_version": "common-knowledge.project.v1",
+      "signature": {
+        "alg": "Ed25519",
+        "canonical_storage_path": "/pub/common-knowledge/v1/projects/ck-track-c-formal-fork.json",
+        "canonicalization": "JCS-RFC8785",
+        "payload_blake3": "caeaedc481505a5842ed77a48f5bad700e51de373de84d48b094f16baba4de13",
+        "sig": "MA-iCKojCVU1OpLgRA3Rkg4TQbFwObc-8CqVDIwzJGJMc-bHQ0KLcNBlVQoZ0bAZ3I4nwk44_-43BapZTWbaDQ",
+        "signer": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo"
+      },
+      "updated_at": 1798116876074943
+    },
+    "new_release": {
+      "artifacts": [
+        {
+          "blake3": "4edfb1796bcd8fbb3a957c96da5513a5061554f1fd151bfff793218d942c5de0",
+          "byte_length": 459,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "69a2a6312e7ee467612bbe3a8e4ad2a179db8ad412bfc6fb1e816ad9bd1a280b",
+          "relative_path": "config.json",
+          "role": "config",
+          "sha256": "69a2a6312e7ee467612bbe3a8e4ad2a179db8ad412bfc6fb1e816ad9bd1a280b"
+        },
+        {
+          "blake3": "94c4eb7005475b652eccbc980919e056ae09f2f3e285c611826df4d925f2abcb",
+          "byte_length": 73,
+          "format": "jsonl",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "67d17b5958207b705dc570951963016e660ac69c007324290b0420309eb8a530",
+          "relative_path": "meta/ATTRIBUTIONS.jsonl",
+          "role": "attribution_notice",
+          "sha256": "67d17b5958207b705dc570951963016e660ac69c007324290b0420309eb8a530"
+        },
+        {
+          "blake3": "0811abf37f9ba150e3510da1e926df761668846477598d5e8ef93f08218172a2",
+          "byte_length": 11325,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "af784d229e04724f27f4d649a1cb20097083b7a74cbec3644daec765149cd4c9",
+          "relative_path": "meta/LICENSE",
+          "role": "license_text",
+          "sha256": "af784d229e04724f27f4d649a1cb20097083b7a74cbec3644daec765149cd4c9"
+        },
+        {
+          "blake3": "982ac7720f202ffe4b6262c468b1882228287484621b49ed8376353e7565f162",
+          "byte_length": 70,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "7cdf398fe26b07b0683868fe56f480d1612d36df5e3e0ffcbe3ffad4fbe2ab7d",
+          "relative_path": "meta/NOTICE",
+          "role": "attribution_notice",
+          "sha256": "7cdf398fe26b07b0683868fe56f480d1612d36df5e3e0ffcbe3ffad4fbe2ab7d"
+        },
+        {
+          "blake3": "e9410a2e69ba0aa6c028561f0d3ce1909fcf593a979eeb4f7d4aaf60eff857f0",
+          "byte_length": 3515,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "3baf7f7d99dfb42b872b8608fd888f5422f716d6c8995dbc86e9fe4c88738bdd",
+          "relative_path": "meta/cyclonedx-sbom.json",
+          "role": "sbom_cyclonedx",
+          "sha256": "3baf7f7d99dfb42b872b8608fd888f5422f716d6c8995dbc86e9fe4c88738bdd"
+        },
+        {
+          "blake3": "7810e3337706ba60fbd6acb9a527d85f66b9c924d6fe3956902927aed05cbfdc",
+          "byte_length": 182240,
+          "format": "jsonl",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "e615efead0a25c38a654cde602a1c89fdea50dd586db99117f7648e71d2d673b",
+          "relative_path": "meta/records_bundle.jsonl",
+          "role": "records_bundle",
+          "sha256": "763f4298657390777f6a0caf19a82bbd3103e31bd6f54514f57fa73bf4b7327e"
+        },
+        {
+          "blake3": "d4bd4a6777f6173c8649233e98a327bdcf3453fa8f8d8a5e80d99b1dd6da9d5c",
+          "byte_length": 5497,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "ba081e6d09e84abbdcf8d3eaeb5a332c4f51a65762bc59af0c63832166d14b7c",
+          "relative_path": "model.safetensors",
+          "role": "model_weights",
+          "sha256": "ba081e6d09e84abbdcf8d3eaeb5a332c4f51a65762bc59af0c63832166d14b7c"
+        },
+        {
+          "blake3": "223e152feac5e0565aeee15c27a55e3c3f17ccf2a8a17a015cf52a4841840d13",
+          "byte_length": 3521,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "04ab790868ebeb0cfb7a592f8825c58d8340693afe3c503176da0c09509a0f91",
+          "relative_path": "src/ck_diloco/__init__.py",
+          "role": "source_file",
+          "sha256": "04ab790868ebeb0cfb7a592f8825c58d8340693afe3c503176da0c09509a0f91"
+        },
+        {
+          "blake3": "76eea68267082d43cce375458013a02564d4a09eb3f5b1c901ed5801073161f9",
+          "byte_length": 83248,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "69fe83ec4cec46a2194a1718d2651d6853f0e141857ef01706568cb91e193a7d",
+          "relative_path": "src/ck_diloco/checkpoint.py",
+          "role": "source_file",
+          "sha256": "b0f9103ce7d885948a5239c65ed6e2d96abdd25e88ad4bfca5fc89011fef0d04"
+        },
+        {
+          "blake3": "2a6530bdfaa35d115c170714966362c002535ef0d1194f95dfb7d31c1b02f0da",
+          "byte_length": 18544,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "b372735f5253adee693db5e36fbe08b154de4a4d49f7bc8c491bb4d44695ff0a",
+          "relative_path": "src/ck_diloco/cli.py",
+          "role": "source_file",
+          "sha256": "5aeeb7070bfc1b04eb303cfe2eee0f7cdd73b08e2177e19f3e57f3b9e6b516b9"
+        },
+        {
+          "blake3": "8f22434682441d8bbfc76778db95728097b866c45224957e2c04124388e9fd2a",
+          "byte_length": 43683,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "5a5143f48d563bf5448771a48df097721fa5366788493636a438eb3e1fd1c5ae",
+          "relative_path": "src/ck_diloco/codec.py",
+          "role": "source_file",
+          "sha256": "a701d38c9f946bf3bb431ce8fbcfbd330c4a699c0ddd4116668501a58cbabb70"
+        },
+        {
+          "blake3": "bdb433c436c63441782d26203d0f4ef7440de89b5d5b6be1dea82da4b59359d4",
+          "byte_length": 46181,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "7391f9216784f55867a9ccda26f9ad6bedd910725632ff2d00e15b6ab6f03ffc",
+          "relative_path": "src/ck_diloco/daemon.py",
+          "role": "source_file",
+          "sha256": "2a83280020a0006efda92195a54d3a2d444f84bdb024b56d8e22b3c1c0aa1d79"
+        },
+        {
+          "blake3": "fd1adca08154016c389abc6b56e7bc45b169467daed07780c05091e836798979",
+          "byte_length": 45499,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "7d08a74bb415f7aefce10058e00066004e254239510fca017e42077cbdc352aa",
+          "relative_path": "src/ck_diloco/parity.py",
+          "role": "source_file",
+          "sha256": "374be27f8634ab20c5b2f549033b7f95cce40d6890dfd0541495ad86f0c5cd71"
+        },
+        {
+          "blake3": "a85fb3fd4284882015ba02fdbfa1101e5d62a556136f4e06886e6f326bca9607",
+          "byte_length": 36801,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "6b0965fa0108702100165ad9e1135c3bdd7f26897358c0d5831817f2d7fa89f6",
+          "relative_path": "src/ck_diloco/records.py",
+          "role": "source_file",
+          "sha256": "e71e9947a5e174a7ae49fbaae3cd2b54af40e2552c881b1f6835f56ae1664253"
+        },
+        {
+          "blake3": "0cebd10eb101dbef53016de3767d4f2853df415efc58540aecaf4b7442844203",
+          "byte_length": 108214,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "8eeebbf699bf88d54724fbda3749a6d4ec61a68ce024c0d16c5eb7ea5c9d0316",
+          "relative_path": "src/ck_diloco/runner.py",
+          "role": "source_file",
+          "sha256": "23e69f6641133f7b5a74eb2b8e46ba1623ef5e9805bc362a5cd6810aa6fd478b"
+        },
+        {
+          "blake3": "cfced91131b04e9ec7bda6d9df7acf2f223a5ca9d01692e780cf727011d83a05",
+          "byte_length": 14905,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "d88c017e41c2387859db5225e46fd5c3db80c9d0ba71df8695bf2102e9de754b",
+          "relative_path": "src/ck_diloco/sparseloco.py",
+          "role": "source_file",
+          "sha256": "d88c017e41c2387859db5225e46fd5c3db80c9d0ba71df8695bf2102e9de754b"
+        },
+        {
+          "blake3": "8f77d63bd50f2c527041a7ce70dfa8d0fa95b2bd9e5b98d9e48c219da862deea",
+          "byte_length": 45901,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "a7997f2d6758a4298fec6d1df72ed147e0356b464d258c42a27a9596610f7893",
+          "relative_path": "src/ck_diloco/spdx_gate.py",
+          "role": "source_file",
+          "sha256": "045f18c7ef7b731f5881bc771c9bef4c1c4dbcc2388eff9fb7f21131605eb321"
+        },
+        {
+          "blake3": "d3d25e99c0057a3cf0aa6bca3d486572d4813a592a2aec90410756d2e96eb2d0",
+          "byte_length": 95833,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "0ae3b0fdbd654e19638a198e082623dcd39c04035ff142cc3585179d666871fd",
+          "relative_path": "src/ck_diloco/transport.py",
+          "role": "source_file",
+          "sha256": "74db2c0f1f3f6562f362e71064f2e2e7518753a89e225bae7932874c429d469f"
+        },
+        {
+          "blake3": "b8d452506284221a65e50ab0db5e22096b3ffc8308fc4c030f8f451a31c8afb5",
+          "byte_length": 116,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "a37b48339b1b874b76d6fd09f8750c96c68f6d5930a18a36742f92585d657e37",
+          "relative_path": "tokenizer.json",
+          "role": "tokenizer",
+          "sha256": "a37b48339b1b874b76d6fd09f8750c96c68f6d5930a18a36742f92585d657e37"
+        },
+        {
+          "blake3": "44e096b241da85e928df6563a1083acdaa14cf908b419eae586695ad230a9c50",
+          "byte_length": 543,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "cb5a1a1a9c41e3a6dbbd2a64a259771341ffd420c4074370498c293f53b4a115",
+          "relative_path": "trainer_state.json",
+          "role": "config",
+          "sha256": "cb5a1a1a9c41e3a6dbbd2a64a259771341ffd420c4074370498c293f53b4a115"
+        }
+      ],
+      "author_pubkey": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo",
+      "bundle_locators": [
+        {
+          "infohash_v2": "336db0bfd9b8b68867f137e964c5cc23b1aee6084412ff25e280cd6173be4992",
+          "is_multi_file": true,
+          "magnet_uri": "magnet:?xt=urn:btmh:1220336db0bfd9b8b68867f137e964c5cc23b1aee6084412ff25e280cd6173be4992&dn=ck-track-c-formal-fork-step-000000000028",
+          "piece_length": 262144,
+          "scheme": "btih-v2",
+          "torrent_name": "ck-track-c-formal-fork-step-000000000028",
+          "web_seeds": [
+            "https://5.222.191.217/bundles/"
+          ]
+        },
+        {
+          "bep19_webseed": true,
+          "mirror_operator": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo",
+          "scheme": "https",
+          "supports_range": true,
+          "url": "https://5.222.191.217/bundles/ck-track-c-formal-fork-step-000000000028/"
+        }
+      ],
+      "bundle_merkle_blake3": "50f131bae09e23887bba2c5cbe6324a13b26f6fe8ea7950e0d117e90c63f6046",
+      "code_commit_sha": "4ed411de15a2d40f24ee3f0e294ec16e6978b2e8",
+      "created_at": 1798116876075043,
+      "dataset_manifest_blake3": "522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e",
+      "evaluations": [
+        {
+          "benchmark": "track-c-formal-parity",
+          "harness_commit_sha": "4ed411de15a2d40f24ee3f0e294ec16e6978b2e8",
+          "higher_is_better": false,
+          "metric": "step1_rel_loss_delta",
+          "score": 8.93761409512e-10
+        }
+      ],
+      "experiment_record_blake3": "efc786cdf09899287f8fc00bc750e12a765448bd78026ce01e3cac5fbd22ffad",
+      "experiment_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/experiments/ck-track-c-formal-fork/00366R5NN6ZWJ.json",
+      "license_spdx": "Apache-2.0",
+      "project_record_blake3": "0566a6cc454f6f0df3c06606348897a684bf48bf87fe0d593d90a87f868642e5",
+      "project_slug": "ck-track-c-formal-fork",
+      "project_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/projects/ck-track-c-formal-fork.json",
+      "release_id": "v0-1-0-trackc-formal",
+      "release_kind": "base_model",
+      "sbom_blake3": "e9410a2e69ba0aa6c028561f0d3ce1909fcf593a979eeb4f7d4aaf60eff857f0",
+      "schema_version": "common-knowledge.release.v1",
+      "semver": "0.1.0",
+      "signature": {
+        "alg": "Ed25519",
+        "canonical_storage_path": "/pub/common-knowledge/v1/releases/ck-track-c-formal-fork/v0-1-0-trackc-formal.json",
+        "canonicalization": "JCS-RFC8785",
+        "payload_blake3": "683939d7ebb573b32e037b71bd043171d116276766aaddd15bb24a1c49b54389",
+        "sig": "dmV-I2DvRCCf-4U_h4rkNXGxhjH2Jd6ytWsyxYGnZEyuNgm9B0nKAFG-aSzyBL5fKe6AGsnWYaRQN3ImNWj4BQ",
+        "signer": "xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo"
+      },
+      "source_bundle_merkle_blake3": "3bb3e841668e397a6929a949b61e71a89cf6781a78f3d6e9ea68d14787d2e33f",
+      "source_checkpoint_blake3": "d21e39c73019d2a2600a731a269d10a25d6c62a9d1b75ee0e253272f8e120578",
+      "source_checkpoint_uri": "pubky://xsucfimnoaod9berpj58rf1cegyenyd61ybktiw7j5ez4i13s5wo/pub/common-knowledge/v1/checkpoints/ck-track-c-formal-fork/00366R5NN6ZWJ/s000000000000/00366R5NN6ZZ2.json",
+      "supporting_attestations": [
+        {
+          "attestation_record_blake3": "5e018b11d8e02f816927551a4897815b4aed599c5b3f2ecfece8be0a5eaac818",
+          "attestation_uri": "pubky://fja1ntw5n3d7k5yn45bsj3bcwbxdixq8urhf7tym115dp8f3iany/pub/common-knowledge/v1/attestations/ck-track-c-formal-fork/d20261224/00366R5NN700Y.json",
+          "verifier_pubkey": "fja1ntw5n3d7k5yn45bsj3bcwbxdixq8urhf7tym115dp8f3iany"
+        }
+      ]
+    },
+    "parent_checkpoint": {
+      "author_pubkey": "exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho",
+      "bundle_locators": [
+        {
+          "infohash_v2": "b93c6b1af6f28584cf90538120c258bf39aaa686e7cd4c1f82ae215de0401ab1",
+          "is_multi_file": true,
+          "magnet_uri": "magnet:?xt=urn:btmh:1220b93c6b1af6f28584cf90538120c258bf39aaa686e7cd4c1f82ae215de0401ab1&dn=ck-track-c-formal-exp1-step-000000000008",
+          "piece_length": 262144,
+          "scheme": "btih-v2",
+          "torrent_name": "ck-track-c-formal-exp1-step-000000000008",
+          "web_seeds": [
+            "https://5.222.191.217/bundles/"
+          ]
+        },
+        {
+          "bep19_webseed": true,
+          "mirror_operator": "exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho",
+          "scheme": "https",
+          "supports_range": true,
+          "url": "https://5.222.191.217/bundles/ck-track-c-formal-exp1-step-000000000008/"
+        }
+      ],
+      "bundle_merkle_blake3": "acec304cd21f23fb652397133a6a778c86ef440569014fb3d0ae9142f973ad7c",
+      "checkpoint_id": "00366QW1W8B7J",
+      "checkpoint_seq": 1,
+      "code_commit_sha": "4ed411de15a2d40f24ee3f0e294ec16e6978b2e8",
+      "created_at": 1798111712384633,
+      "data_stream_cursor": {
+        "byte_offset": 512,
+        "dataset_manifest_blake3": "522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e",
+        "global_batch_tokens": 32,
+        "global_step": 8,
+        "global_tokens_consumed": 256,
+        "permutation_seed": 34521,
+        "schema_version": "1.0.0",
+        "shard_index": 0,
+        "worker_slot_cursors": [
+          {
+            "microbatches_assigned": 1,
+            "rng_state_blake3": "49e667214addcb675ce02aa8024b1a4ad8c65d255e1a889b16ba6f8e1ca55e97",
+            "shard_index": 0,
+            "slot_index": 0,
+            "token_offset": 256
+          },
+          {
+            "microbatches_assigned": 1,
+            "rng_state_blake3": "f06a71a3e49d9aab904cab3f7fa1c89e0dd963fd893e616ad60f6e6d8ca32474",
+            "shard_index": 0,
+            "slot_index": 1,
+            "token_offset": 264
+          },
+          {
+            "microbatches_assigned": 1,
+            "rng_state_blake3": "84fd2576f32ec17771c7dedb3fc2c7eb3bd8fb4b85d72cbd51b6bb051387d7fd",
+            "shard_index": 0,
+            "slot_index": 2,
+            "token_offset": 272
+          },
+          {
+            "microbatches_assigned": 1,
+            "rng_state_blake3": "8872b807358ac9e1c1e1d5230c2d54fa0f054be121aa86e7f73893ec1a40b87e",
+            "shard_index": 0,
+            "slot_index": 3,
+            "token_offset": 280
+          }
+        ]
+      },
+      "dataset_manifest_blake3": "522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e",
+      "experiment_id": "00366QW1W8B6E",
+      "experiment_record_blake3": "00b36f2b600a3112cf05bf80194b7a9ad78fc91f9355305c0b4fb9e1a7b5570c",
+      "experiment_uri": "pubky://exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho/pub/common-knowledge/v1/experiments/ck-track-c-formal-exp1/00366QW1W8B6E.json",
+      "files": [
+        {
+          "blake3": "4edfb1796bcd8fbb3a957c96da5513a5061554f1fd151bfff793218d942c5de0",
+          "byte_length": 459,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "69a2a6312e7ee467612bbe3a8e4ad2a179db8ad412bfc6fb1e816ad9bd1a280b",
+          "relative_path": "config.json",
+          "role": "config",
+          "sha256": "69a2a6312e7ee467612bbe3a8e4ad2a179db8ad412bfc6fb1e816ad9bd1a280b"
+        },
+        {
+          "blake3": "4681d1dbf633654d8d1bd80d36bff65e1db91234c5a4d7c9154defa13cb26e95",
+          "byte_length": 929,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "a3ff6940ecdf95ae4bf27748bacb6944ae7f9e6f98d207fc2812e9273cd8d40b",
+          "relative_path": "data_stream_cursor.json",
+          "role": "data_stream_cursor",
+          "sha256": "a3ff6940ecdf95ae4bf27748bacb6944ae7f9e6f98d207fc2812e9273cd8d40b"
+        },
+        {
+          "blake3": "3f05c45965a9a1b513f21025a3d5ac14d693ad63fb0183dffb004dace6883b8c",
+          "byte_length": 16505,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "dcb9e5914d08ab9e52b2efa9083a2a329765d46bcdc8813a28940782203a6716",
+          "relative_path": "inner_optim_slot_0.safetensors",
+          "role": "inner_optimizer_state",
+          "sha256": "ba013e1c7556a62990c757d60836b329e9c98865784c881e822c8ce510b1f14c",
+          "tensor_count": 10
+        },
+        {
+          "blake3": "98311d77c1eff4a767a8407a87c81b281c7676718b3e009ead50179c4c2da7d6",
+          "byte_length": 16505,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "28c555145af7921cdb25009449b73f505660e6de088a471583ddc80aa925d24a",
+          "relative_path": "inner_optim_slot_1.safetensors",
+          "role": "inner_optimizer_state",
+          "sha256": "8f898caaa36823a10f6b60e85a447790bd64c9385d9b1f98ad92253d37200b84",
+          "tensor_count": 10
+        },
+        {
+          "blake3": "568b34d83cce676b9773a20db8b141da4812a02766a28185c851503833c8e70e",
+          "byte_length": 16505,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "0e79e5b0cb7d87b22fc58269a1f3ba004b554d57adb799144be5f1c227e19d8f",
+          "relative_path": "inner_optim_slot_2.safetensors",
+          "role": "inner_optimizer_state",
+          "sha256": "141ca432b708a9fdad13d8d1f1ea7f7957e18c366f2e5cd20c8e154459c5e24c",
+          "tensor_count": 10
+        },
+        {
+          "blake3": "6a170078a32025cfb4fb0d98968f7ddc71c2b93c834ea6463b987407cc5eb7ae",
+          "byte_length": 16505,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "70a90de41958751819e1a70b6e7f21a6e756e59d7b42831536f003ce548f69eb",
+          "relative_path": "inner_optim_slot_3.safetensors",
+          "role": "inner_optimizer_state",
+          "sha256": "dfa12534e27dbdeb64c9baffc05fa7853e84d03eebba4a8793dfdd4a522763fc",
+          "tensor_count": 10
+        },
+        {
+          "blake3": "22672651d191f95507052482ee65c563644a5f97910b91804bd5ecda74f55ec3",
+          "byte_length": 72,
+          "format": "jsonl",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "77233e318b49bb122631a0bf9f11ac26028c96818fcb63cb50cb4a3efac3370f",
+          "relative_path": "meta/ATTRIBUTIONS.jsonl",
+          "role": "attribution_notice",
+          "sha256": "77233e318b49bb122631a0bf9f11ac26028c96818fcb63cb50cb4a3efac3370f"
+        },
+        {
+          "blake3": "0811abf37f9ba150e3510da1e926df761668846477598d5e8ef93f08218172a2",
+          "byte_length": 11325,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "af784d229e04724f27f4d649a1cb20097083b7a74cbec3644daec765149cd4c9",
+          "relative_path": "meta/LICENSE",
+          "role": "license_text",
+          "sha256": "af784d229e04724f27f4d649a1cb20097083b7a74cbec3644daec765149cd4c9"
+        },
+        {
+          "blake3": "19e03604665af0e9d0eb62ca11c93fb7ef58f8cbf6554dc0f1afbaf9a4591fd3",
+          "byte_length": 69,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "f7a33d9f0869c469fec852cc45a54187b286b1a76504fbd00f976943b013f1e2",
+          "relative_path": "meta/NOTICE",
+          "role": "attribution_notice",
+          "sha256": "f7a33d9f0869c469fec852cc45a54187b286b1a76504fbd00f976943b013f1e2"
+        },
+        {
+          "blake3": "78e4fe7881e9c4841ac4f05524da44fd19dad87290b12b9752b5ee86a26482c8",
+          "byte_length": 3515,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "ef5236ff9a1a3c8813b5206d368e41f0f5049a5f3fcf24a439d9ee959c20d076",
+          "relative_path": "meta/cyclonedx-sbom.json",
+          "role": "sbom_cyclonedx",
+          "sha256": "ef5236ff9a1a3c8813b5206d368e41f0f5049a5f3fcf24a439d9ee959c20d076"
+        },
+        {
+          "blake3": "eb7cd1dea897f1a917b145d2be71313c2fdb173ab64ab9c0a72463381e2cc64e",
+          "byte_length": 176219,
+          "format": "jsonl",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "856b18fa4379afb38556ce65863239ea5fdbf0075645fe3e3dc089712ee01eb3",
+          "relative_path": "meta/records_bundle.jsonl",
+          "role": "records_bundle",
+          "sha256": "fe1e106bc3521e04f1dedacc1c06fe57650de0c083a8809ef55fc8ef3072db29"
+        },
+        {
+          "blake3": "08679fd9388dc0ee331f6537aa462740dc6e6dc6bcecce06af27ce4d07b7e8cc",
+          "byte_length": 5496,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "3fd1baff7fe8db8013f3a110e60241dff945b5621973caa59ca5bf3bb57e927f",
+          "relative_path": "model.safetensors",
+          "role": "model_weights",
+          "sha256": "3fd1baff7fe8db8013f3a110e60241dff945b5621973caa59ca5bf3bb57e927f",
+          "tensor_count": 3
+        },
+        {
+          "blake3": "49696138a6e0aef6db8de110e8bc4ad1ddc79e59de928319f9257a88e08d4fb4",
+          "byte_length": 5504,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "fda95770290c272311705396f091b8fe1d89c0f8f34f970e66d43a2796ece0df",
+          "relative_path": "outer_state.safetensors",
+          "role": "outer_optimizer_state",
+          "sha256": "fda95770290c272311705396f091b8fe1d89c0f8f34f970e66d43a2796ece0df",
+          "tensor_count": 3
+        },
+        {
+          "blake3": "4c7ed33fe268d3308122c8933498d174310846592575f5f1626f440ed6a3289f",
+          "byte_length": 419,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "016e42acc2b6f5359b5e2e1a07e6c4ee7e109ad439f5faea104829f2ce04750e",
+          "relative_path": "rng_and_schedule.safetensors",
+          "role": "rng_state",
+          "sha256": "016e42acc2b6f5359b5e2e1a07e6c4ee7e109ad439f5faea104829f2ce04750e",
+          "tensor_count": 4
+        },
+        {
+          "blake3": "dd8a997685411577b2d636e4a2e9cf3ffe0752409eb4c7cfb4c7936f7b3bac0e",
+          "byte_length": 154,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "b086efcbe75e4a35df7638780641f8ea3c61aa94d39815c1e82d52f8fd415ef5",
+          "relative_path": "rng_state.json",
+          "role": "rng_state",
+          "sha256": "b086efcbe75e4a35df7638780641f8ea3c61aa94d39815c1e82d52f8fd415ef5"
+        },
+        {
+          "blake3": "6d609d63d7e300d64df9806d1ff3082d562975af034475db7b76de6a07cd76dd",
+          "byte_length": 5367,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "66c2dcd7e01fd77aabb84f988b5e08ef7bca4c87584e06601e6454a1c84bd8e3",
+          "relative_path": "sparseloco_ef_slot_0.safetensors",
+          "role": "error_feedback_residuals",
+          "sha256": "66c2dcd7e01fd77aabb84f988b5e08ef7bca4c87584e06601e6454a1c84bd8e3",
+          "tensor_count": 2
+        },
+        {
+          "blake3": "4d80d2c726003b08ccd28a1903a414b9a1c21b4d916c2f1bbae9acb9bc3c099c",
+          "byte_length": 5367,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "e1b13717b03344f233ca0bb08d0449eb8dca980069d26f5775423a3d54f8b643",
+          "relative_path": "sparseloco_ef_slot_1.safetensors",
+          "role": "error_feedback_residuals",
+          "sha256": "e1b13717b03344f233ca0bb08d0449eb8dca980069d26f5775423a3d54f8b643",
+          "tensor_count": 2
+        },
+        {
+          "blake3": "164ae7fa8e1e6dee72b281120d59f442a75f9d4b164d9968d9d49221abf82212",
+          "byte_length": 5367,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "b99a2e5032c3d5eb433ce19ba1c144b2784cfa30091afb18740bed316c00a974",
+          "relative_path": "sparseloco_ef_slot_2.safetensors",
+          "role": "error_feedback_residuals",
+          "sha256": "b99a2e5032c3d5eb433ce19ba1c144b2784cfa30091afb18740bed316c00a974",
+          "tensor_count": 2
+        },
+        {
+          "blake3": "848fafab6ae396a955706fa539d576ac584812316cbfd32a1c3454f860afc959",
+          "byte_length": 5367,
+          "format": "safetensors",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "67f9b1f2ce173394cf889eb0765cb49880482aca130d9f997fd5714eb2e6b075",
+          "relative_path": "sparseloco_ef_slot_3.safetensors",
+          "role": "error_feedback_residuals",
+          "sha256": "67f9b1f2ce173394cf889eb0765cb49880482aca130d9f997fd5714eb2e6b075",
+          "tensor_count": 2
+        },
+        {
+          "blake3": "223e152feac5e0565aeee15c27a55e3c3f17ccf2a8a17a015cf52a4841840d13",
+          "byte_length": 3521,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "04ab790868ebeb0cfb7a592f8825c58d8340693afe3c503176da0c09509a0f91",
+          "relative_path": "src/ck_diloco/__init__.py",
+          "role": "source_file",
+          "sha256": "04ab790868ebeb0cfb7a592f8825c58d8340693afe3c503176da0c09509a0f91"
+        },
+        {
+          "blake3": "76eea68267082d43cce375458013a02564d4a09eb3f5b1c901ed5801073161f9",
+          "byte_length": 83248,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "69fe83ec4cec46a2194a1718d2651d6853f0e141857ef01706568cb91e193a7d",
+          "relative_path": "src/ck_diloco/checkpoint.py",
+          "role": "source_file",
+          "sha256": "b0f9103ce7d885948a5239c65ed6e2d96abdd25e88ad4bfca5fc89011fef0d04"
+        },
+        {
+          "blake3": "2a6530bdfaa35d115c170714966362c002535ef0d1194f95dfb7d31c1b02f0da",
+          "byte_length": 18544,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "b372735f5253adee693db5e36fbe08b154de4a4d49f7bc8c491bb4d44695ff0a",
+          "relative_path": "src/ck_diloco/cli.py",
+          "role": "source_file",
+          "sha256": "5aeeb7070bfc1b04eb303cfe2eee0f7cdd73b08e2177e19f3e57f3b9e6b516b9"
+        },
+        {
+          "blake3": "8f22434682441d8bbfc76778db95728097b866c45224957e2c04124388e9fd2a",
+          "byte_length": 43683,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "5a5143f48d563bf5448771a48df097721fa5366788493636a438eb3e1fd1c5ae",
+          "relative_path": "src/ck_diloco/codec.py",
+          "role": "source_file",
+          "sha256": "a701d38c9f946bf3bb431ce8fbcfbd330c4a699c0ddd4116668501a58cbabb70"
+        },
+        {
+          "blake3": "bdb433c436c63441782d26203d0f4ef7440de89b5d5b6be1dea82da4b59359d4",
+          "byte_length": 46181,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "7391f9216784f55867a9ccda26f9ad6bedd910725632ff2d00e15b6ab6f03ffc",
+          "relative_path": "src/ck_diloco/daemon.py",
+          "role": "source_file",
+          "sha256": "2a83280020a0006efda92195a54d3a2d444f84bdb024b56d8e22b3c1c0aa1d79"
+        },
+        {
+          "blake3": "fd1adca08154016c389abc6b56e7bc45b169467daed07780c05091e836798979",
+          "byte_length": 45499,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "7d08a74bb415f7aefce10058e00066004e254239510fca017e42077cbdc352aa",
+          "relative_path": "src/ck_diloco/parity.py",
+          "role": "source_file",
+          "sha256": "374be27f8634ab20c5b2f549033b7f95cce40d6890dfd0541495ad86f0c5cd71"
+        },
+        {
+          "blake3": "a85fb3fd4284882015ba02fdbfa1101e5d62a556136f4e06886e6f326bca9607",
+          "byte_length": 36801,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "6b0965fa0108702100165ad9e1135c3bdd7f26897358c0d5831817f2d7fa89f6",
+          "relative_path": "src/ck_diloco/records.py",
+          "role": "source_file",
+          "sha256": "e71e9947a5e174a7ae49fbaae3cd2b54af40e2552c881b1f6835f56ae1664253"
+        },
+        {
+          "blake3": "0cebd10eb101dbef53016de3767d4f2853df415efc58540aecaf4b7442844203",
+          "byte_length": 108214,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "8eeebbf699bf88d54724fbda3749a6d4ec61a68ce024c0d16c5eb7ea5c9d0316",
+          "relative_path": "src/ck_diloco/runner.py",
+          "role": "source_file",
+          "sha256": "23e69f6641133f7b5a74eb2b8e46ba1623ef5e9805bc362a5cd6810aa6fd478b"
+        },
+        {
+          "blake3": "cfced91131b04e9ec7bda6d9df7acf2f223a5ca9d01692e780cf727011d83a05",
+          "byte_length": 14905,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "d88c017e41c2387859db5225e46fd5c3db80c9d0ba71df8695bf2102e9de754b",
+          "relative_path": "src/ck_diloco/sparseloco.py",
+          "role": "source_file",
+          "sha256": "d88c017e41c2387859db5225e46fd5c3db80c9d0ba71df8695bf2102e9de754b"
+        },
+        {
+          "blake3": "8f77d63bd50f2c527041a7ce70dfa8d0fa95b2bd9e5b98d9e48c219da862deea",
+          "byte_length": 45901,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "a7997f2d6758a4298fec6d1df72ed147e0356b464d258c42a27a9596610f7893",
+          "relative_path": "src/ck_diloco/spdx_gate.py",
+          "role": "source_file",
+          "sha256": "045f18c7ef7b731f5881bc771c9bef4c1c4dbcc2388eff9fb7f21131605eb321"
+        },
+        {
+          "blake3": "d3d25e99c0057a3cf0aa6bca3d486572d4813a592a2aec90410756d2e96eb2d0",
+          "byte_length": 95833,
+          "format": "utf8",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "0ae3b0fdbd654e19638a198e082623dcd39c04035ff142cc3585179d666871fd",
+          "relative_path": "src/ck_diloco/transport.py",
+          "role": "source_file",
+          "sha256": "74db2c0f1f3f6562f362e71064f2e2e7518753a89e225bae7932874c429d469f"
+        },
+        {
+          "blake3": "b8d452506284221a65e50ab0db5e22096b3ffc8308fc4c030f8f451a31c8afb5",
+          "byte_length": 116,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "a37b48339b1b874b76d6fd09f8750c96c68f6d5930a18a36742f92585d657e37",
+          "relative_path": "tokenizer.json",
+          "role": "tokenizer",
+          "sha256": "a37b48339b1b874b76d6fd09f8750c96c68f6d5930a18a36742f92585d657e37"
+        },
+        {
+          "blake3": "dbab056eb410a28b79b9d7ce57444b9ac03075102fea37d0f0abaa0504e6eb4a",
+          "byte_length": 317,
+          "format": "json",
+          "license_spdx": "Apache-2.0",
+          "pieces_root": "f46f65c621ff8612df4bb430ff01910d0a354fe5afadb6b6c0e77aef3e05a8b7",
+          "relative_path": "trainer_state.json",
+          "role": "config",
+          "sha256": "f46f65c621ff8612df4bb430ff01910d0a354fe5afadb6b6c0e77aef3e05a8b7"
+        }
+      ],
+      "global_step": 8,
+      "included_contributions": [],
+      "license_spdx": "Apache-2.0",
+      "metrics": {
+        "inner_lr": 0.049508321016510634,
+        "outer_lr": 0.7,
+        "train_loss": 3.26062013032244
+      },
+      "outer_round": 1,
+      "parent_bundle_merkle_blake3": "ca63dba15a0681cac19e9f88f23006ff706d9a33815424830783bff111db3f3b",
+      "parent_checkpoint_blake3": "7d8203098bea1092372f1773001cc98c6a9606ef1c932a3932aaae4523d11127",
+      "parent_checkpoint_uri": "pubky://exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho/pub/common-knowledge/v1/checkpoints/ck-track-c-formal-exp1/00366QW1W8B6E/s000000000000/00366QW1W8B6Y.json",
+      "project_record_blake3": "aa4d9d0e68671f93aa4f0c8d252960863e3a2ecc0af72dc421405a9bc601fbd3",
+      "project_slug": "ck-track-c-formal-exp1",
+      "project_uri": "pubky://exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho/pub/common-knowledge/v1/projects/ck-track-c-formal-exp1.json",
+      "rng_state_summary": {
+        "cross_device_deterministic": true,
+        "file_path": "rng_and_schedule.safetensors",
+        "format": "safetensors",
+        "seed_base": 34521
+      },
+      "schema_version": "common-knowledge.checkpoint.v1",
+      "signature": {
+        "alg": "Ed25519",
+        "canonical_storage_path": "/pub/common-knowledge/v1/checkpoints/ck-track-c-formal-exp1/00366QW1W8B6E/s000000000000/00366QW1W8B7J.json",
+        "canonicalization": "JCS-RFC8785",
+        "payload_blake3": "fb51bf111afbc683b63e5abdedc888ab75bbebcde73a2154fe6822e0a9b73fd7",
+        "sig": "cQ7l3x_UhZR6EWbTxT8uxaRBQfXkYXNOgHdBfTIF21CQ60rJ0V7G7SLzxXSYSxxO6CyF6QxGZe9mpx9L5LGWDA",
+        "signer": "exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho"
+      },
+      "step_bucket": "s000000000000",
+      "tokens_consumed": 256,
+      "transitive_license_closure": {
+        "dataset_and_base_weights_spdx_set": [
+          "Apache-2.0",
+          "ODC-By-1.0"
+        ],
+        "first_party_spdx": "Apache-2.0",
+        "sbom_blake3": "78e4fe7881e9c4841ac4f05524da44fd19dad87290b12b9752b5ee86a26482c8",
+        "third_party_code_spdx_set": [
+          "Apache-2.0",
+          "BSD-3-Clause",
+          "MIT",
+          "PSF-2.0"
+        ]
+      }
+    },
+    "parent_experiment": {
+      "author_pubkey": "exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho",
+      "code_pin": {
+        "commit_sha": "b694ef19861d05e9a867825e960f6781bf4a83dd",
+        "first_party_license_spdx": "Apache-2.0",
+        "lockfile_blake3": "05578295b90e53b6d52d780a2a32bfffab5dba7d06a001eca014c82b4cd11d6c",
+        "repository_url": "https://github.com/BitcoinErrorLog/common-knowledge",
+        "sbom_blake3": "05578295b90e53b6d52d780a2a32bfffab5dba7d06a001eca014c82b4cd11d6c",
+        "sbom_format": "cyclonedx-1.6-json",
+        "source_bundle_locators": [
+          {
+            "infohash_v2": "ab1cd641462dbd92869c48bd5c735e8de0f4ddaa950d85aa334347d16735766f",
+            "is_multi_file": true,
+            "piece_length": 262144,
+            "scheme": "btih-v2",
+            "torrent_name": "ck-src"
+          },
+          {
+            "bep19_webseed": true,
+            "scheme": "https",
+            "supports_range": true,
+            "url": "https://mirror.example.org/ck/src/"
+          }
+        ]
+      },
+      "coordinator_pubkey": "exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho",
+      "created_at": 1798111712384615,
+      "credible_exit": {
+        "checkpoint_cadence_sec": 3600,
+        "checkpoint_cadence_steps": 125,
+        "grace_window_sec": 1800,
+        "hardware_parity_profile": "same_arch_deterministic",
+        "max_20step_max_abs_loss_delta": 0.002,
+        "max_20step_max_rel_loss_delta": 0.0005,
+        "max_20step_mean_abs_loss_delta": 0.0005,
+        "max_20step_mean_rel_loss_delta": 0.0001,
+        "max_manifest_staleness_sec": 3600,
+        "max_step1_abs_loss_delta": 5e-05,
+        "max_step1_rel_loss_delta": 1e-05,
+        "min_independent_mirrors_k": 2,
+        "min_wot_attestations_m": 1,
+        "required_state_roles": [
+          "model_weights",
+          "outer_optimizer_state",
+          "inner_optimizer_state",
+          "error_feedback_residuals",
+          "data_stream_cursor",
+          "rng_state",
+          "source_file",
+          "sbom_cyclonedx",
+          "license_text",
+          "attribution_notice",
+          "records_bundle"
+        ]
+      },
+      "dataset_manifest_ref": {
+        "blake3": "522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e",
+        "byte_length": 154813,
+        "dataset_urn": "urn:common-knowledge:dataset:4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/ck-exp1-150m/VSR2CHCFZCJ3JTDKNFCNYJHVA4",
+        "locators": [
+          {
+            "infohash_v2": "ab1cd641462dbd92869c48bd5c735e8de0f4ddaa950d85aa334347d16735766f",
+            "is_multi_file": false,
+            "piece_length": 16384,
+            "scheme": "btih-v2",
+            "single_file_pieces_root": "62f8fbff3a223afdebb3e938d8cfb449925c7f5562e40e1722284390eb336f4e",
+            "torrent_name": "dataset_manifest.json"
+          },
+          {
+            "bep19_webseed": true,
+            "scheme": "https",
+            "supports_range": true,
+            "url": "https://mirror.example.org/ck/datasets/dataset_manifest.json"
+          }
+        ],
+        "manifest_uri": "pubky://4bfmrcuwfq4ksqoupn6wcfxrh5enr1izdeyszmhfrntuf1mzoh5o/pub/common-knowledge/v1/datasets/ck-exp1-150m/VSR2CHCFZCJ3JTDKNFCNYJHVA4.json",
+        "record_blake3": "522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e",
+        "sha256": "a8ebd515dded74bcc137650dce80d5ba8925d2775db14f88fff9b73879b419d1"
+      },
+      "experiment_id": "00366QW1W8B6E",
+      "hyperparameters": {
+        "compression": {
+          "error_feedback": true,
+          "scheme": "sparseloco_topk",
+          "topk_ratio": 0.03125
+        },
+        "global_batch_tokens": 524288,
+        "inner_lr": 0.0006,
+        "inner_optimizer": "adamw",
+        "inner_steps_h": 125,
+        "logical_worker_slots": 4,
+        "outer_lr": 0.7,
+        "outer_momentum": 0.9,
+        "outer_optimizer": "nesterov",
+        "total_steps": 6000
+      },
+      "license_spdx": "Apache-2.0",
+      "model_architecture": {
+        "base_model_license_spdx": "Apache-2.0",
+        "context_length": 2048,
+        "dtype": "bf16",
+        "family": "olmicro-qk-norm",
+        "max_position_embeddings": 2048,
+        "parameter_count": 149059584,
+        "vocab_size": 32768
+      },
+      "name": "exp1-track-c-formal",
+      "project_record_blake3": "aa4d9d0e68671f93aa4f0c8d252960863e3a2ecc0af72dc421405a9bc601fbd3",
+      "project_slug": "ck-track-c-formal-exp1",
+      "project_uri": "pubky://exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho/pub/common-knowledge/v1/projects/ck-track-c-formal-exp1.json",
+      "schema_version": "common-knowledge.experiment.v1",
+      "signature": {
+        "alg": "Ed25519",
+        "canonical_storage_path": "/pub/common-knowledge/v1/experiments/ck-track-c-formal-exp1/00366QW1W8B6E.json",
+        "canonicalization": "JCS-RFC8785",
+        "payload_blake3": "623260f17893aa4ce03370a05189a593965cc4d50b157ecf3eeccea7aec39830",
+        "sig": "emmNqTBbJObfgeGGwzDKOWTUx-vgheiqzzVvwE54y8xFLMejKuojWvXQdylFPVGJjuKxkuEhch1GmAD8yGmWAA",
+        "signer": "exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho"
+      },
+      "training_mode": "sparseloco"
+    },
+    "parent_project": {
+      "author_pubkey": "exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho",
+      "code_repository": {
+        "commit_sha": "b694ef19861d05e9a867825e960f6781bf4a83dd",
+        "first_party_license_spdx": "Apache-2.0",
+        "url": "https://github.com/BitcoinErrorLog/common-knowledge"
+      },
+      "created_at": 1798111712384614,
+      "credible_exit_defaults": {
+        "checkpoint_cadence_sec": 3600,
+        "grace_window_sec": 1800,
+        "hardware_parity_profile": "same_arch_deterministic",
+        "max_20step_max_abs_loss_delta": 0.002,
+        "max_20step_max_rel_loss_delta": 0.0005,
+        "max_20step_mean_abs_loss_delta": 0.0005,
+        "max_20step_mean_rel_loss_delta": 0.0001,
+        "max_manifest_staleness_sec": 3600,
+        "max_step1_abs_loss_delta": 5e-05,
+        "max_step1_rel_loss_delta": 1e-05,
+        "min_independent_mirrors_k": 2,
+        "min_wot_attestations_m": 1
+      },
+      "description": "149,059,584-parameter CKLlamaQKNormForCausalLM distributed SparseLoCo benchmark on OL9 permissive Common Pile v0.1.",
+      "license_policy": {
+        "allow_non_commercial": false,
+        "allow_pickle": false,
+        "dataset_and_base_weights_spdx": [
+          "Apache-2.0",
+          "MIT",
+          "BSD-3-Clause",
+          "CC0-1.0",
+          "PDM-1.0",
+          "CC-BY-3.0",
+          "CC-BY-4.0",
+          "ODC-By-1.0"
+        ],
+        "first_party_code_and_weights_spdx": "Apache-2.0",
+        "ring3_accel_plugin_isolated": true,
+        "third_party_code_spdx": [
+          "Apache-2.0",
+          "MIT",
+          "BSD-3-Clause"
+        ]
+      },
+      "name": "Common Knowledge Wave 3B Track C Formal Exp1",
+      "project_slug": "ck-track-c-formal-exp1",
+      "schema_version": "common-knowledge.project.v1",
+      "signature": {
+        "alg": "Ed25519",
+        "canonical_storage_path": "/pub/common-knowledge/v1/projects/ck-track-c-formal-exp1.json",
+        "canonicalization": "JCS-RFC8785",
+        "payload_blake3": "ffda91a70e500cccf53e815fc50861e57534c4c4dc8bca33ca9ee8ffb0a5f5a5",
+        "sig": "g-qWliG5iVMnk3-fcRSgAO0osnNtvTYJ0TpF5iFvmh5xwX9H6-fFkqwYazRiNIh-1cI_PNhGOxdAIWY1O99QAg",
+        "signer": "exj1dxir1g797ou8ih9t8pgob14az64wcm6coedq35wcgppd3cho"
+      },
+      "updated_at": 1798111712384614
+    }
+  },
+  "recorded_at": 1798117309271342,
+  "recorded_at_hint": 1798117309271342,
+  "rehearsal_mode": false,
+  "silent_fork_attempted": false,
+  "verifier_pubkey": "fja1ntw5n3d7k5yn45bsj3bcwbxdixq8urhf7tym115dp8f3iany",
+  "zero_invite_signup": true
+}

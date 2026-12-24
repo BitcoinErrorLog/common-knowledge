@@ -1,0 +1,35 @@
+{
+  "blocked_ports_enforced": [
+    53,
+    853,
+    80,
+    443,
+    3128,
+    8080,
+    1080
+  ],
+  "container_image_digests": [
+    "sha256:32817dd3ce1cd4ed459dcc289df1b906dc53719975156636e605063821668b1e",
+    "sha256:44d837eb4c2ed263474a95f0cc24745413c50924df60dd73ed6c4c3e36b84259",
+    "sha256:89ec4cd59804294072b4ac0bc082423dba3322f4353449a65712aa5627963034",
+    "sha256:ad1f5062b1406b6555cd79f15a70b9faa145b4e6d40ef7a1f539fb85c5758608",
+    "sha256:b8f7c9056af700568c1ce76173f1c93743fb64ca1343e18cdf3a6ded8985ad3d",
+    "sha256:d4f9227f21409479c7fe92288f2e40b1a56ae591c8ad3b5446dfeaef90f67857",
+    "sha256:e608436ac2f62c7523b2ed69fbbcd933ff68e6ec6101c2d234614f57c075a4d7"
+  ],
+  "dnsmasq_sinkhole_verified": true,
+  "drill_run_nonce": "ba1ea201c1fc442691bd94be42c0e91cdd6024a2383271e3a2dbffb32cb52643",
+  "gate_id": "C-01",
+  "gate_signature": {
+    "alg": "Ed25519",
+    "canonicalization": "JCS-RFC8785",
+    "sig": "hlQmZ7-CmRyqNVr3bItGInmrv5FOX2h7M54-ygKdLW7jbr4wDifZZvW2GZUbXhW2Mc4oMKWGg_4MynneeQGQAw",
+    "signer": "njjdq9gffwowsgbcp6bxr3gdhbfstfsqi594xf6rgznaugys81yo"
+  },
+  "host_isolation_attestation_blake3": "14ceea52d0f402b7e697eea7e612f52a2b45586750052eb70612c78b98139133",
+  "recorded_at": 1798111222707677,
+  "rehearsal_mode": false,
+  "sinkholed_domains": 19,
+  "v4_probed": 46,
+  "v6_probed": 43
+}

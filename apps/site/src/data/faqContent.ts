@@ -81,7 +81,7 @@ export const FAQ_ITEMS: FaqItem[] = [
       "A new or rarely used model may have very few peers. A `BEP 19` WebSeed can supply missing ranges from an ordinary HTTPS server. Popular bundles can draw on many independent seeders instead of one host.",
       "BitTorrent v2 reuses the Mainline DHT that Pubky already uses. Its `BEP 52` Merkle trees cover each file in 16 KiB blocks. The same integrity checks apply regardless of the source.",
     ],
-    tags: ["BEP 52", "BEP 19", "1.0x In-Place Seeding", "Shared Mainline DHT", "OL5"],
+    tags: ["BEP 52", "BEP 19", "In-Place Seeding", "Shared Mainline DHT"],
   },
   {
     id: "how-does-ck-use-pubky-and-pkarr",
@@ -103,8 +103,10 @@ export const FAQ_ITEMS: FaqItem[] = [
       "If checkpoints stop arriving, local policy can pause training and limit further spending. Models you already have still run. Recovery depends on someone retaining a complete, verifiable checkpoint.",
       "A contributor can publish a signed `ForkRecord` referencing the last clean checkpoint. Its four slots preserve model weights, optimizer state, residuals and random streams. The data cursor and source files let a new group resume and check the result.",
       "The multi-device rule is sticky: once an operator or verified quorum approves a valid fork, `FORKED` is terminal for the original run. A later sync from a device still reporting a healthy origin must not switch you back.",
+      "In the seven-step offline disconnect drill across four severed hosts with kernel `nftables` blocking all upstream bytes, all 7/7 verbatim signed gate receipts and 24/24 verifier task receipts are committed in git for offline checking.",
     ],
-    tags: ["Credible Exit", "ForkRecord", "4-Slot Checkpoint", "<= 1e-5 Parity", "ck-fsm"],
+    tags: ["Credible Exit", "ForkRecord", "4-Slot Checkpoint", "7/7 Offline Receipts", "ck-fsm"],
+    links: [{ label: "Read Track C disconnect drill report", href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/track-c-credible-exit.md` }],
   },
   {
     id: "do-i-need-to-self-host-homeserver",
@@ -119,13 +121,14 @@ export const FAQ_ITEMS: FaqItem[] = [
   {
     id: "consumer-gpus-over-residential-internet",
     category: "distributed-training",
-    question: "How can GPUs train together over home internet connections?",
+    question: "How can GPUs train together over asymmetrical home internet links?",
     paragraphs: [
       "With `DiLoCo`, a worker takes many local training steps before sending an update. For example, a run can use 125 or 500 local steps per round rather than synchronizing at every step.",
-      "`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. In Experiment 1 across four cross-continent GPUs on shaped residential uplinks (7.56 to 8.50 Mbps), `SparseLoCo k=128` delivered 27.46x wire byte compression (298.1 MB to 10.9 MB per slot) while keeping consumer VRAM at 5.58 GiB.",
+      "`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. In Experiment 1 across four cross-continent traffic-shaped cloud GPUs (two unthrottled and two shaped with Linux `tc` to 7.56 to 8.50 Mbps simulating asymmetrical home uplinks), `SparseLoCo k=128` delivered 27.46x wire compression (298.1 MB down to 10.9 MB per slot) while keeping consumer VRAM at 5.58 GiB.",
+      "That initial 750-step 150M-parameter protocol run ended at validation perplexity 55.3 versus 22.6 for the single-GPU control (`hard_fail`) due to a dense-warmup outer-momentum bug fixed in PR #33. The post-fix 4-GPU rerun is tracked openly; Phase 0 runs validate protocol and fault-tolerance engineering at 150M scale rather than frontier-scale pretraining.",
     ],
-    tags: ["DiLoCo", "SparseLoCo", "top-k + Error Feedback", "Bandwidth"],
-    links: [{ label: "Read Experiment 1 proof report", href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-1-150m-wan.md` }],
+    tags: ["DiLoCo", "SparseLoCo", "top-k + Error Feedback", "Traffic-Shaped Cloud GPUs"],
+    links: [{ label: "Read Experiment 1 report", href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-1-150m-wan.md` }],
   },
   {
     id: "volunteer-gpu-drops-mid-round",
@@ -143,10 +146,10 @@ export const FAQ_ITEMS: FaqItem[] = [
     question: "Can I train domain-specific adapters, RAG corpora, or post-training stages as well as base models?",
     paragraphs: [
       "Yes. Common Knowledge runs base pretraining (`ck diloco`), distributed or single-GPU SFT and preference post-training (`ck lora`), deterministic float64 CPU adapter merging (`ck merge` using `dare_ties` with minimum retained energy guardrails), verifiable `.tok16` datasets, bundled offline `BM25` knowledge packs (`ck bm25`), and deterministic `GGUF` packaging inside one signed provenance graph.",
-      "Under `OL10` and `OL12`, candidate LoRA adapters must prove statistically significant paired gains and bounded decode latency over `base + docs` on held-out evaluations. In Experiment 2 across 320 evaluation tasks (260 sealed holdouts), the candidate adapter cleared accuracy (+20.5 pp) and non-regression floors but incurred +21.64% unmerged decode latency overhead (above the 15% cap), so the gate shipped a signed `documentation_bundle` `ReleaseRecord` with an offline 1,182-chunk BM25 retrieval pack instead.",
+      "Candidate LoRA adapters must prove statistically significant paired accuracy gains, non-regression on general tasks and bounded decode latency over `base + docs` on a 320-task paired holdout benchmark. In Experiment 2 (60 dev tasks and 260 sealed holdouts), the Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but incurred +21.64% unmerged decode latency overhead (above the 15% cap), so the fail-closed release gate refused adapter promotion and shipped a signed `documentation_bundle` `ReleaseRecord` with an offline 1,182-chunk BM25 retrieval pack instead.",
     ],
     tags: ["ck diloco", "ck lora", "ck merge", "BM25 Packs", "GGUF Packaging"],
-    links: [{ label: "Read Experiment 2 proof report", href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md` }],
+    links: [{ label: "Read Experiment 2 report", href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md` }],
   },
   {
     id: "why-no-native-token-or-blockchain",
@@ -163,21 +166,21 @@ export const FAQ_ITEMS: FaqItem[] = [
     category: "incentives-governance",
     question: "How do you check for poisoned updates or misleading scores?",
     paragraphs: [
-      "Training screens and release tests serve different purposes. A check on a small set of probe tasks can flag a harmful update during training, but it cannot establish that a model is ready to publish.",
-      "The release protocol calls for independent reruns on separate, sealed holdouts. A two-container sandbox keeps candidate code away from the verifier’s reference answers. Verifiers sign their results in a `ReproductionAttestation`.",
+      "Training screens and release tests serve different purposes. A rotating canary probe during training can flag a harmful or corrupted update early, but it cannot establish that a model is ready to publish.",
+      "Before release, independent verifiers re-run candidate models on separate, sealed holdout tasks inside a two-container sandbox that isolates candidate code from reference answers. Each verifier signs its verdict in a `ReproductionAttestation`.",
     ],
-    tags: ["Pool 2 Canary", "Sealed Pool 3", "ck-verifier Sandbox", "ReproductionAttestation"],
+    tags: ["Rotating Canary Probe", "Sealed Holdouts", "ck-verifier Sandbox", "ReproductionAttestation"],
   },
   {
     id: "what-is-three-ring-ol9-licensing",
     category: "licensing-security",
-    question: "What is the Three-Ring (OL9) open-source licensing boundary?",
+    question: "What is the three-ring permissive open-source licensing boundary?",
     paragraphs: [
-      "Ring 1 is the work produced here: code, specifications, trained weights and adapters use `Apache-2.0`.",
-      "Ring 2 covers dependencies and datasets. They retain their own permissive licenses and attribution requirements. The build checks SPDX identifiers, lockfiles and CycloneDX software bills of materials against separate code and data allowlists.",
-      "Ring 3 isolates optional vendor-specific acceleration outside the repository. The default package and recovery bundles must not require proprietary plugins.",
+      "Ring 1 is the first-party work produced in this repository: code, specifications, trained weights and adapters use `Apache-2.0`.",
+      "Ring 2 covers third-party dependencies and datasets. They retain their own permissive licenses and attribution requirements. Automated CI checks SPDX identifiers, lockfiles and CycloneDX software bills of materials against separate code and data allowlists so copyleft, non-commercial and restrictive model licenses are blocked.",
+      "Ring 3 isolates optional vendor-specific GPU acceleration outside the repository. Default builds and recovery bundles must not require proprietary plugins.",
     ],
-    tags: ["OL9", "Apache-2.0", "CycloneDX 1.6 SBOM", "Zero GPL / BUSL / CC-BY-NC", "common-knowledge-accel-*"],
+    tags: ["Three-Ring License Gate", "Apache-2.0", "CycloneDX 1.6 SBOM", "Zero GPL / BUSL / CC-BY-NC"],
     links: [{ label: "Inspect ci/check_purity.py on GitHub", href: `${GITHUB_REPO_URL}/blob/main/ci/check_purity.py` }],
   },
   {
@@ -195,10 +198,10 @@ export const FAQ_ITEMS: FaqItem[] = [
     category: "licensing-security",
     question: "How does Common Knowledge protect private node state, secrets, and benchmark holdouts?",
     paragraphs: [
-      "Before publishing datasets or unpacked code snapshots, `ck scrub` audits files for leaked credentials, PII, license violations, and holdout contamination, providing safe redacted `--preview` diffs and forbidding unsalted public hashes of private holdout answers (`OL11`).",
+      "Before publishing datasets or unpacked code snapshots, `ck scrub` runs an eight-rule secret and benchmark scrubber that checks files for leaked credentials, PII, license violations, and holdout contamination, providing safe redacted `--preview` diffs and forbidding unsalted public hashes of private holdout answers.",
       "Private operational records stored under `/priv/common-knowledge/v1/` (node policies, sponsor spend ceilings, and `ck-fsm` state) are encrypted client-side with `AES-256-GCM` using `:rwe` HKDF-SHA-256 per-path keys, versioned AAD path binding, and monotonic `state_seq` checks against a local WAL rollback anchor so homeserver operators cannot read, swap, or roll back your private state.",
     ],
-    tags: ["ck scrub", ":rwe AES-256-GCM", "Versioned AAD", "WAL Rollback Anchor"],
+    tags: ["ck scrub", "Eight-Rule Scrubber", ":rwe AES-256-GCM", "WAL Rollback Anchor"],
   },
   {
     id: "how-to-run-models-locally-offline",
@@ -226,9 +229,9 @@ export const FAQ_ITEMS: FaqItem[] = [
     question: "Do AI agents need a separate protocol?",
     paragraphs: [
       "No. A person and an automated tool use the same kinds of keys, signed records and verification rules. They don’t need to share a private key. An agent can retrieve a signed `documentation_bundle` just as a person can.",
-      "Automation grants no extra authority. A publisher needs the appropriate role and a valid, scoped delegation when acting for another signer. Generated examples face the same execution checks and Case C conflict quarantine as human submissions.",
+      "Automation grants no extra authority. A publisher needs the appropriate role and a valid, scoped delegation when acting for another signer. Generated examples face the same execution checks and conflict quarantine as human submissions.",
     ],
-    tags: ["AI agents", "automation", "OL12", "shared protocol"],
+    tags: ["AI agents", "automation", "documentation_bundle", "shared protocol"],
   },
   {
     id: "what-network-metadata-is-visible",
@@ -258,11 +261,14 @@ export const FAQ_ITEMS: FaqItem[] = [
     question: "Does a search result mean a contribution is verified?",
     paragraphs: [
       "No. Nexus, Scout and Pinakes can suggest records. PKARR helps locate an author’s homeserver. None decides what to trust. The Perspective design uses a typed, declarative query tree (AST) in place of executing generated database queries.",
-      "Your node checks strict RFC 8032 Ed25519 signatures, publisher authority, BLAKE3 digests and OL9 license rules locally. A signed contribution still has to pass independent execution tests.",
-      "Case C quarantines conflicting examples or an endorsed example that fails a verified rerun. More tags or votes cannot clear it. Resolution requires a fresh passing run recorded in a new signed `ContributionRecord`.",
+      "Your node checks strict RFC 8032 Ed25519 signatures, publisher authority, BLAKE3 digests and permissive open-source license rules locally. Remember that Ed25519 signatures prove tamper-evident authorship and artifact integrity, not independent correctness: a signed contribution still has to pass independent execution tests.",
+      "Conflict quarantine isolates tasks where reference docs contradict live execution tests, or where an endorsed example fails a verified rerun. More tags or votes cannot clear a quarantined item. Resolution requires a fresh passing run recorded in a new signed `ContributionRecord`.",
     ],
-    tags: ["aggregators", "local verification", "Case C", "Perspective AST", "quarantine"],
-    links: [{ label: "PKARR on GitHub", href: PKARR_GITHUB_URL }],
+    tags: ["aggregators", "local verification", "conflict quarantine", "Perspective AST"],
+    links: [
+      { label: "Offline verification guide (docs/VERIFY.md)", href: `${GITHUB_REPO_URL}/blob/main/docs/VERIFY.md` },
+      { label: "PKARR on GitHub", href: PKARR_GITHUB_URL },
+    ],
   },
 ];
 

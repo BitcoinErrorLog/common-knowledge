@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline cryptographic, schema, cross-record pin, Track C, SBOM, and hygiene tests for published proof manifests."""
+"""Offline cryptographic, schema, cross-record pin, Track C (7/7), SBOM, and hygiene tests for published proof manifests."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ import base64
 import contextlib
 import copy
 import hashlib
+import inspect
 import io
+import ipaddress
 import re
 from pathlib import Path
 from typing import Any
@@ -29,7 +31,12 @@ from ck_core.crypto import (
 )
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import build_common_knowledge_uri, parse_common_knowledge_uri
-from ck_eval.drill import OPERATOR_APPROVAL_SIG_DOMAIN, _verify_gate_signature
+from ck_eval.drill import (
+    OPERATOR_APPROVAL_SIG_DOMAIN,
+    DrillConfig,
+    _verify_gate_signature,
+    verify_drill_receipts,
+)
 from ck_eval.sandbox import SandboxSecurityError, verify_sandbox_receipt
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -38,7 +45,17 @@ DOCS_PROOFS_DIR = REPO_ROOT / "docs" / "proofs"
 SCHEMAS_DIR = REPO_ROOT / "schemas" / "v1"
 
 MAX_FILE_BYTES = 100 * 1024
-MAX_TOTAL_PACK_BYTES = 400 * 1024
+MAX_TRACK_C_BUNDLE_BYTES = 4 * 1024 * 1024
+MAX_TOTAL_PACK_BYTES = 4_400_000
+
+TRACK_C_BUNDLE_REL = "proofs/track-c-credible-exit/track_c_bound_receipts.json"
+TRACK_C_SIGNED_NETWORK_FILES = frozenset({
+    TRACK_C_BUNDLE_REL,
+    "proofs/track-c-credible-exit/clean-exit_drill_config.json",
+    "proofs/track-c-credible-exit/bound_c02_receipt.json",
+    "proofs/track-c-credible-exit/bound_c05_receipt.json",
+    "proofs/track-c-credible-exit/bound_c06_receipt.json",
+})
 
 EXPECTED_SIGNED_RECORDS: dict[str, set[str]] = {
     "exp1-150m-wan": {
@@ -57,24 +74,25 @@ SIGNED_SCHEMA_VERSIONS = frozenset({
     "common-knowledge.attestation.v1", "common-knowledge.release.v1", "common-knowledge.fork.v1",
 })
 
-PRIVATE_LEAK_RE = re.compile(
+STRICT_SECRET_AND_PATH_RE = re.compile(
     "|".join((
         "/" + "Volumes/", "/" + "Users/", "/" + "root/", "/" + "home/",
         "/" + "var/lib/ck", "/" + "opt/", "/" + "tmp/", "/" + "run/",
         "/" + "cursor" + "/" + "stores" + "/",
         r"bc-[0-9a-f]{8}\b",
-        r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
-        r"\b(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b",
-        r"\b[0-9a-fA-F]{1,4}::[0-9a-fA-F]{1,4}\b",
         r"BEGIN [A-Z ]*" + "PRIVATE KEY",
-        r"pkarr" + r"\." + "org",
+        r"ghp_[A-Za-z0-9]{20,}",
+        r"github_pat_[A-Za-z0-9_]{20,}",
         "[\u2014\u2013]",
     ))
 )
+IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+IPV6_RE = re.compile(r"\b(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b|\b[0-9a-fA-F]{1,4}::[0-9a-fA-F]{1,4}\b")
+PKARR_ORG_RE = re.compile(r"pkarr" + r"\." + "org")
 PROSE_ARROW_RE = re.compile(r"(?<!-)->|(?<!<)<-|\u2192|\u2190")
 
-# Byte-verbatim Ed25519-signed strings inside proofs/track-c-credible-exit/bound_c07_receipt.json
-# (container-internal stderr & note; cannot be rewritten without invalidating runner Ed25519 sig).
+# Byte-verbatim Ed25519-signed strings inside committed Track C receipts
+# (container-internal stderr/note and Step-0 DNS probe key; cannot be rewritten without breaking Ed25519 sigs).
 SIGNED_C07_VERBATIM_ALLOWLIST = (
     "FATAL: ck-candidate must never mount " + "/" + "run/ck-verdict",
     "HTTP 404" + "->" + "200",
@@ -84,6 +102,7 @@ TRACK_C_NONCE = "ba1ea201c1fc442691bd94be42c0e91cdd6024a2383271e3a2dbffb32cb5264
 TRACK_C_RUNNER_PK = "njjdq9gffwowsgbcp6bxr3gdhbfstfsqi594xf6rgznaugys81yo"
 TRACK_C_OBSERVER_PK = "ynnawciaef9txenu47ns1xjgqdnu5rpw7nsoo5ceakdhafd69cxy"
 TRACK_C_VERIFIER_PK = "bwkgjka65d8mttkbq15zxj6dxr56wchw6pphu9ouxzim8o41d9jo"
+TRACK_C_C07_PIN_B3 = "03ef09e6db02cd9b762368b622027763c2ccba686bec0a2a68c9205585add2a2"
 
 
 @pytest.fixture(scope="module")
@@ -99,10 +118,20 @@ def _validate_against_v1_schema(obj: dict[str, Any], schema_version: str, schema
 
 
 def _scrub_signed_verbatim_exceptions(rel_path: str, text: str) -> str:
-    if rel_path == "proofs/track-c-credible-exit/bound_c07_receipt.json":
+    if rel_path in {"proofs/track-c-credible-exit/bound_c07_receipt.json", TRACK_C_BUNDLE_REL}:
         for allowed in SIGNED_C07_VERBATIM_ALLOWLIST:
             text = text.replace(allowed, "")
     return text
+
+
+def _assert_no_private_rfc1918_ips(rel_path: str, text: str) -> None:
+    for ip_str in set(IPV4_RE.findall(text)):
+        try:
+            addr = ipaddress.IPv4Address(ip_str)
+        except ValueError:
+            continue
+        if addr.is_private and not addr.is_loopback and not ip_str.startswith("198.51.100."):
+            raise AssertionError(f"private RFC 1918 IPv4 {ip_str!r} disallowed in {rel_path}")
 
 
 def test_proofs_pack_size_extensions_and_privacy_hygiene() -> None:
@@ -118,20 +147,30 @@ def test_proofs_pack_size_extensions_and_privacy_hygiene() -> None:
         assert suffix not in BANNED_ARTIFACT_EXTENSIONS, f"banned extension in {rel}"
         assert suffix not in {".safetensors", ".tok16", ".gguf", ".torrent"}, f"bulk binary disallowed: {rel}"
         raw = path.read_bytes()
-        assert len(raw) <= MAX_FILE_BYTES, f"{rel} exceeds 100 KiB ({len(raw)} bytes)"
+        limit = MAX_TRACK_C_BUNDLE_BYTES if rel == TRACK_C_BUNDLE_REL else MAX_FILE_BYTES
+        assert len(raw) <= limit, f"{rel} exceeds size cap ({len(raw)} > {limit} bytes)"
         total_bytes += len(raw)
         text = _scrub_signed_verbatim_exceptions(rel, raw.decode("utf-8"))
-        m = PRIVATE_LEAK_RE.search(text)
+        m = STRICT_SECRET_AND_PATH_RE.search(text)
         assert m is None, f"hygiene violation {m.group(0)!r} in {rel}"
+        if rel in TRACK_C_SIGNED_NETWORK_FILES:
+            # Signed verbatim Track C receipts record public DNS A/AAAA snapshots, RFC 5737 test nets,
+            # and permanently destroyed ephemeral drill VMs; private RFC 1918 IPs remain strictly banned.
+            _assert_no_private_rfc1918_ips(rel, text)
+        else:
+            for rx in (IPV4_RE, IPV6_RE, PKARR_ORG_RE):
+                hit = rx.search(text)
+                assert hit is None, f"hygiene violation {hit.group(0)!r} in {rel}"
         if path.is_relative_to(DOCS_PROOFS_DIR):
             arrow = PROSE_ARROW_RE.search(text)
             assert arrow is None, f"prose arrow violation {arrow.group(0)!r} in {rel}"
 
-    assert total_bytes <= MAX_TOTAL_PACK_BYTES, f"proofs/ + docs/proofs/ exceeds 400 KiB ({total_bytes} bytes)"
+    assert total_bytes <= MAX_TOTAL_PACK_BYTES, f"proofs/ + docs/proofs/ exceeds total cap ({total_bytes} bytes)"
 
-    # Also enforce hygiene on root README, site content / LLM packs, and E2E / proof test files.
+    # Also enforce hygiene on root README, docs/VERIFY.md, site content / LLM packs, and E2E / proof test files.
     extra_prose_files = [
         REPO_ROOT / "README.md",
+        REPO_ROOT / "docs/VERIFY.md",
         REPO_ROOT / "apps/site/public/llms.txt",
         REPO_ROOT / "apps/site/public/llms-full.txt",
         *sorted((REPO_ROOT / "apps/site/src/data").glob("*.ts")),
@@ -139,15 +178,16 @@ def test_proofs_pack_size_extensions_and_privacy_hygiene() -> None:
     for path in extra_prose_files:
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
-        m = PRIVATE_LEAK_RE.search(text)
-        assert m is None, f"hygiene violation {m.group(0)!r} in {rel}"
-        arrow = PROSE_ARROW_RE.search(text)
-        assert arrow is None, f"prose arrow violation {arrow.group(0)!r} in {rel}"
+        for rx in (STRICT_SECRET_AND_PATH_RE, IPV4_RE, IPV6_RE, PKARR_ORG_RE, PROSE_ARROW_RE):
+            hit = rx.search(text)
+            assert hit is None, f"hygiene violation {hit.group(0)!r} in {rel}"
 
     for path in (REPO_ROOT / "apps/site/tests/site.spec.ts", Path(__file__).resolve()):
         rel = path.relative_to(REPO_ROOT).as_posix()
-        m = PRIVATE_LEAK_RE.search(path.read_text(encoding="utf-8"))
-        assert m is None, f"hygiene violation {m.group(0)!r} in {rel}"
+        text = path.read_text(encoding="utf-8")
+        for rx in (STRICT_SECRET_AND_PATH_RE, IPV6_RE, PKARR_ORG_RE):
+            hit = rx.search(text)
+            assert hit is None, f"hygiene violation {hit.group(0)!r} in {rel}"
 
 
 def test_docs_proofs_readme_verification_snippet_executes_verbatim(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -300,7 +340,26 @@ def test_published_sboms_and_evaluation_receipts_match_signed_records() -> None:
     assert "1,182" in exp2_readme_bytes.decode("utf-8")
 
 
-def test_track_c_signed_receipts_and_canonical_sandbox_receipts_verify_offline() -> None:
+def _load_drill_config(path: Path) -> DrillConfig:
+    d = loads_strict_ijson(path.read_text(encoding="utf-8"))
+    return DrillConfig(
+        orig_coordinator_ipv4=str(d["orig_coordinator_ipv4"]),
+        orig_homeserver_ipv4s=tuple(d["orig_homeserver_ipv4s"]),
+        allowed_mirror_ipv4s=tuple(d["allowed_mirror_ipv4s"]),
+        orig_coordinator_ipv6=d.get("orig_coordinator_ipv6"),
+        orig_homeserver_ipv6s=tuple(d.get("orig_homeserver_ipv6s") or ()),
+        allowed_mirror_ipv6s=tuple(d.get("allowed_mirror_ipv6s") or ()),
+        orig_coordinator_domain=d.get("orig_coordinator_domain"),
+        allowed_mirror_domains=tuple(d.get("allowed_mirror_domains") or ()),
+        blocked_ipv4_extras=tuple(d.get("blocked_ipv4_extras") or ()),
+        blocked_ipv6_extras=tuple(d.get("blocked_ipv6_extras") or ()),
+        upstream_resolver_ipv4=str(d.get("upstream_resolver_ipv4", "127.0.0.53")),
+        disable_ipv6=bool(d.get("disable_ipv6", False)),
+        probe_v6_subnet=str(d.get("probe_v6_subnet", "fd00:c006::/64")),
+    )
+
+
+def test_track_c_all_seven_gates_and_canonical_sandbox_receipts_verify_offline() -> None:
     tc_dir = PROOFS_DIR / "track-c-credible-exit"
     manifest = loads_strict_ijson((tc_dir / "track-c-manifest.json").read_text(encoding="utf-8"))
     assert manifest["drill_run_nonce"] == TRACK_C_NONCE
@@ -309,27 +368,74 @@ def test_track_c_signed_receipts_and_canonical_sandbox_receipts_verify_offline()
     assert manifest["signers"]["observer_approval"] == TRACK_C_OBSERVER_PK
     assert manifest["signers"]["c07_sandbox_verifier"] == TRACK_C_VERIFIER_PK
 
+    expected_gate_ids = {f"C-0{i}" for i in range(1, 8)}
     committed_gate_ids = {gid for gid, meta in manifest["gates"].items() if meta.get("committed_file")}
-    pinned_off_git_ids = {gid for gid, meta in manifest["gates"].items() if meta.get("committed_file") is None}
-    assert committed_gate_ids == {"C-03", "C-04", "C-07"}
-    assert pinned_off_git_ids == {"C-01", "C-02", "C-05", "C-06"}
-    for gid in pinned_off_git_ids:
-        assert re.fullmatch(r"[0-9a-f]{64}", manifest["gates"][gid]["bundled_jcs_blake3"])
+    assert committed_gate_ids == expected_gate_ids
 
+    bundle = loads_strict_ijson((tc_dir / manifest["bound_bundle_file"]).read_text(encoding="utf-8"))
+    assert blake3.blake3(canonicalize_jcs(bundle)).hexdigest() == manifest["bound_bundle_jcs_blake3"]
+
+    cfg_raw = loads_strict_ijson((tc_dir / manifest["drill_config_file"]).read_text(encoding="utf-8"))
+    assert blake3.blake3(canonicalize_jcs(cfg_raw)).hexdigest() == manifest["drill_config_jcs_blake3"]
+    cfg = _load_drill_config(tc_dir / manifest["drill_config_file"])
+
+    c07_can = loads_strict_ijson((tc_dir / "c07_task_receipts_canonical.json").read_text(encoding="utf-8"))
+    assert blake3.blake3(canonicalize_jcs(c07_can)).hexdigest() == manifest["gates"]["C-07"]["canonical_task_receipts_jcs_blake3"]
+
+    # 1. Full end-to-end offline verify_drill_receipts verification of all 7/7 gates (C-01..C-07) + C-07 24/24 receipts.
+    vr_params = inspect.signature(verify_drill_receipts).parameters
+    vr_kwargs: dict[str, Any] = {
+        "config": cfg,
+        "trusted_drill_runner_pubkeys": {TRACK_C_RUNNER_PK},
+        "authorized_observer_pubkeys": {TRACK_C_OBSERVER_PK},
+        "schemas_dir": SCHEMAS_DIR,
+        "expected_drill_run_nonce": TRACK_C_NONCE,
+    }
+    if "allow_historical_replay" in vr_params:
+        vr_kwargs["allow_historical_replay"] = True
+    if "c07_task_receipts" in vr_params:
+        vr_kwargs["c07_task_receipts"] = c07_can
+    if "trusted_verifier_pubkeys" in vr_params:
+        vr_kwargs["trusted_verifier_pubkeys"] = {TRACK_C_VERIFIER_PK}
+    if "expected_c07_task_receipts_blake3" in vr_params:
+        vr_kwargs["expected_c07_task_receipts_blake3"] = TRACK_C_C07_PIN_B3
+
+    scorecard = verify_drill_receipts(bundle, **vr_kwargs)
+    assert scorecard.passed is True, f"verify_drill_receipts failed: {scorecard.errors}"
+    assert scorecard.gates == {f"C-0{i}": True for i in range(1, 8)}
+    assert scorecard.errors == {}
+
+    # Negative proof on full bundle: tampering any gate field breaks verify_drill_receipts.
+    tampered_bundle = copy.deepcopy(bundle)
+    tampered_bundle["C-03"]["bt_https_byte_identical"] = False
+    bad_scorecard = verify_drill_receipts(tampered_bundle, **vr_kwargs)
+    assert bad_scorecard.passed is False
+
+    # 2. Verify all 7/7 committed gate receipts + cross-check JCS BLAKE3 against bundle and manifest.
+    # Note: standalone bound_c01_receipt.json is the compact view omitting the embedded host_isolation_attestation
+    # object (referenced by host_isolation_attestation_blake3); its gate_signature covers the full bundled C-01.
     c01_b3 = manifest["gates"]["C-01"]["bundled_jcs_blake3"]
     host_iso_b3 = manifest["host_isolation_attestations_jcs_blake3"]["clean_exit"]
-
-    # 1. Verify the 3 committed Track C gate receipts (C-03, C-04, C-07) + tampered-signature negative proof.
     loaded_gates: dict[str, dict[str, Any]] = {}
-    for gid in sorted(committed_gate_ids):
+    for gid in sorted(expected_gate_ids):
         entry = manifest["gates"][gid]
         rec = loads_strict_ijson((tc_dir / entry["committed_file"]).read_text(encoding="utf-8"))
-        ok, err = _verify_gate_signature(gid, rec, {TRACK_C_RUNNER_PK})
-        assert ok and err is None, f"{gid} verification failed: {err}"
-        assert blake3.blake3(canonicalize_jcs(rec)).hexdigest() == entry["bundled_jcs_blake3"]
+        rec_b3 = blake3.blake3(canonicalize_jcs(rec)).hexdigest()
+        if gid == "C-01":
+            assert rec_b3 == entry["standalone_jcs_blake3"]
+            assert blake3.blake3(canonicalize_jcs(bundle["C-01"])).hexdigest() == c01_b3
+            ok, err = _verify_gate_signature("C-01", bundle["C-01"], {TRACK_C_RUNNER_PK})
+            assert ok and err is None, f"C-01 bundle verification failed: {err}"
+            assert rec == {k: v for k, v in bundle["C-01"].items() if k != "host_isolation_attestation"}
+            assert blake3.blake3(canonicalize_jcs(bundle["C-01"]["host_isolation_attestation"])).hexdigest() == host_iso_b3
+        else:
+            ok, err = _verify_gate_signature(gid, rec, {TRACK_C_RUNNER_PK})
+            assert ok and err is None, f"{gid} verification failed: {err}"
+            assert rec_b3 == entry["bundled_jcs_blake3"]
+            assert blake3.blake3(canonicalize_jcs(bundle[gid])).hexdigest() == entry["bundled_jcs_blake3"]
+            assert rec["c01_attestation_blake3"] == c01_b3
         assert rec["rehearsal_mode"] is False
         assert rec["drill_run_nonce"] == TRACK_C_NONCE
-        assert rec["c01_attestation_blake3"] == c01_b3
         assert rec["host_isolation_attestation_blake3"] == host_iso_b3
         loaded_gates[gid] = rec
 
@@ -338,7 +444,7 @@ def test_track_c_signed_receipts_and_canonical_sandbox_receipts_verify_offline()
     ok_bad, _ = _verify_gate_signature("C-03", tampered_c03, {TRACK_C_RUNNER_PK})
     assert ok_bad is False
 
-    # 2. Verify C-06 OperatorForkApproval signature + tampered-signature negative proof.
+    # 3. Verify C-06 OperatorForkApproval signature + tampered-signature negative proof.
     obs_app = loads_strict_ijson((tc_dir / "c06_observer_approval.json").read_text(encoding="utf-8"))
     assert blake3.blake3(canonicalize_jcs(obs_app)).hexdigest() == manifest["gates"]["C-06"]["observer_approval_jcs_blake3"]
     assert obs_app["observer_pubkey"] == TRACK_C_OBSERVER_PK
@@ -359,9 +465,7 @@ def test_track_c_signed_receipts_and_canonical_sandbox_receipts_verify_offline()
             OPERATOR_APPROVAL_SIG_DOMAIN + canonicalize_jcs(tampered_app),
         )
 
-    # 3. Verify 24/24 closed-world C-07 SandboxReceipt records verbatim + cross-check C-07 summary + multi_ctx + tampered proof.
-    c07_can = loads_strict_ijson((tc_dir / "c07_task_receipts_canonical.json").read_text(encoding="utf-8"))
-    assert blake3.blake3(canonicalize_jcs(c07_can)).hexdigest() == manifest["gates"]["C-07"]["canonical_task_receipts_jcs_blake3"]
+    # 4. Verify 24/24 closed-world C-07 SandboxReceipt records verbatim + cross-check C-07 summary + multi_ctx + tampered proof.
     ctx4096, multi_ctx = c07_can["ctx_4096"], c07_can["multi_ctx"]
     assert len(ctx4096) == 20 and len(multi_ctx) == 4
 

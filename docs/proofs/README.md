@@ -1,28 +1,33 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Common Knowledge Phase 0 Empirical and Cryptographic Proofs
+# Common Knowledge Phase 0 Signed Benchmarks and Proof Packs
 
-This directory indexes the published Phase 0 empirical proof reports and self-authenticating protocol manifests for **Common Knowledge** (`Apache-2.0`). All headline metrics in these reports and on [`https://ck.tools`](https://ck.tools) trace to the committed signed manifests, hash-pinned bundle files, and evaluation receipts under [`proofs/`](../../proofs/); where operational run-log observations or off-git IP-bearing drill receipts are cited, they are labeled explicitly.
+This directory indexes the published Phase 0 empirical benchmark reports and self-authenticating protocol manifests for **Common Knowledge** (`Apache-2.0`).
+
+**Author signatures vs. independent validation:** Ed25519 signatures and `BLAKE3` digests prove tamper-evident authorship and artifact integrity, not independent third-party validation. Independent verification comes from re-checking these manifests offline or reproducing a run on your own hardware (see [`docs/VERIFY.md`](../VERIFY.md)). Phase 0 runs validate protocol and fault-tolerance engineering at `150M`-parameter and `4B`-parameter scale rather than frontier-scale pretraining.
+
+All headline metrics in these reports and on [`https://ck.tools`](https://ck.tools) trace to the committed signed manifests, hash-pinned bundle files, and evaluation receipts under [`proofs/`](../../proofs/); where operational run-log observations are cited, they are labeled explicitly.
 
 ## Published Proof Packs
 
-| Proof | Report | Signed Manifests | Key Verified Findings |
+| Benchmark | Report | Signed Manifests | Key Verified Findings |
 | --- | --- | --- | --- |
-| **Experiment 1: 150M 4-GPU WAN Distributed Pretraining** | [`experiment-1-150m-wan.md`](experiment-1-150m-wan.md) | [`proofs/exp1-150m-wan/`](../../proofs/exp1-150m-wan/) | 4 cross-continent KVM GPUs (`US`/`KR`/`CA`), `393,216,000` scheduled `.tok16` cursor tokens (`385,351,680` accepted slot tokens across Rounds 1..6), **`27.46x` `SparseLoCo k=128` wire compression** (`298,143,744 B` to `10,855,680 B` per slot), `7.56`/`8.50 Mbps` shaped residential links, live `SIGKILL` survival at step `560` with `{22, 21, 21}` post-kill reassignment (`524,288` tokens/step) and step-`625` cold rejoin, bit-exact Step-1 `ck parity` (`0.0` delta), `6.03e-6` 20-step mean relative delta, candid Pool 3 control gap, and explicit accounting of the pre-PR-#33 `hard_fail` attestation vs PR #33 calibrations. |
-| **Experiment 2: Qwen3 4B Pubky Coding Loop (`OL10`/`OL12`)** | [`experiment-2-qwen3-coding-loop.md`](experiment-2-qwen3-coding-loop.md) | [`proofs/exp2-qwen3-coding-loop/`](../../proofs/exp2-qwen3-coding-loop/) | `320` evaluation tasks (`60` Pool A dev + `260` sealed holdouts: `200` Pool B confirmation and `60` Pool C general floor) in two-container rootless `ck-verifier` / `ck-candidate` isolation. Candidate adapter cleared accuracy (`+20.50 pp`, `p = 1.673e-7`) and non-regression gates but incurred `+21.64%` unmerged `--lora` decode latency overhead (above `15.0%`), so fail-closed `OL10`/`OL12` governance shipped a signed `documentation_bundle` `ReleaseRecord` with an offline `1,182`-chunk BM25 pack (pinned in [`bundle_readme.md`](../../proofs/exp2-qwen3-coding-loop/bundle_readme.md)). |
-| **Track C: 4-VM Credible-Exit Disconnect Drill (`C-01..C-07`)** | [`track-c-credible-exit.md`](track-c-credible-exit.md) | [`proofs/track-c-credible-exit/`](../../proofs/track-c-credible-exit/) | Formal 4-VM drill under active `nftables` + `dnsmasq` severance (`0` upstream bytes): `7/7` gates passed live under strict `ck drill verify-receipts`; **3 zero-IP gate receipts (`C-03`, `C-04`, `C-07`), the `C-06` `OperatorForkApproval`, and `24/24` `C-07` `SandboxReceipt` records verify offline in git**, while the 4 IP-bearing receipts (`C-01`, `C-02`, `C-05`, `C-06` full) are digest-pinned by canonical JCS `BLAKE3` in [`track-c-manifest.json`](../../proofs/track-c-credible-exit/track-c-manifest.json). |
+| **Experiment 1: 150M 4-GPU Distributed Pretraining** | [`experiment-1-150m-wan.md`](experiment-1-150m-wan.md) | [`proofs/exp1-150m-wan/`](../../proofs/exp1-150m-wan/) | Four cross-continent **traffic-shaped cloud GPUs simulating asymmetrical home uplinks** (`2` unthrottled US GPUs + `2` KR/CA GPUs shaped with Linux `tc` to `7.56` and `8.50 Mbps`), `393,216,000` scheduled `.tok16` cursor tokens (`385,351,680` accepted slot tokens across Rounds 1..6), **`27.46x` `SparseLoCo k=128` wire compression** (`298,143,744 B` down to `10,855,680 B` per slot), live `SIGKILL` survival at step `560` with `{22, 21, 21}` reassignment (`524,288` tokens/step) and step-`625` cold rejoin, bit-exact Step-1 `ck parity` (`0.0` delta), and `6.03e-6` 20-step mean relative delta. **Pre-fix convergence failure (`hard_fail`):** validation perplexity ended at `55.3` vs `22.6` single-GPU control due to a dense-warmup outer-momentum bug fixed in PR #33; post-fix 4-GPU rerun is tracked openly. |
+| **Experiment 2: Qwen3 4B Coding Benchmark** | [`experiment-2-qwen3-coding-loop.md`](experiment-2-qwen3-coding-loop.md) | [`proofs/exp2-qwen3-coding-loop/`](../../proofs/exp2-qwen3-coding-loop/) | `320` paired evaluation tasks (`60` dev + `260` sealed holdouts: `200` confirmation and `60` general non-regression floor) in two-container rootless `ck-verifier` / `ck-candidate` isolation. Candidate adapter cleared accuracy (`+20.50 pp`, `p = 1.673e-7`) and non-regression gates but incurred `+21.64%` unmerged `--lora` decode latency overhead (above `15.0%`), so the fail-closed release gate refused adapter promotion and shipped a signed `documentation_bundle` `ReleaseRecord` with an offline `1,182`-chunk BM25 pack (pinned in [`bundle_readme.md`](../../proofs/exp2-qwen3-coding-loop/bundle_readme.md)). |
+| **Track C: 4-VM Credible-Exit Disconnect Drill** | [`track-c-credible-exit.md`](track-c-credible-exit.md) | [`proofs/track-c-credible-exit/`](../../proofs/track-c-credible-exit/) | Formal 4-VM drill under active kernel `nftables` + `dnsmasq` severance (`0` upstream bytes): **`7/7` gates passed and all `7/7` verbatim signed gate receipts (`bound_c01_receipt.json` through `bound_c07_receipt.json`), the full signed bundle (`track_c_bound_receipts.json`), the drill config (`clean-exit_drill_config.json`), the operator fork approval (`c06_observer_approval.json`), and all `24/24` verifier `SandboxReceipt` records (`c07_task_receipts_canonical.json`) are committed in git and verify offline via `ck drill verify-receipts`**. |
 
 ## Verify All Published Manifests Offline
 
-The `38` committed Ed25519 signatures span four distinct domain-separated RFC 8785 JCS signature schemes:
+The `44` committed Ed25519 signatures span five domain-separated RFC 8785 JCS signature schemes:
 - `common-knowledge-record-v1` (`10` v1 public records under `proofs/exp1-150m-wan/` and `proofs/exp2-qwen3-coding-loop/`, 6-key `signature` envelope)
-- `common-knowledge-drill-gate-receipt-v1` (`3` zero-IP Track C gate receipts: `bound_c03_receipt.json`, `bound_c04_receipt.json`, `bound_c07_receipt.json`)
-- `common-knowledge-fork-approval-v1` (`1` Track C `C-06` `OperatorForkApproval`: `c06_observer_approval.json`)
-- `common-knowledge-sandbox-receipt-v1` (`24` Track C `C-07` closed-world `SandboxReceipt` records in `c07_task_receipts_canonical.json`)
+- `common-knowledge-drill-gate-receipt-v1` (`7` standalone Track C gate receipts: `bound_c01_receipt.json` through `bound_c07_receipt.json`, plus the matching bundled receipts inside `track_c_bound_receipts.json`)
+- `common-knowledge-drill-isolation-v1` and `common-knowledge-drill-bundle-v1` (`2` signatures inside `track_c_bound_receipts.json`: host-isolation attestation and top-level bundle signature)
+- `common-knowledge-fork-approval-v1` (`1` Track C operator fork approval: `c06_observer_approval.json`)
+- `common-knowledge-sandbox-receipt-v1` (`24` Track C closed-world `SandboxReceipt` records in `c07_task_receipts_canonical.json`)
 
-All checks below run completely offline on a fresh clone with zero network calls.
+All checks below run completely offline on a fresh clone with zero network calls. For a plain-language walkthrough and instructions to join a training slot or sign your own `ReproductionAttestation`, see [`docs/VERIFY.md`](../VERIFY.md).
 
-### 1. Cryptographic Signatures, Draft 2020-12 Schemas, All Cross-Record Pins, and SBOMs
+### 1. Cryptographic Signatures, Draft 2020-12 Schemas, All Cross-Record Pins, 7/7 Track C Gates, and SBOMs
 
 ```bash
 PYTHONPATH=python python3 -m pytest tests/test_published_proof_manifests.py -vv
@@ -31,8 +36,8 @@ PYTHONPATH=python python3 -m pytest tests/test_published_proof_manifests.py -vv
 This verifies:
 - All `10` published v1 public records (`common-knowledge-record-v1`) against [`schemas/v1/`](../../schemas/v1/) using ECMA-262 regex validation and strict RFC 8032 Ed25519 verification (`verify_public_record_signature` and `verify_fetched_public_record`).
 - Every published cross-record JCS `BLAKE3`, `SHA-256`, and byte-length pin across Experiment 1 and Experiment 2 (`project_record_blake3`, `experiment_record_blake3`, `dataset_manifest_ref`, `source_checkpoint_blake3`, `source_bundle_merkle_blake3`, `target_record_blake3`, `target_bundle_merkle_blake3`, `supporting_attestations`, `code_pin.sbom_blake3`, and `sbom_blake3`).
-- `OL9` CycloneDX 1.6 SBOM validity for `proofs/exp1-150m-wan/cyclonedx-sbom.json` and `proofs/exp2-qwen3-coding-loop/sbom.cdx.json`, plus exact raw `BLAKE3`, `SHA-256`, and `byte_length` artifact checks linking `cyclonedx-sbom.json`, `sbom.cdx.json`, `benchmark_result.json`, `parity_reference_trace_751_770.json`, `exp2_ol10_gate_report.json`, and `bundle_readme.md` (`1,182` BM25 chunks) to their signed `ReleaseRecord` manifests.
-- All `3` committed Track C zero-IP gate receipts (`C-03`, `C-04`, `C-07`), the `C-06` `OperatorForkApproval`, all `24/24` `C-07` `SandboxReceipt` records, and Track C manifest/multi-context cross-checks, plus real Ed25519 tampered-signature negative assertions across all four signature domains.
+- Permissive license CycloneDX 1.6 SBOM validity for `proofs/exp1-150m-wan/cyclonedx-sbom.json` and `proofs/exp2-qwen3-coding-loop/sbom.cdx.json`, plus exact raw `BLAKE3`, `SHA-256`, and `byte_length` artifact checks linking `cyclonedx-sbom.json`, `sbom.cdx.json`, `benchmark_result.json`, `parity_reference_trace_751_770.json`, `exp2_ol10_gate_report.json`, and `bundle_readme.md` (`1,182` BM25 chunks) to their signed `ReleaseRecord` manifests.
+- All `7/7` committed Track C gate receipts (`bound_c01_receipt.json` through `bound_c07_receipt.json`), full end-to-end `verify_drill_receipts` verification of `track_c_bound_receipts.json` against `clean-exit_drill_config.json`, the operator fork approval (`c06_observer_approval.json`), all `24/24` `SandboxReceipt` records (`c07_task_receipts_canonical.json`), and real Ed25519 tampered-signature negative checks across every signature domain.
 
 ### 2. Inspect and Verify Every 6-Key v1 Public Record via Python
 
@@ -55,12 +60,12 @@ for path in sorted(pathlib.Path("proofs").glob("exp*/*.json")):
 '
 ```
 
-*(Track C receipts use the three drill-specific domains above and are verified by `test_track_c_signed_receipts_and_canonical_sandbox_receipts_verify_offline` in [`tests/test_published_proof_manifests.py`](../../tests/test_published_proof_manifests.py).)*
+*(All `7/7` Track C receipts and the signed bundle are also verified directly via `python3 -m ck_core.cli drill verify-receipts` in [`docs/VERIFY.md`](../VERIFY.md) and by `test_track_c_all_seven_gates_and_canonical_sandbox_receipts_verify_offline` in [`tests/test_published_proof_manifests.py`](../../tests/test_published_proof_manifests.py).)*
 
 ### 3. CLI Purity, SBOM, Contract Parity, Rust, and Node 22 Checks
 
 ```bash
-# OL9 repository static purity gate and published proof SBOM validation
+# Permissive repository static purity gate and published proof SBOM validation
 PYTHONPATH=python python3 -m ck_core.cli purity --repo-root . --static-only
 PYTHONPATH=python python3 -m ck_core.cli purity --repo-root . --static-only --validate-sbom proofs/exp1-150m-wan/cyclonedx-sbom.json
 PYTHONPATH=python python3 -m ck_core.cli purity --repo-root . --static-only --validate-sbom proofs/exp2-qwen3-coding-loop/sbom.cdx.json
@@ -77,7 +82,7 @@ node --test packages/ck-indexer/test/*.test.mjs
 
 ## Canonical Signed Record Digests (JCS BLAKE3)
 
-| Experiment | Record | File | Canonical JCS `BLAKE3` |
+| Benchmark | Record | File | Canonical JCS `BLAKE3` |
 | --- | --- | --- | --- |
 | Experiment 1 | `ProjectRecord` | [`proofs/exp1-150m-wan/project_record.json`](../../proofs/exp1-150m-wan/project_record.json) | `b4e7a6ced3689ae6a1fb5138c4db7e37f3ca938eb57f3df87d11bacd26b8ef95` |
 | Experiment 1 | `ExperimentRecord` | [`proofs/exp1-150m-wan/experiment_record.json`](../../proofs/exp1-150m-wan/experiment_record.json) | `7853cdcec95c3df40eeadaf68b3e45490906b028377571108b35536154b3fff9` |
@@ -89,9 +94,13 @@ node --test packages/ck-indexer/test/*.test.mjs
 | Experiment 2 | `ExperimentRecord` | [`proofs/exp2-qwen3-coding-loop/experiment_record.json`](../../proofs/exp2-qwen3-coding-loop/experiment_record.json) | `bd64343a413e97abc5249151a1c54f3f4af3ed0f12d8877ad9db6cb75d8f207c` |
 | Experiment 2 | `ReleaseRecord` (`documentation_bundle`) | [`proofs/exp2-qwen3-coding-loop/release_record.json`](../../proofs/exp2-qwen3-coding-loop/release_record.json) | `125a08fa39b253278fb00a0163556a4e7f83c4f61bbc0c06adf27d407f5b5454` |
 | Experiment 2 | `ReproductionAttestation` (`warn`) | [`proofs/exp2-qwen3-coding-loop/reproduction_attestation.json`](../../proofs/exp2-qwen3-coding-loop/reproduction_attestation.json) | `4c70604b7cea97f96c0aee6980bbf5d1dc342a815d559bdf0230582e1961a152` |
+| Track C | Signed 7-Gate Bundle | [`proofs/track-c-credible-exit/track_c_bound_receipts.json`](../../proofs/track-c-credible-exit/track_c_bound_receipts.json) | `2aef89c29677a3ac023f7cbe3fd1cd8f0fc7c21008a4a6d5a0335fcee85c910a` |
+| Track C | Gate `C-01` Receipt (standalone / bundled) | [`proofs/track-c-credible-exit/bound_c01_receipt.json`](../../proofs/track-c-credible-exit/bound_c01_receipt.json) | `a7c5b3729b9f1dd1a7603beb4f9218abdc2300130a59dda1d3aa5197b2f495de` / `8b8019f759fc21f3ace8afcd178b0461939d5bbe1a30fb38e54c0a964c7c6393` |
+| Track C | Gate `C-02` Receipt | [`proofs/track-c-credible-exit/bound_c02_receipt.json`](../../proofs/track-c-credible-exit/bound_c02_receipt.json) | `a3f856bd47c380f062b378bf556c42cb196fc9e3312e6fa55bc9c7b9964b77d0` |
 | Track C | Gate `C-03` Receipt | [`proofs/track-c-credible-exit/bound_c03_receipt.json`](../../proofs/track-c-credible-exit/bound_c03_receipt.json) | `e47abc8be6a5d38667e439a55bbfb8530a03d2acf446ed1f67917d2468625523` |
 | Track C | Gate `C-04` Receipt | [`proofs/track-c-credible-exit/bound_c04_receipt.json`](../../proofs/track-c-credible-exit/bound_c04_receipt.json) | `f86af8b25d32dbc7dcfa72e82b4110bc7dfcd697846d8f94a9fb88f1ea09e743` |
-| Track C | Gate `C-06` `OperatorForkApproval` | [`proofs/track-c-credible-exit/c06_observer_approval.json`](../../proofs/track-c-credible-exit/c06_observer_approval.json) | `8a8a1e404929548684f5a6995ec241787de162de49f6a06d66946816d3fb4a14` |
+| Track C | Gate `C-05` Receipt | [`proofs/track-c-credible-exit/bound_c05_receipt.json`](../../proofs/track-c-credible-exit/bound_c05_receipt.json) | `9add1ffea14dedf6f630e8d78916e86802b97c254515b1a29752ea7f4edf6375` |
+| Track C | Gate `C-06` Receipt + `OperatorForkApproval` | [`proofs/track-c-credible-exit/bound_c06_receipt.json`](../../proofs/track-c-credible-exit/bound_c06_receipt.json), [`c06_observer_approval.json`](../../proofs/track-c-credible-exit/c06_observer_approval.json) | `99e4ccfa29f660678ebb22fdacafe7254849f660c26b92b43b17bc004ad8380c` / `8a8a1e404929548684f5a6995ec241787de162de49f6a06d66946816d3fb4a14` |
 | Track C | Gate `C-07` Receipt + `24` `SandboxReceipt`s | [`proofs/track-c-credible-exit/bound_c07_receipt.json`](../../proofs/track-c-credible-exit/bound_c07_receipt.json) | `3ae830166b76d972a1b49fe9b1b1b3b24adcf4f3800867d5864330a4c668429e` |
 
-*Note on git repository size hygiene:* Every file under `proofs/` is `<= 100 KiB` and strictly text/JSON (zero `.safetensors`, `.tok16`, `.gguf`, or `.torrent` binaries). Experiment 1's 98-shard Common Pile v0.1 `DatasetManifest` (`154,814 B`, canonical `BLAKE3 = 522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e`) exceeds the per-file git cap and is cryptographically pinned inside [`experiment_record.json`](../../proofs/exp1-150m-wan/experiment_record.json), [`checkpoint_manifest.json`](../../proofs/exp1-150m-wan/checkpoint_manifest.json), and [`release_record.json`](../../proofs/exp1-150m-wan/release_record.json).
+*Note on git repository size hygiene:* All files under `proofs/` are strictly text/JSON (zero `.safetensors`, `.tok16`, `.gguf`, or `.torrent` binaries). Individual proof manifests and per-gate receipts stay `<= 100 KiB`, while `proofs/track-c-credible-exit/track_c_bound_receipts.json` (`3.35 MiB`) is committed verbatim so every gate and `nftables` drop proof verifies offline with zero off-git gaps. Experiment 1's 98-shard Common Pile v0.1 `DatasetManifest` (`154,814 B`, canonical `BLAKE3 = 522ca76cecf2792d83562f1b9e8cf2d622a07ed8cb20841c62ceb76ed85f299e`) is cryptographically pinned inside [`experiment_record.json`](../../proofs/exp1-150m-wan/experiment_record.json), [`checkpoint_manifest.json`](../../proofs/exp1-150m-wan/checkpoint_manifest.json), and [`release_record.json`](../../proofs/exp1-150m-wan/release_record.json).
