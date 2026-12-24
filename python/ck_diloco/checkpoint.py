@@ -11,16 +11,28 @@ from typing import Any, Mapping, Sequence
 import blake3, numpy as np
 from jsonschema import ValidationError
 
-from ck_core.constants import BANNED_ARTIFACT_EXTENSIONS, SAFETENSORS_HEADER_HARD_CAP
+from ck_core.constants import (
+    BANNED_ARTIFACT_EXTENSIONS, BANNED_PACKAGE_EXACT, BANNED_PACKAGE_PREFIXES,
+    DATASET_AND_BASE_WEIGHTS_SPDX, PUBLIC_DOMAIN_SPDX, SAFETENSORS_HEADER_HARD_CAP,
+    THIRD_PARTY_CODE_SPDX,
+)
 from ck_core.crypto import CryptoContractError, record_canonical_blake3, verify_publisher_authorization
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import _sha256_merkle_root, build_checkpoint_path, compute_bundle_merkle_blake3, step_bucket, validate_relative_path
+from ck_core.spdx import (
+    SpdxError, _Parser, _ast_has_denied_leaf, _eval_candidates, _tokenize,
+    canonicalize_pep503, evaluate_spdx_no_denied_leaves, evaluate_spdx_with_leaves,
+)
 from ck_core.validators import ArtifactValidationError, MAX_TENSOR_NUMEL, SAFETENSORS_DTYPE_BYTES, _max_json_depth, reject_banned_magic_and_polyglots, validate_safetensors_bytes, validate_unpacked_source_tree
 from ck_diloco.codec import CodecValidationError, _check_bf16_bytes_finite, decode_safetensors_dict, encode_safetensors_dict, pack_f32_bytes, unpack_f32_bytes
-from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_dict, build_canonical_locators, crockford_encode_timestamp_id, file_digests, pubkey_z32_from_seed, read_apache_license_bytes, read_file_bounded_nofollow, serialize_records_bundle_jsonl, sign_public_record, validate_against_v1_schema, validate_records_bundle_acyclic, verify_public_record_strict, write_file_nofollow
+from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_dict, build_canonical_locators, crockford_encode_timestamp_id, file_digests, pubkey_z32_from_seed, read_apache_license_bytes, read_file_bounded_nofollow, serialize_records_bundle_jsonl, sign_public_record, validate_against_v1_schema, validate_records_bundle_acyclic, verify_dataset_manifest_authority, verify_public_record_strict, write_file_nofollow
 
 _PKG_DIR = Path(__file__).resolve().parent
-_CK_DILOCO_MODULES = ("__init__.py", "checkpoint.py", "cli.py", "codec.py", "parity.py", "records.py", "runner.py", "sparseloco.py", "spdx_gate.py", "transport.py")
+_CK_DILOCO_MODULES = ("__init__.py", "checkpoint.py", "cli.py", "codec.py", "daemon.py", "parity.py", "records.py", "runner.py", "sparseloco.py", "spdx_gate.py", "transport.py")
+RING1_CHECKPOINT_ROLES: frozenset[str] = frozenset({"model_weights", "outer_optimizer_state", "inner_optimizer_state", "error_feedback_residuals", "data_stream_cursor", "rng_state", "lora_adapter", "config", "source_file", "sbom_cyclonedx", "license_text", "records_bundle"})
+_SBOM_PURL_RE = re.compile(r"\Apkg:[a-z][a-z0-9.+-]*/(?:[^/@?#]+/)?([^/@?#]+)@[^?#\s]+\Z")
+_SBOM_HASH_LENS = {"SHA-256": 64, "SHA-384": 96, "SHA-512": 128}
+_HEX_LOWER_RE = re.compile(r"\A[0-9a-f]+\Z")
 DEFAULT_MAX_CKPT_FILE_BYTES, DEFAULT_MAX_TENSOR_BYTES, DEFAULT_MAX_MATERIALIZE_BYTES = 16_777_216, 2_147_483_648, 67_108_864
 _FLOAT_DTYPES, _ZERO32, _HEX64_RE = frozenset({"F32", "BF16", "F16", "F64", "F8_E5M2", "F8_E4M3"}), b"\x00" * 32, re.compile(r"\A[0-9a-f]{64}\Z")
 
@@ -380,6 +392,215 @@ def _default_cyclonedx_sbom() -> bytes:
     return json.dumps({"$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json", "bomFormat": "CycloneDX", "specVersion": "1.6", "serialNumber": f"urn:uuid:{uuid.UUID(bytes=seed[:16], version=4)}", "version": 1, "metadata": {"component": {"type": "application", "name": "common-knowledge", "version": "0.1.0", "licenses": [{"expression": "Apache-2.0"}]}}, "components": comps}, indent=2, sort_keys=True).encode("utf-8") + b"\n"
 
 
+def _is_banned_pkg_name(raw_name: str) -> bool:
+    norm = canonicalize_pep503(raw_name)
+    return norm in BANNED_PACKAGE_EXACT or any(norm.startswith(p) for p in BANNED_PACKAGE_PREFIXES)
+
+
+def _eval_dataset_spdx_leaves(expr: Any, *, public_domain_provenance: str | None = None, require_pd_provenance: bool = False) -> frozenset[str]:
+    if not isinstance(expr, str) or not expr.strip():
+        raise CheckpointError("dataset/base-weights SPDX expression must be a non-empty string")
+    try:
+        ast = _Parser(_tokenize(expr)).parse()
+        if _ast_has_denied_leaf(ast):
+            raise CheckpointError(f"dataset/base-weights SPDX expression {expr!r} contains hard-denied license leaf")
+        if require_pd_provenance:
+            _, leaves = evaluate_spdx_with_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=public_domain_provenance)
+        else:
+            cands = _eval_candidates(ast, "dataset_and_base_weights")
+            if not cands:
+                raise CheckpointError(f"dataset/base-weights SPDX expression {expr!r} failed OL9 allowlist")
+            leaves = cands[0][1]
+    except SpdxError as exc:
+        raise CheckpointError(f"forbidden or invalid dataset/base-weights SPDX {expr!r}: {exc}") from exc
+    if not leaves or not leaves.issubset(DATASET_AND_BASE_WEIGHTS_SPDX):
+        raise CheckpointError(f"dataset/base-weights SPDX leaves {sorted(leaves)!r} outside OL9 allowlist")
+    return leaves
+
+
+def _extract_sbom_component_leaves(comp: Any, *, category: str, require_purl_hash: bool, depth: int = 0) -> set[str]:
+    if depth > 32 or not isinstance(comp, dict):
+        raise CheckpointError("malformed or over-nested CycloneDX component")
+    name, ver = comp.get("name"), comp.get("version")
+    if not isinstance(name, str) or not name.strip() or not isinstance(ver, str) or not ver.strip():
+        raise CheckpointError("CycloneDX component missing non-empty name or version")
+    if _is_banned_pkg_name(name):
+        raise CheckpointError(f"banned package {name!r} present in CycloneDX SBOM")
+    if require_purl_hash:
+        purl, hashes = comp.get("purl"), comp.get("hashes")
+        m = _SBOM_PURL_RE.match(purl) if isinstance(purl, str) else None
+        if m is None or _is_banned_pkg_name(m.group(1)):
+            raise CheckpointError(f"invalid or banned CycloneDX component purl: {purl!r}")
+        if not isinstance(hashes, list) or not hashes:
+            raise CheckpointError(f"CycloneDX component {name!r} missing hashes")
+        for h in hashes:
+            exp_len, content = (_SBOM_HASH_LENS.get(str(h.get("alg"))), h.get("content")) if isinstance(h, dict) else (None, None)
+            if not exp_len or not isinstance(content, str) or len(content) != exp_len or not _HEX_LOWER_RE.match(content) or all(c == "0" for c in content):
+                raise CheckpointError(f"CycloneDX component {name!r} has invalid hash entry")
+    lics = comp.get("licenses")
+    if not isinstance(lics, list) or not lics:
+        raise CheckpointError(f"CycloneDX component {name!r} missing SPDX licenses")
+    leaves: set[str] = set()
+    for entry in lics:
+        expr = (
+            entry.get("expression")
+            if isinstance(entry, dict) and isinstance(entry.get("expression"), str)
+            else (
+                entry["license"].get("id")
+                if isinstance(entry, dict) and isinstance(entry.get("license"), dict) and isinstance(entry["license"].get("id"), str)
+                else None
+            )
+        )
+        if not expr or not expr.strip():
+            raise CheckpointError(f"CycloneDX component {name!r} contains empty or non-SPDX license entry")
+        try:
+            evaluate_spdx_no_denied_leaves(expr, category=category)  # type: ignore[arg-type]
+            _, chosen = evaluate_spdx_with_leaves(expr, category=category)  # type: ignore[arg-type]
+        except SpdxError as exc:
+            raise CheckpointError(f"CycloneDX component {name!r} failed OL9 {category} license gate ({expr!r}): {exc}") from exc
+        leaves.update(chosen)
+    nested = comp.get("components")
+    if nested is not None:
+        if not isinstance(nested, list):
+            raise CheckpointError(f"CycloneDX component {name!r} nested components must be a list")
+        for child in nested:
+            leaves.update(_extract_sbom_component_leaves(child, category="third_party_code", require_purl_hash=True, depth=depth + 1))
+    return leaves
+
+
+def validate_cyclonedx_sbom_bytes(sbom_raw: bytes) -> tuple[str, list[str]]:
+    """Validate CycloneDX 1.6 SBOM bytes against OL9 Ring 1 & Ring 2 rules and return (first_party_spdx, third_party_code_spdx_set)."""
+    try:
+        sbom = loads_strict_ijson(sbom_raw)
+    except Exception as exc:
+        raise CheckpointError(f"invalid CycloneDX SBOM JSON: {exc}") from exc
+    if not isinstance(sbom, dict) or sbom.get("bomFormat") != "CycloneDX" or sbom.get("specVersion") != "1.6":
+        raise CheckpointError("SBOM must be CycloneDX 1.6")
+    md = sbom.get("metadata")
+    if not isinstance(md, dict):
+        raise CheckpointError("CycloneDX SBOM missing metadata object")
+    fp_leaves = _extract_sbom_component_leaves(md.get("component"), category="first_party", require_purl_hash=False)
+    if fp_leaves != {"Apache-2.0"}:
+        raise CheckpointError(f"CycloneDX metadata.component must satisfy Ring 1 Apache-2.0 (got {sorted(fp_leaves)!r})")
+    comps = sbom.get("components")
+    if not isinstance(comps, list) or not comps:
+        raise CheckpointError("CycloneDX SBOM must declare non-empty third-party components")
+    tp_leaves: set[str] = set()
+    for comp in comps:
+        tp_leaves.update(_extract_sbom_component_leaves(comp, category="third_party_code", require_purl_hash=True))
+    if not tp_leaves or not tp_leaves.issubset(THIRD_PARTY_CODE_SPDX):
+        raise CheckpointError(f"derived third_party_code_spdx_set invalid: {sorted(tp_leaves)!r}")
+    return "Apache-2.0", sorted(tp_leaves)
+
+
+def _extract_dataset_manifest_spdx_leaves(ds: Mapping[str, Any]) -> set[str]:
+    if not isinstance(ds, Mapping):
+        raise CheckpointError("DatasetManifest entry must be a mapping")
+    if ds.get("allow_non_commercial") is not False:
+        raise CheckpointError("DatasetManifest must enforce allow_non_commercial=false")
+    out: set[str] = set()
+    agg_leaves = _eval_dataset_spdx_leaves(ds.get("aggregate_license_spdx"), require_pd_provenance=False)
+    out.update(agg_leaves)
+    tok = ds.get("tokenizer")
+    if not isinstance(tok, Mapping):
+        raise CheckpointError("DatasetManifest missing tokenizer object")
+    out.update(_eval_dataset_spdx_leaves(tok.get("license_spdx"), require_pd_provenance=False))
+    shards = ds.get("shards")
+    if not isinstance(shards, list) or not shards:
+        raise CheckpointError("DatasetManifest must contain at least one shard")
+    saw_pd_prov = False
+    for shard in shards:
+        if not isinstance(shard, Mapping) or not isinstance(shard.get("provenance"), Mapping):
+            raise CheckpointError("DatasetManifest shard missing provenance object")
+        prov = shard["provenance"]
+        if prov.get("affirmative_per_doc_verified") is not True:
+            raise CheckpointError("DatasetManifest shard must set affirmative_per_doc_verified=true")
+        pd_prov = prov.get("public_domain_provenance")
+        if pd_prov is not None and not isinstance(pd_prov, str):
+            raise CheckpointError("DatasetManifest shard public_domain_provenance must be a string")
+        shard_leaves = _eval_dataset_spdx_leaves(prov.get("license_spdx"), public_domain_provenance=pd_prov, require_pd_provenance=True)
+        out.update(shard_leaves)
+        if shard_leaves & PUBLIC_DOMAIN_SPDX:
+            saw_pd_prov = True
+        if "license_expression" in prov and prov["license_expression"] is not None:
+            out.update(_eval_dataset_spdx_leaves(prov["license_expression"], public_domain_provenance=pd_prov, require_pd_provenance=True))
+        if "license_spdx_leaves" in prov and prov["license_spdx_leaves"] is not None:
+            raw_leaves = prov["license_spdx_leaves"]
+            if not isinstance(raw_leaves, list) or not raw_leaves:
+                raise CheckpointError("DatasetManifest shard license_spdx_leaves must be a non-empty list")
+            for lf in raw_leaves:
+                out.update(_eval_dataset_spdx_leaves(lf, public_domain_provenance=pd_prov, require_pd_provenance=bool(lf in PUBLIC_DOMAIN_SPDX)))
+    if (agg_leaves & PUBLIC_DOMAIN_SPDX) and not saw_pd_prov:
+        raise CheckpointError("DatasetManifest declares public-domain aggregate_license_spdx without shard public_domain_provenance")
+    return out
+
+
+def _verify_authenticated_dataset_manifest(ds: Mapping[str, Any]) -> tuple[str, str]:
+    if not isinstance(ds, Mapping) or ds.get("schema_version") != "common-knowledge.dataset.v1":
+        raise CheckpointError("DatasetManifest must be a signed common-knowledge.dataset.v1 record")
+    sig = ds.get("signature")
+    if not isinstance(ds.get("author_pubkey"), str) or not isinstance(sig, Mapping) or not isinstance(sig.get("canonical_storage_path"), str):
+        raise CheckpointError("unsigned DatasetManifest rejected (strict Ed25519 signature required)")
+    try:
+        b3 = verify_dataset_manifest_authority(ds)
+    except CryptoContractError as exc:
+        raise CheckpointError(f"DatasetManifest authority/signature verification failed: {exc}") from exc
+    return f"pubky://{ds['author_pubkey']}{sig['canonical_storage_path']}", b3
+
+
+def derive_transitive_license_closure(
+    sbom_raw: bytes,
+    *,
+    dataset_manifests: Sequence[Mapping[str, Any]] = (),
+    experiment_record: Mapping[str, Any] | None = None,
+    file_entries: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Deterministically derive OL9 transitive_license_closure from CycloneDX 1.6 SBOM and authenticated DatasetManifest(s)."""
+    first_party_spdx, tp_set = validate_cyclonedx_sbom_bytes(sbom_raw)
+    if not dataset_manifests:
+        raise CheckpointError("authenticated DatasetManifest(s) are required to derive transitive_license_closure")
+    ds_set: set[str] = set()
+    verified_by_uri: dict[str, tuple[str, Mapping[str, Any]]] = {}
+    for ds in dataset_manifests:
+        uri, b3 = _verify_authenticated_dataset_manifest(ds)
+        verified_by_uri[uri] = (b3, ds)
+        ds_set.update(_extract_dataset_manifest_spdx_leaves(ds))
+    if experiment_record is not None:
+        dref = experiment_record.get("dataset_manifest_ref")
+        if not isinstance(dref, Mapping) or not isinstance(dref.get("manifest_uri"), str) or not isinstance(dref.get("record_blake3"), str):
+            raise CheckpointError("ExperimentRecord missing dataset_manifest_ref.manifest_uri or record_blake3")
+        ref_uri, ref_b3, ref_urn = str(dref["manifest_uri"]), str(dref["record_blake3"]), dref.get("dataset_urn")
+        hit = verified_by_uri.get(ref_uri)
+        if hit is None or hit[0] != ref_b3 or (ref_urn is not None and hit[1].get("dataset_urn") != ref_urn):
+            raise CheckpointError(f"ExperimentRecord dataset_manifest_ref ({ref_uri!r}, {ref_b3!r}) missing or mismatched in authenticated dataset_manifests")
+        arch = experiment_record.get("model_architecture")
+        if isinstance(arch, Mapping) and arch.get("base_model_license_spdx") is not None:
+            ds_set.update(_eval_dataset_spdx_leaves(arch["base_model_license_spdx"], require_pd_provenance=False))
+    for fe in file_entries:
+        if not isinstance(fe, Mapping):
+            raise CheckpointError("bundle file entry must be a mapping")
+        lic = fe.get("license_spdx")
+        role = str(fe.get("role") or "")
+        rel = str(fe.get("relative_path") or "")
+        if role in RING1_CHECKPOINT_ROLES or rel.startswith("src/"):
+            try:
+                evaluate_spdx_no_denied_leaves(str(lic), category="first_party")
+            except SpdxError as exc:
+                raise CheckpointError(f"Ring 1 file {rel!r} ({role!r}) failed Apache-2.0 license gate: {exc}") from exc
+            if role in {"model_weights", "tokenizer"}:
+                ds_set.add("Apache-2.0")
+        else:
+            ds_set.update(_eval_dataset_spdx_leaves(lic, require_pd_provenance=False))
+    if not ds_set or not ds_set.issubset(DATASET_AND_BASE_WEIGHTS_SPDX):
+        raise CheckpointError(f"derived dataset_and_base_weights_spdx_set empty or invalid: {sorted(ds_set)!r}")
+    return {
+        "first_party_spdx": first_party_spdx,
+        "third_party_code_spdx_set": tp_set,
+        "dataset_and_base_weights_spdx_set": sorted(ds_set),
+        "sbom_blake3": blake3.blake3(sbom_raw).hexdigest(),
+    }
+
+
 def _default_ck_diloco_source_map() -> dict[str, str]:
     return {f"src/ck_diloco/{m}": read_file_bounded_nofollow(_PKG_DIR / m, max_bytes=1_048_576).decode("utf-8") for m in _CK_DILOCO_MODULES}
 
@@ -445,6 +666,7 @@ def save_four_slot_checkpoint(
     parent_project_record: Mapping[str, Any] | None = None,
     parent_experiment_record: Mapping[str, Any] | None = None,
     included_contributions: Sequence[Mapping[str, Any]] = (),
+    dataset_manifests: Sequence[Mapping[str, Any]] = (),
     source_files: Mapping[str, str] | None = None,
     sbom_bytes: bytes | None = None, tokenizer_bytes: bytes | None = None, attributions_bytes: bytes | None = None,
     mirror_base_url: str = "https://mirror.example.org/ck/checkpoints/",
@@ -471,12 +693,32 @@ def save_four_slot_checkpoint(
     try: ckpt_dir, m_path = assert_no_symlink_components(raw_ckpt_dir), assert_no_symlink_components(raw_m_path.parent, raw_m_path.name)
     except ValueError as exc: raise CheckpointError(f"unsafe checkpoint or manifest path: {exc}") from exc
     extra_parents = [r for r in (parent_checkpoint_record, *((parent_project_record, parent_experiment_record) if allow_cross_project_fork_anchor else ())) if r is not None]
+    ds_inputs = () if dataset_manifests is None else dataset_manifests
+    for ds in ds_inputs:
+        _verify_authenticated_dataset_manifest(ds)
     all_prior: dict[str, Mapping[str, Any]] = {}
-    for r in (project_record, experiment_record, *extra_parents, *prior_records):
+    for r in (project_record, experiment_record, *extra_parents, *prior_records, *ds_inputs):
         uri = f"pubky://{r['author_pubkey']}{r['signature']['canonical_storage_path']}"
         if uri in all_prior and canonicalize_jcs(dict(all_prior[uri])) != canonicalize_jcs(dict(r)):
             raise CheckpointError(f"conflicting duplicate record URI in prior_records: {uri!r}")
         all_prior[uri] = r
+    dref = experiment_record.get("dataset_manifest_ref")
+    if not isinstance(dref, Mapping) or not isinstance(dref.get("manifest_uri"), str) or not isinstance(dref.get("record_blake3"), str):
+        raise CheckpointError("ExperimentRecord missing dataset_manifest_ref")
+    d_uri, d_b3 = str(dref["manifest_uri"]), str(dref["record_blake3"])
+    if d_b3 != str(dataset_manifest_blake3):
+        raise CheckpointError("ExperimentRecord dataset_manifest_ref.record_blake3 disagrees with dataset_manifest_blake3")
+    ds_primary = all_prior.get(d_uri)
+    if ds_primary is None:
+        raise CheckpointError(f"authenticated DatasetManifest {d_uri!r} must be supplied via dataset_manifests or prior_records")
+    _, ds_primary_b3 = _verify_authenticated_dataset_manifest(ds_primary)
+    if ds_primary_b3 != d_b3 or ds_primary.get("dataset_urn") != dref.get("dataset_urn"):
+        raise CheckpointError(f"referenced DatasetManifest {d_uri!r} digest or dataset_urn mismatch against ExperimentRecord")
+    all_dataset_manifests: list[Mapping[str, Any]] = [
+        r for r in all_prior.values() if r.get("schema_version") == "common-knowledge.dataset.v1"
+    ]
+    for ds in all_dataset_manifests:
+        _verify_authenticated_dataset_manifest(ds)
     for ic in included_contributions:
         c_uri = str(ic.get("contribution_uri") or "")
         if not c_uri or c_uri not in all_prior:
@@ -530,6 +772,12 @@ def save_four_slot_checkpoint(
         if (stage_dir / "src").is_dir(): validate_unpacked_source_tree(stage_dir / "src", allow_executables=False)
 
         file_entries.sort(key=lambda e: e["relative_path"].encode("utf-8"))
+        derived_tlc = derive_transitive_license_closure(
+            sbom_raw,
+            dataset_manifests=all_dataset_manifests,
+            experiment_record=experiment_record,
+            file_entries=file_entries,
+        )
         bundle_merkle, torrent_name, base_url = compute_bundle_merkle_blake3(file_entries), f"{project_slug}-step-{global_step:012d}", mirror_base_url.rstrip("/") + "/"
         _, infohash_v2 = build_bep52_v2_info_dict(torrent_name, [(e["relative_path"], e["byte_length"], e["pieces_root"]) for e in file_entries], 262_144, is_multi_file=True)
         body: dict[str, Any] = {
@@ -538,7 +786,7 @@ def save_four_slot_checkpoint(
             "author_pubkey": author_pubkey, "created_at": created_at_micros, "checkpoint_seq": checkpoint_seq, "global_step": global_step,
             "step_bucket": bucket, "outer_round": outer_round, "tokens_consumed": tokens_consumed, "parent_checkpoint_uri": p_uri,
             "parent_checkpoint_blake3": p_b3, "parent_bundle_merkle_blake3": p_merkle, "included_contributions": [dict(c) for c in included_contributions], "license_spdx": "Apache-2.0",
-            "transitive_license_closure": {"first_party_spdx": "Apache-2.0", "third_party_code_spdx_set": ["Apache-2.0", "MIT", "BSD-3-Clause"], "dataset_and_base_weights_spdx_set": ["Apache-2.0", "CC0-1.0", "CC-BY-4.0"], "sbom_blake3": sbom_b3},
+            "transitive_license_closure": derived_tlc,
             "dataset_manifest_blake3": dataset_manifest_blake3, "code_commit_sha": code_commit_sha, "metrics": {k: float(v) for k, v in metrics.items()},
             "data_stream_cursor": dict(data_stream_cursor), "rng_state_summary": {"format": "safetensors", "file_path": "rng_and_schedule.safetensors", "cross_device_deterministic": True, "seed_base": int(rng_state.get("seed_base", 0))},
             "bundle_merkle_blake3": bundle_merkle, "bundle_locators": build_canonical_locators(torrent_name=torrent_name, infohash_v2=infohash_v2, https_url=f"{base_url}{torrent_name}/", piece_length=262_144, is_multi_file=True, mirror_operator=author_pubkey, web_seed_base=base_url), "files": file_entries,
@@ -636,19 +884,21 @@ def _verify_records_bundle_provenance_closure(
                     raise CheckpointError("ExperimentRecord dataset_manifest_ref.record_blake3 disagrees with CheckpointManifest dataset_manifest_blake3", stages=stages)
             if isinstance(dref, Mapping) and dref.get("manifest_uri"):
                 d_uri, d_b3 = str(dref["manifest_uri"]), str(dref["record_blake3"])
-                edges.append((d_uri, d_b3, "common-knowledge.dataset.v1", None, None, False))
-                if d_uri in by_uri:
-                    ds_rec = by_uri[d_uri]
+                edges.append((d_uri, d_b3, "common-knowledge.dataset.v1", None, None, cur_uri == exp_uri_cur))
+                ds_rec = by_uri.get(d_uri) or ext_by_uri.get(d_uri)
+                if ds_rec is not None:
                     if ds_rec.get("dataset_urn") != dref.get("dataset_urn"):
                         raise CheckpointError(f"bundled DatasetManifest {d_uri!r} dataset_urn disagrees with ExperimentRecord", stages=stages)
+                    _verify_authenticated_dataset_manifest(ds_rec)
         elif sv == "common-knowledge.project.v1":
             if cur.get("parent_fork_uri") and cur.get("parent_fork_blake3"):
                 edges.append((str(cur["parent_fork_uri"]), str(cur["parent_fork_blake3"]), "common-knowledge.fork.v1", None, None, False))
         elif sv == "common-knowledge.dataset.v1":
+            _verify_authenticated_dataset_manifest(cur)
             if cur.get("project_uri") and cur.get("project_record_blake3"):
                 edges.append((str(cur["project_uri"]), str(cur["project_record_blake3"]), "common-knowledge.project.v1", None, None, False))
             if cur.get("parent_dataset_uri") and cur.get("parent_dataset_blake3"):
-                edges.append((str(cur["parent_dataset_uri"]), str(cur["parent_dataset_blake3"]), "common-knowledge.dataset.v1", None, None, False))
+                edges.append((str(cur["parent_dataset_uri"]), str(cur["parent_dataset_blake3"]), "common-knowledge.dataset.v1", None, None, True))
         elif sv == "common-knowledge.contribution.v1":
             edges.append((str(cur["project_uri"]), None, "common-knowledge.project.v1", None, None, False))
             edges.append((str(cur["experiment_uri"]), None, "common-knowledge.experiment.v1", None, None, False))
