@@ -813,3 +813,234 @@ test("C2-4: configurable multi-checkpoint rollback window replaces 16-event clif
   tracker.acknowledgeReseed("hs-t");
   assert.equal(tracker.cursorOf("hs-t"), 0n);
 });
+
+test("R2-1 & R2-6: per-homeserver pending rollback isolation, replayed child ownership attribution, and zero-tombstone nonexistent DEL", () => {
+  const [proj, , exp, ckpt0] = GOLDEN.public_records;
+  const domain = createCommonKnowledgeDomain();
+  const st = domain.createEmptyState();
+
+  // hsA puts a dummy social post at cursor 10, then proj at cursor 20; hsB buffers ckpt0 at cursor 10
+  const alice = keyFromSeed(0x61).pk;
+  domain.reduce(st, { type: "PUT", fetchedUri: `pubky://${alice}/pub/pubky.app/posts/p1`, path: "/pub/pubky.app/posts/p1", rawBytes: "{}", cursor: 10n, homeserverKey: "hsA", nowUnixUs: GOLDEN_NOW_US });
+  const rPend = domain.reduce(st, putEvt(ckpt0, { cursor: 10n, homeserverKey: "hsB" }));
+  assert.equal(rPend.action, "pending_parent");
+  assert.equal(st.pending.get(uriOf(ckpt0))?.hsKey, "hsB");
+
+  // hsA puts an extra event at cursor 20 then rolls back to cursor 10: MUST NOT touch hsB's pending child!
+  domain.reduce(st, { type: "PUT", fetchedUri: `pubky://${alice}/pub/pubky.app/posts/p2`, path: "/pub/pubky.app/posts/p2", rawBytes: "{}", cursor: 20n, homeserverKey: "hsA", nowUnixUs: GOLDEN_NOW_US });
+  assert.throws(() => domain.reduce(st, { type: "PUT", fetchedUri: `pubky://${alice}/pub/pubky.app/posts/rb`, path: "/pub/pubky.app/posts/rb", rawBytes: "{}", cursor: 15n, homeserverKey: "hsA", nowUnixUs: GOLDEN_NOW_US }), (e) => e.code === "CURSOR_ROLLBACK" && e.restoredCursor === 10n);
+  assert.equal(st.pending.has(uriOf(ckpt0)), true, "hsA rollback must never drop hsB pending child");
+  assert.equal(st.pending.get(uriOf(ckpt0))?.hsKey, "hsB");
+
+  // Now hsA delivers proj + exp, triggering replay of hsB's buffered ckpt0
+  domain.reduce(st, putEvt(proj, { cursor: 20n, homeserverKey: "hsA" }));
+  const rExp = domain.reduce(st, putEvt(exp, { cursor: 30n, homeserverKey: "hsA" }));
+  assert.equal(rExp.action, "indexed_record");
+  assert.deepEqual(rExp.replayedAccepted, [uriOf(ckpt0)]);
+  assert.equal(st.records.has(uriOf(ckpt0)), true);
+
+  // Replayed ckpt0 MUST be owned by hsB (NOT hsA!), so a later DEL from hsB removes it cleanly
+  const rDel = domain.reduce(st, { type: "DEL", fetchedUri: uriOf(ckpt0), path: ckpt0.signature.canonical_storage_path, cursor: 20n, homeserverKey: "hsB", nowUnixUs: GOLDEN_NOW_US });
+  assert.equal(rDel.action, "deleted");
+  assert.equal(st.records.has(uriOf(ckpt0)), false, "DEL from hsB must delete hsB's replayed child");
+
+  // DEL of a nonexistent URI MUST advance cursor with 0 undo ops / 0 tombstones in delta journal
+  const ghostPath = "/pub/common-knowledge/v1/projects/nonexistent-ghost.json";
+  const ghostUri = `pubky://${alice}${ghostPath}`;
+  domain.reduce(st, { type: "DEL", fetchedUri: ghostUri, path: ghostPath, cursor: 30n, homeserverKey: "hsB", nowUnixUs: GOLDEN_NOW_US });
+  const hsBHist = st._history.get("hsB");
+  const lastDelta = hsBHist.deltas[hsBHist.deltas.length - 1];
+  assert.equal(lastDelta.cursor, 30n);
+  assert.equal(lastDelta.ops.length, 0, "nonexistent DEL must record zero undo ops / zero tombstones");
+  assert.equal(st._sources.records.has(ghostUri), false);
+});
+
+test("R2-2: revokedDelegationIds is enforced during out-of-order pending replay", () => {
+  const [proj, , exp, ckpt0, , ckpt1] = GOLDEN.public_records;
+  // ckpt1 is published by delegate with publisher_delegation.delegation_id
+  const delId = ckpt1.publisher_delegation.delegation_id;
+  assert.ok(delId);
+
+  const domain = createCommonKnowledgeDomain();
+  const st = domain.createEmptyState();
+  // Buffer delegated ckpt1 BEFORE parents arrive
+  const rPend = domain.reduce(st, putEvt(ckpt1, { cursor: 1n, homeserverKey: "hs-del" }));
+  assert.equal(rPend.action, "pending_parent");
+
+  // Parents arrive with delId revoked in authContext -> replayed ckpt1 MUST be rejected!
+  domain.reduce(st, putEvt(proj, { cursor: 2n, homeserverKey: "hs-del" }));
+  domain.reduce(st, putEvt(exp, { cursor: 3n, homeserverKey: "hs-del" }));
+  const r0 = domain.reduce(st, putEvt(ckpt0, {
+    cursor: 4n, homeserverKey: "hs-del",
+    authContext: { revokedDelegationIds: new Set([delId]) },
+  }));
+  assert.equal(st.records.has(uriOf(ckpt0)), true);
+  assert.equal(st.records.has(uriOf(ckpt1)), false, "revoked delegated checkpoint must not be indexed during out-of-order replay");
+  assert.equal(r0.replayedRejected?.length, 1);
+  assert.match(r0.replayedRejected[0].reason, /revoked/i);
+});
+
+test("R2-3: full Stage 2 lineage and authContext parent override verification", () => {
+  const [proj, , exp, ckpt0, grad, ckpt1, , , att, , , , proj2, exp2, ckpt2, fork] = GOLDEN.public_records;
+  const domain = createCommonKnowledgeDomain();
+
+  // 1. Forged ExperimentRecord (wrong author_pubkey) passed via authContext.experiment MUST be rejected
+  const rogueExp = resignRecord(exp, 0x91, (r) => {
+    r.project_uri = uriOf(proj);
+    r.project_record_blake3 = recordCanonicalBlake3(proj);
+  });
+  const rogueCkpt = resignRecord(ckpt0, 0x91, (r) => {
+    r.project_uri = uriOf(proj);
+    r.experiment_uri = rogueExp.uri;
+    r.experiment_record_blake3 = recordCanonicalBlake3(rogueExp.rec);
+  }, (r) => `/pub/common-knowledge/v1/checkpoints/${r.project_slug}/${r.experiment_id}/${stepBucket(r.global_step)}/${r.checkpoint_id}.json`);
+  const st1 = domain.createEmptyState();
+  assert.throws(() => domain.reduce(st1, putEvt(rogueCkpt, { authContext: { project: proj, experiment: rogueExp.rec } })), /unauthorized ExperimentRecord|author_pubkey/);
+
+  // 2. Unauthorized CheckpointManifest passed via authContext.parentCheckpoint for ContributionRecord MUST be rejected
+  const unauthCkpt = resignRecord(ckpt0, 0x92, (r) => {
+    r.project_uri = uriOf(proj);
+    r.experiment_uri = uriOf(exp);
+    r.experiment_record_blake3 = recordCanonicalBlake3(exp);
+  });
+  const badGrad = resignRecord(grad, 0x93, (r) => {
+    r.project_uri = uriOf(proj);
+    r.experiment_uri = uriOf(exp);
+    r.parent_checkpoint_uri = unauthCkpt.uri;
+    r.parent_checkpoint_blake3 = recordCanonicalBlake3(unauthCkpt.rec);
+    r.parent_bundle_merkle_blake3 = unauthCkpt.rec.bundle_merkle_blake3;
+  });
+  const st2 = domain.createEmptyState();
+  assert.throws(() => domain.reduce(st2, putEvt(badGrad, { authContext: { project: proj, experiment: exp, parentCheckpoint: unauthCkpt.rec } })), /unauthorized|coordinator|delegate/i);
+
+  // 3. Cross-project ContributionRecord pointing at ckpt2 from another project/experiment MUST be rejected
+  const st3 = seedBaseState(domain, [proj, exp, ckpt0, ckpt1, proj2, exp2, ckpt2]);
+  const crossGrad = resignRecord(grad, 0x94, (r) => {
+    r.project_uri = uriOf(proj);
+    r.experiment_uri = uriOf(exp);
+    r.parent_checkpoint_uri = uriOf(ckpt2);
+    r.parent_checkpoint_blake3 = recordCanonicalBlake3(ckpt2);
+    r.parent_bundle_merkle_blake3 = ckpt2.bundle_merkle_blake3;
+  });
+  assert.throws(() => domain.reduce(st3, putEvt(crossGrad)), /lineage disagrees/);
+
+  // 4. Cross-project AttestationRecord (target belongs to proj2 while attestation declares proj) MUST be rejected
+  const crossAtt = resignRecord(att, 0x95, (r) => {
+    r.project_uri = uriOf(proj);
+    r.project_slug = proj.project_slug;
+    r.target_uri = uriOf(ckpt2);
+    r.target_record_blake3 = recordCanonicalBlake3(ckpt2);
+    r.target_bundle_merkle_blake3 = ckpt2.bundle_merkle_blake3;
+  });
+  assert.throws(() => domain.reduce(st3, putEvt(crossAtt)), /target project_uri mismatch/);
+
+  // 5. ForkRecord whose new_checkpoint does NOT anchor to parent_checkpoint MUST be rejected
+  const badFork = resignRecord(fork, 0x96, (r) => {
+    r.parent_project_uri = uriOf(proj);
+    r.parent_project_blake3 = recordCanonicalBlake3(proj);
+    r.parent_experiment_uri = uriOf(exp);
+    r.parent_experiment_blake3 = recordCanonicalBlake3(exp);
+    r.parent_checkpoint_uri = uriOf(ckpt0);
+    r.parent_checkpoint_blake3 = recordCanonicalBlake3(ckpt0);
+    r.parent_bundle_merkle_blake3 = ckpt0.bundle_merkle_blake3;
+    r.new_project_uri = uriOf(proj2);
+    r.new_project_blake3 = recordCanonicalBlake3(proj2);
+    r.new_experiment_uri = uriOf(exp2);
+    r.new_experiment_blake3 = recordCanonicalBlake3(exp2);
+    r.new_checkpoint_uri = uriOf(ckpt2);
+    r.new_checkpoint_blake3 = recordCanonicalBlake3(ckpt2);
+  });
+  assert.throws(() => domain.reduce(st3, putEvt(badFork)), /author_pubkey|anchor to parent_checkpoint/);
+});
+
+test("R2-4: 40-checkpoint out-of-order linear chain reconciles completely without stranding past 32 items", () => {
+  const [proj, , exp, ckpt0] = GOLDEN.public_records;
+  const projOwnerSeed = 0x71;
+  const p = resignRecord(proj, projOwnerSeed, (r) => { r.project_slug = "chain-40-proj"; }, () => "/pub/common-knowledge/v1/projects/chain-40-proj.json");
+  const e = resignRecord(exp, projOwnerSeed, (r, pk) => {
+    r.project_slug = "chain-40-proj";
+    r.project_uri = p.uri;
+    r.project_record_blake3 = recordCanonicalBlake3(p.rec);
+    r.coordinator_pubkey = pk;
+  }, (r) => `/pub/common-knowledge/v1/experiments/chain-40-proj/${r.experiment_id}.json`);
+
+  const chain = [];
+  for (let i = 0; i < 40; i++) {
+    const ts = 1_797_770_000_000_000 + i * 1_000_000;
+    const cid = encodeTimestampId(ts);
+    const prev = i > 0 ? chain[i - 1] : null;
+    const c = resignRecord(ckpt0, projOwnerSeed, (r) => {
+      r.project_slug = "chain-40-proj";
+      r.project_uri = p.uri;
+      r.project_record_blake3 = recordCanonicalBlake3(p.rec);
+      r.experiment_id = e.rec.experiment_id;
+      r.experiment_uri = e.uri;
+      r.experiment_record_blake3 = recordCanonicalBlake3(e.rec);
+      r.checkpoint_id = cid;
+      r.created_at = ts;
+      r.checkpoint_seq = i;
+      r.global_step = i * 500;
+      r.step_bucket = stepBucket(r.global_step);
+      r.parent_checkpoint_uri = prev ? prev.uri : null;
+      r.parent_checkpoint_blake3 = prev ? recordCanonicalBlake3(prev.rec) : null;
+      r.parent_bundle_merkle_blake3 = prev ? prev.rec.bundle_merkle_blake3 : null;
+      delete r.publisher_delegation;
+    }, (r) => `/pub/common-knowledge/v1/checkpoints/chain-40-proj/${r.experiment_id}/${stepBucket(r.global_step)}/${r.checkpoint_id}.json`);
+    chain.push(c);
+  }
+
+  const domain = createCommonKnowledgeDomain({ maxPendingRecords: 256, maxPendingPerAuthor: 64, maxPendingPerHomeserver: 64 });
+  const st = domain.createEmptyState();
+  // Buffer all 40 checkpoints in reverse order BEFORE project & experiment arrive
+  for (let i = 39; i >= 0; i--) {
+    const r = domain.reduce(st, putEvt(chain[i]));
+    assert.equal(r.action, "pending_parent");
+  }
+  assert.equal(st.pending.size, 40);
+
+  domain.reduce(st, putEvt(p));
+  const resExp = domain.reduce(st, putEvt(e));
+  assert.equal(resExp.replayedAccepted?.length, 40, "all 40 chained checkpoints must reconcile in one cascade");
+  assert.equal(st.pending.size, 0, "zero checkpoints should remain stranded");
+  for (const c of chain) assert.equal(st.records.has(c.uri), true);
+});
+
+test("R2-5: per-author and per-homeserver pending quotas prevent orphan flood from evicting other authors", () => {
+  const [proj, , exp] = GOLDEN.public_records;
+  const domain = createCommonKnowledgeDomain({ maxPendingRecords: 32, maxPendingPerAuthor: 4, maxPendingPerHomeserver: 8 });
+  const st = domain.createEmptyState();
+
+  // Legitimate author Bob buffers 2 pending experiments on hsB
+  const bobExp1 = resignRecord(exp, 0x81, (r) => { r.experiment_id = encodeTimestampId(1_797_771_000_000_000); r.created_at = 1_797_771_000_000_000; }, (r) => `/pub/common-knowledge/v1/experiments/${r.project_slug}/${r.experiment_id}.json`);
+  const bobExp2 = resignRecord(exp, 0x81, (r) => { r.experiment_id = encodeTimestampId(1_797_771_001_000_000); r.created_at = 1_797_771_001_000_000; }, (r) => `/pub/common-knowledge/v1/experiments/${r.project_slug}/${r.experiment_id}.json`);
+  domain.reduce(st, putEvt(bobExp1, { cursor: 1n, homeserverKey: "hsB" }));
+  domain.reduce(st, putEvt(bobExp2, { cursor: 2n, homeserverKey: "hsB" }));
+
+  // Attacker Mallory floods 40 orphan experiments on hsM
+  for (let i = 0; i < 40; i++) {
+    const ts = 1_797_772_000_000_000 + i * 1_000_000;
+    const mal = resignRecord(exp, 0x82, (r) => { r.experiment_id = encodeTimestampId(ts); r.created_at = ts; }, (r) => `/pub/common-knowledge/v1/experiments/${r.project_slug}/${r.experiment_id}.json`);
+    domain.reduce(st, putEvt(mal, { cursor: BigInt(i + 1), homeserverKey: "hsM" }));
+  }
+
+  // Bob's 2 pending entries MUST survive intact; Mallory capped strictly at maxPendingPerAuthor = 4!
+  assert.equal(st.pending.has(bobExp1.uri), true, "flooding attacker must not evict Bob's pending entry 1");
+  assert.equal(st.pending.has(bobExp2.uri), true, "flooding attacker must not evict Bob's pending entry 2");
+  let malCount = 0;
+  for (const v of st.pending.values()) if (v.hsKey === "hsM") malCount += 1;
+  assert.equal(malCount, 4);
+  assert.equal(st.pending.size, 6);
+  assert.ok(st.pendingStats.evictedCapacity >= 36);
+  void proj;
+});
+
+test("R2-6b: runtime index.mjs and TypeScript index.d.ts export surface parity", async () => {
+  const mod = await import("../src/index.mjs");
+  const dts = readFileSync(resolve(REPO_ROOT, "packages/ck-indexer/src/index.d.ts"), "utf8");
+  const missing = [];
+  for (const name of Object.keys(mod)) {
+    const re = new RegExp(`\\bexport\\s+(?:const|function|class|type|interface)\\s+${name}\\b`);
+    if (!re.test(dts)) missing.push(name);
+  }
+  assert.deepEqual(missing, [], `missing index.d.ts declarations: ${missing.join(", ")}`);
+});

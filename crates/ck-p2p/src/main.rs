@@ -112,10 +112,23 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
                 ca_cert_path: fv("--ca-cert").map(PathBuf::from),
                 ..Default::default()
             };
+            let bt_timeout = fv("--bt-timeout-secs")
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map(Duration::from_secs)
+                        .map_err(|e| e2(&e))
+                })
+                .transpose()?
+                .unwrap_or_else(|| Duration::from_secs(DEFAULT_BT_DOWNLOAD_TIMEOUT_SECS));
             let bt_opts = BtFetchOptions {
                 dht_bootstrap: parse_csv_addrs::<SocketAddr>(fv("--dht-bootstrap"))?,
                 explicit_peers: parse_csv_addrs::<SocketAddrV4>(fv("--peers"))?,
                 worker_script: fv("--worker-script").map(PathBuf::from),
+                bt_download_timeout: bt_timeout,
+                node_policy: NodePrivacyPolicy {
+                    allow_private_ip_mirrors: has("--allow-private-mirror"),
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             let cli = HttpMirrorClient::new();
@@ -136,6 +149,7 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
             let reg = SeedingRegistry::load(&rp).map_err(ep)?;
             let np = NodePrivacyPolicy {
                 allow_seeding: has("--allow-seeding"),
+                allow_private_ip_mirrors: has("--allow-private-mirror"),
                 ..Default::default()
             };
             let sp = SeedingPolicy {

@@ -341,13 +341,23 @@ fn bep52_bep19_ssrf_streaming_staging_preflight_tls_and_faults() {
         assert!(verify_staging_exact_manifest(&extra, &[ent("a.tok16", 2)]).is_err());
     }
     use F::{AlwaysFlip, Corrupt0, DropEtag, DupCe, Oversized, Redirect, Status200, WeakEtag};
-    let flts = [
-        Corrupt0, Status200, DupCe, Oversized, DropEtag, WeakEtag, AlwaysFlip, Redirect,
-    ];
-    for flt in flts {
+    let zero_prog_flts = [Corrupt0, Status200, DupCe, Oversized, Redirect];
+    for flt in zero_prog_flts {
         let (s, st) = (srv(flt), tdir("flt"));
         let bad_r = go(&[s.base_url()], &st).is_err();
-        assert!(bad_r && fs::read_dir(st.join(".staging")).unwrap().count() == 0);
+        assert!(bad_r && !st.join("bundles").join(bid).exists());
+        assert_eq!(fs::read_dir(st.join(".staging")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&st);
+    }
+    // Faults that fail after verifying earlier files retain verified staging progress without promoting to bundles/.
+    let partial_prog_flts = [DropEtag, WeakEtag, AlwaysFlip];
+    for flt in partial_prog_flts {
+        let (s, st) = (srv(flt), tdir("flt_part"));
+        assert!(go(&[s.base_url()], &st).is_err());
+        assert!(!st.join("bundles").join(bid).exists());
+        // Retrying on the same store_root with a healthy mirror resumes cleanly and promotes!
+        go(&[srv_ok.base_url()], &st).unwrap();
+        assert!(st.join("bundles").join(bid).is_dir());
         let _ = fs::remove_dir_all(&st);
     }
     let (st_f, st_fb, rdir) = (tdir("flip"), tdir("fb"), tdir("res"));
@@ -1307,6 +1317,508 @@ fn bt_worker_transport_dispatch_and_live_dht_seeding_loop() {
     boot.shutdown();
 
     for d in [src, dry, st_auto, st_bt_ok, st_bt_bad] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn round2_bt_parity_ssrf_deadlines_persistent_resume_wire_budget_and_sbom() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let src = tdir("r2_src");
+    let tok: Vec<u8> = (0..22_000u32)
+        .flat_map(|i| ((i % 256) as u16).to_le_bytes())
+        .collect();
+    fs::write(src.join("meta.json"), br#"{"ok":true}"#).unwrap();
+    fs::write(src.join("tokens.tok16"), &tok).unwrap();
+    let pub_mir = HttpsMirrorDescriptor {
+        base_url: "https://mirror.example.org/ck/".into(),
+        bep19_webseed: true,
+        supports_range: true,
+    };
+    let pk = pack_directory(
+        &src,
+        Some(16_384),
+        "https://mirror.example.org/ck/b.torrent",
+        vec![pub_mir],
+    )
+    .unwrap();
+    let bt = pk.descriptor.transports.bittorrent_v2.as_ref().unwrap();
+    let worker = default_worker_script_path();
+    let dry = tdir("r2_dry");
+    let tp = dry.join("b.torrent");
+    fs::write(&tp, &pk.torrent_bytes).unwrap();
+
+    // R2-7 & R2-9: Rust-serialized LibtorrentIsolationConfig round-trips into ck_bt_worker.py
+    // in BOTH --zero-upload AND --seed modes with canonical listen_interfaces / injected_peers!
+    let peer = SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 6881);
+    let iso_dl = build_libtorrent_config(
+        &pk.descriptor,
+        &[peer],
+        &SeedingPolicy::default(),
+        &NodePrivacyPolicy::default(),
+    )
+    .unwrap();
+    let cp_dl = dry.join("cfg_dl.json");
+    fs::write(&cp_dl, serde_json::to_string_pretty(&iso_dl).unwrap()).unwrap();
+    let out_dl = Command::new("python3")
+        .args([
+            worker.to_str().unwrap(),
+            "--torrent",
+            tp.to_str().unwrap(),
+            "--dir",
+            dry.join("dl").to_str().unwrap(),
+            "--config",
+            cp_dl.to_str().unwrap(),
+            "--enable-dht=false",
+            "--zero-upload",
+            "--dry-run-config",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_dl.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_dl.stderr)
+    );
+    let j_dl: serde_json::Value = serde_json::from_slice(&out_dl.stdout).unwrap();
+    assert_eq!(
+        j_dl["peer_count"], 1,
+        "injected_peers must round-trip from Rust"
+    );
+    assert_eq!(j_dl["web_seed_count"], 1);
+    assert_eq!(j_dl["settings"]["listen_interfaces"], "127.0.0.1:0");
+    assert_eq!(j_dl["settings"]["unchoke_slots_limit"], 0);
+    assert_eq!(j_dl["settings"]["num_optimistic_unchoke_slots"], 0);
+    assert_eq!(j_dl["settings"]["upload_rate_limit"], 1);
+    assert_eq!(j_dl["settings"]["enable_incoming_tcp"], false);
+    assert_eq!(j_dl["settings"]["enable_incoming_utp"], false);
+    assert_eq!(j_dl["zero_upload_guards"]["reject_peer_requests"], true);
+    assert_eq!(j_dl["zero_upload_guards"]["max_uploads"], 0);
+
+    let iso_seed = build_libtorrent_config(
+        &pk.descriptor,
+        &[],
+        &SeedingPolicy {
+            enabled: true,
+            acknowledged_ip_exposure: true,
+            bt_listen_port: Some(6881),
+            ..Default::default()
+        },
+        &NodePrivacyPolicy {
+            allow_seeding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cp_seed = dry.join("cfg_seed.json");
+    fs::write(&cp_seed, serde_json::to_string_pretty(&iso_seed).unwrap()).unwrap();
+    let out_seed = Command::new("python3")
+        .args([
+            worker.to_str().unwrap(),
+            "--torrent",
+            tp.to_str().unwrap(),
+            "--dir",
+            dry.join("seed_dl").to_str().unwrap(),
+            "--config",
+            cp_seed.to_str().unwrap(),
+            "--enable-dht=false",
+            "--seed",
+            "--dry-run-config",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_seed.stderr)
+    );
+    let j_seed: serde_json::Value = serde_json::from_slice(&out_seed.stdout).unwrap();
+    assert_eq!(j_seed["settings"]["listen_interfaces"], "0.0.0.0:6881");
+    assert_eq!(j_seed["settings"]["unchoke_slots_limit"], 8);
+
+    // R2-7 P2: torrent with embedded announce tracker MUST be rejected by ck_bt_worker.py.
+    let mut tracked_raw = Vec::new();
+    tracked_raw.extend_from_slice(b"d8:announce24:http://tracker.invalid/a");
+    tracked_raw.extend_from_slice(&pk.torrent_bytes[1..]);
+    let tracked_tp = dry.join("tracked.torrent");
+    fs::write(&tracked_tp, &tracked_raw).unwrap();
+    assert!(!Command::new("python3")
+        .args([
+            worker.to_str().unwrap(),
+            "--torrent",
+            tracked_tp.to_str().unwrap(),
+            "--dir",
+            dry.join("dl_tr").to_str().unwrap(),
+            "--config",
+            cp_dl.to_str().unwrap(),
+            "--enable-dht=false",
+            "--zero-upload",
+            "--dry-run-config",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // R2-8: WebSeed SSRF enforcement in BOTH build_libtorrent_config AND ck_bt_worker.py!
+    let mut d_priv = pk.descriptor.clone();
+    d_priv.transports.https_mirrors = vec![HttpsMirrorDescriptor {
+        base_url: "https://127.0.0.1/private/".into(),
+        bep19_webseed: true,
+        supports_range: true,
+    }];
+    assert!(matches!(
+        build_libtorrent_config(
+            &d_priv,
+            &[peer],
+            &SeedingPolicy::default(),
+            &NodePrivacyPolicy::default(),
+        ),
+        Err(P2pError::Ssrf(_))
+    ));
+    let mut bad_ws_json: serde_json::Value = serde_json::to_value(&iso_dl).unwrap();
+    bad_ws_json["web_seeds"] = serde_json::json!(["https://192.168.1.10/ck/"]);
+    let cp_bad_ws = dry.join("cfg_bad_ws.json");
+    fs::write(&cp_bad_ws, serde_json::to_string(&bad_ws_json).unwrap()).unwrap();
+    assert!(!Command::new("python3")
+        .args([
+            worker.to_str().unwrap(),
+            "--torrent",
+            tp.to_str().unwrap(),
+            "--dir",
+            dry.join("dl_ws").to_str().unwrap(),
+            "--config",
+            cp_bad_ws.to_str().unwrap(),
+            "--enable-dht=false",
+            "--zero-upload",
+            "--dry-run-config",
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // R2-10: Host-side BT subprocess deadline kills & reaps hung worker cleanly!
+    let mock_hang = dry.join("mock_hang.py");
+    fs::write(
+        &mock_hang,
+        "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n",
+    )
+    .unwrap();
+    let st_hang = tdir("r2_bt_hang");
+    let cli = HttpMirrorClient::new();
+    let pc = pcfg(None);
+    let t0 = Instant::now();
+    let hang_res = fetch_verified_bundle_with_transport(
+        &pk.descriptor,
+        Some(&pk.torrent_bytes),
+        &st_hang,
+        FetchTransport::Bt,
+        &pc,
+        &BtFetchOptions {
+            explicit_peers: vec![peer],
+            worker_script: Some(mock_hang),
+            bt_download_timeout: Duration::from_millis(250),
+            ..Default::default()
+        },
+        &cli,
+    );
+    assert!(matches!(hang_res, Err(P2pError::RangeProtocol(_))));
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "host must kill hung BT worker promptly at bt_download_timeout"
+    );
+
+    // R2-11: Persistent seed loop with max_cycles: None runs >= 2 cycles & revalidates tampered bundle!
+    let mut boot = ck_dht::CkDhtNode::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        ck_dht::DhtPrivacyConfig {
+            serve_dht: true,
+            announce_peer: false,
+            publish_pkarr: false,
+        },
+    )
+    .unwrap();
+    let boot_addr = boot.local_addr();
+    let srv_ok_seed =
+        LocalRangeMirrorServer::start_bundle_dir(&src, &pk.descriptor.info_name, F::Ok).unwrap();
+    let mut d_seed = pk.descriptor.clone();
+    d_seed.transports.https_mirrors = vec![HttpsMirrorDescriptor {
+        base_url: srv_ok_seed.base_url(),
+        bep19_webseed: true,
+        supports_range: true,
+    }];
+    let st_seed = tdir("r2_seed_store");
+    let vdir =
+        fetch_verified_bundle(&d_seed, Some(&pk.torrent_bytes), &st_seed, &pc, &cli).unwrap();
+    let mut reg = SeedingRegistry::default();
+    let np_on = NodePrivacyPolicy {
+        allow_seeding: true,
+        ..Default::default()
+    };
+    reg.add_bundle(&d_seed, &vdir, 6891, true, &np_on).unwrap();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let reps = run_seeding_loop(
+        &reg,
+        &SeedLoopConfig {
+            dht_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            dht_bootstrap: vec![boot_addr],
+            node_policy: np_on.clone(),
+            seeding_policy: SeedingPolicy {
+                enabled: true,
+                acknowledged_ip_exposure: true,
+                announce_peer: true,
+                ..Default::default()
+            },
+            announce_interval: Duration::from_millis(45),
+            max_cycles: None,
+            max_duration: Some(Duration::from_millis(170)),
+            stop_flag: Some(stop_flag),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        reps.len() >= 2,
+        "persistent seed loop with max_cycles=None must run multiple cycles, got {}",
+        reps.len()
+    );
+    // Tampering with verified_dir after registration MUST be caught at announce time!
+    fs::write(vdir.join("meta.json"), br#"{"tampered":true}"#).unwrap();
+    let bad_rep = run_seeding_loop(
+        &reg,
+        &SeedLoopConfig {
+            dht_bind_addr: "127.0.0.1:0".parse().unwrap(),
+            dht_bootstrap: vec![boot_addr],
+            node_policy: np_on,
+            seeding_policy: SeedingPolicy {
+                enabled: true,
+                acknowledged_ip_exposure: true,
+                announce_peer: true,
+                ..Default::default()
+            },
+            max_cycles: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(bad_rep[0].announced.is_empty());
+    assert!(bad_rep[0].failed.contains_key(&d_seed.bundle_merkle_blake3));
+    boot.shutdown();
+
+    // R2-12: Persistent bundle-level crash/retry resume (.part + .part.json)!
+    let nm = &pk.descriptor.info_name;
+    let srv_corrupt_p1 =
+        LocalRangeMirrorServer::start_bundle_dir(&src, nm, F::CorruptPiece1).unwrap();
+    let srv_ok_resume = LocalRangeMirrorServer::start_bundle_dir(&src, nm, F::Ok).unwrap();
+    let st_resume = tdir("r2_bundle_resume");
+    let mut d_fail1 = pk.descriptor.clone();
+    d_fail1.transports.https_mirrors = vec![HttpsMirrorDescriptor {
+        base_url: srv_corrupt_p1.base_url(),
+        bep19_webseed: true,
+        supports_range: true,
+    }];
+    assert!(
+        fetch_verified_bundle(&d_fail1, Some(&pk.torrent_bytes), &st_resume, &pc, &cli).is_err()
+    );
+    let staging_dir = st_resume
+        .join(".staging")
+        .join(&pk.descriptor.bundle_merkle_blake3);
+    assert!(
+        staging_dir.join(".part.json").is_file(),
+        ".part.json must persist on partial failure"
+    );
+    assert!(
+        staging_dir.join("meta.json").is_file(),
+        "verified completed file must persist"
+    );
+    assert!(
+        staging_dir.join("tokens.tok16.part").is_file(),
+        "verified .part prefix must persist"
+    );
+    // Second fetch_verified_bundle on SAME store_root resumes and fetches ONLY remaining pieces (2 requests: piece 1 + piece 2)!
+    let mut d_retry = pk.descriptor.clone();
+    d_retry.transports.https_mirrors = vec![HttpsMirrorDescriptor {
+        base_url: srv_ok_resume.base_url(),
+        bep19_webseed: true,
+        supports_range: true,
+    }];
+    let resumed_dir =
+        fetch_verified_bundle(&d_retry, Some(&pk.torrent_bytes), &st_resume, &pc, &cli).unwrap();
+    assert_eq!(fs::read(resumed_dir.join("tokens.tok16")).unwrap(), tok);
+    assert_eq!(
+        srv_ok_resume.request_count(),
+        2,
+        "retry must skip verified meta.json and verified piece 0 of tokens.tok16"
+    );
+
+    // R2-13: Oversized 302/500 error body counts against 1.5x wire-byte budget!
+    let l_budget = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_budget = l_budget.local_addr().unwrap();
+    let h_budget = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l_budget.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let big = vec![b'X'; 40_000];
+            let hdr = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                big.len()
+            );
+            let _ = s.write_all(hdr.as_bytes());
+            let _ = s.write_all(&big);
+        }
+    });
+    let mut d_err_b = pk.descriptor.clone();
+    d_err_b.transports.https_mirrors = vec![HttpsMirrorDescriptor {
+        base_url: format!("http://{addr_budget}/"),
+        bep19_webseed: true,
+        supports_range: true,
+    }];
+    let me = pk
+        .descriptor
+        .files
+        .iter()
+        .find(|f| f.relative_path == "meta.json")
+        .unwrap();
+    let err_b = download_file_resumable(
+        &d_err_b,
+        me,
+        None,
+        &dry.join("err_budget.json"),
+        None,
+        &pc,
+        &cli,
+    )
+    .unwrap_err();
+    assert!(
+        err_b.to_string().contains("1.5x"),
+        "500 error body > 1.5x budget must trip budget error, got: {err_b}"
+    );
+    let _ = h_budget.join();
+
+    // R2-14a: Overall Instant deadline defeats slowloris byte-dripper!
+    let l_slow = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_slow = l_slow.local_addr().unwrap();
+    let stop_slow = Arc::new(AtomicBool::new(false));
+    let stop_slow_c = stop_slow.clone();
+    let h_slow = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l_slow.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            for b in b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\r\nABCD" {
+                if stop_slow_c.load(Ordering::Relaxed) || s.write_all(&[*b]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        }
+    });
+    let mut slow_cfg = pcfg(None);
+    slow_cfg.timeout = Duration::from_millis(180);
+    let t_slow = Instant::now();
+    assert!(cli
+        .fetch_range(&format!("http://{addr_slow}/x"), 0, 3, 4, None, &slow_cfg)
+        .is_err());
+    stop_slow.store(true, Ordering::Relaxed);
+    assert!(t_slow.elapsed() < Duration::from_secs(2));
+    let _ = h_slow.join();
+
+    // R2-14b: Keep-alive discards connection when server appends prequeued unsolicited bytes!
+    let l_smug = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_smug = l_smug.local_addr().unwrap();
+    let h_smug = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut s, _)) = l_smug.accept() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nETag: \"v1\"\r\nConnection: keep-alive\r\n\r\nABCDEXTRA_PREQUEUED";
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        }
+    });
+    let cli_smug = HttpMirrorClient::new();
+    let _ = cli_smug
+        .fetch_range(&format!("http://{addr_smug}/x"), 0, 3, 4, None, &pc)
+        .unwrap();
+    let _ = cli_smug
+        .fetch_range(&format!("http://{addr_smug}/x"), 0, 3, 4, None, &pc)
+        .unwrap();
+    assert_eq!(
+        cli_smug.connections_opened(),
+        2,
+        "connection with prequeued unsolicited bytes must NOT be pooled/reused"
+    );
+    let _ = h_smug.join();
+
+    // R2-14c: SSRF IP blocks 192.0.0.0/24 and 192.88.99.0/24 + cross-origin redirect rejects pinned ETag!
+    assert!(!is_public_unicast_ip("192.0.0.1".parse().unwrap()));
+    assert!(!is_public_unicast_ip("192.88.99.1".parse().unwrap()));
+    let l_xorig2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_xorig2 = l_xorig2.local_addr().unwrap();
+    let l_xorig1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_xorig1 = l_xorig1.local_addr().unwrap();
+    let h_xorig1 = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l_xorig1.accept() {
+            let mut req = [0u8; 1024];
+            let _ = s.read(&mut req);
+            let r = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{addr_xorig2}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(r.as_bytes());
+        }
+    });
+    let xorig_err = cli
+        .fetch_range(
+            &format!("http://{addr_xorig1}/start"),
+            0,
+            3,
+            4,
+            Some("\"pinned-etag\""),
+            &pc,
+        )
+        .unwrap_err();
+    assert!(matches!(xorig_err, P2pError::EtagPreconditionFailed(_)));
+    let _ = h_xorig1.join();
+    drop(l_xorig2);
+
+    // R2-15: ck-p2p role-aware CycloneDX 1.6 SBOM validation rejects GPL-3.0-only!
+    let sbom_dir = tdir("r2_sbom");
+    let gpl_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"bad-pkg","licenses":[{"expression":"GPL-3.0-only"}]}]}"#;
+    let gpl_path = sbom_dir.join("sbom.json");
+    fs::write(&gpl_path, gpl_sbom).unwrap();
+    let gpl_entry = BundleFileEntry {
+        relative_path: "sbom.json".into(),
+        role: "sbom_cyclonedx".into(),
+        media_type: "application/vnd.cyclonedx+json".into(),
+        byte_length: gpl_sbom.len() as u64,
+        sha256: "0".repeat(64),
+        blake3: "0".repeat(64),
+        pieces_root: None,
+    };
+    assert!(verify_artifact_file_streaming(&gpl_path, &gpl_entry).is_err());
+
+    let ok_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"good-pkg","licenses":[{"expression":"Apache-2.0"}]}]}"#;
+    let ok_path = sbom_dir.join("ok.json");
+    fs::write(&ok_path, ok_sbom).unwrap();
+    let ok_entry = BundleFileEntry {
+        relative_path: "ok.json".into(),
+        role: "sbom_cyclonedx".into(),
+        media_type: "application/vnd.cyclonedx+json".into(),
+        byte_length: ok_sbom.len() as u64,
+        sha256: "0".repeat(64),
+        blake3: "0".repeat(64),
+        pieces_root: None,
+    };
+    verify_artifact_file_streaming(&ok_path, &ok_entry).unwrap();
+
+    let _ = bt;
+    for d in [src, dry, st_hang, st_seed, st_resume, sbom_dir] {
         let _ = fs::remove_dir_all(d);
     }
 }

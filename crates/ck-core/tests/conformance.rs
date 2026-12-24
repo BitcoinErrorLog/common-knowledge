@@ -715,5 +715,63 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
         std::os::unix::fs::symlink(&ok_e5, &sym).unwrap();
         assert!(validate_artifact_file(&sym, "link.safetensors", ok_e5_b.len() as u64).is_err());
     }
+
+    // 4. Role-aware CycloneDX 1.6 SBOM license validation (OL9 Ring 2 allowlist + Ring 3 vendor ban).
+    let ok_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"rustls","licenses":[{"expression":"Apache-2.0 OR MIT"}]},{"name":"blake3","licenses":[{"license":{"id":"Apache-2.0"}}]}]}"#;
+    let sbom_ok_p = tmp.join("sbom.cdx.json");
+    fs::write(&sbom_ok_p, ok_sbom).unwrap();
+    ck_core::validators::validate_artifact_file_with_role(
+        &sbom_ok_p,
+        "sbom.cdx.json",
+        ok_sbom.len() as u64,
+        Some("sbom_cyclonedx"),
+    )
+    .unwrap();
+
+    let bad_sboms: &[(&str, &[u8])] = &[
+        (
+            "gpl.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"copyleft","licenses":[{"expression":"GPL-3.0-only"}]}]}"#,
+        ),
+        (
+            "mpl.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"weakcopyleft","licenses":[{"license":{"id":"MPL-2.0"}}]}]}"#,
+        ),
+        (
+            "nc.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"noncomm","licenses":[{"expression":"CC-BY-NC-4.0"}]}]}"#,
+        ),
+        (
+            "nvidia.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"nvidia-cublas-cu12","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "missing_lic.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"unlicensed"}]}"#,
+        ),
+        (
+            "bad_ver.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"name":"x","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "empty_comps.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[]}"#,
+        ),
+    ];
+    for (fname, raw) in bad_sboms {
+        let p = tmp.join(fname);
+        fs::write(&p, raw).unwrap();
+        assert!(
+            ck_core::validators::validate_artifact_file_with_role(
+                &p,
+                fname,
+                raw.len() as u64,
+                Some("sbom_cyclonedx"),
+            )
+            .is_err(),
+            "CycloneDX SBOM '{fname}' must fail closed"
+        );
+    }
+
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -4,7 +4,7 @@
 //! CSPRNG atomic staging with exact manifest walk, unified `ck-core` format validation,
 //! non-destructive resumable retries with `1.5x` byte budget, and local loopback HTTP `Range` server.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -12,12 +12,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ck_core::paths::{compute_bundle_merkle_blake3, validate_relative_path};
-use ck_core::validators::{open_regular_nofollow, validate_artifact_file};
+use ck_core::validators::{open_regular_nofollow, validate_artifact_file_with_role};
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, ServerName};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::bep52::{
@@ -34,18 +35,33 @@ pub const MAX_URL_LEN: usize = 2_048;
 pub const MAX_REDIRECTS: usize = 3;
 pub const MIRROR_QUARANTINE_THRESHOLD: usize = 3;
 pub const MAX_HTTP_HEADER_BYTES: usize = 16_384;
+pub const MAX_BUNDLE_FILES: usize = 4_096;
+pub const MAX_HTTPS_MIRRORS: usize = 16;
+pub const MAX_CUSTOM_CA_PEM_BYTES: usize = 1_048_576;
 pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const PART_MANIFEST_FILE: &str = ".part.json";
+const PART_MANIFEST_SCHEMA: &str = "common-knowledge.part-progress.v1";
 const STREAM_BUF: usize = 65_536;
 const MAX_POOLED_CONNS: usize = 16;
 const UNIQ_HDRS: &str =
     "content-length content-range content-encoding transfer-encoding etag location";
 
 type Res<T> = Result<T, P2pError>;
-type HttpResp = (u16, HashMap<String, String>, Vec<u8>, bool);
+type HttpResp = (u16, HashMap<String, String>, Vec<u8>, bool, u64);
+type PooledResp = Result<(u16, HashMap<String, String>, Vec<u8>, u64), (P2pError, u64)>;
+type TrackedRangeResp = Result<(Vec<u8>, Option<String>, u64), (P2pError, u64)>;
 type Root = (String, PathBuf);
 type PoolKey = (String, String, u16, SocketAddr, Option<PathBuf>);
 type DlTgt<'a> = (&'a str, &'a Path, &'a BundleFileEntry, Option<&'a [String]>);
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PartProgressManifest {
+    schema: String,
+    bundle_merkle_blake3: String,
+    piece_length: usize,
+    files: BTreeMap<String, Vec<usize>>,
+}
 
 fn strong_etag(et: &str) -> bool {
     let s = et.trim();
@@ -92,7 +108,8 @@ pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
                 || (a == 100 && (64..=127).contains(&b))
                 || (a == 169 && b == 254)
                 || (a == 172 && (16..=31).contains(&b))
-                || (a == 192 && (b == 168 || (b == 0 && matches!(c, 0 | 2))))
+                || (a == 192
+                    && (b == 168 || (b == 0 && matches!(c, 0 | 2)) || (b == 88 && c == 99)))
                 || (a == 198 && (matches!(b, 18 | 19) || (b == 51 && c == 100)))
                 || (a == 203 && b == 0 && c == 113);
             !blk
@@ -164,6 +181,12 @@ enum ConnStream {
 }
 
 impl ConnStream {
+    fn tcp_ref(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s) => s,
+            Self::Tls(s) => s.get_ref(),
+        }
+    }
     fn set_timeout(&mut self, timeout: Duration) -> io::Result<()> {
         let tcp = match self {
             Self::Plain(s) => s,
@@ -171,6 +194,22 @@ impl ConnStream {
         };
         tcp.set_read_timeout(Some(timeout))?;
         tcp.set_write_timeout(Some(timeout))
+    }
+    fn has_unread_or_closed(&self) -> bool {
+        let tcp = self.tcp_ref();
+        if tcp.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let mut probe = [0u8; 1];
+        let dirty = match tcp.peek(&mut probe) {
+            Ok(_) => true, // 0 => EOF closed, >0 => unsolicited prequeued bytes
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+            Err(_) => true,
+        };
+        if tcp.set_nonblocking(false).is_err() {
+            return true;
+        }
+        dirty
     }
 }
 
@@ -198,12 +237,29 @@ impl Write for ConnStream {
     }
 }
 
+fn remaining_deadline(deadline: Instant) -> Res<Duration> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    ok_e(!rem.is_zero(), R, "request deadline exceeded")?;
+    Ok(rem)
+}
+
 fn build_tls_client_config(ca_cert_path: Option<&Path>) -> Res<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     if let Some(ca_path) = ca_cert_path {
-        let (mut f, _) = open_regular_nofollow(ca_path).map_err(|e| R(format!("ca cert: {e}")))?;
+        let (f, tot) = open_regular_nofollow(ca_path).map_err(|e| R(format!("ca cert: {e}")))?;
+        ok_e(
+            tot <= MAX_CUSTOM_CA_PEM_BYTES as u64,
+            R,
+            "ca_cert_path exceeds 1 MiB cap",
+        )?;
         let mut pem_bytes = Vec::new();
-        f.read_to_end(&mut pem_bytes)?;
+        f.take(MAX_CUSTOM_CA_PEM_BYTES as u64 + 1)
+            .read_to_end(&mut pem_bytes)?;
+        ok_e(
+            pem_bytes.len() <= MAX_CUSTOM_CA_PEM_BYTES,
+            R,
+            "ca_cert_path exceeds 1 MiB cap",
+        )?;
         let mut added = 0usize;
         for cert in CertificateDer::pem_slice_iter(&pem_bytes) {
             let der = cert.map_err(|e| R(format!("invalid PEM CA cert: {e}")))?;
@@ -272,10 +328,13 @@ impl HttpMirrorClient {
         p: &ParsedUrl,
         addr: SocketAddr,
         cfg: &MirrorFetchConfig,
+        deadline: Instant,
     ) -> Res<BufReader<ConnStream>> {
-        let tcp = TcpStream::connect_timeout(&addr, cfg.timeout)?;
-        tcp.set_read_timeout(Some(cfg.timeout))?;
-        tcp.set_write_timeout(Some(cfg.timeout))?;
+        let rem = remaining_deadline(deadline)?;
+        let tcp = TcpStream::connect_timeout(&addr, rem)?;
+        let rem = remaining_deadline(deadline)?;
+        tcp.set_read_timeout(Some(rem))?;
+        tcp.set_write_timeout(Some(rem))?;
         let _ = tcp.set_nodelay(true);
         let stream = if p.scheme == "https" {
             let tls_cfg = self.tls_config(cfg.ca_cert_path.as_deref())?;
@@ -291,6 +350,7 @@ impl HttpMirrorClient {
         Ok(BufReader::new(stream))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_req_pooled(
         &self,
         p: &ParsedUrl,
@@ -298,7 +358,9 @@ impl HttpMirrorClient {
         (s, e, elen): (u64, u64, usize),
         et: Option<&str>,
         cfg: &MirrorFetchConfig,
-    ) -> Res<(u16, HashMap<String, String>, Vec<u8>)> {
+        deadline: Instant,
+        wire_budget: Option<u64>,
+    ) -> PooledResp {
         let (lp, rp) = if p.host.contains(':') {
             ("[", "]")
         } else {
@@ -328,29 +390,50 @@ impl HttpMirrorClient {
         );
         let pooled = self.pool.lock().unwrap().remove(&key);
         if let Some(mut br) = pooled {
-            if br.get_mut().set_timeout(cfg.timeout).is_ok()
-                && br.get_mut().write_all(req.as_bytes()).is_ok()
-                && br.get_mut().flush().is_ok()
-            {
-                if let Ok((st, hdrs, body, reusable)) = read_http_resp(&mut br, elen) {
-                    if reusable {
-                        self.store_pooled(key, br);
+            let clean = br.buffer().is_empty() && !br.get_ref().has_unread_or_closed();
+            if clean {
+                if let Ok(rem) = remaining_deadline(deadline) {
+                    if br.get_mut().set_timeout(rem).is_ok()
+                        && br.get_mut().write_all(req.as_bytes()).is_ok()
+                        && br.get_mut().flush().is_ok()
+                    {
+                        if let Ok((st, hdrs, body, reusable, wb)) =
+                            read_http_resp_deadline(&mut br, elen, deadline, wire_budget)
+                        {
+                            if reusable && br.buffer().is_empty() {
+                                self.store_pooled(key, br);
+                            }
+                            return Ok((st, hdrs, body, wb));
+                        }
                     }
-                    return Ok((st, hdrs, body));
                 }
             }
         }
-        let mut br = self.open_conn(p, addr, cfg)?;
-        br.get_mut().write_all(req.as_bytes())?;
-        br.get_mut().flush()?;
-        let (st, hdrs, body, reusable) = read_http_resp(&mut br, elen)?;
-        if reusable {
+        let mut br = self
+            .open_conn(p, addr, cfg, deadline)
+            .map_err(|err| (err, 0))?;
+        let rem = remaining_deadline(deadline).map_err(|err| (err, 0))?;
+        br.get_mut()
+            .set_timeout(rem)
+            .map_err(|err| (P2pError::from(err), 0))?;
+        br.get_mut()
+            .write_all(req.as_bytes())
+            .map_err(|err| (P2pError::from(err), 0))?;
+        br.get_mut()
+            .flush()
+            .map_err(|err| (P2pError::from(err), 0))?;
+        let (st, hdrs, body, reusable, wb) =
+            read_http_resp_deadline(&mut br, elen, deadline, wire_budget)?;
+        if reusable && br.buffer().is_empty() {
             self.store_pooled(key, br);
         }
-        Ok((st, hdrs, body))
+        Ok((st, hdrs, body, wb))
     }
 
     fn store_pooled(&self, key: PoolKey, br: BufReader<ConnStream>) {
+        if !br.buffer().is_empty() || br.get_ref().has_unread_or_closed() {
+            return;
+        }
         let mut pool = self.pool.lock().unwrap();
         if pool.len() >= MAX_POOLED_CONNS && !pool.contains_key(&key) {
             if let Some(evict) = pool.keys().next().cloned() {
@@ -369,28 +452,89 @@ impl HttpMirrorClient {
         pin_et: Option<&str>,
         cfg: &MirrorFetchConfig,
     ) -> Result<(Vec<u8>, Option<String>), P2pError> {
+        self.fetch_range_tracked(url, s, e, total, pin_et, cfg, None)
+            .map(|(body, et, _)| (body, et))
+            .map_err(|(err, _)| err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_range_tracked(
+        &self,
+        url: &str,
+        s: u64,
+        e: u64,
+        total: u64,
+        pin_et: Option<&str>,
+        cfg: &MirrorFetchConfig,
+        wire_budget: Option<u64>,
+    ) -> TrackedRangeResp {
         let diff = e.checked_sub(s).and_then(|d| d.checked_add(1));
-        let elen = some_e(diff.and_then(|n| usize::try_from(n).ok()), R, "range")?;
+        let elen = some_e(diff.and_then(|n| usize::try_from(n).ok()), R, "range")
+            .map_err(|err| (err, 0))?;
         let bad_et =
             pin_et.is_some_and(|et| !strong_etag(et) || et.bytes().any(|b| b < 0x20 || b == 0x7F));
-        ok_e(!bad_et, R, "bad ETag")?;
+        ok_e(!bad_et, R, "bad ETag").map_err(|err| (err, 0))?;
+        let deadline = Instant::now() + cfg.timeout;
         let (mut cur, mut was_https, ap) = (url.to_owned(), false, cfg.allow_private_mirror);
+        let mut orig_origin: Option<(String, String, u16)> = None;
+        let mut total_wire = 0u64;
         for hop in 0..=MAX_REDIRECTS {
-            let p = parse_and_validate_url(&cur, ap)?;
-            ok_e(!was_https || p.scheme == "https", S, "https downgrade")?;
+            if let Err(err) = remaining_deadline(deadline) {
+                return Err((err, total_wire));
+            }
+            let p = parse_and_validate_url(&cur, ap).map_err(|err| (err, total_wire))?;
+            ok_e(!was_https || p.scheme == "https", S, "https downgrade")
+                .map_err(|err| (err, total_wire))?;
             was_https |= p.scheme == "https";
-            let addr = resolve_and_pin_ip(&p.host, p.port, ap)?;
+            let cur_origin = (p.scheme.clone(), p.host.clone(), p.port);
+            let is_cross_origin = match &orig_origin {
+                None => {
+                    orig_origin = Some(cur_origin);
+                    false
+                }
+                Some(orig) => orig != &cur_origin,
+            };
+            if is_cross_origin && pin_et.is_some() {
+                return Err((
+                    E("cross-origin redirect invalidates pinned ETag".into()),
+                    total_wire,
+                ));
+            }
+            let req_et = if is_cross_origin { None } else { pin_et };
+            let addr = resolve_and_pin_ip(&p.host, p.port, ap).map_err(|err| (err, total_wire))?;
             self.requests_attempted.fetch_add(1, Ordering::SeqCst);
-            let (st, hdrs, body) = self.send_req_pooled(&p, addr, (s, e, elen), pin_et, cfg)?;
+            let hop_budget = wire_budget.map(|b| b.saturating_sub(total_wire));
+            let (st, hdrs, body, wb) = match self.send_req_pooled(
+                &p,
+                addr,
+                (s, e, elen),
+                req_et,
+                cfg,
+                deadline,
+                hop_budget,
+            ) {
+                Ok(v) => v,
+                Err((err, wb)) => {
+                    total_wire = total_wire.saturating_add(wb);
+                    return Err((err, total_wire));
+                }
+            };
+            total_wire = total_wire.saturating_add(wb);
+            if let Some(b) = wire_budget {
+                if total_wire > b {
+                    return Err((R("1.5x download byte budget exceeded".into()), total_wire));
+                }
+            }
             if matches!(st, 301 | 302 | 303 | 307 | 308) {
-                ok_e(hop < MAX_REDIRECTS, R, "redirects")?;
-                let loc = some_e(hdrs.get("location"), R, "Location")?;
+                ok_e(hop < MAX_REDIRECTS, R, "redirects").map_err(|err| (err, total_wire))?;
+                let loc =
+                    some_e(hdrs.get("location"), R, "Location").map_err(|err| (err, total_wire))?;
                 let rok = loc.starts_with("https://") || (!was_https && ap);
-                ok_e(rok, S, "redir")?;
+                ok_e(rok, S, "redir").map_err(|err| (err, total_wire))?;
                 cur = loc.clone();
                 continue;
             }
-            ok_e(st != 412, E, "412")?;
+            ok_e(st != 412, E, "412").map_err(|err| (err, total_wire))?;
             let ce = hdrs.get("content-encoding");
             let ce_ok = ce.is_none_or(|v| v.eq_ignore_ascii_case("identity"));
             let exp_cr = format!("bytes {s}-{e}/{total}");
@@ -398,22 +542,37 @@ impl HttpMirrorClient {
             let cl_ok = hdrs.get("content-length").and_then(|v| v.parse().ok()) == Some(elen);
             let ok =
                 st == 206 && !hdrs.contains_key("transfer-encoding") && ce_ok && cr_ok && cl_ok;
-            ok_e(ok && body.len() == elen, R, "206/headers/body")?;
+            ok_e(ok && body.len() == elen, R, "206/headers/body")
+                .map_err(|err| (err, total_wire))?;
             let et = hdrs.get("etag").cloned();
-            if let Some(pin) = pin_et {
-                let got = some_e(et.as_deref(), E, "ETag missing")?;
-                ok_e(strong_etag(got) && got == pin, E, "ETag changed")?;
+            if let Some(pin) = req_et {
+                let got =
+                    some_e(et.as_deref(), E, "ETag missing").map_err(|err| (err, total_wire))?;
+                ok_e(strong_etag(got) && got == pin, E, "ETag changed")
+                    .map_err(|err| (err, total_wire))?;
             }
-            return Ok((body, et));
+            return Ok((body, et, total_wire));
         }
-        Err(R("redirect loop".into()))
+        Err((R("redirect loop".into()), total_wire))
     }
 }
 
-fn read_cap<R: Read>(r: &mut BufReader<R>, d: &[u8], cap: usize, out: &mut Vec<u8>) -> Res<bool> {
+fn read_cap_deadline(
+    r: &mut BufReader<ConnStream>,
+    d: &[u8],
+    cap: usize,
+    deadline: Instant,
+    out: &mut Vec<u8>,
+) -> Result<bool, (P2pError, u64)> {
     out.clear();
     loop {
-        let av = r.fill_buf()?;
+        let rem = remaining_deadline(deadline).map_err(|e| (e, out.len() as u64))?;
+        r.get_mut()
+            .set_timeout(rem)
+            .map_err(|e| (P2pError::from(e), out.len() as u64))?;
+        let av = r
+            .fill_buf()
+            .map_err(|e| (P2pError::from(e), out.len() as u64))?;
         if av.is_empty() {
             return Ok(!out.is_empty());
         }
@@ -423,71 +582,276 @@ fn read_cap<R: Read>(r: &mut BufReader<R>, d: &[u8], cap: usize, out: &mut Vec<u
             out.ends_with(d)
         });
         r.consume(hit.map_or(take, |i| i + 1));
-        ok_e(
-            out.len() <= cap,
-            if d.len() == 1 { I } else { self::R },
-            "cap",
-        )?;
+        if out.len() > cap {
+            let err = if d.len() == 1 {
+                I("cap".into())
+            } else {
+                R("cap".into())
+            };
+            return Err((err, out.len() as u64));
+        }
         if hit.is_some() {
             return Ok(true);
         }
     }
 }
 
-fn read_http_resp<R: Read>(r: &mut BufReader<R>, max_body: usize) -> Result<HttpResp, P2pError> {
+fn read_exact_deadline(
+    r: &mut BufReader<ConnStream>,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, (P2pError, usize)> {
+    let mut got = 0usize;
+    while got < buf.len() {
+        let rem = remaining_deadline(deadline).map_err(|e| (e, got))?;
+        r.get_mut()
+            .set_timeout(rem)
+            .map_err(|e| (P2pError::from(e), got))?;
+        let n = r
+            .read(&mut buf[got..])
+            .map_err(|e| (P2pError::from(e), got))?;
+        if n == 0 {
+            return Err((R("unexpected EOF reading response body".into()), got));
+        }
+        got += n;
+    }
+    Ok(got)
+}
+
+fn read_http_resp_deadline(
+    r: &mut BufReader<ConnStream>,
+    max_body: usize,
+    deadline: Instant,
+    wire_budget: Option<u64>,
+) -> Result<HttpResp, (P2pError, u64)> {
     let mut hb = Vec::new();
-    let got = read_cap(r, b"\r\n\r\n", MAX_HTTP_HEADER_BYTES, &mut hb)?;
-    ok_e(got && hb.ends_with(b"\r\n\r\n"), self::R, "hdr EOF")?;
-    let txt = std::str::from_utf8(&hb[..hb.len() - 4]).map_err(|_| self::R("UTF-8".into()))?;
+    let got = read_cap_deadline(r, b"\r\n\r\n", MAX_HTTP_HEADER_BYTES, deadline, &mut hb)?;
+    let hdr_bytes = hb.len() as u64;
+    if let Some(b) = wire_budget {
+        if hdr_bytes > b {
+            return Err((R("1.5x download byte budget exceeded".into()), hdr_bytes));
+        }
+    }
+    ok_e(got && hb.ends_with(b"\r\n\r\n"), self::R, "hdr EOF").map_err(|e| (e, hdr_bytes))?;
+    let txt = std::str::from_utf8(&hb[..hb.len() - 4])
+        .map_err(|_| (self::R("UTF-8".into()), hdr_bytes))?;
     let mut ls = txt.split("\r\n");
     let bad_ctl = |s: &str| s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F);
-    let stl = some_e(ls.next(), self::R, "status")?;
-    ok_e(!bad_ctl(stl), self::R, "status CTL")?;
+    let stl = some_e(ls.next(), self::R, "status").map_err(|e| (e, hdr_bytes))?;
+    ok_e(!bad_ctl(stl), self::R, "status CTL").map_err(|e| (e, hdr_bytes))?;
     let mut parts = stl.split_whitespace();
-    let ver = some_e(parts.next(), self::R, "http version")?;
-    ok_e(ver == "HTTP/1.1" || ver == "HTTP/1.0", self::R, "version")?;
-    let status: u16 = some_e(parts.next().and_then(|c| c.parse().ok()), self::R, "status")?;
+    let ver = some_e(parts.next(), self::R, "http version").map_err(|e| (e, hdr_bytes))?;
+    ok_e(ver == "HTTP/1.1" || ver == "HTTP/1.0", self::R, "version").map_err(|e| (e, hdr_bytes))?;
+    let status: u16 = some_e(parts.next().and_then(|c| c.parse().ok()), self::R, "status")
+        .map_err(|e| (e, hdr_bytes))?;
     let mut hdrs = HashMap::new();
     for l in ls {
-        ok_e(!l.is_empty() && !bad_ctl(l), self::R, "hdr CTL")?;
-        let (k, v) = some_e(l.split_once(':'), self::R, "header")?;
+        ok_e(!l.is_empty() && !bad_ctl(l), self::R, "hdr CTL").map_err(|e| (e, hdr_bytes))?;
+        let (k, v) = some_e(l.split_once(':'), self::R, "header").map_err(|e| (e, hdr_bytes))?;
         let kl = k.trim().to_ascii_lowercase();
         let dup = UNIQ_HDRS.split_whitespace().any(|u| u == kl) && hdrs.contains_key(&kl);
-        ok_e(!kl.is_empty() && !dup, self::R, "dup header")?;
+        ok_e(!kl.is_empty() && !dup, self::R, "dup header").map_err(|e| (e, hdr_bytes))?;
         hdrs.insert(kl, v.trim().into());
     }
     if hdrs.contains_key("transfer-encoding") {
-        return Ok((status, hdrs, Vec::new(), false));
+        return Ok((status, hdrs, Vec::new(), false, hdr_bytes));
     }
     let wants_close = ver == "HTTP/1.0"
         || hdrs.get("connection").is_some_and(|v| {
             v.split(',')
                 .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
         });
+    let rem_budget_u64 = wire_budget.map(|b| b.saturating_sub(hdr_bytes));
     if let Some(cls) = hdrs.get("content-length") {
         let cl: usize = cls
             .parse()
-            .map_err(|_| self::R("invalid content-length".into()))?;
-        if matches!(status, 301 | 302 | 303 | 307 | 308 | 412 | 416) && cl > max_body {
-            return Ok((status, hdrs, Vec::new(), false));
+            .map_err(|_| (self::R("invalid content-length".into()), hdr_bytes))?;
+        let is_control_status = status != 206;
+        if is_control_status {
+            // Drain/account redirect & error bodies bounded by remaining wire budget without unbounded RAM allocation.
+            let drain_cap = rem_budget_u64
+                .map_or(max_body.max(MAX_HTTP_HEADER_BYTES), |b| {
+                    usize::try_from(b.min(65_536)).unwrap_or(65_536)
+                })
+                .min(cl);
+            let mut drained = 0usize;
+            let mut scratch = [0u8; 4096];
+            while drained < drain_cap {
+                let tk = (drain_cap - drained).min(scratch.len());
+                match read_exact_deadline(r, &mut scratch[..tk], deadline) {
+                    Ok(n) => drained += n,
+                    Err((_, partial)) => {
+                        drained += partial;
+                        break;
+                    }
+                }
+            }
+            let wire = hdr_bytes.saturating_add(drained as u64);
+            if let Some(b) = wire_budget {
+                if hdr_bytes.saturating_add(cl as u64) > b {
+                    return Err((
+                        R("1.5x download byte budget exceeded".into()),
+                        wire.max(b + 1),
+                    ));
+                }
+            }
+            return Ok((status, hdrs, Vec::new(), false, wire));
         }
-        ok_e(cl <= max_body, self::R, "oversized body")?;
+        if cl > max_body {
+            let wire = hdr_bytes.saturating_add(cl as u64);
+            return Err((self::R("oversized body".into()), wire));
+        }
+        if let Some(b) = rem_budget_u64 {
+            if (cl as u64) > b {
+                return Err((
+                    R("1.5x download byte budget exceeded".into()),
+                    hdr_bytes.saturating_add(cl as u64),
+                ));
+            }
+        }
         let mut body = vec![0u8; cl];
-        r.read_exact(&mut body)?;
-        let reusable = !wants_close && status == 206;
-        return Ok((status, hdrs, body, reusable));
+        let got_b = match read_exact_deadline(r, &mut body, deadline) {
+            Ok(n) => n,
+            Err((err, partial)) => return Err((err, hdr_bytes.saturating_add(partial as u64))),
+        };
+        let reusable = !wants_close && status == 206 && r.buffer().is_empty();
+        return Ok((
+            status,
+            hdrs,
+            body,
+            reusable,
+            hdr_bytes.saturating_add(got_b as u64),
+        ));
     }
+    let body_cap = rem_budget_u64.map_or(max_body, |b| {
+        max_body.min(usize::try_from(b).unwrap_or(max_body))
+    });
     let mut body = Vec::new();
-    r.take(max_body as u64 + 1).read_to_end(&mut body)?;
-    ok_e(body.len() <= max_body, self::R, "oversized body")?;
-    Ok((status, hdrs, body, false))
+    let mut tmp = [0u8; 4096];
+    loop {
+        let rem = remaining_deadline(deadline)
+            .map_err(|e| (e, hdr_bytes.saturating_add(body.len() as u64)))?;
+        r.get_mut().set_timeout(rem).map_err(|e| {
+            (
+                P2pError::from(e),
+                hdr_bytes.saturating_add(body.len() as u64),
+            )
+        })?;
+        let n = r.read(&mut tmp).map_err(|e| {
+            (
+                P2pError::from(e),
+                hdr_bytes.saturating_add(body.len() as u64),
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+        if body.len() > body_cap {
+            let wire = hdr_bytes.saturating_add(body.len() as u64);
+            let err = if rem_budget_u64.is_some_and(|b| (body.len() as u64) > b) {
+                R("1.5x download byte budget exceeded".into())
+            } else {
+                R("oversized body".into())
+            };
+            return Err((err, wire));
+        }
+    }
+    let wire = hdr_bytes.saturating_add(body.len() as u64);
+    Ok((status, hdrs, body, false, wire))
 }
 
-struct StagingGuard(PathBuf, bool);
-impl Drop for StagingGuard {
-    fn drop(&mut self) {
-        let _ = self.1.then(|| fs::remove_dir_all(&self.0));
+fn part_file_path(final_dest: &Path) -> Res<PathBuf> {
+    let fname = some_e(
+        final_dest.file_name().and_then(|s| s.to_str()),
+        I,
+        "missing filename",
+    )?;
+    let p = final_dest.with_file_name(format!("{fname}.part"));
+    reject_symlink(&p)?;
+    Ok(p)
+}
+
+fn load_part_manifest(staging: &Path, bid: &str, piece_length: usize) -> PartProgressManifest {
+    let mp = staging.join(PART_MANIFEST_FILE);
+    let Ok((mut f, tot)) = open_regular_nofollow(&mp) else {
+        return PartProgressManifest {
+            schema: PART_MANIFEST_SCHEMA.into(),
+            bundle_merkle_blake3: bid.into(),
+            piece_length,
+            files: BTreeMap::new(),
+        };
+    };
+    if tot > 4 * 1024 * 1024 {
+        let _ = fs::remove_file(&mp);
+        return PartProgressManifest {
+            schema: PART_MANIFEST_SCHEMA.into(),
+            bundle_merkle_blake3: bid.into(),
+            piece_length,
+            files: BTreeMap::new(),
+        };
     }
+    let mut raw = Vec::new();
+    if f.read_to_end(&mut raw).is_ok() {
+        if let Ok(m) = serde_json::from_slice::<PartProgressManifest>(&raw) {
+            if m.schema == PART_MANIFEST_SCHEMA
+                && m.bundle_merkle_blake3 == bid
+                && m.piece_length == piece_length
+            {
+                return m;
+            }
+        }
+    }
+    let _ = fs::remove_file(&mp);
+    PartProgressManifest {
+        schema: PART_MANIFEST_SCHEMA.into(),
+        bundle_merkle_blake3: bid.into(),
+        piece_length,
+        files: BTreeMap::new(),
+    }
+}
+
+fn save_part_manifest(staging: &Path, manifest: &PartProgressManifest) -> Res<()> {
+    let mp = staging.join(PART_MANIFEST_FILE);
+    reject_symlink(&mp)?;
+    let mut rnd = [0u8; 8];
+    getrandom::getrandom(&mut rnd).map_err(|e| P2pError::Io(e.to_string()))?;
+    let tmp = staging.join(format!("{PART_MANIFEST_FILE}.{}.tmp", hex::encode(rnd)));
+    let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    f.write_all(serde_json::to_string_pretty(manifest).unwrap().as_bytes())?;
+    f.sync_all()?;
+    fs::rename(&tmp, &mp)?;
+    Ok(())
+}
+
+fn verify_single_file_exact(p: &Path, e: &BundleFileEntry) -> Res<()> {
+    let (mut f, tot) = open_regular_nofollow(p).map_err(|er| I(er.0))?;
+    ok_e(tot == e.byte_length, I, "existing size")?;
+    let (mut sha, mut b3) = (Sha256::new(), blake3::Hasher::new());
+    stream_chunks(&mut f, (0, tot, 1), |c| {
+        sha.update(c);
+        b3.update(c);
+        Ok(())
+    })?;
+    let sh = hex::encode(sha.finalize());
+    let dok = sh == e.sha256 && b3.finalize().to_hex().as_str() == e.blake3;
+    ok_e(dok, I, "digest")?;
+    verify_artifact_file_streaming(p, e)
+}
+
+fn has_verified_staging_progress(
+    staging: &Path,
+    files: &[BundleFileEntry],
+    m: &PartProgressManifest,
+) -> bool {
+    if m.files.values().any(|ps| !ps.is_empty()) {
+        return true;
+    }
+    files.iter().any(|f| {
+        safe_join(staging, &f.relative_path).is_ok_and(|p| {
+            fs::symlink_metadata(&p).is_ok_and(|md| !md.file_type().is_symlink() && md.is_file())
+        })
+    })
 }
 
 pub fn fetch_verified_bundle(
@@ -509,35 +873,56 @@ pub fn fetch_verified_bundle(
         verify_existing_bundle_dir(&target, &desc.files)?;
         return Ok(target);
     }
-    let mut rnd = [0u8; 16];
-    getrandom::getrandom(&mut rnd).map_err(|e| P2pError::Io(e.to_string()))?;
-    let staging = sroot.join(format!("{bid}-{}", hex::encode(rnd)));
+    // Deterministic per-bundle staging directory so verified completed files and BEP 52 verified
+    // `.part` pieces survive transient network/mirror errors and resume on retry.
+    let staging = sroot.join(bid);
     create_dir_0700(&staging)?;
-    let mut guard = StagingGuard(staging.clone(), true);
+    let mut manifest = load_part_manifest(&staging, bid, desc.bep52_piece_length);
     let mut fails = vec![0usize; desc.transports.https_mirrors.len()];
     let bundle_budget = download_byte_budget(desc.total_bytes, desc.bep52_piece_length);
     let mut bundle_wire = 0u64;
-    for f in &desc.files {
-        let dest = safe_join(&staging, &f.relative_path)?;
-        create_parent_dirs_safe(&staging, dest.parent().unwrap())?;
-        let ls = pt
-            .as_ref()
-            .and_then(|t| t.piece_layers.get(f.pieces_root.as_deref()?));
-        let dl = download_file_resumable_budgeted(
-            desc,
-            f,
-            ls.map(Vec::as_slice),
-            &dest,
-            Some(&mut fails),
-            bundle_budget.saturating_sub(bundle_wire),
-            cfg,
-            cli,
-        )?;
-        bundle_wire = bundle_wire.saturating_add(dl);
-        ok_e(bundle_wire <= bundle_budget, R, "1.5x bundle byte budget")?;
+
+    let run_res: Res<()> = (|| {
+        for f in &desc.files {
+            let final_dest = safe_join(&staging, &f.relative_path)?;
+            create_parent_dirs_safe(&staging, final_dest.parent().unwrap())?;
+            if final_dest.exists() {
+                if verify_single_file_exact(&final_dest, f).is_ok() {
+                    manifest.files.remove(&f.relative_path);
+                    continue;
+                }
+                let _ = fs::remove_file(&final_dest);
+            }
+            let part_dest = part_file_path(&final_dest)?;
+            let ls = pt
+                .as_ref()
+                .and_then(|t| t.piece_layers.get(f.pieces_root.as_deref()?));
+            let (_, file_wire) = download_file_resumable_budgeted(
+                desc,
+                f,
+                ls.map(Vec::as_slice),
+                &part_dest,
+                Some(&mut fails),
+                bundle_budget.saturating_sub(bundle_wire),
+                Some((&staging, &mut manifest)),
+                cfg,
+                cli,
+            )?;
+            bundle_wire = bundle_wire.saturating_add(file_wire);
+            ok_e(bundle_wire <= bundle_budget, R, "1.5x bundle byte budget")?;
+            fs::rename(&part_dest, &final_dest)?;
+            manifest.files.remove(&f.relative_path);
+            save_part_manifest(&staging, &manifest)?;
+        }
+        finalize_staging_to_target(&staging, &target, desc)
+    })();
+
+    if let Err(err) = run_res {
+        if !has_verified_staging_progress(&staging, &desc.files, &manifest) {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        return Err(err);
     }
-    finalize_staging_to_target(&staging, &target, desc)?;
-    guard.1 = false;
     Ok(target)
 }
 
@@ -546,9 +931,18 @@ pub(crate) fn finalize_staging_to_target(
     target: &Path,
     desc: &TorrentBundleDescriptor,
 ) -> Result<(), P2pError> {
+    let mp = staging.join(PART_MANIFEST_FILE);
+    if fs::symlink_metadata(&mp).is_ok() {
+        reject_symlink(&mp)?;
+        fs::remove_file(&mp)?;
+    }
     let vp = staging.join("verified.json");
     reject_symlink(&vp)?;
-    let mut vf = OpenOptions::new().create_new(true).write(true).open(&vp)?;
+    let mut vf = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&vp)?;
     vf.write_all(serde_json::to_string_pretty(desc).unwrap().as_bytes())?;
     vf.sync_all()?;
     verify_existing_bundle_dir(staging, &desc.files)?;
@@ -566,8 +960,15 @@ pub(crate) fn preflight_desc(
     ok_e(sch_ok && hex64(&desc.bundle_merkle_blake3), I, "desc")?;
     validate_name(&desc.info_name)?;
     validate_piece_length(desc.bep52_piece_length)?;
-    let cok = !desc.files.is_empty() && desc.file_count == desc.files.len();
+    let cok = !desc.files.is_empty()
+        && desc.files.len() <= MAX_BUNDLE_FILES
+        && desc.file_count == desc.files.len();
     ok_e(cok && desc.total_bytes <= cfg.max_bundle_bytes, I, "counts")?;
+    ok_e(
+        desc.transports.https_mirrors.len() <= MAX_HTTPS_MIRRORS,
+        R,
+        "too many mirrors",
+    )?;
     validate_fileset_paths(desc.files.iter().map(|f| f.relative_path.as_str()))?;
     let (pl, mut sum, mut refs) = (desc.bep52_piece_length as u64, 0u64, Vec::new());
     for f in &desc.files {
@@ -634,18 +1035,7 @@ pub(crate) fn verify_existing_bundle_dir(
     verify_staging_exact_manifest(target, files)?;
     for e in files {
         let p = safe_join(target, &e.relative_path)?;
-        let (mut f, tot) = open_regular_nofollow(&p).map_err(|er| I(er.0))?;
-        ok_e(tot == e.byte_length, I, "existing size")?;
-        let (mut sha, mut b3) = (Sha256::new(), blake3::Hasher::new());
-        stream_chunks(&mut f, (0, tot, 1), |c| {
-            sha.update(c);
-            b3.update(c);
-            Ok(())
-        })?;
-        let sh = hex::encode(sha.finalize());
-        let dok = sh == e.sha256 && b3.finalize().to_hex().as_str() == e.blake3;
-        ok_e(dok, I, "digest")?;
-        verify_artifact_file_streaming(&p, e)?;
+        verify_single_file_exact(&p, e)?;
     }
     Ok(())
 }
@@ -660,7 +1050,18 @@ pub fn download_file_resumable(
     cli: &HttpMirrorClient,
 ) -> Result<u64, P2pError> {
     let file_budget = download_byte_budget(entry.byte_length, desc.bep52_piece_length);
-    download_file_resumable_budgeted(desc, entry, layers, dest, fails, file_budget, cfg, cli)
+    download_file_resumable_budgeted(
+        desc,
+        entry,
+        layers,
+        dest,
+        fails,
+        file_budget,
+        None,
+        cfg,
+        cli,
+    )
+    .map(|(payload_bytes, _)| payload_bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -671,9 +1072,10 @@ fn download_file_resumable_budgeted(
     dest: &Path,
     mut fails: Option<&mut [usize]>,
     max_wire_budget: u64,
+    mut progress: Option<(&Path, &mut PartProgressManifest)>,
     cfg: &MirrorFetchConfig,
     cli: &HttpMirrorClient,
-) -> Result<u64, P2pError> {
+) -> Result<(u64, u64), P2pError> {
     let (pl, blen) = (desc.bep52_piece_length, entry.byte_length);
     validate_piece_length(pl)?;
     let (mp, np) = (blen > pl as u64, blen.div_ceil(pl as u64) as usize);
@@ -681,7 +1083,7 @@ fn download_file_resumable_budgeted(
     let ms = &desc.transports.https_mirrors;
     let multi = desc.files.len() > 1 || ms.iter().any(|m| m.bep19_webseed);
     let file_budget = download_byte_budget(blen, pl).min(max_wire_budget);
-    let mut wire_bytes = 0u64;
+    let (mut payload_bytes, mut wire_bytes) = (0u64, 0u64);
     let mut last_err = R("all mirrors failed".into());
     for (mi, m) in ms.iter().enumerate() {
         if fails
@@ -691,13 +1093,15 @@ fn download_file_resumable_budgeted(
             continue;
         }
         let url = bep19_file_url(&m.base_url, &desc.info_name, &entry.relative_path, multi)?;
+        let prog_ref = progress.as_mut().map(|(s, pm)| (*s, &mut **pm));
         match dl_one(
             (&url, dest, entry, layers),
             (pl, np, mp),
-            (&mut wire_bytes, file_budget),
+            (&mut payload_bytes, &mut wire_bytes, file_budget),
+            prog_ref,
             (cfg, cli),
         ) {
-            Ok(()) => return Ok(wire_bytes),
+            Ok(()) => return Ok((payload_bytes, wire_bytes)),
             Err(e) => {
                 if let Some(fl) = fails.as_deref_mut() {
                     fl[mi] += 1;
@@ -713,10 +1117,29 @@ fn download_file_resumable_budgeted(
     Err(last_err)
 }
 
+fn record_verified_pieces(
+    progress: &mut Option<(&Path, &mut PartProgressManifest)>,
+    rel_path: &str,
+    verified_count: usize,
+) -> Res<()> {
+    if let Some((staging, manifest)) = progress.as_mut() {
+        if verified_count == 0 {
+            manifest.files.remove(rel_path);
+        } else {
+            manifest
+                .files
+                .insert(rel_path.to_owned(), (0..verified_count).collect());
+        }
+        save_part_manifest(staging, manifest)?;
+    }
+    Ok(())
+}
+
 fn dl_one(
     (url, dest, entry, layers): DlTgt<'_>,
     (pl, np, mp): (usize, usize, bool),
-    (wire_bytes, budget): (&mut u64, u64),
+    (payload_bytes, wire_bytes, budget): (&mut u64, &mut u64, u64),
+    mut progress: Option<(&Path, &mut PartProgressManifest)>,
     (cfg, cli): (&MirrorFetchConfig, &HttpMirrorClient),
 ) -> Res<()> {
     reject_symlink(dest)?;
@@ -740,6 +1163,7 @@ fn dl_one(
     if !resuming && existing > 0 {
         f.set_len(0)?;
         existing = 0;
+        record_verified_pieces(&mut progress, &entry.relative_path, 0)?;
     }
     let (mut i, mut sha, mut b3) = (0usize, Sha256::new(), blake3::Hasher::new());
     let (mut pin_et, mut restarted) = (None::<String>, false);
@@ -761,11 +1185,36 @@ fn dl_one(
             resuming = false;
             f.set_len(off)?;
             existing = off;
+            record_verified_pieces(&mut progress, &entry.relative_path, i)?;
         }
-        let step = cli.fetch_range(url, off, off + len - 1, blen, pin_et.as_deref(), cfg);
+        let rem_budget = budget.saturating_sub(*wire_bytes);
+        let step = cli.fetch_range_tracked(
+            url,
+            off,
+            off + len - 1,
+            blen,
+            pin_et.as_deref(),
+            cfg,
+            Some(rem_budget),
+        );
         let (chunk, et) = match step {
-            Ok(v) => v,
-            Err(P2pError::EtagPreconditionFailed(_)) if !restarted => {
+            Ok((body, et, wb)) => {
+                *wire_bytes = wire_bytes.saturating_add(wb);
+                *payload_bytes = payload_bytes.saturating_add(body.len() as u64);
+                ok_e(
+                    *wire_bytes <= budget,
+                    R,
+                    "1.5x download byte budget exceeded",
+                )?;
+                (body, et)
+            }
+            Err((P2pError::EtagPreconditionFailed(_), wb)) if !restarted => {
+                *wire_bytes = wire_bytes.saturating_add(wb);
+                ok_e(
+                    *wire_bytes <= budget,
+                    R,
+                    "1.5x download byte budget exceeded",
+                )?;
                 // Preserve verified partial pieces 0..i across a single ETag rotation; re-verify from disk.
                 restarted = true;
                 pin_et = None;
@@ -777,14 +1226,14 @@ fn dl_one(
                 i = 0;
                 continue;
             }
-            Err(e) => return Err(e),
+            Err((e, wb)) => {
+                *wire_bytes = wire_bytes.saturating_add(wb);
+                if *wire_bytes > budget {
+                    return Err(R("1.5x download byte budget exceeded".into()));
+                }
+                return Err(e);
+            }
         };
-        *wire_bytes = wire_bytes.saturating_add(chunk.len() as u64);
-        ok_e(
-            *wire_bytes <= budget,
-            R,
-            "1.5x download byte budget exceeded",
-        )?;
         if mp {
             let etv = some_e(et, E, "missing ETag")?;
             ok_e(strong_etag(&etv), E, "weak ETag")?;
@@ -794,9 +1243,11 @@ fn dl_one(
         ok_e(ph == exp_p(i)?, I, "BEP52")?;
         f.seek(SeekFrom::Start(off))?;
         f.write_all(&chunk)?;
+        f.flush()?;
         sha.update(&chunk);
         b3.update(&chunk);
         i += 1;
+        record_verified_pieces(&mut progress, &entry.relative_path, i)?;
     }
     let sh = hex::encode(sha.finalize());
     let dok = sh == entry.sha256 && b3.finalize().to_hex().as_str() == entry.blake3;
@@ -807,7 +1258,8 @@ fn dl_one(
 }
 
 pub fn verify_artifact_file_streaming(p: &Path, e: &BundleFileEntry) -> Result<(), P2pError> {
-    validate_artifact_file(p, &e.relative_path, e.byte_length).map_err(|er| I(er.0))
+    validate_artifact_file_with_role(p, &e.relative_path, e.byte_length, Some(e.role.as_str()))
+        .map_err(|er| I(er.0))
 }
 
 pub(crate) fn reject_symlink(p: &Path) -> Result<(), P2pError> {

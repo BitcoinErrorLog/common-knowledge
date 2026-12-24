@@ -926,10 +926,113 @@ pub fn validate_parquet_file(path: &Path) -> Result<(), ValidationError> {
     validate_parquet_stream(&mut f, tot, &sample)
 }
 
+fn is_forbidden_ring3_component(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "nvidia-", "nvidia_", "cuda-", "cuda_", "cudnn", "cublas", "nccl", "tensorrt", "nvml",
+        "cu11", "cu12", "triton-",
+    ];
+    PREFIXES
+        .iter()
+        .any(|p| low.starts_with(p) || low.contains(&format!("/{p}")))
+}
+
+fn validate_cdx_license_entries(
+    licenses: &[JsonValue],
+    category: LicenseCategory,
+) -> Result<(), ValidationError> {
+    ensure(!licenses.is_empty(), "CycloneDX component missing licenses")?;
+    for entry in licenses {
+        ensure(
+            entry.as_object().is_some(),
+            "CycloneDX license entry not object",
+        )?;
+        if let Some(expr) = entry.get("expression").and_then(JsonValue::as_str) {
+            validate_spdx_expression(expr, category).map_err(|e| verr(e.message))?;
+        } else if let Some(lic) = entry.get("license").filter(|v| v.as_object().is_some()) {
+            let id = some_or(
+                lic.get("id").and_then(JsonValue::as_str),
+                "CycloneDX license entry requires SPDX license.id or expression",
+            )?;
+            validate_spdx_expression(id, category).map_err(|e| verr(e.message))?;
+        } else {
+            return Err(verr(
+                "CycloneDX license entry must specify SPDX expression or license.id",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_cyclonedx_sbom_json(val: &JsonValue) -> Result<(), ValidationError> {
+    ensure(
+        val.as_object().is_some(),
+        "CycloneDX SBOM root must be object",
+    )?;
+    ensure(
+        val.get("bomFormat").and_then(JsonValue::as_str) == Some("CycloneDX"),
+        "CycloneDX SBOM requires bomFormat == 'CycloneDX'",
+    )?;
+    ensure(
+        val.get("specVersion").and_then(JsonValue::as_str) == Some("1.6"),
+        "CycloneDX SBOM requires specVersion == '1.6'",
+    )?;
+    if let Some(meta_lics) = val
+        .get("metadata")
+        .and_then(|m| m.get("component"))
+        .and_then(|c| c.get("licenses"))
+        .and_then(JsonValue::as_array)
+    {
+        validate_cdx_license_entries(meta_lics, LicenseCategory::ThirdPartyCode)?;
+    }
+    let components = some_or(
+        val.get("components").and_then(JsonValue::as_array),
+        "CycloneDX SBOM requires components array",
+    )?;
+    ensure(
+        !components.is_empty() && components.len() <= 65_536,
+        "CycloneDX SBOM components must contain 1..=65,536 entries",
+    )?;
+    for comp in components {
+        ensure(comp.as_object().is_some(), "CycloneDX component not object")?;
+        let name = some_or(
+            comp.get("name")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty()),
+            "CycloneDX component missing non-empty name",
+        )?;
+        ensure(
+            !is_forbidden_ring3_component(name),
+            "CycloneDX component rejected by OL9 Ring 3 vendor ban",
+        )?;
+        if let Some(purl) = comp.get("purl").and_then(JsonValue::as_str) {
+            ensure(
+                !is_forbidden_ring3_component(purl),
+                "CycloneDX component purl rejected by OL9 Ring 3 vendor ban",
+            )?;
+        }
+        let lics = some_or(
+            comp.get("licenses").and_then(JsonValue::as_array),
+            "CycloneDX component missing licenses array",
+        )?;
+        validate_cdx_license_entries(lics, LicenseCategory::ThirdPartyCode)?;
+    }
+    Ok(())
+}
+
 pub fn validate_artifact_file(
     path: &Path,
     relative_path: &str,
     expected_byte_length: u64,
+) -> Result<(), ValidationError> {
+    validate_artifact_file_with_role(path, relative_path, expected_byte_length, None)
+}
+
+pub fn validate_artifact_file_with_role(
+    path: &Path,
+    relative_path: &str,
+    expected_byte_length: u64,
+    role: Option<&str>,
 ) -> Result<(), ValidationError> {
     validate_relative_path(relative_path, true).map_err(|e| verr(e.0))?;
     let (mut f, tot) = open_regular_nofollow(path)?;
@@ -941,6 +1044,14 @@ pub fn validate_artifact_file(
         .extension()
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase);
+    let is_sbom =
+        role == Some("sbom_cyclonedx") || relative_path.to_ascii_lowercase().ends_with(".cdx.json");
+    if is_sbom {
+        ensure(
+            ext.as_deref() == Some("json"),
+            "sbom_cyclonedx artifact must use .json extension",
+        )?;
+    }
     let fname = rp
         .file_name()
         .and_then(|s| s.to_str())
@@ -960,7 +1071,10 @@ pub fn validate_artifact_file(
                 u64::try_from(raw.len()).unwrap_or(u64::MAX) == tot,
                 "JSON read mismatch",
             )?;
-            parse_strict_ijson(&raw).map_err(|e| verr(e.0))?;
+            let parsed = parse_strict_ijson(&raw).map_err(|e| verr(e.0))?;
+            if is_sbom {
+                validate_cyclonedx_sbom_json(&parsed)?;
+            }
             Ok(())
         }
         Some(
