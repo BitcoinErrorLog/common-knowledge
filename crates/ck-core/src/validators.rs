@@ -6,8 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Read as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::jcs::{canonicalize_jcs, parse_strict_ijson, JsonValue};
@@ -20,6 +20,9 @@ pub const MAX_SOURCE_TREE_BYTES: usize = 16_777_216;
 pub const MAX_SOURCE_TREE_FILES: usize = 4_096;
 pub const MAX_GGUF_METADATA_BYTES: usize = 67_108_864;
 pub const MAX_TENSOR_NUMEL: u128 = 1u128 << 62;
+pub const MAX_JSON_FILE_BYTES: u64 = 33_554_432;
+pub const MAX_JSONL_LINE_BYTES: usize = 4_194_304;
+const STREAM_BUF_BYTES: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationError(pub String);
@@ -188,68 +191,8 @@ fn check_finite(dtype: &str, b: &[u8]) -> Result<(), ValidationError> {
 
 pub fn validate_safetensors_bytes(data: &[u8]) -> Result<usize, ValidationError> {
     reject_banned_magic_and_polyglots(data)?;
-    ensure(data.len() >= 10, "safetensors < 10 bytes")?;
-    let hlen = to_usize(
-        u64::from_le_bytes(data[..8].try_into().unwrap()),
-        "header_len",
-    )?;
-    let ok_len = (2..=SAFETENSORS_HEADER_HARD_CAP).contains(&hlen)
-        && 8usize.checked_add(hlen).is_some_and(|e| e <= data.len());
-    ensure(ok_len, "safetensors header out of bounds")?;
-    let hdr = parse_strict_ijson(&data[8..8 + hlen]).map_err(|e| verr(e.0))?;
-    ensure(hdr.max_depth() <= 4, "safetensors header depth > 4")?;
-    let entries = hdr.as_object().ok_or_else(|| verr("header not object"))?;
-    let payload = &data[8 + hlen..];
-    let (mut intervals, mut t_cnt) = (Vec::new(), 0usize);
-
-    for (key, val) in entries {
-        if key == "__metadata__" {
-            let meta = some_or(val.as_object(), "__metadata__ not object")?;
-            let ok = meta.iter().all(|(_, mv)| mv.as_str().is_some())
-                && canonicalize_jcs(val).map_err(|e| verr(e.0))?.len() <= 65_536;
-            ensure(ok, "invalid or oversized __metadata__")?;
-            continue;
-        }
-        t_cnt += 1;
-        ensure(t_cnt <= 65_536, "tensor_count > 65,536")?;
-        let desc = some_or(val.as_object(), "tensor desc not object")?;
-        let dtype = some_or(val.get("dtype").and_then(JsonValue::as_str), "no dtype")?;
-        let elem_b = some_or(st_dtype_bytes(dtype), "disallowed dtype")?;
-        let shape = some_or(val.get("shape").and_then(JsonValue::as_array), "no shape")?;
-        let offs = some_or(
-            val.get("data_offsets").and_then(JsonValue::as_array),
-            "no offsets",
-        )?;
-        ensure(
-            desc.len() == 3 && offs.len() == 2,
-            "malformed tensor descriptor",
-        )?;
-        let beg = to_usize(some_or(offs[0].as_u64(), "bad begin")?, "begin")?;
-        let end = to_usize(some_or(offs[1].as_u64(), "bad end")?, "end")?;
-        ensure(beg <= end && end <= payload.len(), "out-of-bounds offsets")?;
-        let mut numel = 1u128;
-        for d in shape {
-            let dim = some_or(d.as_u64(), "invalid dim")?;
-            numel = some_or(numel.checked_mul(u128::from(dim)), "numel overflow")?;
-            ensure(numel <= MAX_TENSOR_NUMEL, "numel > 2^62")?;
-        }
-        let exp = some_or(numel.checked_mul(elem_b as u128), "size overflow")?;
-        ensure((end - beg) as u128 == exp, "byte length != shape * dtype")?;
-        intervals.push((beg, end, dtype.to_owned()));
-    }
-
-    intervals.sort_by_key(|&(b, e, _)| (b, e));
-    let mut cur = 0usize;
-    for (beg, end, dt) in intervals {
-        ensure(
-            beg == cur,
-            "safetensors offsets must be dense and non-overlapping",
-        )?;
-        check_finite(&dt, &payload[beg..end])?;
-        cur = end;
-    }
-    ensure(cur == payload.len(), "safetensors trailing bytes")?;
-    Ok(t_cnt)
+    let mut cur = Cursor::new(data);
+    validate_safetensors_stream(&mut cur, data.len() as u64, data)
 }
 
 fn ggml_info(t: u32) -> Option<(&'static str, u64, u64)> {
@@ -351,214 +294,13 @@ enum GVal {
     Other,
 }
 
-struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    bound: usize,
-}
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ValidationError> {
-        let end = some_or(self.pos.checked_add(n), "GGUF overflow")?;
-        ensure(end <= self.bound, "GGUF EOF or metadata cap")?;
-        let s = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(s)
-    }
-    fn u32(&mut self) -> Result<u32, ValidationError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-    fn u64(&mut self) -> Result<u64, ValidationError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-    fn string(&mut self) -> Result<String, ValidationError> {
-        let len = to_usize(self.u64()?, "str_len")?;
-        ensure(len <= 1_048_576, "GGUF string > 1 MiB")?;
-        std::str::from_utf8(self.take(len)?)
-            .map(ToOwned::to_owned)
-            .map_err(|_| verr("bad UTF-8"))
-    }
-    fn read_val(&mut self, vt: u32, depth: usize) -> Result<GVal, ValidationError> {
-        ensure(depth <= 4, "GGUF array depth > 4")?;
-        if vt == 8 {
-            return Ok(GVal::Str(self.string()?));
-        }
-        if vt == 9 {
-            let (elem, cnt) = (self.u32()?, to_usize(self.u64()?, "arr_cnt")?);
-            ensure(cnt <= 1_048_576, "GGUF array > 1,048,576")?;
-            if let Some(sz) = gguf_scalar_size(elem) {
-                self.take(some_or(cnt.checked_mul(sz), "arr overflow")?)?;
-            } else if elem == 8 || elem == 9 {
-                for _ in 0..cnt {
-                    self.read_val(elem, depth + 1)?;
-                }
-            } else {
-                return Err(verr("unknown GGUF array elem"));
-            }
-            return Ok(GVal::Other);
-        }
-        let raw = self.take(some_or(gguf_scalar_size(vt), "unknown KV type")?)?;
-        match vt {
-            4 => Ok(GVal::Uint(u64::from(u32::from_le_bytes(
-                raw.try_into().unwrap(),
-            )))),
-            10 => Ok(GVal::Uint(u64::from_le_bytes(raw.try_into().unwrap()))),
-            7 if raw[0] > 1 => Err(verr("bad GGUF bool")),
-            _ => Ok(GVal::Other),
-        }
-    }
-}
-
 pub fn validate_gguf_bytes(
     data: &[u8],
     require_v3: bool,
     pure_train: bool,
 ) -> Result<(u32, usize), ValidationError> {
     reject_banned_magic_and_polyglots(data)?;
-    ensure(data.len() >= 24, "GGUF < 24 bytes")?;
-    let mut r = Reader {
-        data,
-        pos: 0,
-        bound: data.len(),
-    };
-    ensure(r.take(4)? == b"GGUF", "invalid GGUF magic")?;
-    let ver = r.u32()?;
-    ensure(
-        ver == 3 || (!require_v3 && ver == 2),
-        "unsupported GGUF version",
-    )?;
-    let (t_cnt, kv_cnt) = (to_usize(r.u64()?, "t_cnt")?, to_usize(r.u64()?, "kv_cnt")?);
-    ensure(t_cnt <= 65_536 && kv_cnt <= 65_536, "GGUF counts > 65,536")?;
-
-    r.bound = data
-        .len()
-        .min(r.pos.saturating_add(MAX_GGUF_METADATA_BYTES));
-    let mut kv = HashMap::new();
-    for _ in 0..kv_cnt {
-        let key = r.string()?;
-        ensure(!kv.contains_key(&key), "duplicate GGUF KV key")?;
-        let vt = r.u32()?;
-        kv.insert(key, r.read_val(vt, 0)?);
-    }
-    r.bound = data.len();
-
-    let has_arch = matches!(kv.get("general.architecture"), Some(GVal::Str(s)) if !s.is_empty());
-    ensure(has_arch, "no architecture")?;
-    let ft = match kv.get("general.file_type") {
-        Some(GVal::Uint(v)) => *v,
-        _ => return Err(verr("missing general.file_type")),
-    };
-    let (primary, allowed) = some_or(gguf_file_type_profile(ft), "unsupported general.file_type")?;
-    let is_mixed_k = (10..=17).contains(&ft);
-    if let Some(lic) = kv.get("general.license") {
-        let GVal::Str(s) = lic else {
-            return Err(verr("general.license not string"));
-        };
-        validate_spdx_expression(s, LicenseCategory::DatasetAndBaseWeights)
-            .map_err(|e| verr(e.message))?;
-    }
-    let align = match kv.get("general.alignment") {
-        None => 32usize,
-        Some(GVal::Uint(a)) if (32..=4096).contains(a) && a.is_power_of_two() => {
-            to_usize(*a, "align")?
-        }
-        _ => return Err(verr("invalid general.alignment")),
-    };
-
-    let (mut seen, mut descs) = (HashSet::new(), Vec::with_capacity(t_cnt));
-    let (mut w2d_total, mut w2d_primary) = (0usize, 0usize);
-    for _ in 0..t_cnt {
-        let t_key = r.string()?;
-        ensure(seen.insert(t_key.clone()), "duplicate GGUF tensor")?;
-        let nd = r.u32()?;
-        ensure((1..=4).contains(&nd), "GGUF n_dims outside [1, 4]")?;
-        let (mut dims, mut numel) = (Vec::with_capacity(nd as usize), 1u128);
-        for _ in 0..nd {
-            let d = r.u64()?;
-            ensure(d > 0, "zero GGUF dim")?;
-            numel = some_or(numel.checked_mul(u128::from(d)), "GGUF numel overflow")?;
-            ensure(numel <= MAX_TENSOR_NUMEL, "GGUF numel > 2^62")?;
-            dims.push(d);
-        }
-        let gt = r.u32()?;
-        let (tname, blk_e, blk_b) = some_or(ggml_info(gt), "unknown ggml_type")?;
-        let compat =
-            allowed.contains(&gt) && (!pure_train || matches!(gt, 0 | 1 | 2 | 8 | 30 | 34 | 35));
-        ensure(compat, "GGUF ggml_type incompatible with general.file_type")?;
-        let low = t_key.to_ascii_lowercase();
-        if !is_gguf_utility(&low, nd, gt) {
-            w2d_total += 1;
-            if gt == primary {
-                w2d_primary += 1;
-            } else if is_mixed_k {
-                ensure(
-                    is_gguf_fallback_role(&low),
-                    "GGUF fallback quant on core weight",
-                )?;
-            } else {
-                let eo = low.split('.').any(|s| matches!(s, "token_embd" | "output"));
-                ensure(
-                    !pure_train && matches!(gt, 0 | 1 | 30) && eo,
-                    "GGUF pure needs primary",
-                )?;
-            }
-        }
-        let off = to_usize(r.u64()?, "tensor offset")?;
-        ensure(
-            off % align == 0 && dims[0] % blk_e == 0,
-            "GGUF align/block error",
-        )?;
-        let mut rows = 1u128;
-        for &d in &dims[1..] {
-            rows = some_or(rows.checked_mul(u128::from(d)), "GGUF rows overflow")?;
-        }
-        let nb = some_or(
-            u128::from(dims[0] / blk_e)
-                .checked_mul(u128::from(blk_b))
-                .and_then(|v| v.checked_mul(rows)),
-            "GGUF size overflow",
-        )?;
-        let nb_u = usize::try_from(nb).map_err(|_| verr("GGUF n_bytes overflows usize"))?;
-        descs.push((
-            off,
-            some_or(off.checked_add(nb_u), "GGUF end overflow")?,
-            tname,
-        ));
-    }
-    if is_mixed_k && w2d_total > 0 {
-        ensure(
-            w2d_primary.saturating_mul(2) >= w2d_total,
-            "GGUF mixed <50% primary",
-        )?;
-    }
-    let needs_primary = w2d_total > 0 || (t_cnt > 0 && !matches!(primary, 0 | 1 | 30));
-    ensure(
-        !needs_primary || w2d_primary > 0,
-        "GGUF needs >=1 primary core weight",
-    )?;
-    let dstart = some_or(r.pos.div_ceil(align).checked_mul(align), "dstart overflow")?;
-    ensure(
-        dstart <= data.len() && data[r.pos..dstart].iter().all(|&b| b == 0),
-        "bad GGUF header pad",
-    )?;
-    let payload = &data[dstart..];
-    descs.sort_by_key(|&(s, e, _)| (s, e));
-    let mut cur = 0usize;
-    for (s, e, tname) in descs {
-        ensure(
-            s >= cur && e <= payload.len() && payload[cur..s].iter().all(|&b| b == 0),
-            "bad GGUF layout",
-        )?;
-        if matches!(tname, "F16" | "BF16" | "F32" | "F64") {
-            check_finite(tname, &payload[s..e])?;
-        }
-        cur = e;
-    }
-    let aend = some_or(cur.div_ceil(align).checked_mul(align), "aend overflow")?;
-    ensure(
-        (payload.len() == cur || payload.len() == aend) && payload[cur..].iter().all(|&b| b == 0),
-        "bad GGUF EOF pad",
-    )?;
-    Ok((ver, t_cnt))
+    validate_gguf_stream(Cursor::new(data), data.len() as u64, require_v3, pure_train)
 }
 
 pub fn validate_tok16_bytes(
@@ -567,17 +309,8 @@ pub fn validate_tok16_bytes(
     expected: Option<usize>,
 ) -> Result<usize, ValidationError> {
     reject_banned_magic_and_polyglots(data)?;
-    ensure(
-        (1..=65_536).contains(&vocab) && !data.is_empty() && data.len() % 2 == 0,
-        "bad .tok16",
-    )?;
-    let cnt = data.len() / 2;
-    let ok = expected.is_none_or(|e| e == cnt)
-        && data
-            .chunks_exact(2)
-            .all(|p| u32::from(u16::from_le_bytes([p[0], p[1]])) < vocab);
-    ensure(ok, ".tok16 count or vocab violation")?;
-    Ok(cnt)
+    let mut cur = Cursor::new(data);
+    validate_tok16_stream(&mut cur, data.len() as u64, Some(vocab), expected)
 }
 
 pub fn validate_archive_entry_paths(
@@ -689,4 +422,774 @@ pub fn validate_unpacked_source_tree_with_limits(
     ensure(!paths.is_empty(), "empty source tree")?;
     paths.sort();
     Ok(paths)
+}
+
+pub fn open_regular_nofollow(path: &Path) -> Result<(File, u64), ValidationError> {
+    let meta = io_err(fs::symlink_metadata(path))?;
+    let ft = meta.file_type();
+    ensure(
+        !ft.is_symlink() && ft.is_file(),
+        "symlink or non-regular file rejected",
+    )?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = io_err(opts.open(path))?;
+    let fm = io_err(file.metadata())?;
+    ensure(fm.is_file(), "opened non-regular file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        ensure(
+            fm.dev() == meta.dev() && fm.ino() == meta.ino(),
+            "TOCTOU swap rejected",
+        )?;
+    }
+    Ok((file, fm.len()))
+}
+
+fn read_head_tail_sample(f: &mut File, tot: u64) -> Result<Vec<u8>, ValidationError> {
+    io_err(f.seek(SeekFrom::Start(0)))?;
+    let head_len = usize::try_from(tot.min(STREAM_BUF_BYTES as u64)).unwrap_or(STREAM_BUF_BYTES);
+    let mut sample = vec![0u8; head_len];
+    io_err(f.read_exact(&mut sample))?;
+    let head_u64 = u64::try_from(head_len).unwrap_or(u64::MAX);
+    if tot > head_u64 {
+        let rem = tot - head_u64;
+        let tlen = usize::try_from(rem.min(65_557)).unwrap_or(65_557);
+        let back = i64::try_from(tlen).map_err(|_| verr("tail overflow"))?;
+        io_err(f.seek(SeekFrom::End(-back)))?;
+        let mut tail = vec![0u8; tlen];
+        io_err(f.read_exact(&mut tail))?;
+        sample.extend_from_slice(&tail);
+    }
+    Ok(sample)
+}
+
+fn stream_file_chunks<R: Read + Seek>(
+    f: &mut R,
+    off: u64,
+    mut rem: u64,
+    step: usize,
+    mut cb: impl FnMut(&[u8]) -> Result<(), ValidationError>,
+) -> Result<(), ValidationError> {
+    ensure(step > 0 && step <= STREAM_BUF_BYTES, "bad stream step")?;
+    io_err(f.seek(SeekFrom::Start(off)))?;
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    let step_u64 = u64::try_from(step).unwrap_or(1);
+    while rem > 0 {
+        let chunk_u64 = rem.min(STREAM_BUF_BYTES as u64);
+        let aligned = (chunk_u64 / step_u64) * step_u64;
+        ensure(aligned > 0, "unaligned chunk")?;
+        let tk = usize::try_from(aligned).map_err(|_| verr("chunk overflow"))?;
+        io_err(f.read_exact(&mut buf[..tk]))?;
+        cb(&buf[..tk])?;
+        rem -= aligned;
+    }
+    Ok(())
+}
+
+fn read_line_capped(
+    r: &mut BufReader<File>,
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> Result<bool, ValidationError> {
+    out.clear();
+    loop {
+        let av = io_err(r.fill_buf())?;
+        if av.is_empty() {
+            return Ok(!out.is_empty());
+        }
+        let take = av.len().min((cap + 1).saturating_sub(out.len()));
+        let hit = av[..take].iter().position(|&b| {
+            out.push(b);
+            b == b'\n'
+        });
+        r.consume(hit.map_or(take, |i| i + 1));
+        ensure(out.len() <= cap, "text/JSONL line exceeds 4 MiB cap")?;
+        if hit.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
+fn validate_safetensors_stream<R: Read + Seek>(
+    f: &mut R,
+    tot: u64,
+    sample: &[u8],
+) -> Result<usize, ValidationError> {
+    ensure(tot >= 10 && sample.len() >= 8, "safetensors < 10 bytes")?;
+    let hlen_u64 = u64::from_le_bytes(sample[..8].try_into().unwrap());
+    let cap_u64 = u64::try_from(SAFETENSORS_HEADER_HARD_CAP).unwrap_or(u64::MAX);
+    let ok_len =
+        (2..=cap_u64).contains(&hlen_u64) && 8u64.checked_add(hlen_u64).is_some_and(|e| e <= tot);
+    ensure(ok_len, "safetensors header out of bounds")?;
+    let hlen = to_usize(hlen_u64, "header_len")?;
+    let mut hb = vec![0u8; hlen];
+    io_err(f.seek(SeekFrom::Start(8)))?;
+    io_err(f.read_exact(&mut hb))?;
+    let hdr = parse_strict_ijson(&hb).map_err(|e| verr(e.0))?;
+    ensure(hdr.max_depth() <= 4, "safetensors header depth > 4")?;
+    let entries = hdr.as_object().ok_or_else(|| verr("header not object"))?;
+    let payload_len = tot - 8 - hlen_u64;
+    let (mut intervals, mut t_cnt) = (Vec::new(), 0usize);
+
+    for (key, val) in entries {
+        if key == "__metadata__" {
+            let meta = some_or(val.as_object(), "__metadata__ not object")?;
+            let ok = meta.iter().all(|(_, mv)| mv.as_str().is_some())
+                && canonicalize_jcs(val).map_err(|e| verr(e.0))?.len() <= 65_536;
+            ensure(ok, "invalid or oversized __metadata__")?;
+            continue;
+        }
+        t_cnt += 1;
+        ensure(t_cnt <= 65_536, "tensor_count > 65,536")?;
+        let desc = some_or(val.as_object(), "tensor desc not object")?;
+        let dtype = some_or(val.get("dtype").and_then(JsonValue::as_str), "no dtype")?;
+        let elem_b = some_or(st_dtype_bytes(dtype), "disallowed dtype")?;
+        let shape = some_or(val.get("shape").and_then(JsonValue::as_array), "no shape")?;
+        let offs = some_or(
+            val.get("data_offsets").and_then(JsonValue::as_array),
+            "no offsets",
+        )?;
+        ensure(
+            desc.len() == 3 && offs.len() == 2,
+            "malformed tensor descriptor",
+        )?;
+        let beg = some_or(offs[0].as_u64(), "bad begin")?;
+        let end = some_or(offs[1].as_u64(), "bad end")?;
+        ensure(beg <= end && end <= payload_len, "out-of-bounds offsets")?;
+        let mut numel = 1u128;
+        for d in shape {
+            let dim = some_or(d.as_u64(), "invalid dim")?;
+            numel = some_or(numel.checked_mul(u128::from(dim)), "numel overflow")?;
+            ensure(numel <= MAX_TENSOR_NUMEL, "numel > 2^62")?;
+        }
+        let exp = some_or(numel.checked_mul(elem_b as u128), "size overflow")?;
+        ensure(u128::from(end - beg) == exp, "byte length != shape * dtype")?;
+        intervals.push((beg, end, dtype.to_owned()));
+    }
+
+    intervals.sort_by_key(|&(b, e, _)| (b, e));
+    let mut cur = 0u64;
+    for (beg, end, dt) in intervals {
+        ensure(
+            beg == cur,
+            "safetensors offsets must be dense and non-overlapping",
+        )?;
+        let step = some_or(st_dtype_bytes(&dt), "dtype")?;
+        if matches!(
+            dt.as_str(),
+            "F32" | "F64" | "F16" | "BF16" | "F8_E5M2" | "F8_E4M3"
+        ) {
+            stream_file_chunks(f, 8 + hlen_u64 + beg, end - beg, step, |c| {
+                check_finite(&dt, c)
+            })?;
+        }
+        cur = end;
+    }
+    ensure(cur == payload_len, "safetensors trailing bytes")?;
+    Ok(t_cnt)
+}
+
+pub fn validate_safetensors_file(path: &Path) -> Result<usize, ValidationError> {
+    let (mut f, tot) = open_regular_nofollow(path)?;
+    let sample = read_head_tail_sample(&mut f, tot)?;
+    reject_banned_magic_and_polyglots(&sample)?;
+    validate_safetensors_stream(&mut f, tot, &sample)
+}
+
+struct StreamGgufReader<R: Read + Seek> {
+    r: BufReader<R>,
+    bound: u64,
+}
+impl<R: Read + Seek> StreamGgufReader<R> {
+    fn pos(&mut self) -> Result<u64, ValidationError> {
+        io_err(self.r.stream_position())
+    }
+    fn read_exact_bounded(&mut self, buf: &mut [u8]) -> Result<(), ValidationError> {
+        let pos = self.pos()?;
+        let n = u64::try_from(buf.len()).map_err(|_| verr("GGUF len overflow"))?;
+        let end = some_or(pos.checked_add(n), "GGUF overflow")?;
+        ensure(end <= self.bound, "GGUF EOF or metadata cap")?;
+        io_err(self.r.read_exact(buf))
+    }
+    fn u32(&mut self) -> Result<u32, ValidationError> {
+        let mut b = [0u8; 4];
+        self.read_exact_bounded(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    fn u64(&mut self) -> Result<u64, ValidationError> {
+        let mut b = [0u8; 8];
+        self.read_exact_bounded(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn string(&mut self) -> Result<String, ValidationError> {
+        let len = to_usize(self.u64()?, "str_len")?;
+        ensure(len <= 1_048_576, "GGUF string > 1 MiB")?;
+        let mut b = vec![0u8; len];
+        self.read_exact_bounded(&mut b)?;
+        String::from_utf8(b).map_err(|_| verr("bad UTF-8"))
+    }
+    fn skip_bytes(&mut self, n: u64) -> Result<(), ValidationError> {
+        let pos = self.pos()?;
+        let end = some_or(pos.checked_add(n), "GGUF overflow")?;
+        ensure(end <= self.bound, "GGUF EOF or metadata cap")?;
+        let rel = i64::try_from(n).map_err(|_| verr("GGUF seek overflow"))?;
+        io_err(self.r.seek_relative(rel))
+    }
+    fn read_val(&mut self, vt: u32, depth: usize) -> Result<GVal, ValidationError> {
+        ensure(depth <= 4, "GGUF array depth > 4")?;
+        if vt == 8 {
+            return Ok(GVal::Str(self.string()?));
+        }
+        if vt == 9 {
+            let (elem, cnt) = (self.u32()?, self.u64()?);
+            ensure(cnt <= 1_048_576, "GGUF array > 1,048,576")?;
+            if let Some(sz) = gguf_scalar_size(elem) {
+                let sz_u64 = u64::try_from(sz).unwrap_or(0);
+                if elem == 7 {
+                    let mut rem = cnt;
+                    let mut buf = [0u8; 4096];
+                    while rem > 0 {
+                        let tk = usize::try_from(rem.min(4096)).unwrap_or(4096);
+                        self.read_exact_bounded(&mut buf[..tk])?;
+                        ensure(buf[..tk].iter().all(|&b| b <= 1), "bad GGUF bool")?;
+                        rem -= u64::try_from(tk).unwrap_or(0);
+                    }
+                } else {
+                    self.skip_bytes(some_or(cnt.checked_mul(sz_u64), "arr overflow")?)?;
+                }
+            } else if elem == 8 || elem == 9 {
+                for _ in 0..cnt {
+                    self.read_val(elem, depth + 1)?;
+                }
+            } else {
+                return Err(verr("unknown GGUF array elem"));
+            }
+            return Ok(GVal::Other);
+        }
+        let sz = some_or(gguf_scalar_size(vt), "unknown KV type")?;
+        let mut raw = [0u8; 8];
+        self.read_exact_bounded(&mut raw[..sz])?;
+        match vt {
+            4 => Ok(GVal::Uint(u64::from(u32::from_le_bytes(
+                raw[..4].try_into().unwrap(),
+            )))),
+            10 => Ok(GVal::Uint(u64::from_le_bytes(raw))),
+            7 if raw[0] > 1 => Err(verr("bad GGUF bool")),
+            _ => Ok(GVal::Other),
+        }
+    }
+}
+
+fn validate_gguf_stream<R: Read + Seek>(
+    mut f: R,
+    tot: u64,
+    require_v3: bool,
+    pure_train: bool,
+) -> Result<(u32, usize), ValidationError> {
+    ensure(tot >= 24, "GGUF < 24 bytes")?;
+    io_err(f.seek(SeekFrom::Start(0)))?;
+    let mut r = StreamGgufReader {
+        r: BufReader::with_capacity(STREAM_BUF_BYTES, f),
+        bound: tot,
+    };
+    let mut magic = [0u8; 4];
+    r.read_exact_bounded(&mut magic)?;
+    ensure(&magic == b"GGUF", "invalid GGUF magic")?;
+    let ver = r.u32()?;
+    ensure(
+        ver == 3 || (!require_v3 && ver == 2),
+        "unsupported GGUF version",
+    )?;
+    let (t_cnt, kv_cnt) = (to_usize(r.u64()?, "t_cnt")?, to_usize(r.u64()?, "kv_cnt")?);
+    ensure(t_cnt <= 65_536 && kv_cnt <= 65_536, "GGUF counts > 65,536")?;
+
+    let meta_cap = u64::try_from(MAX_GGUF_METADATA_BYTES).unwrap_or(u64::MAX);
+    r.bound = tot.min(r.pos()?.saturating_add(meta_cap));
+    let mut kv = HashMap::new();
+    for _ in 0..kv_cnt {
+        let key = r.string()?;
+        ensure(!kv.contains_key(&key), "duplicate GGUF KV key")?;
+        let vt = r.u32()?;
+        kv.insert(key, r.read_val(vt, 0)?);
+    }
+    r.bound = tot;
+
+    let has_arch = matches!(kv.get("general.architecture"), Some(GVal::Str(s)) if !s.is_empty());
+    ensure(has_arch, "no architecture")?;
+    let ft = match kv.get("general.file_type") {
+        Some(GVal::Uint(v)) => *v,
+        _ => return Err(verr("missing general.file_type")),
+    };
+    let (primary, allowed) = some_or(gguf_file_type_profile(ft), "unsupported general.file_type")?;
+    let is_mixed_k = (10..=17).contains(&ft);
+    if let Some(lic) = kv.get("general.license") {
+        let GVal::Str(s) = lic else {
+            return Err(verr("general.license not string"));
+        };
+        validate_spdx_expression(s, LicenseCategory::DatasetAndBaseWeights)
+            .map_err(|e| verr(e.message))?;
+    }
+    let align = match kv.get("general.alignment") {
+        None => 32u64,
+        Some(GVal::Uint(a)) if (32..=4096).contains(a) && a.is_power_of_two() => *a,
+        _ => return Err(verr("invalid general.alignment")),
+    };
+
+    let (mut seen, mut descs) = (HashSet::new(), Vec::with_capacity(t_cnt));
+    let (mut w2d_total, mut w2d_primary) = (0usize, 0usize);
+    for _ in 0..t_cnt {
+        let t_key = r.string()?;
+        ensure(
+            !t_key.is_empty() && seen.insert(t_key.clone()),
+            "duplicate or empty GGUF tensor",
+        )?;
+        let nd = r.u32()?;
+        ensure((1..=4).contains(&nd), "GGUF n_dims outside [1, 4]")?;
+        let nd_us = usize::try_from(nd).map_err(|_| verr("nd overflow"))?;
+        let (mut dims, mut numel) = (Vec::with_capacity(nd_us), 1u128);
+        for _ in 0..nd {
+            let d = r.u64()?;
+            ensure(d > 0, "zero GGUF dim")?;
+            numel = some_or(numel.checked_mul(u128::from(d)), "GGUF numel overflow")?;
+            ensure(numel <= MAX_TENSOR_NUMEL, "GGUF numel > 2^62")?;
+            dims.push(d);
+        }
+        let gt = r.u32()?;
+        let (tname, blk_e, blk_b) = some_or(ggml_info(gt), "unknown ggml_type")?;
+        let compat =
+            allowed.contains(&gt) && (!pure_train || matches!(gt, 0 | 1 | 2 | 8 | 30 | 34 | 35));
+        ensure(compat, "GGUF ggml_type incompatible with general.file_type")?;
+        let low = t_key.to_ascii_lowercase();
+        if !is_gguf_utility(&low, nd, gt) {
+            w2d_total += 1;
+            if gt == primary {
+                w2d_primary += 1;
+            } else if is_mixed_k {
+                ensure(
+                    is_gguf_fallback_role(&low),
+                    "GGUF fallback quant on core weight",
+                )?;
+            } else {
+                let eo = low.split('.').any(|s| matches!(s, "token_embd" | "output"));
+                ensure(
+                    !pure_train && matches!(gt, 0 | 1 | 30) && eo,
+                    "GGUF pure needs primary",
+                )?;
+            }
+        }
+        let off = r.u64()?;
+        ensure(
+            off % align == 0 && dims[0] % blk_e == 0,
+            "GGUF align/block error",
+        )?;
+        let mut rows = 1u128;
+        for &d in &dims[1..] {
+            rows = some_or(rows.checked_mul(u128::from(d)), "GGUF rows overflow")?;
+        }
+        let nb = some_or(
+            u128::from(dims[0] / blk_e)
+                .checked_mul(u128::from(blk_b))
+                .and_then(|v| v.checked_mul(rows)),
+            "GGUF size overflow",
+        )?;
+        let nb_u = u64::try_from(nb).map_err(|_| verr("GGUF n_bytes overflows u64"))?;
+        descs.push((
+            off,
+            some_or(off.checked_add(nb_u), "GGUF end overflow")?,
+            tname,
+        ));
+    }
+    if is_mixed_k && w2d_total > 0 {
+        ensure(
+            w2d_primary.saturating_mul(2) >= w2d_total,
+            "GGUF mixed <50% primary",
+        )?;
+    }
+    let needs_primary = w2d_total > 0 || (t_cnt > 0 && !matches!(primary, 0 | 1 | 30));
+    ensure(
+        !needs_primary || w2d_primary > 0,
+        "GGUF needs >=1 primary core weight",
+    )?;
+    let pos = r.pos()?;
+    let dstart = some_or(pos.div_ceil(align).checked_mul(align), "dstart overflow")?;
+    ensure(dstart <= tot, "bad GGUF header pad")?;
+    let mut file = r.r.into_inner();
+    let zchk = |c: &[u8]| ensure(c.iter().all(|&b| b == 0), "bad GGUF zero pad");
+    stream_file_chunks(&mut file, pos, dstart - pos, 1, zchk)?;
+    let payload_len = tot - dstart;
+    descs.sort_by_key(|&(s, e, _)| (s, e));
+    let mut cur = 0u64;
+    for (s, e, tname) in descs {
+        ensure(s >= cur && e <= payload_len, "bad GGUF layout")?;
+        stream_file_chunks(&mut file, dstart + cur, s - cur, 1, zchk)?;
+        if let Some(step) = match tname {
+            "F16" | "BF16" => Some(2usize),
+            "F32" => Some(4),
+            "F64" => Some(8),
+            _ => None,
+        } {
+            stream_file_chunks(&mut file, dstart + s, e - s, step, |c| {
+                check_finite(tname, c)
+            })?;
+        }
+        cur = e;
+    }
+    let aend = some_or(cur.div_ceil(align).checked_mul(align), "aend overflow")?;
+    ensure(
+        payload_len == cur || payload_len == aend,
+        "bad GGUF EOF pad",
+    )?;
+    stream_file_chunks(&mut file, dstart + cur, payload_len - cur, 1, zchk)?;
+    Ok((ver, t_cnt))
+}
+
+pub fn validate_gguf_file(
+    path: &Path,
+    require_v3: bool,
+    pure_train: bool,
+) -> Result<(u32, usize), ValidationError> {
+    let (mut f, tot) = open_regular_nofollow(path)?;
+    let sample = read_head_tail_sample(&mut f, tot)?;
+    reject_banned_magic_and_polyglots(&sample)?;
+    validate_gguf_stream(f, tot, require_v3, pure_train)
+}
+
+fn validate_tok16_stream<R: Read + Seek>(
+    f: &mut R,
+    tot: u64,
+    vocab: Option<u32>,
+    expected: Option<usize>,
+) -> Result<usize, ValidationError> {
+    ensure(tot > 0 && tot % 2 == 0, "bad .tok16")?;
+    let cnt = to_usize(tot / 2, "tok16 count")?;
+    ensure(expected.is_none_or(|e| e == cnt), ".tok16 count mismatch")?;
+    if let Some(v) = vocab {
+        ensure((1..=65_536).contains(&v), "bad .tok16 vocab")?;
+        stream_file_chunks(f, 0, tot, 2, |c| {
+            let ok = c
+                .chunks_exact(2)
+                .all(|p| u32::from(u16::from_le_bytes([p[0], p[1]])) < v);
+            ensure(ok, ".tok16 vocab violation")
+        })?;
+    }
+    Ok(cnt)
+}
+
+pub fn validate_tok16_file(
+    path: &Path,
+    vocab: Option<u32>,
+    expected: Option<usize>,
+) -> Result<usize, ValidationError> {
+    let (mut f, tot) = open_regular_nofollow(path)?;
+    let sample = read_head_tail_sample(&mut f, tot)?;
+    reject_banned_magic_and_polyglots(&sample)?;
+    validate_tok16_stream(&mut f, tot, vocab, expected)
+}
+
+fn validate_parquet_stream(f: &mut File, tot: u64, head: &[u8]) -> Result<(), ValidationError> {
+    ensure(
+        tot >= 12 && head.len() >= 4 && &head[..4] == b"PAR1",
+        "parquet magic",
+    )?;
+    let mut tail = [0u8; 8];
+    io_err(f.seek(SeekFrom::End(-8)))?;
+    io_err(f.read_exact(&mut tail))?;
+    let flen = u64::from(u32::from_le_bytes(tail[..4].try_into().unwrap()));
+    let meta_cap = u64::try_from(MAX_GGUF_METADATA_BYTES).unwrap_or(u64::MAX);
+    let ok = &tail[4..] == b"PAR1"
+        && flen > 0
+        && flen <= meta_cap
+        && flen.checked_add(12).is_some_and(|e| e <= tot);
+    ensure(ok, "PAR1/footer")?;
+    let mut prev = Vec::<u8>::new();
+    stream_file_chunks(f, tot - 8 - flen, flen, 1, |c| {
+        prev.extend(c.iter().map(u8::to_ascii_lowercase));
+        for bad in [b"pandas".as_slice(), b"pickle", b"__reduce__"] {
+            ensure(!prev.windows(bad.len()).any(|w| w == bad), "parquet meta")?;
+        }
+        prev.drain(..prev.len().saturating_sub(16));
+        Ok(())
+    })
+}
+
+pub fn validate_parquet_file(path: &Path) -> Result<(), ValidationError> {
+    let (mut f, tot) = open_regular_nofollow(path)?;
+    let sample = read_head_tail_sample(&mut f, tot)?;
+    reject_banned_magic_and_polyglots(&sample)?;
+    validate_parquet_stream(&mut f, tot, &sample)
+}
+
+const MAX_CDX_DEPTH: usize = 32;
+const MAX_CDX_TOTAL_COMPONENTS: usize = 65_536;
+
+fn is_forbidden_ring3_component(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    const EXACT_SEGMENTS: &[&str] = &["nvidia", "cuda", "pynvml"];
+    const PREFIXES: &[&str] = &[
+        "nvidia-",
+        "nvidia_",
+        "cuda-",
+        "cuda_",
+        "cudnn",
+        "cublas",
+        "nccl",
+        "tensorrt",
+        "nvml",
+        "pynvml",
+        "cu11",
+        "cu12",
+        "triton-",
+        "com.nvidia",
+    ];
+    low.split(['/', '@', '?', '#'])
+        .any(|seg| EXACT_SEGMENTS.contains(&seg) || PREFIXES.iter().any(|p| seg.starts_with(p)))
+}
+
+fn validate_cdx_license_entries(
+    licenses: &[JsonValue],
+    category: LicenseCategory,
+) -> Result<(), ValidationError> {
+    ensure(!licenses.is_empty(), "CycloneDX component missing licenses")?;
+    for entry in licenses {
+        ensure(
+            entry.as_object().is_some(),
+            "CycloneDX license entry not object",
+        )?;
+        let has_expr = entry.get("expression").is_some();
+        let has_lic = entry.get("license").is_some();
+        ensure(
+            !(has_expr && has_lic),
+            "CycloneDX license entry cannot specify both expression and license",
+        )?;
+        if let Some(expr) = entry.get("expression").and_then(JsonValue::as_str) {
+            validate_spdx_expression(expr, category).map_err(|e| verr(e.message))?;
+        } else if let Some(lic) = entry.get("license").filter(|v| v.as_object().is_some()) {
+            let id = some_or(
+                lic.get("id").and_then(JsonValue::as_str),
+                "CycloneDX license entry requires SPDX license.id or expression",
+            )?;
+            validate_spdx_expression(id, category).map_err(|e| verr(e.message))?;
+        } else {
+            return Err(verr(
+                "CycloneDX license entry must specify SPDX expression or license.id",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_cdx_component(
+    comp: &JsonValue,
+    depth: usize,
+    total: &mut usize,
+) -> Result<(), ValidationError> {
+    ensure(
+        depth <= MAX_CDX_DEPTH,
+        "CycloneDX component nesting depth > 32",
+    )?;
+    *total += 1;
+    ensure(
+        *total <= MAX_CDX_TOTAL_COMPONENTS,
+        "CycloneDX total components > 65,536",
+    )?;
+    ensure(comp.as_object().is_some(), "CycloneDX component not object")?;
+    let name = some_or(
+        comp.get("name")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty()),
+        "CycloneDX component missing non-empty name",
+    )?;
+    ensure(
+        !is_forbidden_ring3_component(name),
+        "CycloneDX component rejected by OL9 Ring 3 vendor ban",
+    )?;
+    if let Some(group_val) = comp.get("group").filter(|v| !matches!(v, JsonValue::Null)) {
+        let group = some_or(
+            group_val.as_str(),
+            "CycloneDX component group must be string",
+        )?;
+        ensure(
+            !is_forbidden_ring3_component(group),
+            "CycloneDX component group rejected by OL9 Ring 3 vendor ban",
+        )?;
+    }
+    if let Some(purl_val) = comp.get("purl").filter(|v| !matches!(v, JsonValue::Null)) {
+        let purl = some_or(purl_val.as_str(), "CycloneDX component purl must be string")?;
+        ensure(
+            !is_forbidden_ring3_component(purl),
+            "CycloneDX component purl rejected by OL9 Ring 3 vendor ban",
+        )?;
+    }
+    let lics = some_or(
+        comp.get("licenses").and_then(JsonValue::as_array),
+        "CycloneDX component missing licenses array",
+    )?;
+    validate_cdx_license_entries(lics, LicenseCategory::ThirdPartyCode)?;
+    if let Some(children_val) = comp
+        .get("components")
+        .filter(|v| !matches!(v, JsonValue::Null))
+    {
+        let children = some_or(
+            children_val.as_array(),
+            "CycloneDX nested components must be array",
+        )?;
+        for child in children {
+            validate_cdx_component(child, depth + 1, total)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_cyclonedx_sbom_json(val: &JsonValue) -> Result<(), ValidationError> {
+    ensure(
+        val.as_object().is_some(),
+        "CycloneDX SBOM root must be object",
+    )?;
+    ensure(
+        val.get("bomFormat").and_then(JsonValue::as_str) == Some("CycloneDX"),
+        "CycloneDX SBOM requires bomFormat == 'CycloneDX'",
+    )?;
+    ensure(
+        val.get("specVersion").and_then(JsonValue::as_str) == Some("1.6"),
+        "CycloneDX SBOM requires specVersion == '1.6'",
+    )?;
+    let mut total = 0usize;
+    if let Some(meta_val) = val
+        .get("metadata")
+        .filter(|v| !matches!(v, JsonValue::Null))
+    {
+        ensure(
+            meta_val.as_object().is_some(),
+            "CycloneDX metadata must be object",
+        )?;
+        if let Some(meta_lics_val) = meta_val
+            .get("licenses")
+            .filter(|v| !matches!(v, JsonValue::Null))
+        {
+            let meta_lics = some_or(
+                meta_lics_val.as_array(),
+                "CycloneDX metadata.licenses must be array",
+            )?;
+            validate_cdx_license_entries(meta_lics, LicenseCategory::ThirdPartyCode)?;
+        }
+        if let Some(meta_comp) = meta_val
+            .get("component")
+            .filter(|v| !matches!(v, JsonValue::Null))
+        {
+            validate_cdx_component(meta_comp, 0, &mut total)?;
+        }
+    }
+    let components = some_or(
+        val.get("components").and_then(JsonValue::as_array),
+        "CycloneDX SBOM requires components array",
+    )?;
+    ensure(
+        !components.is_empty(),
+        "CycloneDX SBOM components must contain 1..=65,536 entries",
+    )?;
+    for comp in components {
+        validate_cdx_component(comp, 0, &mut total)?;
+    }
+    Ok(())
+}
+
+pub fn validate_artifact_file(
+    path: &Path,
+    relative_path: &str,
+    expected_byte_length: u64,
+) -> Result<(), ValidationError> {
+    validate_artifact_file_with_role(path, relative_path, expected_byte_length, None)
+}
+
+pub fn validate_artifact_file_with_role(
+    path: &Path,
+    relative_path: &str,
+    expected_byte_length: u64,
+    role: Option<&str>,
+) -> Result<(), ValidationError> {
+    validate_relative_path(relative_path, true).map_err(|e| verr(e.0))?;
+    let (mut f, tot) = open_regular_nofollow(path)?;
+    ensure(tot == expected_byte_length, "file size mismatch")?;
+    let sample = read_head_tail_sample(&mut f, tot)?;
+    reject_banned_magic_and_polyglots(&sample)?;
+    let rp = Path::new(relative_path);
+    let ext = rp
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    let is_sbom =
+        role == Some("sbom_cyclonedx") || relative_path.to_ascii_lowercase().ends_with(".cdx.json");
+    if is_sbom {
+        ensure(
+            ext.as_deref() == Some("json"),
+            "sbom_cyclonedx artifact must use .json extension",
+        )?;
+    }
+    let fname = rp
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_default();
+    match ext.as_deref() {
+        Some("safetensors") => validate_safetensors_stream(&mut f, tot, &sample).map(|_| ()),
+        Some("gguf") => validate_gguf_stream(f, tot, false, false).map(|_| ()),
+        Some("tok16") => validate_tok16_stream(&mut f, tot, None, None).map(|_| ()),
+        Some("parquet") => validate_parquet_stream(&mut f, tot, &sample),
+        Some("json") => {
+            ensure(tot <= MAX_JSON_FILE_BYTES, "JSON > 32 MiB")?;
+            io_err(f.seek(SeekFrom::Start(0)))?;
+            let mut raw = Vec::new();
+            io_err(f.take(MAX_JSON_FILE_BYTES + 1).read_to_end(&mut raw))?;
+            ensure(
+                u64::try_from(raw.len()).unwrap_or(u64::MAX) == tot,
+                "JSON read mismatch",
+            )?;
+            let parsed = parse_strict_ijson(&raw).map_err(|e| verr(e.0))?;
+            if is_sbom {
+                validate_cyclonedx_sbom_json(&parsed)?;
+            }
+            Ok(())
+        }
+        Some(
+            "jsonl" | "txt" | "md" | "py" | "rs" | "toml" | "sh" | "yml" | "yaml" | "cfg" | "ini"
+            | "csv" | "tsv" | "lock",
+        ) => {
+            let is_jl = ext.as_deref() == Some("jsonl");
+            io_err(f.seek(SeekFrom::Start(0)))?;
+            let mut br = BufReader::with_capacity(STREAM_BUF_BYTES, f);
+            let mut line = Vec::new();
+            while read_line_capped(&mut br, MAX_JSONL_LINE_BYTES, &mut line)? {
+                ensure(!line.contains(&0), "text NUL")?;
+                let s = std::str::from_utf8(&line).map_err(|_| verr("UTF-8"))?;
+                if is_jl && !s.trim().is_empty() {
+                    parse_strict_ijson(s.trim().as_bytes()).map_err(|e| verr(e.0))?;
+                }
+            }
+            Ok(())
+        }
+        None if matches!(
+            fname.as_str(),
+            "LICENSE" | "NOTICE" | "README" | "AUTHORS" | "COPYING"
+        ) =>
+        {
+            io_err(f.seek(SeekFrom::Start(0)))?;
+            let mut br = BufReader::with_capacity(STREAM_BUF_BYTES, f);
+            let mut line = Vec::new();
+            while read_line_capped(&mut br, MAX_JSONL_LINE_BYTES, &mut line)? {
+                ensure(!line.contains(&0), "text NUL")?;
+                std::str::from_utf8(&line).map_err(|_| verr("UTF-8"))?;
+            }
+            Ok(())
+        }
+        _ => Err(verr(format!(
+            "unsupported artifact extension for '{relative_path}'"
+        ))),
+    }
 }

@@ -593,3 +593,243 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
     let malleable = wf(proj, "signature", JsonValue::Object(sig_entries));
     assert!(verify_public_record_signature(&malleable, None, None).is_err());
 }
+
+#[test]
+fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
+    let b = golden();
+    let recs = ga(&b, "public_records");
+    let (proj, exp, gen) = (&recs[0], &recs[2], &recs[3]);
+
+    // 1. Explicit ExperimentBinding typing rejects malformed types and unpaired fields.
+    assert_eq!(
+        extract_experiment_binding(&JsonValue::Object(vec![])).unwrap(),
+        ExperimentBinding::Untrained
+    );
+    assert_eq!(
+        extract_experiment_binding(&JsonValue::Object(vec![
+            ("experiment_uri".into(), JsonValue::Null),
+            ("experiment_record_blake3".into(), JsonValue::Null),
+        ]))
+        .unwrap(),
+        ExperimentBinding::Untrained
+    );
+    assert!(matches!(
+        extract_experiment_binding(gen).unwrap(),
+        ExperimentBinding::Trained { .. }
+    ));
+    let bad_types = [
+        wf(gen, "experiment_uri", JsonValue::Uint(42)),
+        wf(gen, "experiment_record_blake3", JsonValue::Bool(true)),
+        wf(gen, "experiment_record_blake3", JsonValue::Null),
+        wf(gen, "experiment_uri", JsonValue::Null),
+        wf(gen, "experiment_record_blake3", js("not-hex-64")),
+    ];
+    for bad in bad_types {
+        assert!(extract_experiment_binding(&bad).is_err());
+    }
+
+    // 2. Unauthorized third-party ExperimentRecord claiming another author's project fails closed.
+    let rogue_exp = resign(exp, 0x77);
+    let rogue_exp_b3 = record_canonical_blake3(&rogue_exp).unwrap();
+    let child_on_rogue_exp = resign(
+        &wfs(
+            &gen.without_key("publisher_delegation").unwrap(),
+            &[
+                ("experiment_uri", js(&ruri(&rogue_exp))),
+                ("experiment_record_blake3", js(&rogue_exp_b3)),
+            ],
+        ),
+        0x11,
+    );
+    assert!(verify_publisher_authorization(
+        &child_on_rogue_exp,
+        proj,
+        Some(&rogue_exp),
+        None,
+        false,
+        None,
+        ParentAuthContext::default(),
+    )
+    .is_err());
+
+    // 3. Unified file validators: FP8 NaN, unknown extension fail-closed, EOF non-zero pad, and symlink rejection.
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let tmp = std::env::temp_dir().join(format!("ck-core-c2-{ns}"));
+    fs::create_dir_all(&tmp).unwrap();
+
+    let mk_fp8 = |dtype: &str, bytes: &[u8]| {
+        let h = format!(
+            r#"{{"w":{{"dtype":"{dtype}","shape":[{}],"data_offsets":[0,{}]}}}}"#,
+            bytes.len(),
+            bytes.len()
+        );
+        [
+            (h.len() as u64).to_le_bytes().as_slice(),
+            h.as_bytes(),
+            bytes,
+        ]
+        .concat()
+    };
+    let ok_e5_b = mk_fp8("F8_E5M2", &[0x3c, 0x00]);
+    let ok_e5 = tmp.join("ok_e5.safetensors");
+    fs::write(&ok_e5, &ok_e5_b).unwrap();
+    validate_artifact_file(&ok_e5, "ok_e5.safetensors", ok_e5_b.len() as u64).unwrap();
+
+    let nan_e5_b = mk_fp8("F8_E5M2", &[0x7d, 0x00]);
+    let nan_e5 = tmp.join("nan_e5.safetensors");
+    fs::write(&nan_e5, &nan_e5_b).unwrap();
+    assert!(validate_artifact_file(&nan_e5, "nan_e5.safetensors", nan_e5_b.len() as u64).is_err());
+
+    let nan_e4_b = mk_fp8("F8_E4M3", &[0x7f, 0x00]);
+    let nan_e4 = tmp.join("nan_e4.safetensors");
+    fs::write(&nan_e4, &nan_e4_b).unwrap();
+    assert!(validate_artifact_file(&nan_e4, "nan_e4.safetensors", nan_e4_b.len() as u64).is_err());
+
+    let unknown = tmp.join("payload.bin");
+    fs::write(&unknown, b"arbitrary").unwrap();
+    assert!(validate_artifact_file(&unknown, "payload.bin", 9).is_err());
+
+    let kv = vec![
+        ("general.architecture", 8, gstr("qwen3")),
+        ("general.file_type", 4, 0u32.to_le_bytes().to_vec()),
+    ];
+    let mut g_bad_pad = gguf_v3(
+        &kv,
+        &[("w", &[2], 0, 0)],
+        &[1.0f32, 2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    g_bad_pad.extend([0u8, 0, 0, 1]);
+    let g_pad_p = tmp.join("badpad.gguf");
+    fs::write(&g_pad_p, &g_bad_pad).unwrap();
+    assert!(validate_artifact_file(&g_pad_p, "badpad.gguf", g_bad_pad.len() as u64).is_err());
+
+    #[cfg(unix)]
+    {
+        let sym = tmp.join("link.safetensors");
+        std::os::unix::fs::symlink(&ok_e5, &sym).unwrap();
+        assert!(validate_artifact_file(&sym, "link.safetensors", ok_e5_b.len() as u64).is_err());
+    }
+
+    // 4. Role-aware CycloneDX 1.6 SBOM license validation (OL9 Ring 2 allowlist + Ring 3 vendor ban + recursive walk).
+    let ok_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":[{"expression":"Apache-2.0"}],"component":{"name":"app-root","licenses":[{"expression":"Apache-2.0"}],"components":[{"name":"sub-mod","licenses":[{"license":{"id":"MIT"}}]}]}},"components":[{"name":"rustls","licenses":[{"expression":"Apache-2.0 OR MIT"}],"components":[{"name":"ring-sub","licenses":[{"expression":"ISC"}]}]},{"name":"blake3","licenses":[{"license":{"id":"Apache-2.0"}}]}]}"#;
+    let sbom_ok_p = tmp.join("sbom.cdx.json");
+    fs::write(&sbom_ok_p, ok_sbom).unwrap();
+    ck_core::validators::validate_artifact_file_with_role(
+        &sbom_ok_p,
+        "sbom.cdx.json",
+        ok_sbom.len() as u64,
+        Some("sbom_cyclonedx"),
+    )
+    .unwrap();
+
+    let bad_sboms: &[(&str, &[u8])] = &[
+        (
+            "gpl.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"copyleft","licenses":[{"expression":"GPL-3.0-only"}]}]}"#,
+        ),
+        (
+            "nested_gpl.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"wrapper","licenses":[{"expression":"MIT"}],"components":[{"name":"nested-gpl","licenses":[{"expression":"GPL-3.0-only"}]}]}]}"#,
+        ),
+        (
+            "nested_missing_lic.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"wrapper","licenses":[{"expression":"MIT"}],"components":[{"name":"nested-unlicensed"}]}]}"#,
+        ),
+        (
+            "meta_missing_lic.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":{"name":"app"}},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_bad_lic.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":[{"expression":"GPL-3.0-only"}]},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_nvidia.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":{"name":"nvidia-cublas","licenses":[{"expression":"MIT"}]}},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "dual_expr_and_lic.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"smuggled","licenses":[{"expression":"MIT","license":{"id":"GPL-3.0-only"}}]}]}"#,
+        ),
+        (
+            "group_nvidia.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"helper","group":"com.nvidia","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "purl_nvidia_path.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"helper","purl":"pkg:oci/nvidia/base@1.0","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "purl_nvidia_terminal.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"helper","purl":"pkg:pypi/nvidia@1.0","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "pynvml.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"pynvml","purl":"pkg:pypi/pynvml@11.5.0","licenses":[{"expression":"BSD-3-Clause"}]}]}"#,
+        ),
+        (
+            "mpl.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"weakcopyleft","licenses":[{"license":{"id":"MPL-2.0"}}]}]}"#,
+        ),
+        (
+            "nc.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"noncomm","licenses":[{"expression":"CC-BY-NC-4.0"}]}]}"#,
+        ),
+        (
+            "nvidia.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"nvidia-cublas-cu12","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "missing_lic.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"unlicensed"}]}"#,
+        ),
+        (
+            "bad_ver.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.5","components":[{"name":"x","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "empty_comps.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[]}"#,
+        ),
+    ];
+    for (fname, raw) in bad_sboms {
+        let p = tmp.join(fname);
+        fs::write(&p, raw).unwrap();
+        assert!(
+            ck_core::validators::validate_artifact_file_with_role(
+                &p,
+                fname,
+                raw.len() as u64,
+                Some("sbom_cyclonedx"),
+            )
+            .is_err(),
+            "CycloneDX SBOM '{fname}' must fail closed"
+        );
+    }
+    // Deep nesting > 32 MUST fail closed cleanly without stack overflow.
+    let mut deep = serde_json::json!({"name": "leaf", "licenses": [{"expression": "MIT"}]});
+    for i in 0..34 {
+        deep = serde_json::json!({"name": format!("lvl-{i}"), "licenses": [{"expression": "MIT"}], "components": [deep]});
+    }
+    let deep_sbom = serde_json::to_vec(
+        &serde_json::json!({"bomFormat": "CycloneDX", "specVersion": "1.6", "components": [deep]}),
+    )
+    .unwrap();
+    let deep_p = tmp.join("deep.json");
+    fs::write(&deep_p, &deep_sbom).unwrap();
+    assert!(ck_core::validators::validate_artifact_file_with_role(
+        &deep_p,
+        "deep.json",
+        deep_sbom.len() as u64,
+        Some("sbom_cyclonedx"),
+    )
+    .is_err());
+
+    let _ = fs::remove_dir_all(&tmp);
+}

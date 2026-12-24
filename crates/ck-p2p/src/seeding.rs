@@ -4,16 +4,35 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::SocketAddrV4;
+use std::io::Read as _;
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use ck_dht::LibtorrentDhtBridgeConfig;
+use ck_dht::{CkDhtNode, DhtPrivacyConfig, LibtorrentDhtBridgeConfig};
 use serde::{Deserialize, Serialize};
 
-use crate::bep52::TorrentBundleDescriptor;
-use crate::{ok_e, some_e, P2pError, P2pError::Policy as P, P2pError::SeedingUnavailable as SU};
+use crate::bep52::{
+    parse_and_verify_v2_torrent, verify_torrent_matches_descriptor, TorrentBundleDescriptor,
+};
+use crate::https_range::{
+    create_dir_0700, create_parent_dirs_safe, fetch_verified_bundle, finalize_staging_to_target,
+    is_public_unicast_ip, parse_and_validate_url, preflight_desc, reject_symlink, safe_join,
+    verify_existing_bundle_dir, HttpMirrorClient, MirrorFetchConfig,
+};
+use crate::{
+    ok_e, some_e, P2pError, P2pError::Bep52 as B, P2pError::Integrity as I, P2pError::Policy as P,
+    P2pError::RangeProtocol as R, P2pError::SeedingUnavailable as SU, P2pError::Ssrf as S,
+};
 
 pub const EXIT_CODE_SEEDING_UNAVAILABLE: u8 = 24;
+pub const DEFAULT_BT_DOWNLOAD_TIMEOUT_SECS: u64 = 300;
+const WORKER_OUTPUT_CAP_BYTES: usize = 65_536;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodePrivacyPolicy {
@@ -77,17 +96,29 @@ pub struct SeededBundleEntry {
 
 impl SeedingRegistry {
     pub fn load(path: &Path) -> Result<Self, P2pError> {
-        if !path.exists() {
+        if fs::symlink_metadata(path).is_err() {
             return Ok(Self::default());
         }
-        serde_json::from_str(&fs::read_to_string(path)?).map_err(|e| P(e.to_string()))
+        let (mut f, _) = ck_core::validators::open_regular_nofollow(path).map_err(|e| P(e.0))?;
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut f, &mut raw)?;
+        serde_json::from_str(&raw).map_err(|e| P(e.to_string()))
     }
     pub fn save(&self, path: &Path) -> Result<(), P2pError> {
+        reject_symlink(path)?;
         if let Some(p) = path.parent() {
-            fs::create_dir_all(p)?;
+            create_dir_0700(p)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(self).unwrap())?;
+        let tmp = path.with_extension(format!("json.{}.tmp", rand_hex16()?));
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        std::io::Write::write_all(
+            &mut f,
+            serde_json::to_string_pretty(self).unwrap().as_bytes(),
+        )?;
+        f.sync_all()?;
         Ok(fs::rename(&tmp, path)?)
     }
     pub fn add_bundle(
@@ -149,6 +180,24 @@ pub struct LibtorrentIsolationConfig {
     pub max_upload_kib_s: u32,
     pub max_connections: u16,
     pub btih_v2: String,
+    pub allow_private_web_seeds: bool,
+}
+
+fn validate_web_seed_url_policy(url: &str, allow_private: bool) -> Result<String, P2pError> {
+    let parsed = parse_and_validate_url(url, allow_private)?;
+    if !allow_private {
+        if let Ok(ip) = IpAddr::from_str(&parsed.host) {
+            ok_e(is_public_unicast_ip(ip), S, "private web_seed IP rejected")?;
+        } else {
+            let low = parsed.host.to_ascii_lowercase();
+            ok_e(
+                low != "localhost" && low != "localhost.localdomain",
+                S,
+                "private web_seed host rejected",
+            )?;
+        }
+    }
+    Ok(url.to_owned())
 }
 
 pub fn build_libtorrent_config(
@@ -173,13 +222,17 @@ pub fn build_libtorrent_config(
         "127.0.0.1:0".into()
     };
     let cap = u32::try_from(node.max_upload_kbps / 8).unwrap_or(u32::MAX);
-    let ms = &b.transports.https_mirrors;
-    let ws = ms
+    // Validate mirror SSRF policy fail-closed, but keep libtorrent web_seeds empty so
+    // BEP 19 HTTPS retrieval stays exclusively in hardened Rust HttpMirrorClient.
+    for m in b
+        .transports
+        .https_mirrors
         .iter()
         .filter(|m| m.bep19_webseed)
-        .map(|m| m.base_url.clone())
-        .collect();
-    let bridge = LibtorrentDhtBridgeConfig::new(&bt.btih_v2, listen, peers, ws)
+    {
+        let _ = validate_web_seed_url_policy(&m.base_url, node.allow_private_ip_mirrors)?;
+    }
+    let bridge = LibtorrentDhtBridgeConfig::new(&bt.btih_v2, listen, peers, Vec::new())
         .map_err(|e| P(e.to_string()))?;
     Ok(LibtorrentIsolationConfig {
         bridge,
@@ -194,6 +247,7 @@ pub fn build_libtorrent_config(
         max_upload_kib_s: if en { pol.max_upload_kib_s.min(cap) } else { 0 },
         max_connections: pol.max_seed_peers,
         btih_v2: bt.btih_v2.clone(),
+        allow_private_web_seeds: node.allow_private_ip_mirrors,
     })
 }
 
@@ -209,4 +263,565 @@ pub fn build_libtorrent_worker_command(
     let s =
         format!("python3\0{w}\0--torrent\0{t}\0--dir\0{d}\0--config\0{c}\0--enable-dht=false\0{m}");
     s.split('\0').map(String::from).collect()
+}
+
+pub fn default_worker_script_path() -> PathBuf {
+    let from_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join("ck_bt_worker.py");
+    if from_manifest.is_file() {
+        return from_manifest;
+    }
+    PathBuf::from("crates/ck-p2p/scripts/ck_bt_worker.py")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchTransport {
+    Bt,
+    Https,
+    Auto,
+}
+
+impl FromStr for FetchTransport {
+    type Err = P2pError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bt" => Ok(Self::Bt),
+            "https" => Ok(Self::Https),
+            "auto" => Ok(Self::Auto),
+            _ => Err(P(format!(
+                "invalid --transport '{s}' (expected bt|https|auto)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BtFetchOptions {
+    pub dht_bootstrap: Vec<SocketAddr>,
+    pub explicit_peers: Vec<SocketAddrV4>,
+    pub worker_script: Option<PathBuf>,
+    pub python_bin: String,
+    pub bt_download_timeout: Duration,
+    pub node_policy: NodePrivacyPolicy,
+    pub seeding_policy: SeedingPolicy,
+}
+
+impl Default for BtFetchOptions {
+    fn default() -> Self {
+        Self {
+            dht_bootstrap: Vec::new(),
+            explicit_peers: Vec::new(),
+            worker_script: None,
+            python_bin: "python3".into(),
+            bt_download_timeout: Duration::from_secs(DEFAULT_BT_DOWNLOAD_TIMEOUT_SECS),
+            node_policy: NodePrivacyPolicy::default(),
+            seeding_policy: SeedingPolicy::default(),
+        }
+    }
+}
+
+struct TempDirGuard(PathBuf, bool);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.1 {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+struct ChildGuard(BTreeMap<String, Child>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        for ch in self.0.values_mut() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+}
+
+struct SingleChildGuard(Option<Child>);
+impl Drop for SingleChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut ch) = self.0.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+}
+
+pub fn fetch_verified_bundle_with_transport(
+    desc: &TorrentBundleDescriptor,
+    tb: Option<&[u8]>,
+    store_root: &Path,
+    transport: FetchTransport,
+    mirror_cfg: &MirrorFetchConfig,
+    bt_opts: &BtFetchOptions,
+    cli: &HttpMirrorClient,
+) -> Result<PathBuf, P2pError> {
+    match transport {
+        FetchTransport::Https => fetch_verified_bundle(desc, tb, store_root, mirror_cfg, cli),
+        FetchTransport::Bt => fetch_verified_bundle_bt(desc, tb, store_root, mirror_cfg, bt_opts),
+        FetchTransport::Auto => {
+            let worker = bt_opts
+                .worker_script
+                .clone()
+                .unwrap_or_else(default_worker_script_path);
+            let bt_ready = tb.is_some()
+                && desc.transports.bittorrent_v2.is_some()
+                && worker.is_file()
+                && (!bt_opts.explicit_peers.is_empty() || !bt_opts.dht_bootstrap.is_empty());
+            if bt_ready {
+                match fetch_verified_bundle_bt(desc, tb, store_root, mirror_cfg, bt_opts) {
+                    Ok(path) => return Ok(path),
+                    Err(
+                        P2pError::SeedingUnavailable(_)
+                        | P2pError::RangeProtocol(_)
+                        | P2pError::Io(_),
+                    ) if !desc.transports.https_mirrors.is_empty() => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            fetch_verified_bundle(desc, tb, store_root, mirror_cfg, cli)
+        }
+    }
+}
+
+fn check_worker_script(p: &Path) -> Result<(), P2pError> {
+    let ok = fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+    ok_e(ok, SU, "libtorrent worker script missing or symlink")
+}
+
+fn rand_hex16() -> Result<String, P2pError> {
+    let mut rnd = [0u8; 16];
+    getrandom::getrandom(&mut rnd).map_err(|e| P2pError::Io(e.to_string()))?;
+    Ok(hex::encode(rnd))
+}
+
+fn drain_bounded<R: std::io::Read + Send + 'static>(
+    mut r: R,
+    cap: usize,
+) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let rem = cap.saturating_sub(out.len());
+                    if rem > 0 {
+                        out.extend_from_slice(&buf[..n.min(rem)]);
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+fn run_worker_with_deadline(
+    cmd: &mut Command,
+    timeout: Duration,
+    output_cap: usize,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), P2pError> {
+    let mut guard = SingleChildGuard(Some(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| SU(format!("worker spawn: {e}")))?,
+    ));
+    let out_h = guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+        .map(|r| drain_bounded(r, output_cap));
+    let err_h = guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stderr.take())
+        .map(|r| drain_bounded(r, output_cap));
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = guard.0.as_mut().expect("child guard active").try_wait()? {
+            guard.0 = None;
+            let stdout = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+            let stderr = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+            return Ok((status, stdout, stderr));
+        }
+        if Instant::now() >= deadline {
+            drop(guard);
+            // Detach pipe drainers on timeout so an inherited-pipe grandchild cannot hang kill/reap.
+            drop(out_h);
+            drop(err_h);
+            return Err(R(format!(
+                "bt worker exceeded {}ms deadline and was killed",
+                timeout.as_millis()
+            )));
+        }
+        let sleep_for =
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now()));
+        thread::sleep(sleep_for);
+    }
+}
+
+fn fetch_verified_bundle_bt(
+    desc: &TorrentBundleDescriptor,
+    tb: Option<&[u8]>,
+    store_root: &Path,
+    mirror_cfg: &MirrorFetchConfig,
+    bt_opts: &BtFetchOptions,
+) -> Result<PathBuf, P2pError> {
+    let raw_torrent = some_e(tb, B, "--torrent is required for --transport bt")?;
+    let bt = some_e(
+        desc.transports.bittorrent_v2.as_ref(),
+        B,
+        "missing bittorrent_v2",
+    )?;
+    preflight_desc(desc, Some(raw_torrent), mirror_cfg, false)?;
+    reject_symlink(store_root)?;
+    let (sroot, broot) = (store_root.join(".staging"), store_root.join("bundles"));
+    create_dir_0700(&sroot)?;
+    create_dir_0700(&broot)?;
+    let bid = &desc.bundle_merkle_blake3;
+    let target = broot.join(bid);
+    reject_symlink(&target)?;
+    if target.exists() {
+        verify_existing_bundle_dir(&target, &desc.files)?;
+        return Ok(target);
+    }
+
+    let mut eff_node = bt_opts.node_policy.clone();
+    eff_node.allow_private_ip_mirrors |= mirror_cfg.allow_private_mirror;
+
+    let mut peers = bt_opts.explicit_peers.clone();
+    if !bt_opts.dht_bootstrap.is_empty() {
+        let dht = CkDhtNode::bind(
+            "0.0.0.0:0".parse().unwrap(),
+            DhtPrivacyConfig {
+                allow_private_addrs: eff_node.allow_private_ip_mirrors,
+                ..DhtPrivacyConfig::default()
+            },
+        )
+        .map_err(|e| R(format!("ck-dht bind: {e}")))?;
+        for p in dht
+            .get_peers(&bt.btih_v2, &bt_opts.dht_bootstrap)
+            .map_err(|e| R(format!("ck-dht get_peers: {e}")))?
+        {
+            if let SocketAddr::V4(v4) = p {
+                if !peers.contains(&v4) {
+                    peers.push(v4);
+                }
+            }
+        }
+    }
+    let iso = build_libtorrent_config(desc, &peers, &bt_opts.seeding_policy, &eff_node)?;
+
+    let tag = rand_hex16()?;
+    let (work, staging) = (
+        sroot.join(format!("{bid}-bt-{tag}")),
+        sroot.join(format!("{bid}-st-{tag}")),
+    );
+    create_dir_0700(&work)?;
+    create_dir_0700(&staging)?;
+    let _work_guard = TempDirGuard(work.clone(), true);
+    let mut stage_guard = TempDirGuard(staging.clone(), true);
+
+    let (t_path, c_path, dl_dir) = (
+        work.join("b.torrent"),
+        work.join("cfg.json"),
+        work.join("dl"),
+    );
+    create_dir_0700(&dl_dir)?;
+    fs::write(&t_path, raw_torrent)?;
+    fs::write(&c_path, serde_json::to_string(&iso).unwrap())?;
+
+    let worker = bt_opts
+        .worker_script
+        .clone()
+        .unwrap_or_else(default_worker_script_path);
+    check_worker_script(&worker)?;
+    let seed = bt_opts.seeding_policy.enabled && eff_node.allow_seeding;
+    let argv = build_libtorrent_worker_command(&worker, &t_path, &dl_dir, &c_path, seed);
+    let mut cmd = Command::new(&bt_opts.python_bin);
+    cmd.args(&argv[1..])
+        .arg("--timeout-secs")
+        .arg(bt_opts.bt_download_timeout.as_secs().max(1).to_string());
+    let (status, _stdout, stderr) = run_worker_with_deadline(
+        &mut cmd,
+        bt_opts.bt_download_timeout,
+        WORKER_OUTPUT_CAP_BYTES,
+    )?;
+    if !status.success() {
+        let code = status.code().unwrap_or(1);
+        let msg = String::from_utf8_lossy(&stderr).trim().to_owned();
+        if code == i32::from(EXIT_CODE_SEEDING_UNAVAILABLE) {
+            return Err(SU(if msg.is_empty() {
+                "CK_SEEDING_UNAVAILABLE".into()
+            } else {
+                msg
+            }));
+        }
+        return Err(R(format!("bt worker failed (exit {code}): {msg}")));
+    }
+
+    let payload_root = if dl_dir.join(&desc.info_name).is_dir() {
+        dl_dir.join(&desc.info_name)
+    } else {
+        dl_dir
+    };
+    reject_symlink(&payload_root)?;
+    for f in &desc.files {
+        let (src, dst) = (
+            safe_join(&payload_root, &f.relative_path)?,
+            safe_join(&staging, &f.relative_path)?,
+        );
+        if let Some(par) = dst.parent() {
+            create_parent_dirs_safe(&staging, par)?;
+        }
+        let (mut sf, _) = ck_core::validators::open_regular_nofollow(&src).map_err(|e| I(e.0))?;
+        let mut df = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&dst)?;
+        std::io::copy(&mut sf, &mut df)?;
+        df.sync_all()?;
+    }
+    finalize_staging_to_target(&staging, &target, desc)?;
+    stage_guard.1 = false;
+    Ok(target)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedAnnounceReport {
+    pub announced: BTreeMap<String, usize>,
+    /// Permanent bundle integrity revalidation failures (quarantined and seed worker stopped).
+    pub failed: BTreeMap<String, String>,
+    /// Transient DHT announce errors (bundle remains verified and active seed worker keeps serving).
+    #[serde(default)]
+    pub announce_errors: BTreeMap<String, String>,
+}
+
+fn revalidate_seeded_bundle(
+    bid: &str,
+    entry: &SeededBundleEntry,
+) -> Result<TorrentBundleDescriptor, P2pError> {
+    let vdir = Path::new(&entry.verified_dir);
+    let dir_ok =
+        fs::symlink_metadata(vdir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    ok_e(dir_ok, I, "verified_dir missing or symlink")?;
+    let vpath = vdir.join("verified.json");
+    let (mut vf, _) = ck_core::validators::open_regular_nofollow(&vpath).map_err(|e| I(e.0))?;
+    let mut vraw = Vec::new();
+    vf.read_to_end(&mut vraw)?;
+    let desc: TorrentBundleDescriptor =
+        serde_json::from_slice(&vraw).map_err(|e| I(format!("verified.json invalid: {e}")))?;
+    ok_e(
+        desc.bundle_merkle_blake3 == bid,
+        I,
+        "verified.json bundle_merkle_blake3 mismatch",
+    )?;
+    let bt_match = desc
+        .transports
+        .bittorrent_v2
+        .as_ref()
+        .is_some_and(|b| b.btih_v2 == entry.btih_v2);
+    ok_e(bt_match, I, "verified.json btih_v2 mismatch")?;
+    verify_existing_bundle_dir(vdir, &desc.files)?;
+    Ok(desc)
+}
+
+pub fn run_seed_announce_once(
+    reg: &SeedingRegistry,
+    dht: &CkDhtNode,
+    bootstrap: &[SocketAddr],
+) -> Result<SeedAnnounceReport, P2pError> {
+    ok_e(
+        reg.acknowledged_ip_exposure && !reg.bundles.is_empty(),
+        P,
+        "seeding registry inactive",
+    )?;
+    let (mut announced, mut failed, mut announce_errors) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for (bid, entry) in &reg.bundles {
+        if let Err(e) = revalidate_seeded_bundle(bid, entry) {
+            failed.insert(bid.clone(), e.to_string());
+            continue;
+        }
+        match dht.announce_peer(&entry.btih_v2, entry.bt_listen_port, bootstrap) {
+            Ok(n) => {
+                announced.insert(bid.clone(), n);
+            }
+            Err(e) => {
+                announce_errors.insert(bid.clone(), e.to_string());
+            }
+        }
+    }
+    Ok(SeedAnnounceReport {
+        announced,
+        failed,
+        announce_errors,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct SeedLoopConfig {
+    pub dht_bind_addr: SocketAddr,
+    pub dht_bootstrap: Vec<SocketAddr>,
+    pub node_policy: NodePrivacyPolicy,
+    pub seeding_policy: SeedingPolicy,
+    pub announce_interval: Duration,
+    pub max_cycles: Option<usize>,
+    pub max_duration: Option<Duration>,
+    pub stop_flag: Option<Arc<AtomicBool>>,
+    pub worker_script: Option<PathBuf>,
+    pub torrent_dir: Option<PathBuf>,
+    pub python_bin: String,
+}
+
+impl Default for SeedLoopConfig {
+    fn default() -> Self {
+        Self {
+            dht_bind_addr: "0.0.0.0:0".parse().unwrap(),
+            dht_bootstrap: Vec::new(),
+            node_policy: NodePrivacyPolicy::default(),
+            seeding_policy: SeedingPolicy::default(),
+            announce_interval: Duration::from_secs(900),
+            max_cycles: Some(1),
+            max_duration: None,
+            stop_flag: None,
+            worker_script: None,
+            torrent_dir: None,
+            python_bin: "python3".into(),
+        }
+    }
+}
+
+pub fn run_seeding_loop(
+    reg: &SeedingRegistry,
+    cfg: &SeedLoopConfig,
+) -> Result<Vec<SeedAnnounceReport>, P2pError> {
+    let ok = cfg.node_policy.allow_seeding
+        && cfg.seeding_policy.enabled
+        && cfg.seeding_policy.acknowledged_ip_exposure
+        && cfg.seeding_policy.announce_peer
+        && !reg.bundles.is_empty();
+    ok_e(
+        ok,
+        P,
+        "seeding loop requires allow_seeding + enabled + ack + announce_peer + bundles",
+    )?;
+
+    let privacy = DhtPrivacyConfig {
+        serve_dht: cfg.seeding_policy.serve_dht,
+        announce_peer: true,
+        publish_pkarr: cfg.seeding_policy.publish_pkarr,
+        allow_private_addrs: cfg.node_policy.allow_private_ip_mirrors,
+        strict_bep42_on_private: false,
+    };
+    let dht =
+        CkDhtNode::bind(cfg.dht_bind_addr, privacy).map_err(|e| R(format!("ck-dht bind: {e}")))?;
+    if !cfg.dht_bootstrap.is_empty() {
+        let _ = dht.bootstrap(&cfg.dht_bootstrap);
+    }
+
+    let mut children = ChildGuard(BTreeMap::new());
+    let mut cfg_dir_guard = None;
+    if let (Some(worker), Some(tdir)) = (&cfg.worker_script, &cfg.torrent_dir) {
+        check_worker_script(worker)?;
+        let cdir = std::env::temp_dir().join(format!("ck-seed-{}", rand_hex16()?));
+        create_dir_0700(&cdir)?;
+        cfg_dir_guard = Some(TempDirGuard(cdir.clone(), true));
+        for (bid, entry) in &reg.bundles {
+            let Ok(desc) = revalidate_seeded_bundle(bid, entry) else {
+                continue;
+            };
+            let tpath = tdir.join(format!("{bid}.torrent"));
+            let Ok((mut tf, _)) = ck_core::validators::open_regular_nofollow(&tpath) else {
+                continue;
+            };
+            let mut traw = Vec::new();
+            tf.read_to_end(&mut traw)?;
+            let bt = desc.transports.bittorrent_v2.as_ref();
+            let parsed = parse_and_verify_v2_torrent(
+                &traw,
+                bt.map(|b| b.btih_v2.as_str()),
+                bt.map(|b| b.torrent_sha256.as_str()),
+            )?;
+            verify_torrent_matches_descriptor(&parsed, &desc)?;
+            let mut pol = cfg.seeding_policy.clone();
+            pol.bt_listen_port = Some(entry.bt_listen_port);
+            let iso = build_libtorrent_config(&desc, &[], &pol, &cfg.node_policy)?;
+            let cpath = cdir.join(format!("{}.json", &bid[..16.min(bid.len())]));
+            let mut cf = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&cpath)?;
+            std::io::Write::write_all(&mut cf, serde_json::to_string(&iso).unwrap().as_bytes())?;
+            let argv = build_libtorrent_worker_command(
+                worker,
+                &tpath,
+                Path::new(&entry.verified_dir),
+                &cpath,
+                true,
+            );
+            let mut cmd = Command::new(&cfg.python_bin);
+            cmd.args(&argv[1..]);
+            children.0.insert(
+                bid.clone(),
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| SU(format!("seed worker spawn: {e}")))?,
+            );
+        }
+    }
+
+    let (started, mut reports, mut cycle) = (Instant::now(), Vec::new(), 0usize);
+    let stopped = || {
+        cfg.stop_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+    };
+    loop {
+        if stopped() {
+            break;
+        }
+        let rep = run_seed_announce_once(reg, &dht, &cfg.dht_bootstrap)?;
+        for failed_bid in rep.failed.keys() {
+            if let Some(mut ch) = children.0.remove(failed_bid) {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+        }
+        reports.push(rep);
+        cycle += 1;
+        if cfg.max_cycles.is_some_and(|m| cycle >= m)
+            || cfg.max_duration.is_some_and(|d| started.elapsed() >= d)
+            || stopped()
+        {
+            break;
+        }
+        let target_wake = Instant::now()
+            + cfg.max_duration.map_or(cfg.announce_interval, |d| {
+                cfg.announce_interval
+                    .min(d.saturating_sub(started.elapsed()))
+            });
+        while Instant::now() < target_wake {
+            if stopped() || cfg.max_duration.is_some_and(|d| started.elapsed() >= d) {
+                break;
+            }
+            let step = Duration::from_millis(50)
+                .min(target_wake.saturating_duration_since(Instant::now()));
+            if step.is_zero() {
+                break;
+            }
+            thread::sleep(step);
+        }
+    }
+    drop(children);
+    drop(cfg_dir_guard);
+    Ok(reports)
 }

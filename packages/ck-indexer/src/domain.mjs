@@ -17,7 +17,10 @@ import { evaluateCatalogLicense, validateRecordSpdx } from "./spdx.mjs";
 export const MAX_EVENT_STREAM_USERS = 50, MAX_EVENT_STREAM_PATHS = 5, DEFAULT_LIST_LIMIT = 1000;
 export const MAX_BIGINT_CURSOR = 9_223_372_036_854_775_807n;
 export const COMPACT_RECORD_MAX_BYTES = 65_536, MANIFEST_RECORD_MAX_BYTES = 524_288;
-const MAX_COLLECTION_ITEMS = 100, MAX_HISTORY_SNAPSHOTS = 16;
+export const DEFAULT_MAX_HISTORY_SNAPSHOTS = 128, DEFAULT_CHECKPOINT_STRIDE = 16, DEFAULT_MAX_CHECKPOINT_SNAPSHOTS = 32;
+export const DEFAULT_MAX_PENDING_RECORDS = 256, DEFAULT_MAX_PENDING_PER_AUTHOR = 16, DEFAULT_MAX_PENDING_PER_HOMESERVER = 64;
+export const DEFAULT_PENDING_TTL_US = 3_600_000_000;
+const MAX_COLLECTION_ITEMS = 100;
 const MANIFEST_SCHEMAS = new Set(["common-knowledge.dataset.v1", "common-knowledge.checkpoint.v1", "common-knowledge.release.v1"]);
 
 export const COMMON_KNOWLEDGE_PATH_GROUPS = Object.freeze([
@@ -35,6 +38,8 @@ export const PRIVATE_OWNER_STREAM_PATHS = Object.freeze(["/priv/social/v1/mutes/
 const QUOTED_ETAG_RE = /^"([A-Za-z0-9+/]{43}=)"$/, UNQUOTED_B3_RE = /^([A-Za-z0-9+/]{43}=)$/;
 const DECIMAL_BIGINT_RE = /^(?:0|[1-9][0-9]*)$/;
 const SOCIAL_TAG_PATH_RE = /^\/pub\/social\/v1\/tags\/([0-9A-HJKMNP-TV-Z]{25}[048CGMRW])\.json$/;
+const SOCIAL_FOLLOW_PATH_RE = /^\/pub\/social\/v1\/follows\/([ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo])\.json$/;
+const LEGACY_FOLLOW_PATH_RE = /^\/pub\/pubky\.app\/follows\/([ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo])(?:\.json)?$/;
 const SOCIAL_COL_PATH_RE = /^\/pub\/social\/v1\/collections\/([A-Za-z0-9_-]{1,64})\.json$/;
 const SOCIAL_POST_PATH_RE = /^\/pub\/social\/v1\/posts\/([0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\/([0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\.json$/;
 const SOCIAL_MUTE_PATH_RE = /^\/priv\/social\/v1\/mutes\/([ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo])\.json$/;
@@ -54,6 +59,10 @@ export class IndexerError extends Error {
     if (opts.rolledBack !== undefined) this.rolledBack = opts.rolledBack;
     if (opts.restoredCursor !== undefined) this.restoredCursor = opts.restoredCursor;
     if (opts.hsKey !== undefined) this.hsKey = opts.hsKey;
+    if (opts.requiresReseed !== undefined) this.requiresReseed = opts.requiresReseed;
+    if (opts.oldestRetainedCursor !== undefined) this.oldestRetainedCursor = opts.oldestRetainedCursor;
+    if (opts.incomingCursor !== undefined) this.incomingCursor = opts.incomingCursor;
+    if (opts.lastCursor !== undefined) this.lastCursor = opts.lastCursor;
   }
 }
 
@@ -224,30 +233,98 @@ export function parseEventsStreamFrame(frameText) {
   return { type, uri, author: rest.slice(0, 52), path: rest.slice(52), cursor, contentHash, eventTime };
 }
 
+function normalizeRollbackConfig(opts = {}) {
+  const maxHistorySnapshots = opts.maxHistorySnapshots ?? DEFAULT_MAX_HISTORY_SNAPSHOTS;
+  const checkpointStride = opts.checkpointStride ?? DEFAULT_CHECKPOINT_STRIDE;
+  const maxCheckpointSnapshots = opts.maxCheckpointSnapshots ?? DEFAULT_MAX_CHECKPOINT_SNAPSHOTS;
+  assertI(Number.isInteger(maxHistorySnapshots) && maxHistorySnapshots >= 1 && maxHistorySnapshots <= 4096, "maxHistorySnapshots must be 1..=4096");
+  assertI(Number.isInteger(checkpointStride) && checkpointStride >= 1 && checkpointStride <= 256, "checkpointStride must be 1..=256");
+  assertI(Number.isInteger(maxCheckpointSnapshots) && maxCheckpointSnapshots >= 0 && maxCheckpointSnapshots <= 512, "maxCheckpointSnapshots must be 0..=512");
+  return { maxHistorySnapshots, checkpointStride, maxCheckpointSnapshots };
+}
+
+function listRetainedEntries(rec) {
+  if (!rec) return [];
+  const byCursor = new Map();
+  for (const cp of rec.checkpoints) byCursor.set(cp.cursor, cp);
+  for (const r of rec.recent) byCursor.set(r.cursor, r);
+  return [...byCursor.values()].sort((a, b) => (a.cursor < b.cursor ? -1 : (a.cursor > b.cursor ? 1 : 0)));
+}
+
+function pushHistoryWindow(rec, entry, cfg, recentCap, cloneEntry = (x) => x) {
+  rec.eventCount += 1;
+  rec.recent.push(entry);
+  if (cfg.maxCheckpointSnapshots > 0 && rec.eventCount % cfg.checkpointStride === 0) {
+    rec.checkpoints.push(cloneEntry(entry));
+    if (rec.checkpoints.length > cfg.maxCheckpointSnapshots) { rec.checkpoints.shift(); rec.evicted = true; }
+  }
+  if (rec.recent.length > recentCap) { rec.recent.shift(); rec.evicted = true; }
+}
+
+function throwIfReseedPending(reseedMap, hsKey) {
+  const existing = reseedMap.get(hsKey);
+  if (existing) {
+    throw new IndexerError(`homeserver '${hsKey}' requires explicit cursor reseed before ingesting further events`, {
+      code: "CURSOR_RESEED_REQUIRED", requiresReseed: true, rolledBack: false, hsKey, ...existing,
+    });
+  }
+}
+
+function resolveRollbackTarget(rec, cursor, prevCursor, hsKey, reseedMap, fallbackFirst) {
+  const retained = listRetainedEntries(rec);
+  let target = null;
+  for (const m of retained) if (m.cursor <= cursor) target = m;
+  if (!target && rec?.evicted) {
+    const oldestRetainedCursor = retained.length ? retained[0].cursor : prevCursor;
+    const info = { oldestRetainedCursor, incomingCursor: cursor, lastCursor: prevCursor };
+    reseedMap.set(hsKey, info);
+    throw new IndexerError(
+      `homeserver log rollback to cursor ${cursor} falls before oldest retained checkpoint ${oldestRetainedCursor}; explicit cursor reseed required`,
+      { code: "CURSOR_RESEED_REQUIRED", requiresReseed: true, rolledBack: false, hsKey, ...info },
+    );
+  }
+  if (!target && fallbackFirst && retained.length) target = retained[0];
+  if (target && rec) {
+    rec.recent = rec.recent.filter((m) => m.cursor <= target.cursor);
+    rec.checkpoints = rec.checkpoints.filter((m) => m.cursor <= target.cursor);
+  }
+  return target;
+}
+
 export class EventStreamCursorTracker {
-  constructor() { this.marks = new Map(); this.history = new Map(); }
+  constructor(opts = {}) {
+    this.config = normalizeRollbackConfig(opts);
+    this.marks = new Map();
+    this.history = new Map();
+    this.reseedRequired = new Map();
+  }
   advance(homeserverKey, evt, onRollback = null) {
+    throwIfReseedPending(this.reseedRequired, homeserverKey);
     const cursor = parseNumericCursor(evt.cursor), prev = this.marks.get(homeserverKey);
     if (prev) {
       if (cursor < prev.cursor) {
-        const hist = this.history.get(homeserverKey) ?? [];
-        const restored = [...hist].reverse().find((m) => m.cursor <= cursor) ?? null;
+        const rec = this.history.get(homeserverKey);
+        const restored = resolveRollbackTarget(rec, cursor, prev.cursor, homeserverKey, this.reseedRequired, false);
         if (restored) this.marks.set(homeserverKey, restored);
-        else this.marks.delete(homeserverKey);
+        else { this.marks.delete(homeserverKey); this.history.delete(homeserverKey); }
         if (typeof onRollback === "function") onRollback(restored ? restored.cursor : 0n, prev.cursor);
         throw new IndexerError(`homeserver log rollback detected: cursor ${cursor} < ${prev.cursor}`, {
-          code: "CURSOR_ROLLBACK", rolledBack: true, restoredCursor: restored ? restored.cursor : 0n,
+          code: "CURSOR_ROLLBACK", rolledBack: true, restoredCursor: restored ? restored.cursor : 0n, hsKey: homeserverKey,
         });
       }
       assertI(cursor !== prev.cursor || (prev.uri === evt.uri && prev.type === evt.type && prev.contentHash === evt.contentHash), `homeserver high-water mark conflict at cursor ${cursor}`);
     }
     const mark = { cursor, author: evt.author, type: evt.type, path: evt.path, uri: evt.uri, contentHash: evt.contentHash ?? null };
     this.marks.set(homeserverKey, mark);
-    const hist = this.history.get(homeserverKey) ?? [];
-    hist.push(mark);
-    if (hist.length > MAX_HISTORY_SNAPSHOTS) hist.shift();
-    this.history.set(homeserverKey, hist);
+    let rec = this.history.get(homeserverKey);
+    if (!rec) { rec = { recent: [], checkpoints: [], eventCount: 0, evicted: false }; this.history.set(homeserverKey, rec); }
+    pushHistoryWindow(rec, mark, this.config, this.config.maxHistorySnapshots);
     return mark;
+  }
+  acknowledgeReseed(homeserverKey) {
+    this.reseedRequired.delete(homeserverKey);
+    this.marks.delete(homeserverKey);
+    this.history.delete(homeserverKey);
   }
   cursorOf(homeserverKey) { return this.marks.get(homeserverKey)?.cursor ?? 0n; }
 }
@@ -293,6 +370,29 @@ export function validateSocialTagRecord(storagePath, rawBytes, fetchedUri, nowUn
   assertI(computedId === expectedTagId, `tag HashId mismatch: expected ${computedId}, path had ${expectedTagId}`);
   return Object.freeze({
     tagId: expectedTagId, author, targetUri: uri, label: sanitized, createdAt,
+    authority: "discovery_only", canAuthorizeExecution: false, canEstablishCheckpointTrust: false, canTriggerHardViolation: false,
+  });
+}
+
+export function validateSocialFollowRecord(storagePath, rawBytes, fetchedUri, nowUnixUs = undefined) {
+  const sm = SOCIAL_FOLLOW_PATH_RE.exec(storagePath), lm = sm ? null : LEGACY_FOLLOW_PATH_RE.exec(storagePath);
+  const m = sm ?? lm;
+  assertI(Boolean(m), "invalid social follow storage path");
+  const { author } = parseAndBindOrigin(fetchedUri, storagePath);
+  const bytes = toBytes(rawBytes);
+  assertI(bytes.byteLength > 0 && bytes.byteLength <= COMPACT_RECORD_MAX_BYTES, `social follow exceeds ${COMPACT_RECORD_MAX_BYTES}-byte ceiling or is empty`);
+  const follow = parseStrictIJson(bytes);
+  assertI(isObj(follow), "social follow must be JSON object");
+  const followee = m[1];
+  if (follow.followee !== undefined) assertI(follow.followee === followee, "social follow body followee disagrees with storage path");
+  if (follow.followed_pubkey !== undefined) assertI(follow.followed_pubkey === followee, "social follow body followed_pubkey disagrees with storage path");
+  let createdAt = follow.created_at;
+  if (lm && Number.isSafeInteger(createdAt) && createdAt >= 1_000_000_000_000 && createdAt < MIN_TIMESTAMP_MICROS) {
+    createdAt *= 1000;
+  }
+  validateCreatedTimestamp(createdAt, nowUnixUs, "social follow");
+  return Object.freeze({
+    follower: author, followee, path: storagePath, namespace: lm ? "pubky_app" : "social_v1", createdAt,
     authority: "discovery_only", canAuthorizeExecution: false, canEstablishCheckpointTrust: false, canTriggerHardViolation: false,
   });
 }
@@ -426,21 +526,136 @@ function recordMatchesAstFilters(entry, filters) {
   return true;
 }
 
-const BUCKETS = ["records", "tags", "collections", "mutes"];
+const BUCKETS = ["records", "tags", "collections", "mutes", "follows"];
 const ABSENT = Symbol("ABSENT"), DIRECT_SRC = Symbol("DIRECT");
-const emptyOwn = () => ({ records: new Map(), tags: new Map(), collections: new Map(), mutes: new Map() });
-const cloneOwn = (o) => ({ records: new Map(o.records), tags: new Map(o.tags), collections: new Map(o.collections), mutes: new Map(o.mutes) });
+const emptyOwn = () => ({ records: new Map(), tags: new Map(), collections: new Map(), mutes: new Map(), follows: new Map() });
 const cloneSources = (src) => Object.fromEntries(BUCKETS.map((b) => [b, new Map([...src[b]].map(([u, m]) => [u, new Map(m)]))]));
 const srcKeyStr = (k) => (k === DIRECT_SRC ? "" : String(k));
+const clonePendingItem = (it) => ({
+  ...it,
+  missingParents: [...it.missingParents],
+  revokedDelegationIds: it.revokedDelegationIds ? new Set(it.revokedDelegationIds) : null,
+});
+const clonePendingRec = (r) => ({ item: clonePendingItem(r.item), ingestSeq: r.ingestSeq });
+const clonePendingSources = (ps) => new Map([...ps].map(([u, m]) => [u, new Map([...m].map(([k, r]) => [k, clonePendingRec(r)]))]));
+const cloneUndoOp = (op) => (op.kind === "pending" ? { ...op, prevRec: op.prevRec === ABSENT ? ABSENT : clonePendingRec(op.prevRec) } : { ...op });
+const cloneDeltaEntry = (d) => ({ ...d, ops: d.ops.map(cloneUndoOp) });
+const cloneCoarseEntry = (cp) => ({ ...cp, ops: new Map([...cp.ops].map(([k, v]) => [k, cloneUndoOp(v)])) });
+const cloneHistRec = (rec) => ({
+  deltas: rec.deltas.map(cloneDeltaEntry),
+  checkpoints: rec.checkpoints.map(cloneCoarseEntry),
+  eventCount: rec.eventCount,
+  evicted: rec.evicted,
+  lastMark: rec.lastMark,
+  lastIsCheckpoint: rec.lastIsCheckpoint,
+});
+
+function unindexPendingUri(state, uri) {
+  const prevParents = state._pendingUriParents.get(uri);
+  if (!prevParents) return;
+  for (const parentUri of prevParents) {
+    const set = state._pendingByParent.get(parentUri);
+    if (!set) continue;
+    set.delete(uri);
+    if (set.size === 0) state._pendingByParent.delete(parentUri);
+  }
+  state._pendingUriParents.delete(uri);
+}
+
+function materializePendingUri(state, uri) {
+  unindexPendingUri(state, uri);
+  const m = state._pendingSources.get(uri);
+  if (!m || m.size === 0) {
+    state.pending.delete(uri);
+    return;
+  }
+  let winK = null, winE = null;
+  const parentSet = new Set();
+  for (const [k, rec] of m) {
+    if (!winE || rec.ingestSeq > winE.ingestSeq || (rec.ingestSeq === winE.ingestSeq && srcKeyStr(k) > srcKeyStr(winK))) {
+      winK = k;
+      winE = rec;
+    }
+    for (const p of rec.item.missingParents) parentSet.add(p);
+  }
+  state.pending.set(uri, winE.item);
+  if (parentSet.size > 0) {
+    state._pendingUriParents.set(uri, parentSet);
+    for (const parentUri of parentSet) {
+      let set = state._pendingByParent.get(parentUri);
+      if (!set) { set = new Set(); state._pendingByParent.set(parentUri, set); }
+      set.add(uri);
+    }
+  }
+}
+
+function setPendingSourceEntry(state, uri, srcKey, rec) {
+  let m = state._pendingSources.get(uri);
+  if (rec === ABSENT) {
+    if (m) {
+      m.delete(srcKey);
+      if (m.size === 0) state._pendingSources.delete(uri);
+    }
+  } else {
+    if (!m) { m = new Map(); state._pendingSources.set(uri, m); }
+    m.set(srcKey, rec);
+  }
+  materializePendingUri(state, uri);
+}
+
+function countAllPendingEntries(state) {
+  let n = 0;
+  for (const m of state._pendingSources.values()) n += m.size;
+  return n;
+}
+
+function allPendingEntriesOldestFirst(state) {
+  const out = [];
+  for (const [uri, m] of state._pendingSources) {
+    for (const [srcKey, rec] of m) out.push({ uri, srcKey, rec });
+  }
+  out.sort((a, b) => a.rec.ingestSeq - b.rec.ingestSeq);
+  return out;
+}
+
+function rebuildPendingIndex(state) {
+  state.pending.clear();
+  state._pendingByParent.clear();
+  state._pendingUriParents.clear();
+  for (const uri of state._pendingSources.keys()) materializePendingUri(state, uri);
+}
 
 const snapshotState = (s) => ({
   records: new Map(s.records), tags: new Map(s.tags), collections: new Map(s.collections),
-  mutes: new Map(s.mutes), cursors: new Map(s.cursors), rejected: [...s.rejected], _sources: cloneSources(s._sources), _ingestSeq: s._ingestSeq,
+  mutes: new Map(s.mutes), follows: new Map(s.follows), cursors: new Map(s.cursors),
+  pending: new Map([...s.pending].map(([k, v]) => [k, clonePendingItem(v)])),
+  pendingStats: { ...s.pendingStats }, reseedRequired: new Map(s.reseedRequired),
+  revokedDelegationIds: new Set(s.revokedDelegationIds ?? []),
+  rejected: [...s.rejected], _sources: cloneSources(s._sources),
+  _pendingSources: clonePendingSources(s._pendingSources),
+  _history: new Map([...s._history].map(([k, v]) => [k, cloneHistRec(v)])),
+  _ingestSeq: s._ingestSeq,
 });
 
 function restoreState(s, snap) {
-  for (const key of [...BUCKETS, "cursors"]) { s[key].clear(); for (const [k, v] of snap[key]) s[key].set(k, v); }
+  for (const key of [...BUCKETS, "cursors", "reseedRequired"]) {
+    s[key].clear();
+    if (snap[key]) for (const [k, v] of snap[key]) s[key].set(k, v);
+  }
+  s._pendingSources.clear();
+  if (snap._pendingSources) {
+    for (const [u, m] of snap._pendingSources) {
+      s._pendingSources.set(u, new Map([...m].map(([k, r]) => [k, clonePendingRec(r)])));
+    }
+  }
+  rebuildPendingIndex(s);
+  if (snap.pendingStats) Object.assign(s.pendingStats, snap.pendingStats);
+  if (s.revokedDelegationIds) {
+    s.revokedDelegationIds.clear();
+    if (snap.revokedDelegationIds) for (const id of snap.revokedDelegationIds) s.revokedDelegationIds.add(id);
+  }
   if (snap._sources) for (const b of BUCKETS) { s._sources[b].clear(); for (const [u, m] of snap._sources[b]) s._sources[b].set(u, new Map(m)); }
+  if (snap._history) { s._history.clear(); for (const [k, v] of snap._history) s._history.set(k, cloneHistRec(v)); }
   if (typeof snap._ingestSeq === "number") s._ingestSeq = snap._ingestSeq;
   s.rejected.length = 0; s.rejected.push(...snap.rejected);
 }
@@ -464,24 +679,128 @@ function setSourceEntry(state, bucket, uri, srcKey, rec) {
   }
 }
 
-function restoreHsSnapshot(state, hsKey, target) {
-  for (const b of BUCKETS) {
-    for (const [u, v] of target.own[b]) {
-      setSourceEntry(state, b, u, hsKey, v);
-      if (target.direct[b].has(u)) setSourceEntry(state, b, u, DIRECT_SRC, target.direct[b].get(u));
+const undoOpKey = (op) => (op.kind === "bucket"
+  ? `b:${op.bucket}:${srcKeyStr(op.srcKey)}:${op.uri}`
+  : `p:${srcKeyStr(op.srcKey)}:${op.uri}`);
+
+function coalesceUndoOps(targetMap, ops) {
+  for (const op of ops) {
+    const k = undoOpKey(op);
+    if (!targetMap.has(k)) targetMap.set(k, op);
+  }
+}
+
+function applyUndoOps(state, hsKey, ops) {
+  for (let i = ops.length - 1; i >= 0; i--) {
+    const op = ops[i];
+    if (op.kind === "bucket") {
+      setSourceEntry(state, op.bucket, op.uri, op.srcKey, op.prevRec);
+    } else if (op.kind === "pending" && (op.srcKey === hsKey || op.srcKey === DIRECT_SRC)) {
+      setPendingSourceEntry(
+        state,
+        op.uri,
+        op.srcKey,
+        op.prevRec === ABSENT ? ABSENT : clonePendingRec(op.prevRec),
+      );
+    }
+  }
+}
+
+function countRetainedCheckpoints(rec) {
+  let n = 0;
+  for (const cp of rec.checkpoints) if (cp.startsAtCheckpoint) n += 1;
+  if (rec.checkpoints.length > 0 && rec.checkpoints[rec.checkpoints.length - 1].endedAtCheckpoint) n += 1;
+  for (const d of rec.deltas) if (d.isCheckpoint) n += 1;
+  return n;
+}
+
+function ensureHsHistory(state, hsKey) {
+  let rec = state._history.get(hsKey);
+  if (!rec) {
+    rec = { deltas: [], checkpoints: [], eventCount: 0, evicted: false, lastMark: null, lastIsCheckpoint: false };
+    state._history.set(hsKey, rec);
+  }
+  return rec;
+}
+
+function appendUndoOpToHsLatest(state, hsKey, op) {
+  const rec = state._history.get(hsKey);
+  if (!rec || !op) return;
+  if (rec.deltas.length > 0) rec.deltas[rec.deltas.length - 1].ops.push(op);
+  else if (rec.checkpoints.length > 0) coalesceUndoOps(rec.checkpoints[rec.checkpoints.length - 1].ops, [op]);
+}
+
+function rollbackHsDeltaHistory(state, hsKey, incomingCursor, prevCursor) {
+  const rec = state._history.get(hsKey);
+  const targets = [];
+  if (rec) {
+    for (let i = 0; i < rec.checkpoints.length; i++) {
+      const cp = rec.checkpoints[i];
+      targets.push({ cursor: cp.startCursor, mark: cp.startMark, isCheckpoint: cp.startsAtCheckpoint, kind: "cp", index: i });
+    }
+    for (let i = 0; i < rec.deltas.length; i++) {
+      const d = rec.deltas[i];
+      targets.push({ cursor: d.prevCursor, mark: d.prevMark, isCheckpoint: d.prevIsCheckpoint, kind: "delta", index: i });
+    }
+  }
+  let target = null;
+  for (const t of targets) if (t.cursor <= incomingCursor) target = t;
+  if (!target && rec?.evicted) {
+    const oldestRetainedCursor = targets.length ? targets[0].cursor : prevCursor;
+    const info = { oldestRetainedCursor, incomingCursor, lastCursor: prevCursor };
+    state.reseedRequired.set(hsKey, info);
+    throw new IndexerError(
+      `homeserver log rollback to cursor ${incomingCursor} falls before oldest retained checkpoint ${oldestRetainedCursor}; explicit cursor reseed required`,
+      { code: "CURSOR_RESEED_REQUIRED", requiresReseed: true, rolledBack: false, hsKey, ...info },
+    );
+  }
+  if (!rec || targets.length === 0) {
+    state.cursors.delete(hsKey);
+    return 0n;
+  }
+  if (!target) target = targets[0];
+  if (target.kind === "delta") {
+    while (rec.deltas.length > target.index) {
+      const d = rec.deltas.pop();
+      applyUndoOps(state, hsKey, d.ops);
+    }
+  } else {
+    while (rec.deltas.length > 0) {
+      const d = rec.deltas.pop();
+      applyUndoOps(state, hsKey, d.ops);
+    }
+    while (rec.checkpoints.length > target.index) {
+      const cp = rec.checkpoints.pop();
+      applyUndoOps(state, hsKey, [...cp.ops.values()]);
     }
   }
   if (target.mark) state.cursors.set(hsKey, target.mark);
   else state.cursors.delete(hsKey);
+  rec.lastMark = target.mark;
+  rec.lastIsCheckpoint = target.isCheckpoint;
+  if (rec.deltas.length === 0 && rec.checkpoints.length === 0 && !target.mark) {
+    rec.eventCount = 0;
+  }
+  return target.cursor;
 }
 
-function routePathKind(path) {
-  if (SOCIAL_TAG_PATH_RE.test(path)) return "tags";
-  const cm = SOCIAL_COL_PATH_RE.exec(path);
-  if ((cm && (isValidSlugId(cm[1]) || isValidHashId(cm[1]) || isValidTimestampId(cm[1]))) || SOCIAL_POST_PATH_RE.test(path)) return "collections";
-  if (SOCIAL_MUTE_PATH_RE.test(path)) return "mutes";
+function classifyPath(path) {
+  if (path.startsWith("/pub/social/v1/tags/")) return "tags";
+  if (SOCIAL_FOLLOW_PATH_RE.test(path) || LEGACY_FOLLOW_PATH_RE.test(path) || path.startsWith("/pub/social/v1/follows/")) return "follows";
+  if (path.startsWith("/pub/social/v1/collections/")) return "collections";
+  if (path.startsWith("/pub/social/v1/posts/")) return "posts";
+  if (path.startsWith("/pub/pubky.app/posts/")) return "legacy_posts";
+  if (path.startsWith("/priv/social/v1/mutes/")) return "mutes";
+  if (path.startsWith("/pub/pubky.app/") || path.startsWith("/pub/social/v1/")) return "skip_social";
   parseCanonicalStoragePath(path);
   return "records";
+}
+
+function routePathBucket(path) {
+  const kind = classifyPath(path);
+  if (kind === "posts") return "collections";
+  if (kind === "legacy_posts" || kind === "skip_social") return null;
+  return kind;
 }
 
 function prepareCursorGuard(state, event, origin, requireCursor) {
@@ -489,18 +808,14 @@ function prepareCursorGuard(state, event, origin, requireCursor) {
     assertI(!requireCursor, "DEL event requires monotonic numeric cursor");
     return null;
   }
-  const hsKey = event.homeserverKey ?? origin.author, cursor = parseNumericCursor(event.cursor), prev = state.cursors.get(hsKey);
+  const hsKey = event.homeserverKey ?? origin.author;
+  throwIfReseedPending(state.reseedRequired, hsKey);
+  const cursor = parseNumericCursor(event.cursor), prev = state.cursors.get(hsKey);
   if (prev) {
     if (cursor < prev.cursor) {
-      const hist = state._history.get(hsKey) ?? [];
-      let target = hist[0] ?? null;
-      for (const h of hist) if (h.cursor <= cursor) target = h;
-      if (target) {
-        restoreHsSnapshot(state, hsKey, target);
-        state._history.set(hsKey, hist.filter((h) => h.cursor <= target.cursor));
-      }
+      const restoredCursor = rollbackHsDeltaHistory(state, hsKey, cursor, prev.cursor);
       throw new IndexerError(`homeserver log rollback detected: cursor ${cursor} < ${prev.cursor}`, {
-        code: "CURSOR_ROLLBACK", rolledBack: true, restoredCursor: target ? target.cursor : 0n, hsKey,
+        code: "CURSOR_ROLLBACK", rolledBack: true, restoredCursor, hsKey,
       });
     }
     assertI(cursor !== prev.cursor || (prev.uri === origin.uri && prev.type === event.type && prev.contentHash === (event.contentHash ?? null)), `homeserver high-water mark conflict at cursor ${cursor}`);
@@ -508,28 +823,94 @@ function prepareCursorGuard(state, event, origin, requireCursor) {
   return { hsKey, cursor, mark: { cursor, author: origin.author, type: event.type, path: origin.path, uri: origin.uri, contentHash: event.contentHash ?? null } };
 }
 
-function applyMutation(state, guard, bucket, uri, nextVal, clearDirect = false) {
+function recordBucketMutation(state, guard, bucket, uri, nextVal, clearDirect = false) {
   const srcKey = guard ? guard.hsKey : DIRECT_SRC;
   const m = state._sources[bucket].get(uri);
   const preOwn = m && m.has(srcKey) ? m.get(srcKey) : ABSENT;
   const preDirect = clearDirect && m && m.has(DIRECT_SRC) ? m.get(DIRECT_SRC) : ABSENT;
-  const nextRec = nextVal === ABSENT ? ABSENT : { value: nextVal, ingestSeq: ++state._ingestSeq };
-  setSourceEntry(state, bucket, uri, srcKey, nextRec);
-  if (clearDirect && preDirect !== ABSENT) setSourceEntry(state, bucket, uri, DIRECT_SRC, ABSENT);
-  if (!guard) return;
-  let hist = state._history.get(guard.hsKey);
-  if (!hist) { hist = [{ cursor: 0n, mark: null, own: emptyOwn(), direct: emptyOwn() }]; state._history.set(guard.hsKey, hist); }
-  for (const h of hist) {
-    if (!h.own[bucket].has(uri)) h.own[bucket].set(uri, preOwn);
-    if (clearDirect && preDirect !== ABSENT && !h.direct[bucket].has(uri)) h.direct[bucket].set(uri, preDirect);
+  const ops = [];
+  if (nextVal === ABSENT) {
+    if (preOwn !== ABSENT) {
+      setSourceEntry(state, bucket, uri, srcKey, ABSENT);
+      ops.push({ kind: "bucket", bucket, uri, srcKey, prevRec: preOwn });
+    }
+    if (clearDirect && preDirect !== ABSENT) {
+      setSourceEntry(state, bucket, uri, DIRECT_SRC, ABSENT);
+      ops.push({ kind: "bucket", bucket, uri, srcKey: DIRECT_SRC, prevRec: preDirect });
+    }
+    return ops;
   }
-  const prevTop = hist[hist.length - 1];
-  const nextOwn = cloneOwn(prevTop.own), nextDirect = cloneOwn(prevTop.direct);
-  nextOwn[bucket].set(uri, nextRec);
-  if (clearDirect && preDirect !== ABSENT) nextDirect[bucket].set(uri, ABSENT);
+  const nextRec = { value: nextVal, ingestSeq: ++state._ingestSeq };
+  setSourceEntry(state, bucket, uri, srcKey, nextRec);
+  ops.push({ kind: "bucket", bucket, uri, srcKey, prevRec: preOwn });
+  if (clearDirect && preDirect !== ABSENT) {
+    setSourceEntry(state, bucket, uri, DIRECT_SRC, ABSENT);
+    ops.push({ kind: "bucket", bucket, uri, srcKey: DIRECT_SRC, prevRec: preDirect });
+  }
+  return ops;
+}
+
+function commitCursorSnapshot(state, guard, ops, rollbackCfg) {
+  if (!guard) return;
+  const rec = ensureHsHistory(state, guard.hsKey);
+  const prevMark = state.cursors.get(guard.hsKey) ?? null;
+  const prevCursor = prevMark ? prevMark.cursor : 0n;
+  rec.eventCount += 1;
+  const isCheckpoint = rollbackCfg.maxCheckpointSnapshots > 0 && (rec.eventCount % rollbackCfg.checkpointStride === 0);
+  const delta = {
+    cursor: guard.cursor,
+    mark: guard.mark,
+    prevCursor,
+    prevMark,
+    prevIsCheckpoint: rec.lastIsCheckpoint,
+    isCheckpoint,
+    ops,
+  };
+  rec.lastMark = guard.mark;
+  rec.lastIsCheckpoint = isCheckpoint;
   state.cursors.set(guard.hsKey, guard.mark);
-  hist.push({ cursor: guard.cursor, mark: guard.mark, own: nextOwn, direct: nextDirect });
-  if (hist.length > MAX_HISTORY_SNAPSHOTS + 1) hist.splice(1, hist.length - (MAX_HISTORY_SNAPSHOTS + 1));
+  rec.deltas.push(delta);
+  if (rec.deltas.length > rollbackCfg.maxHistorySnapshots) {
+    const shifted = rec.deltas.shift();
+    if (rollbackCfg.maxCheckpointSnapshots === 0) {
+      rec.evicted = true;
+    } else {
+      const lastCp = rec.checkpoints[rec.checkpoints.length - 1];
+      if (!lastCp || lastCp.endedAtCheckpoint) {
+        const cp = {
+          startCursor: shifted.prevCursor,
+          startMark: shifted.prevMark,
+          endCursor: shifted.cursor,
+          endMark: shifted.mark,
+          startsAtCheckpoint: shifted.prevIsCheckpoint,
+          endedAtCheckpoint: shifted.isCheckpoint,
+          ops: new Map(),
+        };
+        coalesceUndoOps(cp.ops, shifted.ops);
+        rec.checkpoints.push(cp);
+      } else {
+        coalesceUndoOps(lastCp.ops, shifted.ops);
+        lastCp.endCursor = shifted.cursor;
+        lastCp.endMark = shifted.mark;
+        lastCp.endedAtCheckpoint = shifted.isCheckpoint;
+      }
+      while (rec.checkpoints.length > 0 && countRetainedCheckpoints(rec) > rollbackCfg.maxCheckpointSnapshots) {
+        while (rec.checkpoints.length > 0 && !rec.checkpoints[0].startsAtCheckpoint) {
+          rec.checkpoints.shift();
+          rec.evicted = true;
+        }
+        if (rec.checkpoints.length > 0 && countRetainedCheckpoints(rec) > rollbackCfg.maxCheckpointSnapshots) {
+          rec.checkpoints.shift();
+          rec.evicted = true;
+        }
+      }
+    }
+  }
+}
+
+function applyMutation(state, guard, bucket, uri, nextVal, rollbackCfg, clearDirect = false) {
+  const ops = recordBucketMutation(state, guard, bucket, uri, nextVal, clearDirect);
+  commitCursorSnapshot(state, guard, ops, rollbackCfg);
 }
 
 function mutedSetForViewer(state, viewerPubkey) {
@@ -554,7 +935,7 @@ function isRecordMuted(rec, uri, muted) {
 export function queryDiscoveryState(state, { ast = null, viewerPubkey = undefined } = {}) {
   const muted = mutedSetForViewer(state, viewerPubkey);
   const compiled = ast ? compilePerspectiveQuery(ast) : null;
-  const records = [], tags = [], collections = [];
+  const records = [], tags = [], collections = [], follows = [];
   for (const entry of state.records.values()) {
     if (isRecordMuted(entry.record, entry.uri, muted)) continue;
     if (compiled) {
@@ -572,17 +953,446 @@ export function queryDiscoveryState(state, { ast = null, viewerPubkey = undefine
     const items = col.items.filter((it) => !muted.has(uriHost(it.uri)));
     collections.push(items.length === col.items.length ? col : Object.freeze({ ...col, items: Object.freeze(items) }));
   }
-  return { records, tags, collections };
+  for (const fl of (state.follows?.values() ?? [])) {
+    if (!muted.has(fl.follower) && !muted.has(fl.followee)) follows.push(fl);
+  }
+  return { records, tags, collections, follows };
 }
 
-export function createCommonKnowledgeDomain() {
+function getMissingParents(state, record, authContext) {
+  const hasRec = (uri, override) => Boolean(override) || (typeof uri === "string" && state.records.has(uri));
+  const missing = [];
+  const need = (uri, override) => { if (typeof uri === "string" && !hasRec(uri, override)) missing.push(uri); };
+  switch (record.schema_version) {
+    case "common-knowledge.experiment.v1":
+      need(record.project_uri, authContext?.project);
+      break;
+    case "common-knowledge.checkpoint.v1": {
+      need(record.project_uri, authContext?.project);
+      need(record.experiment_uri, authContext?.experiment);
+      if (record.checkpoint_seq > 0) {
+        need(record.parent_checkpoint_uri, authContext?.parentCheckpoint);
+        const pc = authContext?.parentCheckpoint ?? state.records.get(record.parent_checkpoint_uri)?.record ?? null;
+        if (pc && pc.project_uri !== record.project_uri) {
+          need(pc.project_uri, authContext?.parentProject);
+          need(pc.experiment_uri, authContext?.parentExperiment);
+        }
+      }
+      break;
+    }
+    case "common-knowledge.release.v1": {
+      need(record.project_uri, authContext?.project);
+      if (record.experiment_uri != null) need(record.experiment_uri, authContext?.experiment);
+      if (record.source_checkpoint_uri != null) {
+        need(record.source_checkpoint_uri, authContext?.sourceCheckpoint ?? authContext?.parentCheckpoint);
+      }
+      if (record.parent_release_uri != null) need(record.parent_release_uri, authContext?.parentRelease);
+      break;
+    }
+    case "common-knowledge.contribution.v1": {
+      need(record.project_uri, authContext?.project);
+      need(record.experiment_uri, authContext?.experiment);
+      if (record.kind === "gradient_step") need(record.parent_checkpoint_uri, authContext?.parentCheckpoint);
+      else if (record.kind === "eval_result" || record.kind === "mirror_receipt") need(record.target_uri, authContext?.target);
+      break;
+    }
+    case "common-knowledge.attestation.v1":
+      need(record.project_uri, authContext?.project);
+      need(record.target_uri, authContext?.target);
+      break;
+    case "common-knowledge.fork.v1":
+      need(record.parent_project_uri, authContext?.parentProject);
+      need(record.parent_experiment_uri, authContext?.parentExperiment);
+      need(record.parent_checkpoint_uri, authContext?.parentCheckpoint);
+      need(record.new_project_uri, authContext?.newProject);
+      need(record.new_experiment_uri, authContext?.newExperiment);
+      need(record.new_checkpoint_uri, authContext?.newCheckpoint);
+      break;
+    default:
+      break;
+  }
+  return [...new Set(missing)];
+}
+
+function mergeRevokedIds(...sets) {
+  let out = null;
+  for (const s of sets) {
+    if (!s) continue;
+    for (const id of s) { if (!out) out = new Set(); out.add(id); }
+  }
+  return out;
+}
+
+function verifyStage2ParentAuthorization(state, record, authContext, effectiveNow) {
+  const lookupEntry = (u) => (typeof u === "string" ? state.records.get(u) ?? null : null);
+  const lookup = (u) => lookupEntry(u)?.record ?? null;
+  const effectiveRevoked = mergeRevokedIds(state.revokedDelegationIds, authContext?.revokedDelegationIds);
+  const authorizedOverrides = new Map();
+  const resolveRec = (u) => authorizedOverrides.get(u) ?? (authContext?.resolveRecord ? authContext.resolveRecord(u) : lookup(u));
+
+  const entryOrCtx = (u, ctxRec) => {
+    if (ctxRec) {
+      const verified = verifyFetchedPublicRecord(JSON.stringify(ctxRec), u, effectiveNow);
+      return { uri: u, record: verified.record, recordBlake3: verified.recordBlake3, fromOverride: true };
+    }
+    const existing = lookupEntry(u);
+    return existing ? { uri: existing.uri, record: existing.record, recordBlake3: existing.recordBlake3, fromOverride: false } : null;
+  };
+
+  const resolveAuthorizedProject = (u, ctxRec, label) => {
+    const pe = entryOrCtx(u, ctxRec);
+    assertI(pe && pe.record.schema_version === "common-knowledge.project.v1", `verified parent ProjectRecord required for ${label}`);
+    if (pe.fromOverride) authorizedOverrides.set(pe.uri, pe.record);
+    return pe;
+  };
+
+  const resolveAuthorizedExperiment = (u, ctxRec, pe, label) => {
+    const ee = entryOrCtx(u, ctxRec);
+    assertI(ee && ee.record.schema_version === "common-knowledge.experiment.v1", `verified parent ExperimentRecord required for ${label}`);
+    assertI(ee.record.author_pubkey === pe.record.author_pubkey, `unauthorized ExperimentRecord for ${label}: author_pubkey must match project.author_pubkey`);
+    assertI(ee.record.project_uri === pe.uri, `ExperimentRecord project_uri disagrees with parent ProjectRecord for ${label}`);
+    assertI(ee.record.project_slug === pe.record.project_slug, `ExperimentRecord project_slug disagrees with parent ProjectRecord for ${label}`);
+    assertI(ee.record.project_record_blake3 === pe.recordBlake3, `ExperimentRecord project_record_blake3 mismatch for ${label}`);
+    if (ee.fromOverride) authorizedOverrides.set(ee.uri, ee.record);
+    return ee;
+  };
+
+  const recUri = (r) => (r && typeof r.author_pubkey === "string" && typeof r.signature?.canonical_storage_path === "string"
+    ? `pubky://${r.author_pubkey}${r.signature.canonical_storage_path}` : null);
+
+  const TRAINED_RELEASE_KINDS = new Set(["base_model", "fine_tuned_model", "lora_adapter", "quantized_gguf"]);
+
+  const verifyReleaseSourceCheckpoint = (relRec, projEntry, expEntry, ckptOverride, label) => {
+    const isTrained = relRec.experiment_uri != null || TRAINED_RELEASE_KINDS.has(relRec.release_kind);
+    if (!isTrained) {
+      assertI(
+        relRec.source_checkpoint_uri == null && relRec.source_checkpoint_blake3 == null && relRec.source_bundle_merkle_blake3 == null,
+        `untrained ReleaseRecord cannot carry source_checkpoint fields for ${label}`,
+      );
+      return null;
+    }
+    assertI(expEntry !== null, `trained ReleaseRecord requires verified ExperimentRecord for ${label}`);
+    assertI(
+      typeof relRec.source_checkpoint_uri === "string" && relRec.source_checkpoint_uri.length > 0,
+      `trained ReleaseRecord requires source_checkpoint_uri for ${label}`,
+    );
+    const ckpt = resolveAuthorizedTarget(relRec.source_checkpoint_uri, ckptOverride, projEntry, expEntry, "checkpoint", label);
+    assertI(
+      ckpt.record.project_uri === relRec.project_uri
+        && ckpt.record.experiment_uri === relRec.experiment_uri
+        && ckpt.record.experiment_record_blake3 === expEntry.recordBlake3,
+      `ReleaseRecord source_checkpoint lineage disagrees with project/experiment for ${label}`,
+    );
+    assertI(
+      relRec.source_checkpoint_blake3 === ckpt.recordBlake3
+        && relRec.source_bundle_merkle_blake3 === ckpt.record.bundle_merkle_blake3,
+      `ReleaseRecord source_checkpoint hash mismatch for ${label}`,
+    );
+    return ckpt;
+  };
+
+  const authorizeOverridePublisher = (targetEntry, projEntry, expEntry, visited = new Set()) => {
+    if (!targetEntry.fromOverride || visited.has(targetEntry.uri)) return;
+    visited.add(targetEntry.uri);
+    const tRec = targetEntry.record;
+    const tExp = expEntry ?? (tRec.experiment_uri != null
+      ? resolveAuthorizedExperiment(tRec.experiment_uri, tRec.experiment_uri === recUri(authContext?.experiment) ? authContext.experiment : null, projEntry, tRec.schema_version)
+      : null);
+    if (tRec.schema_version === "common-knowledge.release.v1") {
+      const ckptOv = tRec.source_checkpoint_uri === recUri(authContext?.sourceCheckpoint)
+        ? authContext.sourceCheckpoint
+        : (tRec.source_checkpoint_uri === recUri(authContext?.parentReleaseCheckpoint) ? authContext.parentReleaseCheckpoint : null);
+      verifyReleaseSourceCheckpoint(tRec, projEntry, tExp, ckptOv, `${tRec.schema_version} override`);
+    }
+    const tParentCkpt = tRec.parent_checkpoint_uri != null ? resolveRec(tRec.parent_checkpoint_uri) : null;
+    const tParentRel = tRec.parent_release_uri != null ? resolveRec(tRec.parent_release_uri) : null;
+    verifyPublisherAuthorization(tRec, {
+      project: projEntry.record,
+      experiment: tExp?.record ?? null,
+      parentCheckpoint: tParentCkpt,
+      parentProject: tParentCkpt ? (tParentCkpt.project_uri === projEntry.uri ? projEntry.record : resolveRec(tParentCkpt.project_uri)) : null,
+      parentExperiment: tParentCkpt ? (tParentCkpt.experiment_uri === tExp?.uri ? tExp.record : resolveRec(tParentCkpt.experiment_uri)) : null,
+      parentRelease: tParentRel,
+      parentReleaseProject: tParentRel ? resolveRec(tParentRel.project_uri) : null,
+      parentReleaseExperiment: tParentRel && tParentRel.experiment_uri != null ? resolveRec(tParentRel.experiment_uri) : null,
+      parentReleaseCheckpoint: tParentRel && tParentRel.source_checkpoint_uri != null ? resolveRec(tParentRel.source_checkpoint_uri) : null,
+      allowForkAnchor: Boolean(tParentCkpt && tParentCkpt.project_uri !== tRec.project_uri),
+      nowUnixUs: effectiveNow,
+      revokedDelegationIds: effectiveRevoked,
+      resolveRecord: resolveRec,
+    });
+  };
+
+  const resolveAuthorizedTarget = (u, ctxRec, projEntry, expEntry, allowedKind, label) => {
+    const te = entryOrCtx(u, ctxRec);
+    const okSchema = allowedKind === "checkpoint"
+      ? te?.record.schema_version === "common-knowledge.checkpoint.v1"
+      : (te?.record.schema_version === "common-knowledge.checkpoint.v1" || te?.record.schema_version === "common-knowledge.release.v1");
+    assertI(Boolean(te && okSchema), `verified target ${allowedKind} required for ${label}`);
+    if (te.fromOverride) {
+      authorizeOverridePublisher(te, projEntry, expEntry);
+      authorizedOverrides.set(te.uri, te.record);
+    }
+    return te;
+  };
+
+  if (record.schema_version === "common-knowledge.experiment.v1") {
+    const pe = resolveAuthorizedProject(record.project_uri, authContext?.project, "ExperimentRecord");
+    assertI(record.author_pubkey === pe.record.author_pubkey, "unauthorized ExperimentRecord: author_pubkey must match project.author_pubkey");
+    assertI(record.project_slug === pe.record.project_slug, "ExperimentRecord project_slug disagrees with parent ProjectRecord");
+    assertI(record.project_record_blake3 === pe.recordBlake3, "ExperimentRecord project_record_blake3 mismatch");
+    return;
+  }
+  if (record.schema_version === "common-knowledge.checkpoint.v1" || record.schema_version === "common-knowledge.release.v1") {
+    const pe = resolveAuthorizedProject(record.project_uri, authContext?.project, record.schema_version);
+    const ee = record.experiment_uri != null
+      ? resolveAuthorizedExperiment(record.experiment_uri, authContext?.experiment, pe, record.schema_version)
+      : null;
+    let parentCheckpointEntry = null;
+    let parentProjEntry = null;
+    let parentExpEntry = null;
+    if (record.parent_checkpoint_uri != null) {
+      parentCheckpointEntry = entryOrCtx(record.parent_checkpoint_uri, authContext?.parentCheckpoint);
+      assertI(parentCheckpointEntry?.record.schema_version === "common-knowledge.checkpoint.v1", "verified parent CheckpointManifest required");
+      const pRec = parentCheckpointEntry.record;
+      parentProjEntry = pRec.project_uri === pe.uri ? pe : resolveAuthorizedProject(pRec.project_uri, authContext?.parentProject, "parentCheckpoint");
+      parentExpEntry = pRec.experiment_uri === ee?.uri ? ee : resolveAuthorizedExperiment(pRec.experiment_uri, authContext?.parentExperiment, parentProjEntry, "parentCheckpoint");
+      if (parentCheckpointEntry.fromOverride) authorizeOverridePublisher(parentCheckpointEntry, parentProjEntry, parentExpEntry);
+    }
+    let parentReleaseEntry = null;
+    let parentRelProjEntry = null;
+    let parentRelExpEntry = null;
+    let parentRelCkptEntry = null;
+    if (record.schema_version === "common-knowledge.release.v1") {
+      verifyReleaseSourceCheckpoint(
+        record,
+        pe,
+        ee,
+        authContext?.sourceCheckpoint ?? authContext?.parentCheckpoint,
+        "ReleaseRecord",
+      );
+    }
+    if (record.parent_release_uri != null) {
+      parentReleaseEntry = entryOrCtx(record.parent_release_uri, authContext?.parentRelease);
+      assertI(parentReleaseEntry?.record.schema_version === "common-knowledge.release.v1", "verified parent ReleaseRecord required");
+      const rRec = parentReleaseEntry.record;
+      parentRelProjEntry = rRec.project_uri === pe.uri ? pe : resolveAuthorizedProject(rRec.project_uri, authContext?.parentReleaseProject, "parentRelease");
+      parentRelExpEntry = rRec.experiment_uri != null
+        ? (rRec.experiment_uri === ee?.uri ? ee : resolveAuthorizedExperiment(rRec.experiment_uri, authContext?.parentReleaseExperiment, parentRelProjEntry, "parentRelease"))
+        : null;
+      parentRelCkptEntry = verifyReleaseSourceCheckpoint(
+        rRec,
+        parentRelProjEntry,
+        parentRelExpEntry,
+        authContext?.parentReleaseCheckpoint,
+        "parentRelease",
+      );
+      if (parentReleaseEntry.fromOverride) authorizeOverridePublisher(parentReleaseEntry, parentRelProjEntry, parentRelExpEntry);
+    }
+    const parentCheckpoint = parentCheckpointEntry?.record ?? null;
+    const parentRelease = parentReleaseEntry?.record ?? null;
+    verifyPublisherAuthorization(record, {
+      project: pe.record,
+      experiment: ee?.record ?? null,
+      parentCheckpoint,
+      parentProject: parentProjEntry?.record ?? null,
+      parentExperiment: parentExpEntry?.record ?? null,
+      parentRelease,
+      parentReleaseProject: parentRelProjEntry?.record ?? null,
+      parentReleaseExperiment: parentRelExpEntry?.record ?? null,
+      parentReleaseCheckpoint: parentRelCkptEntry?.record ?? null,
+      allowForkAnchor: authContext?.allowForkAnchor ?? Boolean(parentCheckpoint && parentCheckpoint.project_uri !== record.project_uri),
+      nowUnixUs: effectiveNow,
+      revokedDelegationIds: effectiveRevoked,
+      resolveRecord: resolveRec,
+    });
+    return;
+  }
+  if (record.schema_version === "common-knowledge.contribution.v1") {
+    const pe = resolveAuthorizedProject(record.project_uri, authContext?.project, "ContributionRecord");
+    const ee = resolveAuthorizedExperiment(record.experiment_uri, authContext?.experiment, pe, "ContributionRecord");
+    assertI(record.project_slug === pe.record.project_slug && record.experiment_id === ee.record.experiment_id, "ContributionRecord parent project/experiment mismatch");
+    if (record.kind === "gradient_step") {
+      const ce = resolveAuthorizedTarget(record.parent_checkpoint_uri, authContext?.parentCheckpoint, pe, ee, "checkpoint", "gradient_step");
+      assertI(
+        ce.record.project_uri === record.project_uri && ce.record.experiment_uri === record.experiment_uri && ce.record.experiment_record_blake3 === ee.recordBlake3,
+        "gradient_step parent checkpoint lineage disagrees with project/experiment",
+      );
+      assertI(record.parent_checkpoint_blake3 === ce.recordBlake3 && record.parent_bundle_merkle_blake3 === ce.record.bundle_merkle_blake3, "gradient_step parent checkpoint hash mismatch");
+    } else if (record.kind === "eval_result" || record.kind === "mirror_receipt") {
+      const te = resolveAuthorizedTarget(record.target_uri, authContext?.target, pe, ee, "checkpoint_or_release", "ContributionRecord");
+      assertI(te.record.project_uri === record.project_uri, "ContributionRecord target project_uri mismatch");
+      if (te.record.experiment_uri != null) {
+        assertI(te.record.experiment_uri === record.experiment_uri && te.record.experiment_record_blake3 === ee.recordBlake3, "ContributionRecord target experiment lineage mismatch");
+      }
+      assertI(record.target_record_blake3 === te.recordBlake3 && record.target_bundle_merkle_blake3 === te.record.bundle_merkle_blake3, "ContributionRecord target hash mismatch");
+    }
+    return;
+  }
+  if (record.schema_version === "common-knowledge.attestation.v1") {
+    const pe = resolveAuthorizedProject(record.project_uri, authContext?.project, "AttestationRecord");
+    const te = resolveAuthorizedTarget(record.target_uri, authContext?.target, pe, null, "checkpoint_or_release", "AttestationRecord");
+    assertI(te.record.project_uri === record.project_uri, "AttestationRecord target project_uri mismatch");
+    assertI(record.project_slug === pe.record.project_slug && record.target_record_blake3 === te.recordBlake3 && record.target_bundle_merkle_blake3 === te.record.bundle_merkle_blake3, "AttestationRecord parent/target hash mismatch");
+    return;
+  }
+  if (record.schema_version === "common-knowledge.fork.v1") {
+    const pp = resolveAuthorizedProject(record.parent_project_uri, authContext?.parentProject, "ForkRecord parent_project");
+    const pe = resolveAuthorizedExperiment(record.parent_experiment_uri, authContext?.parentExperiment, pp, "ForkRecord parent_experiment");
+    const pc = resolveAuthorizedTarget(record.parent_checkpoint_uri, authContext?.parentCheckpoint, pp, pe, "checkpoint", "ForkRecord parent_checkpoint");
+    const np = resolveAuthorizedProject(record.new_project_uri, authContext?.newProject, "ForkRecord new_project");
+    const ne = resolveAuthorizedExperiment(record.new_experiment_uri, authContext?.newExperiment, np, "ForkRecord new_experiment");
+    const nc = resolveAuthorizedTarget(record.new_checkpoint_uri, authContext?.newCheckpoint, np, ne, "checkpoint", "ForkRecord new_checkpoint");
+    assertI(record.parent_project_uri !== record.new_project_uri, "ForkRecord new_project_uri must differ from parent_project_uri");
+    assertI(record.parent_project_slug === pp.record.project_slug, "ForkRecord parent_project_slug mismatch");
+    assertI(record.author_pubkey === np.record.author_pubkey, "ForkRecord author_pubkey must match new_project author_pubkey");
+    assertI(
+      pc.record.project_uri === record.parent_project_uri && pc.record.experiment_uri === record.parent_experiment_uri && pc.record.experiment_record_blake3 === pe.recordBlake3,
+      "ForkRecord parent_checkpoint lineage mismatch",
+    );
+    assertI(
+      nc.record.project_uri === record.new_project_uri && nc.record.experiment_uri === record.new_experiment_uri && nc.record.experiment_record_blake3 === ne.recordBlake3,
+      "ForkRecord new_checkpoint lineage mismatch",
+    );
+    assertI(
+      nc.record.parent_checkpoint_uri === record.parent_checkpoint_uri && nc.record.parent_checkpoint_blake3 === pc.recordBlake3,
+      "ForkRecord new_checkpoint must anchor to parent_checkpoint",
+    );
+    assertI(record.parent_project_blake3 === pp.recordBlake3, "ForkRecord parent_project mismatch");
+    assertI(record.parent_experiment_blake3 === pe.recordBlake3, "ForkRecord parent_experiment mismatch");
+    assertI(record.parent_checkpoint_blake3 === pc.recordBlake3 && record.parent_bundle_merkle_blake3 === pc.record.bundle_merkle_blake3, "ForkRecord parent_checkpoint mismatch");
+    assertI(record.new_project_blake3 === np.recordBlake3, "ForkRecord new_project mismatch");
+    assertI(record.new_experiment_blake3 === ne.recordBlake3, "ForkRecord new_experiment mismatch");
+    assertI(record.new_checkpoint_blake3 === nc.recordBlake3, "ForkRecord new_checkpoint mismatch");
+  }
+}
+
+function runStage3Validation(record) {
+  validateRecordSchema(record);
+  validateRecordSpdx(record);
+  validateRecordArtifacts(record);
+  if (record.schema_version === "common-knowledge.dataset.v1") verifyDatasetIdentity(record);
+  if (record.schema_version === "common-knowledge.checkpoint.v1") assertI(computeBundleMerkleBlake3(record.files) === record.bundle_merkle_blake3, "CheckpointManifest bundle_merkle_blake3 mismatch");
+  if (record.schema_version === "common-knowledge.release.v1") assertI(computeBundleMerkleBlake3(record.artifacts) === record.bundle_merkle_blake3, "ReleaseRecord bundle_merkle_blake3 mismatch");
+  if (record.schema_version === "common-knowledge.contribution.v1" && record.kind === "mirror_receipt") verifyMirrorChallengeProof(record);
+}
+
+function pruneExpiredPending(state, effectiveNow, pendingTtlUs) {
+  for (const [uri, m] of [...state._pendingSources.entries()]) {
+    for (const [srcKey, rec] of [...m.entries()]) {
+      if (effectiveNow - rec.item.enqueuedAtUs > pendingTtlUs) {
+        setPendingSourceEntry(state, uri, srcKey, ABSENT);
+        state.pendingStats.evictedExpired += 1;
+      }
+    }
+  }
+}
+
+function enqueuePendingChild(state, item, srcKey, limits) {
+  const { maxPendingRecords, maxPendingPerAuthor, maxPendingPerHomeserver } = limits;
+  const ops = [];
+  const prevOwn = state._pendingSources.get(item.uri)?.get(srcKey) ?? ABSENT;
+  if (prevOwn !== ABSENT) setPendingSourceEntry(state, item.uri, srcKey, ABSENT);
+
+  const evictEntry = (victim) => {
+    setPendingSourceEntry(state, victim.uri, victim.srcKey, ABSENT);
+    state.pendingStats.evictedCapacity += 1;
+    if (victim.srcKey !== DIRECT_SRC) {
+      const undo = { kind: "pending", uri: victim.uri, srcKey: victim.srcKey, prevRec: victim.rec };
+      if (victim.srcKey === srcKey && item.hsKey !== null) ops.push(undo);
+      else appendUndoOpToHsLatest(state, victim.srcKey, undo);
+    }
+  };
+
+  // Per-author quota: evict ONLY this author's oldest pending record (preferring same owner first).
+  const pickAuthorVictim = () => {
+    const all = allPendingEntriesOldestFirst(state);
+    return all.find((e) => e.rec.item.author === item.author && e.srcKey === srcKey)
+      ?? all.find((e) => e.rec.item.author === item.author)
+      ?? null;
+  };
+  let authorCount = 0;
+  for (const m of state._pendingSources.values()) {
+    for (const rec of m.values()) if (rec.item.author === item.author) authorCount += 1;
+  }
+  while (authorCount >= maxPendingPerAuthor) {
+    const victim = pickAuthorVictim();
+    if (!victim) break;
+    evictEntry(victim);
+    authorCount -= 1;
+  }
+
+  // Per-homeserver quota: evict ONLY this homeserver's oldest pending record.
+  if (item.hsKey !== null) {
+    let hsCount = 0;
+    for (const m of state._pendingSources.values()) if (m.has(item.hsKey)) hsCount += 1;
+    while (hsCount >= maxPendingPerHomeserver) {
+      const victim = allPendingEntriesOldestFirst(state).find((e) => e.srcKey === item.hsKey) ?? null;
+      if (!victim) break;
+      evictEntry(victim);
+      hsCount -= 1;
+    }
+  }
+
+  // Global quota: NEVER evict other compliant authors; only self-evict from incoming author or homeserver.
+  while (countAllPendingEntries(state) >= maxPendingRecords) {
+    const victim = pickAuthorVictim()
+      ?? (item.hsKey !== null ? (allPendingEntriesOldestFirst(state).find((e) => e.srcKey === item.hsKey) ?? null) : null);
+    if (!victim) {
+      state.pendingStats.evictedCapacity += 1;
+      return { admitted: false, ops };
+    }
+    evictEntry(victim);
+  }
+
+  setPendingSourceEntry(state, item.uri, srcKey, { item, ingestSeq: ++state._ingestSeq });
+  if (item.hsKey !== null) {
+    ops.push({ kind: "pending", uri: item.uri, srcKey, prevRec: prevOwn });
+  }
+  return { admitted: true, ops };
+}
+
+export function createCommonKnowledgeDomain(opts = {}) {
+  const rollbackCfg = normalizeRollbackConfig(opts);
+  const maxPendingRecords = opts.maxPendingRecords ?? DEFAULT_MAX_PENDING_RECORDS;
+  const maxPendingPerAuthor = opts.maxPendingPerAuthor ?? Math.min(DEFAULT_MAX_PENDING_PER_AUTHOR, maxPendingRecords);
+  const maxPendingPerHomeserver = opts.maxPendingPerHomeserver ?? Math.min(DEFAULT_MAX_PENDING_PER_HOMESERVER, maxPendingRecords);
+  const pendingTtlUs = opts.pendingTtlUs ?? DEFAULT_PENDING_TTL_US;
+  assertI(Number.isInteger(maxPendingRecords) && maxPendingRecords >= 1 && maxPendingRecords <= 10_000, "maxPendingRecords must be 1..=10000");
+  assertI(Number.isInteger(maxPendingPerAuthor) && maxPendingPerAuthor >= 1 && maxPendingPerAuthor <= maxPendingRecords, "maxPendingPerAuthor must be 1..=maxPendingRecords");
+  assertI(Number.isInteger(maxPendingPerHomeserver) && maxPendingPerHomeserver >= 1 && maxPendingPerHomeserver <= maxPendingRecords, "maxPendingPerHomeserver must be 1..=maxPendingRecords");
+  assertI(Number.isSafeInteger(pendingTtlUs) && pendingTtlUs >= 1, "pendingTtlUs must be a positive integer");
+  const pendingLimits = { maxPendingRecords, maxPendingPerAuthor, maxPendingPerHomeserver };
+
   return {
     name: "common-knowledge",
     groups: COMMON_KNOWLEDGE_PATH_GROUPS,
     publicStreamPaths: PUBLIC_WOT_STREAM_PATHS,
     privateStreamPaths: PRIVATE_OWNER_STREAM_PATHS,
-    createEmptyState: () => ({ records: new Map(), tags: new Map(), collections: new Map(), mutes: new Map(), rejected: [], cursors: new Map(), _history: new Map(), _sources: emptyOwn(), _ingestSeq: 0 }),
+    config: Object.freeze({ ...rollbackCfg, ...pendingLimits, pendingTtlUs }),
+    createEmptyState: () => ({
+      records: new Map(), tags: new Map(), collections: new Map(), mutes: new Map(), follows: new Map(),
+      pending: new Map(), pendingStats: { evictedCapacity: 0, evictedExpired: 0, replayedAccepted: 0, replayedRejected: 0 },
+      reseedRequired: new Map(), revokedDelegationIds: new Set(),
+      rejected: [], cursors: new Map(), _history: new Map(), _sources: emptyOwn(),
+      _pendingSources: new Map(), _pendingByParent: new Map(), _pendingUriParents: new Map(), _ingestSeq: 0,
+    }),
     snapshotState, restoreState, queryState: queryDiscoveryState, paginateHomeserverList, crawlShardedListing, matchesHash: matchesBlake3Hash,
+
+    acknowledgeCursorReseed(state, homeserverKey) {
+      assertI(typeof homeserverKey === "string" && homeserverKey.length > 0, "homeserverKey is required");
+      state.reseedRequired.delete(homeserverKey);
+      state.cursors.delete(homeserverKey);
+      state._history.delete(homeserverKey);
+      for (const b of BUCKETS) {
+        for (const uri of [...state._sources[b].keys()]) {
+          if (state._sources[b].get(uri)?.has(homeserverKey)) setSourceEntry(state, b, uri, homeserverKey, ABSENT);
+        }
+      }
+      for (const uri of [...state._pendingSources.keys()]) {
+        if (state._pendingSources.get(uri)?.has(homeserverKey)) setPendingSourceEntry(state, uri, homeserverKey, ABSENT);
+      }
+    },
 
     scopeGroup(path) {
       const { collection } = parseCanonicalStoragePath(path);
@@ -633,14 +1443,35 @@ export function createCommonKnowledgeDomain() {
     },
 
     reduce(state, event) {
-      const { type, fetchedUri, path, rawBytes, etag = null, contentHash = null, nowUnixUs = undefined, authContext = null } = event;
+      const { type, fetchedUri, path, rawBytes, etag = null, contentHash = null, nowUnixUs = undefined, authContext = null, allowPending = true } = event;
       const origin = parseAndBindOrigin(fetchedUri, path), effectivePath = origin.path;
 
       if (type === "DEL") {
         assertI(typeof path === "string" && path.length > 0, "DEL event requires explicit path");
-        const bucket = routePathKind(effectivePath);
+        const bucket = routePathBucket(effectivePath);
         const guard = prepareCursorGuard(state, event, origin, true);
-        applyMutation(state, guard, bucket, fetchedUri, ABSENT, true);
+        if (bucket === null) {
+          commitCursorSnapshot(state, guard, [], rollbackCfg);
+          return { accepted: true, action: "skipped_unrelated_social", uri: fetchedUri };
+        }
+        const ops = [];
+        if (bucket === "records") {
+          const srcKey = guard ? guard.hsKey : DIRECT_SRC;
+          const pm = state._pendingSources.get(fetchedUri);
+          const preOwn = pm && pm.has(srcKey) ? pm.get(srcKey) : ABSENT;
+          const preDirect = srcKey !== DIRECT_SRC && pm && pm.has(DIRECT_SRC) ? pm.get(DIRECT_SRC) : ABSENT;
+          if (preOwn !== ABSENT) {
+            setPendingSourceEntry(state, fetchedUri, srcKey, ABSENT);
+            if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey, prevRec: preOwn });
+          }
+          if (preDirect !== ABSENT) {
+            setPendingSourceEntry(state, fetchedUri, DIRECT_SRC, ABSENT);
+            if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey: DIRECT_SRC, prevRec: preDirect });
+          }
+        }
+        const bucketOps = recordBucketMutation(state, guard, bucket, fetchedUri, ABSENT, true);
+        for (const op of bucketOps) ops.push(op);
+        commitCursorSnapshot(state, guard, ops, rollbackCfg);
         return { accepted: true, action: "deleted", uri: fetchedUri };
       }
       assertI(type === "PUT" && Boolean(rawBytes), "PUT event requires rawBytes");
@@ -650,19 +1481,50 @@ export function createCommonKnowledgeDomain() {
       assertI(etag === null || matchesBlake3Hash(bytes, etag), "BLAKE3 ETag mismatch on fetched body");
       assertI(contentHash === null || matchesBlake3Hash(bytes, contentHash), "BLAKE3 /events-stream content_hash mismatch");
 
-      if (effectivePath.startsWith("/pub/social/v1/tags/")) {
+      const kind = classifyPath(effectivePath);
+      if (kind === "tags") {
         const tag = validateSocialTagRecord(effectivePath, bytes, fetchedUri, nowUnixUs);
-        applyMutation(state, guard, "tags", fetchedUri, tag);
+        applyMutation(state, guard, "tags", fetchedUri, tag, rollbackCfg);
         return { accepted: true, action: "indexed_discovery_tag", uri: fetchedUri, tag };
       }
-      if (effectivePath.startsWith("/pub/social/v1/collections/") || effectivePath.startsWith("/pub/social/v1/posts/")) {
+      if (kind === "follows") {
+        const follow = validateSocialFollowRecord(effectivePath, bytes, fetchedUri, nowUnixUs);
+        applyMutation(state, guard, "follows", fetchedUri, follow, rollbackCfg);
+        return { accepted: true, action: "indexed_social_follow", uri: fetchedUri, follow };
+      }
+      if (kind === "collections") {
         const collection = validateSocialCollectionRecord(effectivePath, bytes, fetchedUri, nowUnixUs);
-        applyMutation(state, guard, "collections", fetchedUri, collection);
+        applyMutation(state, guard, "collections", fetchedUri, collection, rollbackCfg);
         return { accepted: true, action: "indexed_social_collection", uri: fetchedUri, collection };
       }
-      if (effectivePath.startsWith("/priv/social/v1/mutes/")) {
+      if (kind === "posts") {
+        assertI(bytes.byteLength > 0 && bytes.byteLength <= MANIFEST_RECORD_MAX_BYTES, `social post exceeds ${MANIFEST_RECORD_MAX_BYTES}-byte ceiling or is empty`);
+        let parsed = null;
+        try { parsed = parseStrictIJson(bytes); } catch {
+          commitCursorSnapshot(state, guard, [], rollbackCfg);
+          return { accepted: true, action: "skipped_non_collection_post", uri: fetchedUri };
+        }
+        if (isObj(parsed) && parsed.kind === "collection") {
+          const collection = validateSocialCollectionRecord(effectivePath, bytes, fetchedUri, nowUnixUs);
+          applyMutation(state, guard, "collections", fetchedUri, collection, rollbackCfg);
+          return { accepted: true, action: "indexed_social_collection", uri: fetchedUri, collection };
+        }
+        commitCursorSnapshot(state, guard, [], rollbackCfg);
+        return { accepted: true, action: "skipped_non_collection_post", uri: fetchedUri };
+      }
+      if (kind === "legacy_posts") {
+        assertI(bytes.byteLength <= MANIFEST_RECORD_MAX_BYTES, `legacy social post exceeds ${MANIFEST_RECORD_MAX_BYTES}-byte ceiling`);
+        commitCursorSnapshot(state, guard, [], rollbackCfg);
+        return { accepted: true, action: "skipped_non_collection_post", uri: fetchedUri };
+      }
+      if (kind === "skip_social") {
+        assertI(bytes.byteLength <= MANIFEST_RECORD_MAX_BYTES, `unrelated social record exceeds ${MANIFEST_RECORD_MAX_BYTES}-byte ceiling`);
+        commitCursorSnapshot(state, guard, [], rollbackCfg);
+        return { accepted: true, action: "skipped_unrelated_social", uri: fetchedUri };
+      }
+      if (kind === "mutes") {
         const mute = validateSocialMuteRecord(effectivePath, bytes, fetchedUri, nowUnixUs);
-        applyMutation(state, guard, "mutes", fetchedUri, mute);
+        applyMutation(state, guard, "mutes", fetchedUri, mute, rollbackCfg);
         return { accepted: true, action: "indexed_social_mute", uri: fetchedUri, mute };
       }
 
@@ -671,74 +1533,140 @@ export function createCommonKnowledgeDomain() {
       const maxBytes = MANIFEST_SCHEMAS.has(parsedPath.schemaVersion) ? MANIFEST_RECORD_MAX_BYTES : COMPACT_RECORD_MAX_BYTES;
       assertI(bytes.byteLength <= maxBytes, `record exceeds ${maxBytes}-byte client ceiling`);
       const effectiveNow = resolveNowUnixUs(nowUnixUs ?? authContext?.nowUnixUs);
+      const effectiveRevoked = mergeRevokedIds(state.revokedDelegationIds, authContext?.revokedDelegationIds);
+      if (allowPending) pruneExpiredPending(state, effectiveNow, pendingTtlUs);
       const { record, recordBlake3 } = verifyFetchedPublicRecord(bytes, fetchedUri, effectiveNow);
       assertI(record.signature.canonical_storage_path === effectivePath, "event.path disagrees with signed canonical_storage_path");
 
-      // Stage 2: Publisher authorization BEFORE schema/SPDX/artifact rejection (common-knowledge-v1.md 123-134)
-      if (record.schema_version === "common-knowledge.checkpoint.v1" || record.schema_version === "common-knowledge.release.v1") {
-        const lookup = (u) => (typeof u === "string" ? state.records.get(u)?.record ?? null : null);
-        const parentCheckpoint = authContext?.parentCheckpoint ?? lookup(record.parent_checkpoint_uri);
-        const parentRelease = authContext?.parentRelease ?? lookup(record.parent_release_uri);
-        verifyPublisherAuthorization(record, {
-          project: authContext?.project ?? lookup(record.project_uri),
-          experiment: authContext?.experiment ?? lookup(record.experiment_uri),
-          parentCheckpoint,
-          parentProject: authContext?.parentProject ?? lookup(parentCheckpoint?.project_uri),
-          parentExperiment: authContext?.parentExperiment ?? lookup(parentCheckpoint?.experiment_uri),
-          parentRelease,
-          parentReleaseProject: authContext?.parentReleaseProject ?? lookup(parentRelease?.project_uri),
-          parentReleaseExperiment: authContext?.parentReleaseExperiment ?? lookup(parentRelease?.experiment_uri),
-          parentReleaseCheckpoint: authContext?.parentReleaseCheckpoint ?? lookup(parentRelease?.source_checkpoint_uri),
-          allowForkAnchor: authContext?.allowForkAnchor ?? Boolean(parentCheckpoint && parentCheckpoint.project_uri !== record.project_uri),
-          nowUnixUs: effectiveNow,
-          revokedDelegationIds: authContext?.revokedDelegationIds ?? null,
-          resolveRecord: authContext?.resolveRecord ?? lookup,
-        });
+      const entry = { uri: fetchedUri, path: effectivePath, group: this.scopeGroup(effectivePath), schemaVersion: parsedPath.schemaVersion, recordBlake3, etag: computeBlake3Etag(bytes), links: this.linksOf(record), record };
+      const missingParents = getMissingParents(state, record, authContext);
+      if (missingParents.length > 0) {
+        // Validate Stage 3 before buffering so malformed/unsigned/SPDX-violating records never poison the queue.
+        runStage3Validation(record);
+        if (!allowPending) {
+          return { accepted: false, action: "missing_parent", uri: fetchedUri, missingParents };
+        }
+        const srcKey = guard ? guard.hsKey : DIRECT_SRC;
+        const { admitted, ops: pendingOps } = enqueuePendingChild(state, {
+          uri: fetchedUri, entry, missingParents, enqueuedAtUs: effectiveNow,
+          hsKey: guard?.hsKey ?? null, author: record.author_pubkey,
+          revokedDelegationIds: effectiveRevoked ? new Set(effectiveRevoked) : null,
+        }, srcKey, pendingLimits);
+        commitCursorSnapshot(state, guard, pendingOps, rollbackCfg);
+        if (!admitted) {
+          return { accepted: false, action: "pending_capacity_full", uri: fetchedUri, missingParents };
+        }
+        return { accepted: true, action: "pending_parent", uri: fetchedUri, missingParents };
       }
 
-      // Stage 3: Draft 2020-12 schema + OL9 SPDX + artifact/locator safety + dataset ID/URN + Merkle + mirror challenge
-      validateRecordSchema(record);
-      validateRecordSpdx(record);
-      validateRecordArtifacts(record);
-      if (record.schema_version === "common-knowledge.dataset.v1") verifyDatasetIdentity(record);
-      if (record.schema_version === "common-knowledge.checkpoint.v1") assertI(computeBundleMerkleBlake3(record.files) === record.bundle_merkle_blake3, "CheckpointManifest bundle_merkle_blake3 mismatch");
-      if (record.schema_version === "common-knowledge.release.v1") assertI(computeBundleMerkleBlake3(record.artifacts) === record.bundle_merkle_blake3, "ReleaseRecord bundle_merkle_blake3 mismatch");
-      if (record.schema_version === "common-knowledge.contribution.v1" && record.kind === "mirror_receipt") verifyMirrorChallengeProof(record);
+      // Stage 2: Parent & publisher authorization BEFORE schema/SPDX/artifact rejection (common-knowledge-v1.md 123-134)
+      verifyStage2ParentAuthorization(state, record, authContext, effectiveNow);
 
-      const entry = { uri: fetchedUri, path: effectivePath, group: this.scopeGroup(effectivePath), schemaVersion: parsedPath.schemaVersion, recordBlake3, etag: computeBlake3Etag(bytes), links: this.linksOf(record), record };
-      applyMutation(state, guard, "records", fetchedUri, entry);
-      return { accepted: true, action: "indexed_record", uri: fetchedUri, entry };
+      // Stage 3: Draft 2020-12 schema + OL9 SPDX + artifact/locator safety + dataset ID/URN + Merkle + mirror challenge
+      runStage3Validation(record);
+
+      const ops = [];
+      if (allowPending) {
+        const ownSrcKey = guard ? guard.hsKey : DIRECT_SRC;
+        const ownPend = state._pendingSources.get(fetchedUri)?.get(ownSrcKey) ?? ABSENT;
+        if (ownPend !== ABSENT) {
+          setPendingSourceEntry(state, fetchedUri, ownSrcKey, ABSENT);
+          if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey: ownSrcKey, prevRec: ownPend });
+        }
+      }
+      for (const op of recordBucketMutation(state, guard, "records", fetchedUri, entry)) ops.push(op);
+
+      const replayedAccepted = [], replayedRejected = [];
+      if (allowPending) {
+        const replayedAcceptedSet = new Set();
+        const worklist = [fetchedUri];
+        const maxCascadeSteps = Math.max(maxPendingRecords + 1, 64);
+        let steps = 0;
+        while (worklist.length > 0 && steps < maxCascadeSteps) {
+          const arrivedUri = worklist.shift();
+          steps += 1;
+          const dependents = state._pendingByParent.get(arrivedUri);
+          if (!dependents || dependents.size === 0) continue;
+          for (const childUri of [...dependents]) {
+            const ownerMap = state._pendingSources.get(childUri);
+            if (!ownerMap || ownerMap.size === 0) continue;
+            for (const [childSrcKey, childRec] of [...ownerMap.entries()]) {
+              const item = childRec.item;
+              const stillMissing = getMissingParents(state, item.entry.record, null);
+              if (stillMissing.length > 0) {
+                item.missingParents = stillMissing;
+                materializePendingUri(state, childUri);
+                continue;
+              }
+              setPendingSourceEntry(state, childUri, childSrcKey, ABSENT);
+              const childRevoked = mergeRevokedIds(effectiveRevoked, item.revokedDelegationIds);
+              const childHsKey = childSrcKey === DIRECT_SRC ? null : childSrcKey;
+              if (childHsKey !== null) {
+                const childPendingUndo = { kind: "pending", uri: childUri, srcKey: childSrcKey, prevRec: childRec };
+                if (guard && childHsKey === guard.hsKey) ops.push(childPendingUndo);
+                else appendUndoOpToHsLatest(state, childHsKey, childPendingUndo);
+              }
+              try {
+                verifyStage2ParentAuthorization(
+                  state,
+                  item.entry.record,
+                  childRevoked ? { revokedDelegationIds: childRevoked } : null,
+                  effectiveNow,
+                );
+                const childGuard = childHsKey !== null ? { hsKey: childHsKey } : null;
+                const childOps = recordBucketMutation(state, childGuard, "records", childUri, item.entry);
+                for (const op of childOps) {
+                  if (guard && childHsKey === guard.hsKey) ops.push(op);
+                  else if (childHsKey !== null) appendUndoOpToHsLatest(state, childHsKey, op);
+                }
+                state.pendingStats.replayedAccepted += 1;
+                if (!replayedAcceptedSet.has(childUri)) {
+                  replayedAcceptedSet.add(childUri);
+                  replayedAccepted.push(childUri);
+                  worklist.push(childUri);
+                }
+              } catch (replayErr) {
+                state.pendingStats.replayedRejected += 1;
+                replayedRejected.push({ uri: childUri, reason: replayErr.message });
+              }
+            }
+          }
+        }
+      }
+      commitCursorSnapshot(state, guard, ops, rollbackCfg);
+      const res = { accepted: true, action: "indexed_record", uri: fetchedUri, entry };
+      if (replayedAccepted.length || replayedRejected.length) {
+        res.replayedAccepted = replayedAccepted;
+        res.replayedRejected = replayedRejected;
+      }
+      return res;
     },
 
     reduceBatch(state, events) {
       assertI(Array.isArray(events), "events must be an array");
-      const batchLog = [], results = [], preBatchCursor = new Map();
+      const preBatchSnap = snapshotState(state);
+      const preBatchCursor = new Map();
+      const results = [];
       for (const evt of events) {
         try {
           const origin = parseAndBindOrigin(evt.fetchedUri, evt.path);
-          const bucket = routePathKind(origin.path);
           const hsKey = evt.cursor !== undefined && evt.cursor !== null ? (evt.homeserverKey ?? origin.author) : null;
-          const srcKey = hsKey ?? DIRECT_SRC;
           if (hsKey && !preBatchCursor.has(hsKey)) preBatchCursor.set(hsKey, state.cursors.get(hsKey)?.cursor ?? 0n);
-          const m = state._sources[bucket].get(origin.uri);
-          const prevSrcVal = m && m.has(srcKey) ? m.get(srcKey) : ABSENT;
-          const prevDirect = evt.type === "DEL" && m && m.has(DIRECT_SRC) ? m.get(DIRECT_SRC) : ABSENT;
-          const prevCursor = hsKey ? (state.cursors.get(hsKey) ?? null) : null;
-          const prevHist = hsKey ? (state._history.get(hsKey)?.map((h) => ({ ...h, own: cloneOwn(h.own), direct: cloneOwn(h.direct) })) ?? null) : null;
           results.push(this.reduce(state, evt));
-          batchLog.push({ bucket, uri: origin.uri, srcKey, prevSrcVal, prevDirect, hsKey, prevCursor, prevHist });
         } catch (err) {
+          if (err?.code === "CURSOR_RESEED_REQUIRED") {
+            const reseedInfo = err.hsKey ? state.reseedRequired.get(err.hsKey) : null;
+            restoreState(state, preBatchSnap);
+            if (err.hsKey && reseedInfo) state.reseedRequired.set(err.hsKey, reseedInfo);
+            err.rolledBack = false;
+            throw err;
+          }
           const rbHs = err?.code === "CURSOR_ROLLBACK" ? err.hsKey : null;
-          const keepDeepRollback = rbHs !== null && err.restoredCursor < (preBatchCursor.get(rbHs) ?? 0n);
-          for (let i = batchLog.length - 1; i >= 0; i--) {
-            const step = batchLog[i];
-            if (keepDeepRollback && step.hsKey === rbHs) continue;
-            setSourceEntry(state, step.bucket, step.uri, step.srcKey, step.prevSrcVal);
-            if (step.prevDirect !== ABSENT) setSourceEntry(state, step.bucket, step.uri, DIRECT_SRC, step.prevDirect);
-            if (step.hsKey) {
-              if (step.prevCursor) state.cursors.set(step.hsKey, step.prevCursor); else state.cursors.delete(step.hsKey);
-              if (step.prevHist) state._history.set(step.hsKey, step.prevHist); else state._history.delete(step.hsKey);
-            }
+          const preHsCursor = rbHs !== null ? (preBatchCursor.get(rbHs) ?? 0n) : 0n;
+          const keepDeepRollback = rbHs !== null && err.restoredCursor < preHsCursor;
+          restoreState(state, preBatchSnap);
+          if (keepDeepRollback) {
+            rollbackHsDeltaHistory(state, rbHs, err.restoredCursor, preHsCursor);
           }
           if (err && typeof err === "object") err.rolledBack = true;
           throw err;
@@ -779,8 +1707,11 @@ export function createCommonKnowledgeDomain() {
         try {
           const sm = state._sources.records.get(uri), prevDirect = sm && sm.has(DIRECT_SRC) ? sm.get(DIRECT_SRC) : ABSENT;
           const fetched = await fetchCanonicalUri(uri);
-          const res = this.reduce(state, { type: "PUT", fetchedUri: uri, path, rawBytes: fetched.rawBytes, etag: fetched.etag ?? null, authContext, nowUnixUs });
-          if (!res.entry || isRecordMuted(res.entry.record, uri, muted)) {
+          const res = this.reduce(state, { type: "PUT", fetchedUri: uri, path, rawBytes: fetched.rawBytes, etag: fetched.etag ?? null, authContext, nowUnixUs, allowPending: false });
+          if (!res.entry) {
+            rejected.push({ uri, reason: (res.action === "missing_parent" || res.action === "pending_parent") ? "missing required parent record" : "record not indexed" }); continue;
+          }
+          if (isRecordMuted(res.entry.record, uri, muted)) {
             setSourceEntry(state, "records", uri, DIRECT_SRC, prevDirect);
             rejected.push({ uri, reason: "excluded muted identity for viewer" }); continue;
           }

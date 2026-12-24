@@ -500,13 +500,25 @@ export function verifyFetchedPublicRecord(rawBytes, fetchedUri, nowUnixUs = unde
   return { record, parsedPath, recordBlake3 };
 }
 
+function extractOptStringField(obj, field) {
+  const val = obj?.[field];
+  if (val === undefined || val === null) return null;
+  assertC(typeof val === "string" && val.length > 0, `${field} must be a non-empty string or null`);
+  return val;
+}
+
 export function verifyPublisherDelegation(del, expectedCoord, record, requiredRole, revokedIds = null) {
   assertC(hasExactKeys(del, DELEGATION_KEYS) && del.schema_version === "common-knowledge.delegation.v1" && isValidTimestampId(del.delegation_id), "PublisherDelegation failed closed-world schema check");
   assertC(!(revokedIds && revokedIds.has(del.delegation_id)), `PublisherDelegation '${del.delegation_id}' is revoked`);
+  const delExpUri = extractOptStringField(del, "experiment_uri");
+  const delExpB3 = extractOptStringField(del, "experiment_record_blake3");
+  const recExpUri = extractOptStringField(record, "experiment_uri");
+  const recExpB3 = extractOptStringField(record, "experiment_record_blake3");
+  assertC((delExpUri === null) === (delExpB3 === null) && (recExpUri === null) === (recExpB3 === null), "PublisherDelegation experiment_uri/experiment_record_blake3 mismatch");
   assertC(
     del.coordinator_pubkey === expectedCoord && del.delegate_pubkey === record.author_pubkey
     && del.project_uri === record.project_uri && del.project_record_blake3 === record.project_record_blake3
-    && del.experiment_uri === record.experiment_uri && del.experiment_record_blake3 === record.experiment_record_blake3,
+    && delExpUri === recExpUri && delExpB3 === recExpB3,
     "PublisherDelegation binding mismatch",
   );
   assertC(Array.isArray(del.allowed_roles) && del.allowed_roles.length > 0, "PublisherDelegation missing allowed_roles");
@@ -527,10 +539,15 @@ function verifyProjBinding(rec, proj, nowUnixUs) {
   return { uri, b3, author: proj.author_pubkey };
 }
 
-function verifyExpBinding(rec, projUri, projB3, exp, nowUnixUs) {
+function verifyExpBinding(rec, projUri, projB3, projAuthor, exp, nowUnixUs) {
   assertC(exp && exp.schema_version === "common-knowledge.experiment.v1", "verified ExperimentRecord required for publisher authorization");
   const { recordUri: euri, recordBlake3: eb3 } = verifyPublicRecordObject(exp, null, nowUnixUs);
-  assertC(exp.project_uri === projUri && exp.project_record_blake3 === projB3 && rec.experiment_uri === euri && rec.experiment_record_blake3 === eb3, "ExperimentRecord binding mismatch");
+  assertC(
+    exp.author_pubkey === projAuthor
+    && exp.project_uri === projUri && exp.project_record_blake3 === projB3
+    && rec.experiment_uri === euri && rec.experiment_record_blake3 === eb3,
+    "ExperimentRecord binding mismatch",
+  );
   return exp.coordinator_pubkey;
 }
 
@@ -560,7 +577,7 @@ export function verifyPublisherAuthorization(rec, ctx = {}, depth = 0, visited =
   const del = rec.publisher_delegation ?? null;
 
   if (rec.schema_version === "common-knowledge.checkpoint.v1") {
-    const coord = verifyExpBinding(rec, p.uri, p.b3, experiment, effectiveNow);
+    const coord = verifyExpBinding(rec, p.uri, p.b3, p.author, experiment, effectiveNow);
     verifyCkptSigner(rec, coord, null, revokedDelegationIds);
     const { checkpoint_seq: seq, global_step: step } = rec;
     assertC(Number.isSafeInteger(seq) && Number.isSafeInteger(step) && seq >= 0 && step >= 0, "invalid checkpoint_seq or global_step");
@@ -574,14 +591,14 @@ export function verifyPublisherAuthorization(rec, ctx = {}, depth = 0, visited =
     assertC(pu === parInfo.recordUri && pb === parInfo.recordBlake3 && pm === parentCheckpoint.bundle_merkle_blake3, "parent CheckpointManifest URI/hash mismatch");
     if (parentCheckpoint.project_uri === rec.project_uri && parentCheckpoint.experiment_uri === rec.experiment_uri) {
       const pp = verifyProjBinding(parentCheckpoint, project, effectiveNow);
-      verifyCkptSigner(parentCheckpoint, verifyExpBinding(parentCheckpoint, pp.uri, pp.b3, experiment, effectiveNow), null, revokedDelegationIds);
+      verifyCkptSigner(parentCheckpoint, verifyExpBinding(parentCheckpoint, pp.uri, pp.b3, pp.author, experiment, effectiveNow), null, revokedDelegationIds);
       assertC(parentCheckpoint.checkpoint_seq + 1 === seq && step > parentCheckpoint.global_step, "non-monotonic CheckpointManifest seq/step");
       return;
     }
     assertC(ctx.allowForkAnchor, "parent CheckpointManifest belongs to different project/experiment");
     assertC(parentCheckpoint.project_uri !== rec.project_uri, "fork anchor must cross projects");
     const pp = verifyProjBinding(parentCheckpoint, ctx.parentProject ?? resolveRec(parentCheckpoint.project_uri), effectiveNow);
-    verifyCkptSigner(parentCheckpoint, verifyExpBinding(parentCheckpoint, pp.uri, pp.b3, ctx.parentExperiment ?? resolveRec(parentCheckpoint.experiment_uri), effectiveNow), null, revokedDelegationIds);
+    verifyCkptSigner(parentCheckpoint, verifyExpBinding(parentCheckpoint, pp.uri, pp.b3, pp.author, ctx.parentExperiment ?? resolveRec(parentCheckpoint.experiment_uri), effectiveNow), null, revokedDelegationIds);
     assertC(seq === 1 && step >= parentCheckpoint.global_step, "invalid fork anchor lineage");
     return;
   }
@@ -604,7 +621,7 @@ export function verifyPublisherAuthorization(rec, ctx = {}, depth = 0, visited =
       }, depth + 1, nextVisited);
     } else assertC(prb === null && prs === null && parentRelease === null, "orphaned parent_release fields");
     if (rec.experiment_uri != null) {
-      const coord = verifyExpBinding(rec, p.uri, p.b3, experiment, effectiveNow);
+      const coord = verifyExpBinding(rec, p.uri, p.b3, p.author, experiment, effectiveNow);
       if ((rec.author_pubkey === p.author || rec.author_pubkey === coord) && del == null) return;
       if (del != null) { verifyPublisherDelegation(del, coord, rec, "release", revokedDelegationIds); return; }
       throw new CryptoError("unauthorized trained ReleaseRecord publisher");

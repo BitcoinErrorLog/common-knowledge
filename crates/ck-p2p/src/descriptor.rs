@@ -214,6 +214,39 @@ pub fn verify_records_publisher_auth(
             }
         }
     }
+    // Pre-collect dataset_manifest_ref pins ONLY from verified, authorized ExperimentRecords.
+    let mut pinned_datasets: HashSet<(String, String, String)> = HashSet::new();
+    for (_, rec) in records {
+        if gs(rec, "schema_version") != Some("common-knowledge.experiment.v1") {
+            continue;
+        }
+        let Ok(puri) = rstr(rec, "project_uri") else {
+            continue;
+        };
+        if !(puri == du || anc.contains(puri)) {
+            continue;
+        }
+        let Some(p) = by_uri.get(puri) else {
+            continue;
+        };
+        let Ok(pb3) = record_canonical_blake3(p) else {
+            continue;
+        };
+        if gs(rec, "project_record_blake3") != Some(pb3.as_str())
+            || gs(rec, "author_pubkey") != gs(p, "author_pubkey")
+        {
+            continue;
+        }
+        if let Some(dref) = rec.get("dataset_manifest_ref") {
+            if let (Some(mu), Some(rb3), Some(durn)) = (
+                gs(dref, "manifest_uri"),
+                gs(dref, "record_blake3"),
+                gs(dref, "dataset_urn"),
+            ) {
+                pinned_datasets.insert((mu.to_owned(), rb3.to_owned(), durn.to_owned()));
+            }
+        }
+    }
     for (path, rec) in records {
         let ruri = format!("pubky://{}{path}", gs(rec, "author_pubkey").unwrap_or(""));
         let is_anc = anc.contains(ruri.as_str());
@@ -252,7 +285,7 @@ pub fn verify_records_publisher_auth(
             "common-knowledge.dataset.v1" => {
                 let p = some_e(rp, D, "no proj")?;
                 let (au, sl) = (rstr(rec, "author_pubkey")?, rstr(rec, "project_slug")?);
-                let a_ok = Some(au) == gs(p, "author_pubkey") || au == desc.publisher_pubkey;
+                let ds_b3 = record_canonical_blake3(rec).map_err(|e| D(e.0))?;
                 let sh = some_e(rec.get("shards").and_then(JsonValue::as_array), D, "shards")?;
                 let mut rows = Vec::with_capacity(sh.len());
                 for s in sh {
@@ -263,11 +296,15 @@ pub fn verify_records_publisher_auth(
                 let sm = compute_bundle_merkle_blake3(&rows).map_err(|e| D(e.0))?;
                 let did = compute_dataset_id(au, sl, &sm).map_err(|e| D(e.0))?;
                 let urn = compute_dataset_urn(au, sl, &did).map_err(|e| D(e.0))?;
+                let first_party = (Some(au) == gs(p, "author_pubkey")
+                    || au == desc.publisher_pubkey)
+                    && sl == desc.project_slug;
+                let pinned_third_party =
+                    pinned_datasets.contains(&(ruri.clone(), ds_b3, urn.clone()));
                 let m_ok = gs(rec, "shards_merkle_blake3") == Some(sm.as_str())
                     && gs(rec, "dataset_id") == Some(did.as_str())
                     && gs(rec, "dataset_urn") == Some(urn.as_str())
-                    && a_ok
-                    && sl == desc.project_slug;
+                    && (first_party || pinned_third_party);
                 ok_e(m_ok, D, "unauth/invalid ds")?;
             }
             "common-knowledge.attestation.v1" | "common-knowledge.contribution.v1" => {
