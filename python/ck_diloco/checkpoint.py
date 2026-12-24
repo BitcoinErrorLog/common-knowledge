@@ -25,7 +25,7 @@ from ck_core.spdx import (
 )
 from ck_core.validators import ArtifactValidationError, MAX_TENSOR_NUMEL, SAFETENSORS_DTYPE_BYTES, _max_json_depth, reject_banned_magic_and_polyglots, validate_safetensors_bytes, validate_unpacked_source_tree
 from ck_diloco.codec import CodecValidationError, _check_bf16_bytes_finite, decode_safetensors_dict, encode_safetensors_dict, pack_f32_bytes, unpack_f32_bytes
-from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_dict, build_canonical_locators, crockford_encode_timestamp_id, file_digests, pubkey_z32_from_seed, read_apache_license_bytes, read_file_bounded_nofollow, serialize_records_bundle_jsonl, sign_public_record, validate_against_v1_schema, validate_records_bundle_acyclic, verify_public_record_strict, write_file_nofollow
+from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_dict, build_canonical_locators, crockford_encode_timestamp_id, file_digests, pubkey_z32_from_seed, read_apache_license_bytes, read_file_bounded_nofollow, serialize_records_bundle_jsonl, sign_public_record, validate_against_v1_schema, validate_records_bundle_acyclic, verify_dataset_manifest_authority, verify_public_record_strict, write_file_nofollow
 
 _PKG_DIR = Path(__file__).resolve().parent
 _CK_DILOCO_MODULES = ("__init__.py", "checkpoint.py", "cli.py", "codec.py", "daemon.py", "parity.py", "records.py", "runner.py", "sparseloco.py", "spdx_gate.py", "transport.py")
@@ -535,6 +535,19 @@ def _extract_dataset_manifest_spdx_leaves(ds: Mapping[str, Any]) -> set[str]:
     return out
 
 
+def _verify_authenticated_dataset_manifest(ds: Mapping[str, Any]) -> tuple[str, str]:
+    if not isinstance(ds, Mapping) or ds.get("schema_version") != "common-knowledge.dataset.v1":
+        raise CheckpointError("DatasetManifest must be a signed common-knowledge.dataset.v1 record")
+    sig = ds.get("signature")
+    if not isinstance(ds.get("author_pubkey"), str) or not isinstance(sig, Mapping) or not isinstance(sig.get("canonical_storage_path"), str):
+        raise CheckpointError("unsigned DatasetManifest rejected (strict Ed25519 signature required)")
+    try:
+        b3 = verify_dataset_manifest_authority(ds)
+    except CryptoContractError as exc:
+        raise CheckpointError(f"DatasetManifest authority/signature verification failed: {exc}") from exc
+    return f"pubky://{ds['author_pubkey']}{sig['canonical_storage_path']}", b3
+
+
 def derive_transitive_license_closure(
     sbom_raw: bytes,
     *,
@@ -542,15 +555,27 @@ def derive_transitive_license_closure(
     experiment_record: Mapping[str, Any] | None = None,
     file_entries: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """Deterministically derive OL9 transitive_license_closure from CycloneDX 1.6 SBOM, DatasetManifests, ExperimentRecord, and bundle files."""
+    """Deterministically derive OL9 transitive_license_closure from CycloneDX 1.6 SBOM and authenticated DatasetManifest(s)."""
     first_party_spdx, tp_set = validate_cyclonedx_sbom_bytes(sbom_raw)
+    if not dataset_manifests:
+        raise CheckpointError("authenticated DatasetManifest(s) are required to derive transitive_license_closure")
     ds_set: set[str] = set()
+    verified_by_uri: dict[str, tuple[str, Mapping[str, Any]]] = {}
+    for ds in dataset_manifests:
+        uri, b3 = _verify_authenticated_dataset_manifest(ds)
+        verified_by_uri[uri] = (b3, ds)
+        ds_set.update(_extract_dataset_manifest_spdx_leaves(ds))
     if experiment_record is not None:
+        dref = experiment_record.get("dataset_manifest_ref")
+        if not isinstance(dref, Mapping) or not isinstance(dref.get("manifest_uri"), str) or not isinstance(dref.get("record_blake3"), str):
+            raise CheckpointError("ExperimentRecord missing dataset_manifest_ref.manifest_uri or record_blake3")
+        ref_uri, ref_b3, ref_urn = str(dref["manifest_uri"]), str(dref["record_blake3"]), dref.get("dataset_urn")
+        hit = verified_by_uri.get(ref_uri)
+        if hit is None or hit[0] != ref_b3 or (ref_urn is not None and hit[1].get("dataset_urn") != ref_urn):
+            raise CheckpointError(f"ExperimentRecord dataset_manifest_ref ({ref_uri!r}, {ref_b3!r}) missing or mismatched in authenticated dataset_manifests")
         arch = experiment_record.get("model_architecture")
         if isinstance(arch, Mapping) and arch.get("base_model_license_spdx") is not None:
             ds_set.update(_eval_dataset_spdx_leaves(arch["base_model_license_spdx"], require_pd_provenance=False))
-    for ds in dataset_manifests:
-        ds_set.update(_extract_dataset_manifest_spdx_leaves(ds))
     for fe in file_entries:
         if not isinstance(fe, Mapping):
             raise CheckpointError("bundle file entry must be a mapping")
@@ -668,18 +693,32 @@ def save_four_slot_checkpoint(
     try: ckpt_dir, m_path = assert_no_symlink_components(raw_ckpt_dir), assert_no_symlink_components(raw_m_path.parent, raw_m_path.name)
     except ValueError as exc: raise CheckpointError(f"unsafe checkpoint or manifest path: {exc}") from exc
     extra_parents = [r for r in (parent_checkpoint_record, *((parent_project_record, parent_experiment_record) if allow_cross_project_fork_anchor else ())) if r is not None]
-    signed_ds = [d for d in dataset_manifests if isinstance(d, Mapping) and isinstance(d.get("signature"), Mapping) and isinstance(d.get("author_pubkey"), str)]
-    unsigned_ds = [d for d in dataset_manifests if not (isinstance(d, Mapping) and isinstance(d.get("signature"), Mapping) and isinstance(d.get("author_pubkey"), str))]
+    ds_inputs = () if dataset_manifests is None else dataset_manifests
+    for ds in ds_inputs:
+        _verify_authenticated_dataset_manifest(ds)
     all_prior: dict[str, Mapping[str, Any]] = {}
-    for r in (project_record, experiment_record, *extra_parents, *prior_records, *signed_ds):
+    for r in (project_record, experiment_record, *extra_parents, *prior_records, *ds_inputs):
         uri = f"pubky://{r['author_pubkey']}{r['signature']['canonical_storage_path']}"
         if uri in all_prior and canonicalize_jcs(dict(all_prior[uri])) != canonicalize_jcs(dict(r)):
             raise CheckpointError(f"conflicting duplicate record URI in prior_records: {uri!r}")
         all_prior[uri] = r
+    dref = experiment_record.get("dataset_manifest_ref")
+    if not isinstance(dref, Mapping) or not isinstance(dref.get("manifest_uri"), str) or not isinstance(dref.get("record_blake3"), str):
+        raise CheckpointError("ExperimentRecord missing dataset_manifest_ref")
+    d_uri, d_b3 = str(dref["manifest_uri"]), str(dref["record_blake3"])
+    if d_b3 != str(dataset_manifest_blake3):
+        raise CheckpointError("ExperimentRecord dataset_manifest_ref.record_blake3 disagrees with dataset_manifest_blake3")
+    ds_primary = all_prior.get(d_uri)
+    if ds_primary is None:
+        raise CheckpointError(f"authenticated DatasetManifest {d_uri!r} must be supplied via dataset_manifests or prior_records")
+    _, ds_primary_b3 = _verify_authenticated_dataset_manifest(ds_primary)
+    if ds_primary_b3 != d_b3 or ds_primary.get("dataset_urn") != dref.get("dataset_urn"):
+        raise CheckpointError(f"referenced DatasetManifest {d_uri!r} digest or dataset_urn mismatch against ExperimentRecord")
     all_dataset_manifests: list[Mapping[str, Any]] = [
-        *(r for r in all_prior.values() if r.get("schema_version") == "common-knowledge.dataset.v1"),
-        *unsigned_ds,
+        r for r in all_prior.values() if r.get("schema_version") == "common-knowledge.dataset.v1"
     ]
+    for ds in all_dataset_manifests:
+        _verify_authenticated_dataset_manifest(ds)
     for ic in included_contributions:
         c_uri = str(ic.get("contribution_uri") or "")
         if not c_uri or c_uri not in all_prior:
@@ -845,19 +884,21 @@ def _verify_records_bundle_provenance_closure(
                     raise CheckpointError("ExperimentRecord dataset_manifest_ref.record_blake3 disagrees with CheckpointManifest dataset_manifest_blake3", stages=stages)
             if isinstance(dref, Mapping) and dref.get("manifest_uri"):
                 d_uri, d_b3 = str(dref["manifest_uri"]), str(dref["record_blake3"])
-                edges.append((d_uri, d_b3, "common-knowledge.dataset.v1", None, None, False))
-                if d_uri in by_uri:
-                    ds_rec = by_uri[d_uri]
+                edges.append((d_uri, d_b3, "common-knowledge.dataset.v1", None, None, cur_uri == exp_uri_cur))
+                ds_rec = by_uri.get(d_uri) or ext_by_uri.get(d_uri)
+                if ds_rec is not None:
                     if ds_rec.get("dataset_urn") != dref.get("dataset_urn"):
                         raise CheckpointError(f"bundled DatasetManifest {d_uri!r} dataset_urn disagrees with ExperimentRecord", stages=stages)
+                    _verify_authenticated_dataset_manifest(ds_rec)
         elif sv == "common-knowledge.project.v1":
             if cur.get("parent_fork_uri") and cur.get("parent_fork_blake3"):
                 edges.append((str(cur["parent_fork_uri"]), str(cur["parent_fork_blake3"]), "common-knowledge.fork.v1", None, None, False))
         elif sv == "common-knowledge.dataset.v1":
+            _verify_authenticated_dataset_manifest(cur)
             if cur.get("project_uri") and cur.get("project_record_blake3"):
                 edges.append((str(cur["project_uri"]), str(cur["project_record_blake3"]), "common-knowledge.project.v1", None, None, False))
             if cur.get("parent_dataset_uri") and cur.get("parent_dataset_blake3"):
-                edges.append((str(cur["parent_dataset_uri"]), str(cur["parent_dataset_blake3"]), "common-knowledge.dataset.v1", None, None, False))
+                edges.append((str(cur["parent_dataset_uri"]), str(cur["parent_dataset_blake3"]), "common-knowledge.dataset.v1", None, None, True))
         elif sv == "common-knowledge.contribution.v1":
             edges.append((str(cur["project_uri"]), None, "common-knowledge.project.v1", None, None, False))
             edges.append((str(cur["experiment_uri"]), None, "common-knowledge.experiment.v1", None, None, False))

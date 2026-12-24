@@ -16,10 +16,11 @@ from ck_core.paths import build_attestation_path, compute_bundle_merkle_blake3, 
 from ck_core.spdx import SpdxError, evaluate_spdx_no_denied_leaves
 from ck_diloco.checkpoint import (
     DEFAULT_MAX_CKPT_FILE_BYTES, DEFAULT_MAX_TENSOR_BYTES, RING1_CHECKPOINT_ROLES,
-    CheckpointError, StreamingBep52Hasher, derive_transitive_license_closure,
-    load_and_verify_checkpoint, stream_file_digests_nofollow, validate_cyclonedx_sbom_bytes,
+    CheckpointError, StreamingBep52Hasher, _verify_authenticated_dataset_manifest,
+    derive_transitive_license_closure, load_and_verify_checkpoint,
+    stream_file_digests_nofollow, validate_cyclonedx_sbom_bytes,
 )
-from ck_diloco.records import assert_no_symlink_components, bencode, build_bep52_v2_info_dict, crockford_encode_timestamp_id, pubkey_z32_from_seed, sign_public_record, validate_against_v1_schema
+from ck_diloco.records import assert_no_symlink_components, bencode, build_bep52_v2_info_dict, crockford_encode_timestamp_id, pubkey_z32_from_seed, sign_public_record, validate_against_v1_schema, verify_public_record_strict
 from ck_diloco.runner import ChurnSchedule, DeterministicTokenStream, DiLoCoConfig, DiLoCoRunner
 from ck_diloco.transport import _read_exact_with_deadline
 
@@ -41,7 +42,7 @@ class ParityError(ValueError):
 @dataclass(frozen=True)
 class ParityProfileBounds:
     name: str; step1_rel: float; step1_abs: float; mean_rel: float; mean_abs: float; max_rel: float; max_abs: float
-    lr_rel_tol: float = 1e-6; spike_max_above_ema: float = 0.05; neg_control_min_shift: float = 5e-3
+    lr_rel_tol: float = 1e-6; spike_max_above_ema: float = 0.05; first_step_max_above_pre_sync: float = 0.35; neg_control_min_shift: float = 5e-3
 
 
 PARITY_PROFILES: dict[str, ParityProfileBounds] = {
@@ -74,15 +75,13 @@ def _extract_records_bundle_context(
     *,
     dataset_manifests: Sequence[Mapping[str, Any]] = (),
     experiment_record: Mapping[str, Any] | None = None,
-) -> tuple[Mapping[str, Any] | None, list[Mapping[str, Any]]]:
+) -> tuple[Mapping[str, Any], list[Mapping[str, Any]]]:
+    exp_uri, exp_b3 = str(manifest.get("experiment_uri") or ""), str(manifest.get("experiment_record_blake3") or "")
     exp_rec: Mapping[str, Any] | None = experiment_record
-    ds_list: list[Mapping[str, Any]] = []
-    seen_uris: set[str] = set()
+    bundled_ds: dict[str, tuple[str, Mapping[str, Any]]] = {}
     rb_entry = next((f for f in manifest.get("files", []) if isinstance(f, Mapping) and f.get("role") == "records_bundle"), None)
     if rb_entry is not None and rb_entry.get("relative_path") in loaded_raw:
-        raw_rb = loaded_raw[str(rb_entry["relative_path"])]
-        exp_uri, exp_b3 = manifest.get("experiment_uri"), manifest.get("experiment_record_blake3")
-        for line in raw_rb.splitlines():
+        for line in loaded_raw[str(rb_entry["relative_path"])].splitlines():
             if not line.strip():
                 continue
             rec = loads_strict_ijson(line)
@@ -91,25 +90,56 @@ def _extract_records_bundle_context(
             sv = rec.get("schema_version")
             sig = rec.get("signature")
             uri = f"pubky://{rec['author_pubkey']}{sig['canonical_storage_path']}" if isinstance(rec.get("author_pubkey"), str) and isinstance(sig, Mapping) and isinstance(sig.get("canonical_storage_path"), str) else None
-            if sv == "common-knowledge.experiment.v1" and exp_rec is None:
-                if uri == exp_uri and record_canonical_blake3(rec) == exp_b3:
+            if sv == "common-knowledge.experiment.v1" and uri == exp_uri and record_canonical_blake3(rec) == exp_b3:
+                if exp_rec is None:
                     exp_rec = rec
             elif sv == "common-knowledge.dataset.v1":
-                if uri is None or uri not in seen_uris:
-                    if uri is not None:
-                        seen_uris.add(uri)
-                    ds_list.append(rec)
+                ds_uri, ds_b3 = _verify_authenticated_dataset_manifest(rec)
+                if ds_uri in bundled_ds and bundled_ds[ds_uri][0] != ds_b3:
+                    raise CheckpointError(f"conflicting DatasetManifest URI in records_bundle.jsonl: {ds_uri!r}")
+                bundled_ds[ds_uri] = (ds_b3, rec)
+    if exp_rec is None:
+        raise CheckpointError(f"ExperimentRecord {exp_uri!r} missing from records_bundle.jsonl and context")
+    exp_sig = exp_rec.get("signature")
+    exp_rec_uri = f"pubky://{exp_rec['author_pubkey']}{exp_sig['canonical_storage_path']}" if isinstance(exp_rec.get("author_pubkey"), str) and isinstance(exp_sig, Mapping) and isinstance(exp_sig.get("canonical_storage_path"), str) else None
+    if exp_rec_uri != exp_uri or verify_public_record_strict(exp_rec) != exp_b3:
+        raise CheckpointError("ExperimentRecord URI or signature digest disagrees with CheckpointManifest")
+    dref = exp_rec.get("dataset_manifest_ref")
+    if not isinstance(dref, Mapping) or not isinstance(dref.get("manifest_uri"), str) or not isinstance(dref.get("record_blake3"), str):
+        raise CheckpointError("ExperimentRecord missing dataset_manifest_ref")
+    if str(dref["record_blake3"]) != str(manifest.get("dataset_manifest_blake3") or ""):
+        raise CheckpointError("ExperimentRecord dataset_manifest_ref.record_blake3 disagrees with CheckpointManifest")
+
+    ext_ds: dict[str, tuple[str, Mapping[str, Any]]] = {}
     for ds in dataset_manifests:
-        if not isinstance(ds, Mapping):
-            raise CheckpointError("dataset_manifests entry must be a mapping")
-        sig = ds.get("signature")
-        uri = f"pubky://{ds['author_pubkey']}{sig['canonical_storage_path']}" if isinstance(ds.get("author_pubkey"), str) and isinstance(sig, Mapping) and isinstance(sig.get("canonical_storage_path"), str) else None
-        if uri is not None and uri in seen_uris:
-            continue
-        if uri is not None:
-            seen_uris.add(uri)
-        ds_list.append(ds)
-    return exp_rec, ds_list
+        ds_uri, ds_b3 = _verify_authenticated_dataset_manifest(ds)
+        if ds_uri in bundled_ds and bundled_ds[ds_uri][0] != ds_b3:
+            raise CheckpointError(f"external DatasetManifest {ds_uri!r} conflicts with bundled record")
+        if ds_uri in ext_ds and ext_ds[ds_uri][0] != ds_b3:
+            raise CheckpointError(f"conflicting duplicate external DatasetManifest URI: {ds_uri!r}")
+        ext_ds[ds_uri] = (ds_b3, ds)
+    pool = {**bundled_ds, **ext_ds}
+
+    resolved: list[Mapping[str, Any]] = []
+    seen: set[str] = set()
+    cur_ref: tuple[str, str, str | None] | None = (str(dref["manifest_uri"]), str(dref["record_blake3"]), dref.get("dataset_urn"))
+    while cur_ref is not None:
+        r_uri, r_b3, r_urn = cur_ref
+        if r_uri in seen:
+            raise CheckpointError(f"cyclic parent_dataset_uri chain at {r_uri!r}")
+        seen.add(r_uri)
+        hit = pool.get(r_uri)
+        if hit is None or hit[0] != r_b3:
+            raise CheckpointError(f"authenticated DatasetManifest {r_uri!r} ({r_b3!r}) missing or digest mismatch")
+        if r_urn is not None and hit[1].get("dataset_urn") != r_urn:
+            raise CheckpointError(f"DatasetManifest {r_uri!r} dataset_urn mismatch")
+        resolved.append(hit[1])
+        p_uri, p_b3 = hit[1].get("parent_dataset_uri"), hit[1].get("parent_dataset_blake3")
+        cur_ref = (str(p_uri), str(p_b3), None) if (p_uri and p_b3) else None
+    extra_ext = set(ext_ds.keys()) - seen
+    if extra_ext:
+        raise CheckpointError(f"unreferenced or substituted external DatasetManifest(s): {sorted(extra_ext)!r}")
+    return exp_rec, resolved
 
 
 def _verify_spdx_and_sbom(
@@ -400,7 +430,7 @@ def _verify_bep52_bt_wire_peer(
         hs = b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x14" + ih_trunc + b"-CK0100-000000000000"
         _sendall_with_deadline(sock, hs, deadline)
         peer_hs = _recv_exact_sock(sock, 68, deadline)
-        if len(peer_hs) != 68 or peer_hs[:20] != b"\x13BitTorrent protocol" or peer_hs[28:48] != ih_trunc:
+        if len(peer_hs) != 68 or peer_hs[:20] != b"\x13BitTorrent protocol" or (peer_hs[27] & 0x10) == 0 or peer_hs[28:48] != ih_trunc:
             return False, 0
         _sendall_with_deadline(sock, struct.pack(">IB", 1, 2), deadline)  # Interested
         unchoked, ctrl_seen = False, 0
@@ -615,9 +645,15 @@ def verify_checkpoint_parity(
     neg_ok = (neg_prev_shift >= bounds.neg_control_min_shift) and (neg_next_shift >= bounds.neg_control_min_shift)
 
     replayed, rel_deltas, abs_deltas, lr_ok, finite_ok, spike_ok = runner.run_steps(resumed_steps), [], [], True, True, True
-    prior_losses = [float(x) for x in list(ts.get("trailing_losses", ()))[-20:] if math.isfinite(float(x))]
+    raw_trailing = [float(x) for x in list(ts.get("trailing_losses", ()))[-20:]]
+    if any(not math.isfinite(x) for x in raw_trailing):
+        finite_ok = False
+        spike_ok = False
+    prior_losses = [x for x in raw_trailing if math.isfinite(x)]
     pre_sync_ema = (sum(prior_losses) / len(prior_losses)) if prior_losses else None
     first_step_loss = float(replayed[0]["loss"])
+    if pre_sync_ema is not None and (not math.isfinite(first_step_loss) or (first_step_loss - pre_sync_ema) > bounds.first_step_max_above_pre_sync):
+        spike_ok = False
     spike_baseline = (
         max(pre_sync_ema, first_step_loss)
         if (pre_sync_ema is not None and math.isfinite(first_step_loss))

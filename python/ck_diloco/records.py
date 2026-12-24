@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import copy, hashlib, importlib.resources, os, site, stat, sys
+import copy, hashlib, importlib.resources, os, site, stat, sys, time
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -164,6 +164,64 @@ def write_file_nofollow(root: Path, rel_path: str, data: bytes) -> Path:
         write_all_fd(fd, data)
     finally:
         os.close(fd)
+    return target
+
+
+def read_secret_file_nofollow(path: Path | str, *, max_bytes: int = 65_536) -> tuple[bytes, tuple[int, int]]:
+    """Open secret file via O_NOFOLLOW enforcing regular file, st_nlink==1, uid==euid, mode==0o600, and bounded size."""
+    p = Path(path)
+    assert_no_symlink_components(p.parent, p.name)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        st0 = os.lstat(p)
+    except OSError as exc:
+        raise ValueError(f"cannot lstat secret file {p}: {exc}") from exc
+    if stat.S_ISLNK(st0.st_mode) or not stat.S_ISREG(st0.st_mode):
+        raise ValueError(f"refused non-regular or symlink secret file: {p}")
+    fd = os.open(p, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st0.st_dev, st0.st_ino):
+            raise ValueError(f"TOCTOU or non-regular secret file: {p}")
+        if fst.st_nlink != 1:
+            raise ValueError(f"hardlinked secret file disallowed (st_nlink={fst.st_nlink}): {p}")
+        if hasattr(os, "geteuid") and fst.st_uid != os.geteuid():
+            raise ValueError(f"secret file {p} owner uid {fst.st_uid} != effective uid {os.geteuid()}")
+        perm = stat.S_IMODE(fst.st_mode)
+        if perm != 0o600:
+            raise ValueError(f"secret file {p} permissions {oct(perm)} must be strictly 0o600")
+        if fst.st_size > max_bytes:
+            raise ValueError(f"secret file {p} size {fst.st_size} exceeds {max_bytes}-byte cap")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, min(65_536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"secret file {p} exceeded {max_bytes}-byte cap during read")
+            chunks.append(chunk)
+        return b"".join(chunks), (int(fst.st_dev), int(fst.st_ino))
+    finally:
+        os.close(fd)
+
+
+def atomic_write_file_nofollow(path: Path | str, data: bytes) -> Path:
+    """Atomically write a file without following symlinks on parent, temp, or final target."""
+    p = Path(path)
+    target = assert_no_symlink_components(p.parent, p.name)
+    if os.path.lexists(target):
+        st = os.lstat(target)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise ValueError(f"refused atomic write over symlink, non-regular, or hardlinked target: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp"
+    tmp_path = write_file_nofollow(target.parent, tmp_name, data)
+    try:
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return target
 
 

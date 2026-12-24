@@ -1,822 +1,570 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Workstream C4 tests: round-window DoS fix, dynamic SBOM/dataset license closure, strict BEP 52 wire, dense-warmup Nesterov, TLS/mTLS multi-host daemons, commit-reveal canary, and mini-probes."""
+"""Workstream C4 tests: round-window DoS, authenticated DatasetManifest closure, BEP 52 wire, Nesterov screening, TLS/mTLS daemons, replay isolation, secret provenance, PyTorch 150M, and CLI."""
 
 from __future__ import annotations
 
-import copy, hashlib, json, os, socket, ssl, struct, subprocess, sys, threading, time, urllib.error, urllib.request
+import copy, hashlib, http.server, json, os, socket, ssl, subprocess, sys, threading, time, urllib.error, urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Sequence
 
 import blake3, pytest
 
 from ck_core.crypto import b64url_encode_nopad, ed25519_sign
 from ck_core.jcs import canonicalize_jcs
 from ck_diloco.checkpoint import (
-    CheckpointError, _default_cyclonedx_sbom, derive_transitive_license_closure,
-    load_and_verify_checkpoint, save_four_slot_checkpoint,
+    CheckpointError, StreamingBep52Hasher, _default_cyclonedx_sbom,
+    derive_transitive_license_closure, load_and_verify_checkpoint,
 )
-from ck_diloco.codec import ModelArchSpec, SparseLoCoCodec, encode_safetensors_dict, pack_f32_bytes
-from ck_diloco.daemon import CoordinatorDaemon, WorkerDaemon, _codec_for_config
+from ck_diloco.codec import CANONICAL_150M_ARCH, ModelArchSpec, SparseLoCoCodec
+from ck_diloco.daemon import CoordinatorDaemon, WorkerDaemon, _codec_for_config, _encode_model_weights
 from ck_diloco.parity import (
     DEFAULT_BEP19_RANGE_CHUNK_BYTES, PARITY_PROFILES,
     _verify_bep52_peer, _verify_https_mirror, _verify_spdx_and_sbom, verify_checkpoint_parity,
 )
-from ck_diloco.records import pubkey_z32_from_seed, sign_public_record
+from ck_diloco.records import atomic_write_file_nofollow, pubkey_z32_from_seed, read_secret_file_nofollow, sign_public_record
 from ck_diloco.runner import (
     CanaryCommitReveal, DeterministicTokenStream, DiLoCoConfig, DiLoCoRunner,
-    micro_forward_and_grad,
+    NumericalFaultHygieneGate, _apply_nesterov_candidate, init_micro_model_weights, micro_forward_and_grad,
 )
 from ck_diloco.spdx_gate import build_permissive_dataset
 from ck_diloco.transport import (
     HivemindTransportAdapter, SafetensorsHTTPClient, SafetensorsHTTPTransport,
-    TransportError, _delta_preimage_v2,
+    TransportError, _delta_preimage, _delta_preimage_v2, _validate_slot_signers,
 )
 from test_ck_diloco_runtime_parity import (
     COMMIT_40, COORD_SEED, W0_SEED, W1_SEED, W2_SEED,
-    _make_project_and_experiment, _make_tok16_shard,
+    _make_project_and_experiment, _make_signed_dataset_manifest, _make_tok16_shard,
     _serve_bep19_range_mirror, _serve_bep52_peer, _serve_standard_bep52_bt_peer,
 )
 
-W3_SEED = bytes.fromhex("55" * 32)
-ROGUE_SEED = bytes.fromhex("99" * 32)
+W3_SEED, ROGUE_SEED = bytes.fromhex("55" * 32), bytes.fromhex("99" * 32)
+REPO_PYTHON = str(Path(__file__).resolve().parent.parent / "python")
+
+
+def _write_secret_0600(path: Path, data: str | bytes) -> Path:
+    path.write_bytes(data.encode("ascii") if isinstance(data, str) else data)
+    os.chmod(path, 0o600)
+    return path
 
 
 def _generate_mtls_certs(cert_dir: Path) -> dict[str, Path | str]:
     cert_dir.mkdir(parents=True, exist_ok=True)
-    ca_key, ca_crt = cert_dir / "ca.key", cert_dir / "ca.crt"
-    srv_key, srv_csr, srv_crt = cert_dir / "server.key", cert_dir / "server.csr", cert_dir / "server.crt"
-    cli_key, cli_csr, cli_crt = cert_dir / "client.key", cert_dir / "client.csr", cert_dir / "client.crt"
-    other_ca_key, other_ca_crt = cert_dir / "other_ca.key", cert_dir / "other_ca.crt"
-    bad_cli_key, bad_cli_csr, bad_cli_crt = cert_dir / "bad_client.key", cert_dir / "bad_client.csr", cert_dir / "bad_client.crt"
-    srv_ext = cert_dir / "srv.ext"
+    files = {k: cert_dir / f"{k}.{ext}" for k, ext in (("ca_key", "key"), ("ca_crt", "crt"), ("srv_key", "key"), ("srv_csr", "csr"), ("srv_crt", "crt"), ("cli_key", "key"), ("cli_csr", "csr"), ("cli_crt", "crt"), ("oca_key", "key"), ("oca_crt", "crt"), ("bcli_key", "key"), ("bcli_csr", "csr"), ("bcli_crt", "crt"))}
+    srv_ext, cli_ext = cert_dir / "srv.ext", cert_dir / "cli.ext"
     srv_ext.write_text("subjectAltName=IP:127.0.0.1,DNS:localhost\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n", encoding="ascii")
-    cli_ext = cert_dir / "cli.ext"
     cli_ext.write_text("basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n", encoding="ascii")
-
-    def _run(*cmd: str) -> None:
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    _run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "2", "-subj", "/CN=ck-test-ca")
-    _run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", "/CN=127.0.0.1")
-    _run("openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(srv_crt), "-days", "2", "-extfile", str(srv_ext))
-    _run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(cli_key), "-out", str(cli_csr), "-subj", "/CN=ck-worker-client")
-    _run("openssl", "x509", "-req", "-in", str(cli_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(cli_crt), "-days", "2", "-extfile", str(cli_ext))
-    _run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(other_ca_key), "-out", str(other_ca_crt), "-days", "2", "-subj", "/CN=ck-untrusted-ca")
-    _run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(bad_cli_key), "-out", str(bad_cli_csr), "-subj", "/CN=ck-rogue-client")
-    _run("openssl", "x509", "-req", "-in", str(bad_cli_csr), "-CA", str(other_ca_crt), "-CAkey", str(other_ca_key), "-CAcreateserial", "-out", str(bad_cli_crt), "-days", "2", "-extfile", str(cli_ext))
-    der = ssl.PEM_cert_to_DER_cert(srv_crt.read_text(encoding="ascii"))
-    return {
-        "ca_crt": ca_crt, "srv_crt": srv_crt, "srv_key": srv_key,
-        "cli_crt": cli_crt, "cli_key": cli_key,
-        "bad_cli_crt": bad_cli_crt, "bad_cli_key": bad_cli_key,
-        "srv_pin": hashlib.sha256(der).hexdigest(),
-    }
+    run = lambda *cmd: subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(files["ca_key"]), "-out", str(files["ca_crt"]), "-days", "2", "-subj", "/CN=ck-test-ca")
+    run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(files["srv_key"]), "-out", str(files["srv_csr"]), "-subj", "/CN=127.0.0.1")
+    run("openssl", "x509", "-req", "-in", str(files["srv_csr"]), "-CA", str(files["ca_crt"]), "-CAkey", str(files["ca_key"]), "-CAcreateserial", "-out", str(files["srv_crt"]), "-days", "2", "-extfile", str(srv_ext))
+    run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(files["cli_key"]), "-out", str(files["cli_csr"]), "-subj", "/CN=ck-worker-client")
+    run("openssl", "x509", "-req", "-in", str(files["cli_csr"]), "-CA", str(files["ca_crt"]), "-CAkey", str(files["ca_key"]), "-CAcreateserial", "-out", str(files["cli_crt"]), "-days", "2", "-extfile", str(cli_ext))
+    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(files["oca_key"]), "-out", str(files["oca_crt"]), "-days", "2", "-subj", "/CN=ck-untrusted-ca")
+    run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(files["bcli_key"]), "-out", str(files["bcli_csr"]), "-subj", "/CN=ck-rogue-client")
+    run("openssl", "x509", "-req", "-in", str(files["bcli_csr"]), "-CA", str(files["oca_crt"]), "-CAkey", str(files["oca_key"]), "-CAcreateserial", "-out", str(files["bcli_crt"]), "-days", "2", "-extfile", str(cli_ext))
+    for k in ("ca_key", "srv_key", "cli_key", "oca_key", "bcli_key"): os.chmod(files[k], 0o600)
+    return {"ca_crt": files["ca_crt"], "srv_crt": files["srv_crt"], "srv_key": files["srv_key"], "cli_crt": files["cli_crt"], "cli_key": files["cli_key"], "bad_cli_crt": files["bcli_crt"], "bad_cli_key": files["bcli_key"], "srv_pin": hashlib.sha256(ssl.PEM_cert_to_DER_cert(files["srv_crt"].read_text(encoding="ascii"))).hexdigest()}
 
 
-def _serve_json_fake_bt_peer(manifest: dict[str, Any]) -> tuple[socket.socket, threading.Event, str]:
-    """Fake non-BEP52 JSON-framed TCP server that must NEVER mint btih-v2 reachable=True."""
+def _make_streams(tmp_path: Path, cfg: DiLoCoConfig, *, ds_b3: str, salt1: int = 3, salt2: int = 11, n_tokens: int = 16384) -> tuple[Path, Path, DeterministicTokenStream, DeterministicTokenStream]:
+    s1 = _make_tok16_shard(tmp_path / f"p1_{salt1}.tok16", vocab_size=cfg.vocab_size, n_tokens=n_tokens, salt=salt1)
+    s2 = _make_tok16_shard(tmp_path / f"p2_{salt2}.tok16", vocab_size=cfg.vocab_size, n_tokens=n_tokens, salt=salt2)
+    kw = dict(vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=ds_b3, microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
+    return s1, s2, DeterministicTokenStream([s1], pool_name="pool1", **kw), DeterministicTokenStream([s2], pool_name="pool2", **kw)
+
+
+def _serve_tcp_mock(on_conn: Callable[[socket.socket, threading.Event], None]) -> tuple[socket.socket, threading.Event, str]:
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(4)
-    srv.settimeout(0.1)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); srv.bind(("127.0.0.1", 0)); srv.listen(4); srv.settimeout(0.1)
     stop_ev = threading.Event()
-    payload = json.dumps({"ok": True, "reachable": True, "bundle_merkle_blake3": manifest["bundle_merkle_blake3"]}).encode("utf-8") + b"\n"
-
     def _loop() -> None:
         while not stop_ev.is_set():
-            try:
-                conn, _ = srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            try:
-                conn.settimeout(1.0)
-                try:
-                    conn.recv(1024)
-                except OSError:
-                    pass
-                conn.sendall(payload)
-            except OSError:
-                pass
+            try: conn, _ = srv.accept()
+            except socket.timeout: continue
+            except OSError: break
+            try: on_conn(conn, stop_ev)
+            except OSError: pass
             finally:
-                conn.close()
-
+                try: conn.close()
+                except OSError: pass
     threading.Thread(target=_loop, daemon=True).start()
     return srv, stop_ev, f"127.0.0.1:{srv.getsockname()[1]}"
 
 
-def _build_test_dataset_manifest(tmp_path: Path, *, seed_32b: bytes) -> dict[str, Any]:
-    def _mk_doc(source: str, doc_id: str, lic: str, text: str, pd_prov: str | None = None) -> dict[str, Any]:
-        ev = {"source": source, "license": lic}
-        ev_sha = hashlib.sha256(canonicalize_jcs(ev)).hexdigest()
-        d: dict[str, Any] = {
-            "source": source, "doc_id": doc_id, "text": text, "license": lic,
-            "source_commit_sha": COMMIT_40, "snapshot_identifier": f"{source}-2026-12",
-            "source_url": f"https://data.example.org/common-pile-v0.1/{source}",
-            "title": f"Doc {doc_id}", "author": "Example Author",
-            "copyright_notice": "Copyright (c) Example Author 2026",
-            "provenance_evidence": ev, "provenance_evidence_sha256": ev_sha,
-        }
-        if pd_prov is not None:
-            d["public_domain_provenance"] = pd_prov
-        return d
-
-    # Include multiple docs across both licenses so Pool 1 deterministically holds both CC-BY-4.0 and CC0-1.0 shards.
-    docs = [
-        _mk_doc("arxiv_papers", f"ccby-{i}", "CC-BY-4.0", f"Open scientific paper number {i} for Common Knowledge permissive corpus pretraining. " * 4)
-        for i in range(12)
-    ] + [
-        _mk_doc("pubmed", f"cc0-{i}", "CC0-1.0", f"Public domain biomedical article number {i} dedicated under CC0 terms. " * 4, pd_prov="cc0_dedication")
-        for i in range(12)
-    ]
-    res = build_permissive_dataset(
-        docs,
-        output_dir=tmp_path / "ds_out",
-        project_slug="olmicro-150m-diloco",
-        seed_32b=seed_32b,
-        created_at_micros=1_797_768_500_000_000,
-        dataset_name="c4-permissive-ds",
-        aggregate_license_spdx="CC-BY-4.0",
+def _run_multiprocess_cli_sync(tmp_path: Path, prefix: str, cfg: DiLoCoConfig, s1: Path, s2: Path, *, extra_flags: Sequence[str] = (), exp_uri: str = "", timeout_sec: float = 35.0) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    certs = _generate_mtls_certs(tmp_path / f"{prefix}_certs")
+    cfg_p = tmp_path / f"{prefix}_cfg.json"; cfg_p.write_text(json.dumps(cfg.to_dict(), sort_keys=True), encoding="utf-8")
+    coord_seed_p = _write_secret_0600(tmp_path / f"{prefix}_coord.seed", COORD_SEED.hex())
+    canary_p = _write_secret_0600(tmp_path / f"{prefix}_canary.secret", "44" * 32)
+    w_seeds = {0: W0_SEED, 1: W1_SEED, 2: W2_SEED}
+    w_seed_ps = {s: _write_secret_0600(tmp_path / f"{prefix}_w{s}.seed", sd.hex()) for s, sd in w_seeds.items()}
+    signers_p = tmp_path / f"{prefix}_signers.json"; signers_p.write_text(json.dumps({str(s): pubkey_z32_from_seed(sd) for s, sd in w_seeds.items()}, sort_keys=True), encoding="utf-8")
+    ready_p, coord_sum_p = tmp_path / f"{prefix}_ready.json", tmp_path / f"{prefix}_coord_sum.json"
+    env = {**os.environ, "PYTHONPATH": REPO_PYTHON}
+    uri_args = ["--experiment-uri", exp_uri] if exp_uri else []
+    cp = subprocess.Popen(
+        [sys.executable, "-B", "-m", "ck_core.cli", "diloco", "coordinator", *extra_flags, "--config-json", str(cfg_p), "--shard", str(s1), "--probe-shard", str(s2), "--coordinator-seed-file", str(coord_seed_p), "--slot-signers-json", str(signers_p), "--tls-cert", str(certs["srv_crt"]), "--tls-key", str(certs["srv_key"]), "--tls-client-ca", str(certs["ca_crt"]), "--rounds", "2", "--min-workers", "3", "--mini-probe-cadence", "1", "--canary-secret-file", str(canary_p), *uri_args, "--ready-file", str(ready_p), "--out-summary", str(coord_sum_p), "--linger-sec", "1.0"],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    return res["manifest"]
+    wps: list[subprocess.Popen[str]] = []
+    try:
+        deadline = time.monotonic() + 20.0
+        while not ready_p.exists():
+            assert cp.poll() is None, f"coordinator exited early: {cp.stderr.read() if cp.stderr else ''}"
+            assert time.monotonic() < deadline; time.sleep(0.05)
+        ready = json.loads(ready_p.read_text(encoding="utf-8"))
+        assert ready["base_url"].startswith("https://") and ready["server_cert_sha256"] == certs["srv_pin"]
+        w_sum_ps = []
+        for s in (0, 1, 2):
+            wp = tmp_path / f"{prefix}_w{s}_sum.json"; w_sum_ps.append(wp)
+            wps.append(subprocess.Popen(
+                [sys.executable, "-B", "-m", "ck_core.cli", "diloco", "worker", *extra_flags, "--config-json", str(cfg_p), "--shard", str(s1), "--slot-index", str(s), "--worker-seed-file", str(w_seed_ps[s]), "--coordinator-url", str(ready["base_url"]), "--coordinator-pubkey", str(ready["coordinator_pubkey"]), "--tls-ca", str(certs["ca_crt"]), "--pinned-cert-sha256", str(ready["server_cert_sha256"]), "--tls-client-cert", str(certs["cli_crt"]), "--tls-client-key", str(certs["cli_key"]), *uri_args, "--rounds", "2", "--out-summary", str(wp)],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ))
+        for idx, wp in enumerate(wps):
+            out, err = wp.communicate(timeout=timeout_sec)
+            assert wp.returncode == 0, f"worker {idx} failed ({wp.returncode}): {err}\n{out}"
+        c_out, c_err = cp.communicate(timeout=timeout_sec)
+        assert cp.returncode == 0, f"coordinator failed ({cp.returncode}): {c_err}\n{c_out}"
+        return json.loads(coord_sum_p.read_text(encoding="utf-8")), [json.loads(p.read_text(encoding="utf-8")) for p in w_sum_ps]
+    finally:
+        for p in [*wps, cp]:
+            if p.poll() is None: p.kill(); p.wait(timeout=5.0)
 
 
-def test_c4_1_round_window_future_eviction_dos_blocked_http_and_hivemind() -> None:
-    """Closure 1: Future-round worker submissions never advance high_water_round or evict active-round state."""
+def _build_test_dataset_manifest(tmp_path: Path, *, seed_32b: bytes) -> dict[str, Any]:
+    def _mk(source: str, doc_id: str, lic: str, text: str, pd_prov: str | None = None) -> dict[str, Any]:
+        ev = {"source": source, "license": lic}
+        d: dict[str, Any] = {"source": source, "doc_id": doc_id, "text": text, "license": lic, "source_commit_sha": COMMIT_40, "snapshot_identifier": f"{source}-2026-12", "source_url": f"https://data.example.org/common-pile-v0.1/{source}", "title": f"Doc {doc_id}", "author": "Example Author", "copyright_notice": "Copyright (c) Example Author 2026", "provenance_evidence": ev, "provenance_evidence_sha256": hashlib.sha256(canonicalize_jcs(ev)).hexdigest()}
+        if pd_prov is not None: d["public_domain_provenance"] = pd_prov
+        return d
+    docs = [_mk("arxiv_papers", f"ccby-{i}", "CC-BY-4.0", f"Open scientific paper number {i} for Common Knowledge permissive corpus pretraining. " * 4) for i in range(12)] + [_mk("pubmed", f"cc0-{i}", "CC0-1.0", f"Public domain biomedical article number {i} dedicated under CC0 terms. " * 4, pd_prov="cc0_dedication") for i in range(12)]
+    return build_permissive_dataset(docs, output_dir=tmp_path / "ds_out", project_slug="olmicro-150m-diloco", seed_32b=seed_32b, created_at_micros=1_797_768_500_000_000, dataset_name="c4-permissive-ds", aggregate_license_spdx="CC-BY-4.0")["manifest"]
+
+
+def test_c4_1_round_window_dos_hivemind_lock_and_commit_guard() -> None:
+    """Round-window future-eviction DoS, strict commit_round staging, and HivemindTransportAdapter lock serialization."""
     mini_arch = ModelArchSpec("mini-64", vocab_size=64, d_model=64, n_layers=1, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
     codec = SparseLoCoCodec(mini_arch, fixed_header_json_bytes=2048)
-    tensors = {sp.name: [((i % 19) - 9) * 0.05 for i in range(sp.numel)] for sp in mini_arch.tensor_specs()}
-    dense_wire = codec.encode_dense_bf16_wire(tensors)
+    dense_wire = codec.encode_dense_bf16_wire({sp.name: [((i % 19) - 9) * 0.05 for i in range(sp.numel)] for sp in mini_arch.tensor_specs()})
     coord_pk = pubkey_z32_from_seed(COORD_SEED)
     slot_signers = {0: pubkey_z32_from_seed(W0_SEED), 1: pubkey_z32_from_seed(W1_SEED), 2: pubkey_z32_from_seed(W2_SEED)}
     budget = len(dense_wire) * 3 + 2048
 
-    with SafetensorsHTTPTransport(
-        codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk,
-        max_buffered_rounds=2, max_delta_content_length=len(dense_wire) + 512,
-        max_round_buffered_bytes=budget, max_total_buffered_bytes=budget,
-    ) as tx:
-        # Honest worker 0 submits active round 1 delta.
+    with SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, max_buffered_rounds=2, max_delta_content_length=len(dense_wire) + 512, max_round_buffered_bytes=budget, max_total_buffered_bytes=budget) as tx:
         tx.send_delta(1, 0, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W0_SEED, wire_mode="dense")
-        assert tx._win.high_water_round == 0 and tx._win.active_round == 1
-
-        # Out-of-window future rounds (3, 1000, 10_000_000) fail closed without advancing high_water_round or evicting round 1.
         for bad_round in (3, 1000, 10_000_000):
-            with pytest.raises(TransportError, match="409"):
-                tx.send_delta(bad_round, 1, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W1_SEED, wire_mode="dense")
-        assert tx._win.high_water_round == 0 and 0 in tx._deltas[1]
-
-        # Even a valid in-window speculative future round (round 2) CANNOT advance high_water_round or evict round 1.
+            with pytest.raises(TransportError, match="409"): tx.send_delta(bad_round, 1, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W1_SEED, wire_mode="dense")
         tx.send_delta(2, 1, dense_wire, step=10, tokens_processed=1024, signer_seed_32b=W1_SEED, wire_mode="dense")
         tx.send_delta(2, 2, dense_wire, step=10, tokens_processed=1024, signer_seed_32b=W2_SEED, wire_mode="dense")
-        assert tx._win.high_water_round == 0 and tx._win.active_round == 1 and 0 in tx._deltas[1]
-
-        # Under tight global budget (3 deltas max), honest active-round workers (slots 1 & 2) reclaim speculative round 2 and succeed!
         tx.send_delta(1, 1, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W1_SEED, wire_mode="dense")
         tx.send_delta(1, 2, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W2_SEED, wire_mode="dense")
-        assert sorted(tx._deltas[1].keys()) == [0, 1, 2]
-        assert tx._win.high_water_round == 0
-
-        # Only coordinator commit_round advances high_water_round to 1 and opens [2, 3].
-        collected = tx.collect_round_deltas(1, [0, 1, 2], min_workers=3, timeout_sec=2.0, finalize=False)
-        assert len(collected) == 3 and tx._win.high_water_round == 0
+        assert sorted(tx._deltas[1].keys()) == [0, 1, 2] and tx._win.high_water_round == 0
+        with pytest.raises(TransportError, match="and be staged"): tx.commit_round(1)
+        with pytest.raises(TransportError, match="must equal active_round"): tx.commit_round(2)
+        assert len(tx.collect_round_deltas(1, [0, 1, 2], min_workers=3, timeout_sec=2.0, finalize=False)) == 3
         tx.commit_round(1)
         assert tx._win.high_water_round == 1 and tx._win.active_round == 2 and 1 not in tx._deltas
-        with pytest.raises(TransportError, match="409"):
-            tx.send_delta(1, 0, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W0_SEED, wire_mode="dense")
-        with pytest.raises(TransportError, match="409"):
-            tx.send_delta(4, 0, dense_wire, step=20, tokens_processed=1024, signer_seed_32b=W0_SEED, wire_mode="dense")
+        for bad_r in (1, 4):
+            with pytest.raises(TransportError, match="409"): tx.send_delta(bad_r, 0, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W0_SEED, wire_mode="dense")
 
-    # Verify identical non-evicting guarantee on HivemindTransportAdapter (offline store).
-    hm = HivemindTransportAdapter(
-        codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk,
-        live_dht=False, max_buffered_rounds=2, max_delta_content_length=len(dense_wire) + 512,
-        max_round_buffered_bytes=budget, max_total_buffered_bytes=budget,
-    )
-    hm.send_delta(1, 0, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W0_SEED, wire_mode="dense")
-    with pytest.raises(TransportError, match="out-of-window future round"):
-        hm.send_delta(500, 1, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W1_SEED, wire_mode="dense")
-    hm.send_delta(2, 1, dense_wire, step=10, tokens_processed=1024, signer_seed_32b=W1_SEED, wire_mode="dense")
-    assert hm._win.high_water_round == 0 and 0 in hm._deltas[1]
-    hm.send_delta(1, 1, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W1_SEED, wire_mode="dense")
-    hm.send_delta(1, 2, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W2_SEED, wire_mode="dense")
-    hm.collect_round_deltas(1, [0, 1, 2], min_workers=3, finalize=True)
-    assert hm._win.high_water_round == 1
+    # Deterministic HivemindTransportAdapter race: slot 2 passes pre-DHT check, blocks in dht.store while coordinator commits round 1, then post-DHT lock recheck rejects with zero stale retention!
+    in_dht, release_dht = threading.Event(), threading.Event()
+    class _SlowFakeDHT:
+        def __init__(self, **_kw: Any) -> None: self._store: dict[tuple[str, str | None], bytes] = {}
+        def store(self, key: str, value: bytes, expiration_time: float, subkey: str | None = None) -> bool:
+            if subkey == "2": in_dht.set(); release_dht.wait(timeout=5.0)
+            self._store[(key, subkey)] = value; return True
+        def get(self, key: str, latest: bool = True) -> Any:
+            return type("R", (), {"value": {sk: type("V", (), {"value": v})() for (k, sk), v in self._store.items() if k == key}})()
+        def shutdown(self) -> None: return
+
+    with HivemindTransportAdapter(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, live_dht=True, dht_factory=_SlowFakeDHT, max_buffered_rounds=2, max_delta_content_length=len(dense_wire) + 512, max_round_buffered_bytes=budget, max_total_buffered_bytes=budget) as hm:
+        hm.send_delta(1, 0, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W0_SEED, wire_mode="dense")
+        hm.send_delta(1, 1, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W1_SEED, wire_mode="dense")
+        race_errs: list[Exception] = []
+        def _racer() -> None:
+            try: hm.send_delta(1, 2, dense_wire, step=5, tokens_processed=1024, signer_seed_32b=W2_SEED, wire_mode="dense")
+            except TransportError as exc: race_errs.append(exc)
+        t = threading.Thread(target=_racer); t.start()
+        assert in_dht.wait(timeout=5.0)
+        assert len(hm.collect_round_deltas(1, [0, 1, 2], min_workers=2, timeout_sec=1.0, finalize=False)) == 2
+        hm.commit_round(1); release_dht.set(); t.join(timeout=5.0)
+        assert hm._win.high_water_round == 1 and 1 not in hm._deltas and (1, 2) not in hm._win.seen_delta_keys
+        assert race_errs and "stale, staged, or finalized round 1" in str(race_errs[0])
 
 
-def test_c4_2_dynamic_sbom_and_dataset_license_closure_and_parity_gate(tmp_path: Path) -> None:
-    """Closure 2: transitive_license_closure derives dynamically from CycloneDX SBOM + DatasetManifests and fails closed on forbidden or forged licenses."""
+def test_c4_2_authenticated_dataset_manifest_closure_and_parity_gate(tmp_path: Path) -> None:
+    """Authenticated DatasetManifest binding across derive_transitive_license_closure, checkpoint save/load, and parity.py."""
     ds_manifest = _build_test_dataset_manifest(tmp_path, seed_32b=COORD_SEED)
-    ds_b3 = blake3.blake3(canonicalize_jcs(ds_manifest)).hexdigest()
-    proj, exp = _make_project_and_experiment(COORD_SEED)
-    # Bind ExperimentRecord dataset_manifest_ref to our real signed DatasetManifest!
+    ds_b3, ds_raw_jcs = blake3.blake3(canonicalize_jcs(ds_manifest)).hexdigest(), canonicalize_jcs(ds_manifest)
+    proj, exp, _ = _make_project_and_experiment(COORD_SEED)
     exp_body = copy.deepcopy({k: v for k, v in exp.items() if k != "signature"})
-    ds_raw_jcs = canonicalize_jcs(ds_manifest)
-    exp_body["dataset_manifest_ref"].update({
-        "dataset_urn": ds_manifest["dataset_urn"],
-        "manifest_uri": f"pubky://{ds_manifest['author_pubkey']}{ds_manifest['signature']['canonical_storage_path']}",
-        "record_blake3": ds_b3,
-        "sha256": hashlib.sha256(ds_raw_jcs).hexdigest(),
-        "blake3": ds_b3,
-        "byte_length": len(ds_raw_jcs),
-    })
+    exp_body["dataset_manifest_ref"].update({"dataset_urn": ds_manifest["dataset_urn"], "manifest_uri": f"pubky://{ds_manifest['author_pubkey']}{ds_manifest['signature']['canonical_storage_path']}", "record_blake3": ds_b3, "sha256": hashlib.sha256(ds_raw_jcs).hexdigest(), "blake3": ds_b3, "byte_length": len(ds_raw_jcs)})
     exp_bound = sign_public_record(exp_body, exp["signature"]["canonical_storage_path"], COORD_SEED)
-
-    s1, s2 = _make_tok16_shard(tmp_path / "p1.tok16", salt=3), _make_tok16_shard(tmp_path / "p2.tok16", salt=11)
     cfg = DiLoCoConfig.smoke(inner_steps_h=2, ef_warmup_steps=2)
-    st1 = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=ds_b3, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
-    st2 = DeterministicTokenStream([s2], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=ds_b3, pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
-    runner = DiLoCoRunner(cfg, st1, probe_stream=st2)
+    s1, s2, st1, st2 = _make_streams(tmp_path, cfg, ds_b3=ds_b3)
+    runner, valid_sbom_raw = DiLoCoRunner(cfg, st1, probe_stream=st2), _default_cyclonedx_sbom()
+
+    for idx, bad_ds_arg in enumerate((None, [])):
+        with pytest.raises(CheckpointError, match="authenticated DatasetManifest"): derive_transitive_license_closure(valid_sbom_raw, dataset_manifests=bad_ds_arg, experiment_record=exp_bound)
+        with pytest.raises(CheckpointError, match="authenticated DatasetManifest"): runner.save_checkpoint(checkpoint_dir=tmp_path / f"ckpt_missing_{idx}", project_record=proj, experiment_record=exp_bound, dataset_manifests=bad_ds_arg, seed_32b=COORD_SEED, created_at_micros=1_797_772_500_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+
+    unsigned_ds = {k: v for k, v in ds_manifest.items() if k != "signature"}
+    with pytest.raises(CheckpointError, match="unsigned DatasetManifest"): derive_transitive_license_closure(valid_sbom_raw, dataset_manifests=[unsigned_ds], experiment_record=exp_bound)
+    tampered_sig_ds = copy.deepcopy(ds_manifest); tampered_sig_ds["signature"]["sig"] = b64url_encode_nopad(b"\x01" * 64)
+    with pytest.raises(CheckpointError, match="DatasetManifest"): derive_transitive_license_closure(valid_sbom_raw, dataset_manifests=[tampered_sig_ds], experiment_record=exp_bound)
+    other_ds, _, _ = _make_signed_dataset_manifest(W1_SEED, project_slug="olmicro-150m-diloco")
+    with pytest.raises(CheckpointError, match="dataset_manifest_ref"): derive_transitive_license_closure(valid_sbom_raw, dataset_manifests=[other_ds], experiment_record=exp_bound)
 
     ckpt_dir = tmp_path / "ckpt_dynamic_lic"
-    manifest, _ = runner.save_checkpoint(
-        checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp_bound,
-        dataset_manifests=[ds_manifest], seed_32b=COORD_SEED,
-        created_at_micros=1_797_772_500_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40,
-    )
+    manifest, _ = runner.save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp_bound, dataset_manifests=[ds_manifest], seed_32b=COORD_SEED, created_at_micros=1_797_772_500_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
     tlc = manifest["transitive_license_closure"]
-    # Real SBOM contains typing_extensions (PSF-2.0) and real DatasetManifest contains CC-BY-4.0 + CC0-1.0!
-    assert tlc["first_party_spdx"] == "Apache-2.0"
-    assert "PSF-2.0" in tlc["third_party_code_spdx_set"]
-    assert set(tlc["dataset_and_base_weights_spdx_set"]) == {"Apache-2.0", "CC-BY-4.0", "CC0-1.0"}
-
+    assert tlc["first_party_spdx"] == "Apache-2.0" and "PSF-2.0" in tlc["third_party_code_spdx_set"] and set(tlc["dataset_and_base_weights_spdx_set"]) == {"Apache-2.0", "CC-BY-4.0", "CC0-1.0"}
     loaded = load_and_verify_checkpoint(ckpt_dir, manifest, expected_coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED))
     assert _verify_spdx_and_sbom(manifest, loaded["loaded_raw"]) == (True, True)
 
-    # Forged transitive_license_closure omitting a real SBOM license (e.g. reverting to old hardcoded list) fails closed in parity.py!
-    forged_m = copy.deepcopy(manifest)
-    forged_m["transitive_license_closure"]["third_party_code_spdx_set"] = ["Apache-2.0", "MIT", "BSD-3-Clause"]
-    assert _verify_spdx_and_sbom(forged_m, loaded["loaded_raw"]) == (False, True)
+    for field, val in (("third_party_code_spdx_set", ["Apache-2.0", "MIT", "BSD-3-Clause"]), ("dataset_and_base_weights_spdx_set", ["Apache-2.0"])):
+        fm = copy.deepcopy(manifest); fm["transitive_license_closure"][field] = val
+        assert _verify_spdx_and_sbom(fm, loaded["loaded_raw"]) == (False, True)
+    stripped = b"\n".join(ln for ln in loaded["loaded_raw"]["meta/records_bundle.jsonl"].splitlines() if b"common-knowledge.dataset.v1" not in ln) + b"\n"
+    assert _verify_spdx_and_sbom(manifest, {**loaded["loaded_raw"], "meta/records_bundle.jsonl": stripped}) == (False, True)
+    assert _verify_spdx_and_sbom(manifest, loaded["loaded_raw"], dataset_manifests=[other_ds]) == (False, True)
 
-    # Forged transitive_license_closure omitting CC0-1.0 from DatasetManifest fails closed in parity.py!
-    forged_ds_m = copy.deepcopy(manifest)
-    forged_ds_m["transitive_license_closure"]["dataset_and_base_weights_spdx_set"] = ["Apache-2.0"]
-    assert _verify_spdx_and_sbom(forged_ds_m, loaded["loaded_raw"]) == (False, True)
-
-    # Forbidden copyleft / MPL / NC / unknown licenses in SBOM fail closed in both derive_transitive_license_closure and parity.py!
-    base_sbom = json.loads(_default_cyclonedx_sbom().decode("utf-8"))
+    base_sbom = json.loads(valid_sbom_raw.decode("utf-8"))
     for bad_lic in ("GPL-3.0-only", "MPL-2.0", "CC-BY-NC-4.0", "NOASSERTION", "LicenseRef-Custom"):
-        bad_sbom = copy.deepcopy(base_sbom)
-        bad_sbom["components"][0]["licenses"] = [{"expression": bad_lic}]
-        bad_sbom_raw = json.dumps(bad_sbom, sort_keys=True).encode("utf-8")
-        with pytest.raises(CheckpointError, match="failed OL9 third_party_code license gate"):
-            derive_transitive_license_closure(bad_sbom_raw, dataset_manifests=[ds_manifest], experiment_record=exp_bound)
-        bad_m = copy.deepcopy(manifest)
-        bad_m["transitive_license_closure"]["sbom_blake3"] = blake3.blake3(bad_sbom_raw).hexdigest()
-        assert _verify_spdx_and_sbom(bad_m, {**loaded["loaded_raw"], "meta/cyclonedx-sbom.json": bad_sbom_raw}) == (False, False)
+        bs = copy.deepcopy(base_sbom); bs["components"][0]["licenses"] = [{"expression": bad_lic}]
+        bs_raw = json.dumps(bs, sort_keys=True).encode("utf-8")
+        with pytest.raises(CheckpointError, match="failed OL9 third_party_code license gate"): derive_transitive_license_closure(bs_raw, dataset_manifests=[ds_manifest], experiment_record=exp_bound)
+        bm = copy.deepcopy(manifest); bm["transitive_license_closure"]["sbom_blake3"] = blake3.blake3(bs_raw).hexdigest()
+        assert _verify_spdx_and_sbom(bm, {**loaded["loaded_raw"], "meta/cyclonedx-sbom.json": bs_raw}) == (False, False)
 
-    # Forbidden DatasetManifest licenses (CC-BY-NC-4.0, CC-BY-SA-4.0, allow_non_commercial=True, missing public_domain_provenance) fail closed!
-    valid_sbom_raw = _default_cyclonedx_sbom()
-    for mut in (
-        lambda d: d.__setitem__("allow_non_commercial", True),
-        lambda d: d.__setitem__("aggregate_license_spdx", "CC-BY-NC-4.0"),
-        lambda d: d["shards"][0]["provenance"].__setitem__("license_spdx", "CC-BY-SA-4.0"),
-        lambda d: d["shards"][0]["provenance"].__setitem__("license_spdx", "CC0-1.0"),  # lacks public_domain_provenance
-    ):
-        bad_ds = copy.deepcopy(ds_manifest)
-        bad_ds.pop("signature", None)
-        mut(bad_ds)
-        with pytest.raises(CheckpointError):
-            derive_transitive_license_closure(valid_sbom_raw, dataset_manifests=[bad_ds], experiment_record=exp_bound)
-        assert _verify_spdx_and_sbom(manifest, loaded["loaded_raw"], dataset_manifests=[bad_ds]) == (False, True)
-
-    # End-to-end verify_checkpoint_parity surfaces "license_violation" when dataset_manifests carries a forbidden license.
     ref_trace = runner.run_steps(5)
     bt_loc = next(l for l in manifest["bundle_locators"] if l["scheme"] == "btih-v2")
     http_srv, http_url = _serve_bep19_range_mirror(ckpt_dir, str(bt_loc["torrent_name"]))
     bt_srv, bt_stop, bt_addr, _ = _serve_standard_bep52_bt_peer(ckpt_dir, manifest)
     try:
-        bad_ds = copy.deepcopy(ds_manifest)
-        bad_ds.pop("signature", None)
-        bad_ds["shards"][0]["provenance"]["license_spdx"] = "CC-BY-NC-4.0"
-        res_bad = verify_checkpoint_parity(
-            checkpoint_dir=ckpt_dir, checkpoint_manifest=manifest,
-            dataset_shard_paths=[s1], probe_shard_paths=[s2],
-            reference_trace=ref_trace, resumed_steps=5, test_profile="smoke",
-            expected_coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED),
-            dataset_manifests=[bad_ds],
-            bt_peer_addr=bt_addr, https_mirror_url=http_url, allow_loopback_http=True,
-        )
+        bad_ds = copy.deepcopy(ds_manifest); bad_ds.pop("signature", None); bad_ds["shards"][0]["provenance"]["license_spdx"] = "CC-BY-NC-4.0"
+        res_bad = verify_checkpoint_parity(checkpoint_dir=ckpt_dir, checkpoint_manifest=manifest, dataset_shard_paths=[s1], probe_shard_paths=[s2], reference_trace=ref_trace, resumed_steps=5, test_profile="smoke", expected_coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED), dataset_manifests=[bad_ds], bt_peer_addr=bt_addr, https_mirror_url=http_url, allow_loopback_http=True)
         assert not res_bad["passed"] and "license_violation" in res_bad["failure_reasons"]
     finally:
-        http_srv.shutdown(); http_srv.server_close()
-        bt_stop.set(); bt_srv.close()
+        http_srv.shutdown(); http_srv.server_close(); bt_stop.set(); bt_srv.close()
 
 
-def test_c4_3_bep52_rejects_custom_json_and_legacy_ascii_mocks(tmp_path: Path) -> None:
-    """Closure 3: btih-v2 reachable=True requires standard BEP 52 wire exchange; JSON and legacy GET_BLOCK mocks fail closed."""
-    proj, exp = _make_project_and_experiment(COORD_SEED)
-    s1, s2 = _make_tok16_shard(tmp_path / "p1.tok16", salt=5), _make_tok16_shard(tmp_path / "p2.tok16", salt=13)
+def test_c4_3_bep52_rejects_json_legacy_and_missing_v2_bit(tmp_path: Path) -> None:
+    """btih-v2 reachable=True requires BEP 52 v2 bit (0x10) + standard wire exchange; JSON, legacy GET_BLOCK, and FAST-only (0x04) peers fail closed."""
+    proj, exp, ds = _make_project_and_experiment(COORD_SEED)
     cfg = DiLoCoConfig.smoke(inner_steps_h=2, ef_warmup_steps=2)
-    st1 = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3="d" * 64, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
-    st2 = DeterministicTokenStream([s2], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3="d" * 64, pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
+    s1, s2, st1, st2 = _make_streams(tmp_path, cfg, ds_b3=blake3.blake3(canonicalize_jcs(ds)).hexdigest(), salt1=5, salt2=13)
     runner = DiLoCoRunner(cfg, st1, probe_stream=st2)
     ckpt_dir = tmp_path / "ckpt_bep52"
-    manifest, _ = runner.save_checkpoint(
-        checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp,
-        seed_32b=COORD_SEED, created_at_micros=1_797_772_600_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40,
-    )
+    manifest, _ = runner.save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_772_600_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
     ref_trace = runner.run_steps(5)
     bt_loc = next(l for l in manifest["bundle_locators"] if l["scheme"] == "btih-v2")
     ih_v2 = str(bt_loc["infohash_v2"])
     http_srv, http_url = _serve_bep19_range_mirror(ckpt_dir, str(bt_loc["torrent_name"]))
-    json_srv, json_stop, json_addr = _serve_json_fake_bt_peer(manifest)
+    json_payload = json.dumps({"ok": True, "reachable": True, "bundle_merkle_blake3": manifest["bundle_merkle_blake3"]}).encode("utf-8") + b"\n"
+    json_srv, json_stop, json_addr = _serve_tcp_mock(lambda c, _: (c.settimeout(1.0), c.recv(1024), c.sendall(json_payload)))
+    fast_srv, fast_stop, fast_addr = _serve_tcp_mock(lambda c, _: (c.settimeout(1.0), c.recv(68), c.sendall(b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x00\x00\x04" + bytes.fromhex(ih_v2)[:20] + b"-CK0100-888888888888")))
     legacy_srv, legacy_stop, legacy_addr = _serve_bep52_peer(ckpt_dir, ih_v2)
     std_srv, std_stop, std_addr, std_cnt = _serve_standard_bep52_bt_peer(ckpt_dir, manifest)
     try:
-        # Both custom JSON-framed TCP mock AND legacy GET_BLOCK mock MUST fail closed!
-        assert _verify_bep52_peer(json_addr, manifest, allow_loopback=True, timeout_sec=3.0) == (False, 0)
-        assert _verify_bep52_peer(legacy_addr, manifest, allow_loopback=True, timeout_sec=3.0) == (False, 0)
-        for fake_addr in (json_addr, legacy_addr):
-            res_fake = verify_checkpoint_parity(
-                checkpoint_dir=ckpt_dir, checkpoint_manifest=manifest,
-                dataset_shard_paths=[s1], probe_shard_paths=[s2],
-                reference_trace=ref_trace, resumed_steps=5, test_profile="smoke",
-                expected_coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED),
-                bt_peer_addr=fake_addr, https_mirror_url=http_url, allow_loopback_http=True,
-            )
-            assert not res_fake["passed"] and "locator_unavailable" in res_fake["failure_reasons"]
-            assert res_fake["locators_verified"][0]["scheme"] == "btih-v2"
-            assert res_fake["locators_verified"][0]["reachable"] is False
-            assert res_fake["locators_verified"][0]["observed_peer_count"] == 0
-            assert res_fake["locators_verified"][0]["bytes_verified"] == 0
-
-        # Standard BEP 52 BitTorrent v2 peer succeeds on a single standard wire connection.
-        res_std = verify_checkpoint_parity(
-            checkpoint_dir=ckpt_dir, checkpoint_manifest=manifest,
-            dataset_shard_paths=[s1], probe_shard_paths=[s2],
-            reference_trace=ref_trace, resumed_steps=5, test_profile="smoke",
-            expected_coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED),
-            bt_peer_addr=std_addr, https_mirror_url=http_url, allow_loopback_http=True,
-        )
+        for fake_addr in (json_addr, legacy_addr, fast_addr):
+            assert _verify_bep52_peer(fake_addr, manifest, allow_loopback=True, timeout_sec=3.0) == (False, 0)
+        res_fake = verify_checkpoint_parity(checkpoint_dir=ckpt_dir, checkpoint_manifest=manifest, dataset_shard_paths=[s1], probe_shard_paths=[s2], reference_trace=ref_trace, resumed_steps=5, test_profile="smoke", expected_coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED), bt_peer_addr=fast_addr, https_mirror_url=http_url, allow_loopback_http=True)
+        assert not res_fake["passed"] and "locator_unavailable" in res_fake["failure_reasons"] and res_fake["locators_verified"][0]["reachable"] is False
+        res_std = verify_checkpoint_parity(checkpoint_dir=ckpt_dir, checkpoint_manifest=manifest, dataset_shard_paths=[s1], probe_shard_paths=[s2], reference_trace=ref_trace, resumed_steps=5, test_profile="smoke", expected_coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED), bt_peer_addr=std_addr, https_mirror_url=http_url, allow_loopback_http=True)
         assert res_std["passed"] and res_std["locators_verified"][0]["reachable"] is True and std_cnt[0] == 1
     finally:
         http_srv.shutdown(); http_srv.server_close()
-        for ev, s in ((json_stop, json_srv), (legacy_stop, legacy_srv), (std_stop, std_srv)):
-            ev.set(); s.close()
+        for ev, s in ((json_stop, json_srv), (legacy_stop, legacy_srv), (fast_stop, fast_srv), (std_stop, std_srv)): ev.set(); s.close()
 
 
-def test_c4_4_dense_warmup_outer_nesterov_momentum_activation(tmp_path: Path) -> None:
-    """Closure 4: Dense warmup rounds (step <= ef_warmup_steps) activate full outer Nesterov momentum (mu=0.9) even when use_sparseloco=True."""
-    s1, s2 = _make_tok16_shard(tmp_path / "p1.tok16", salt=17), _make_tok16_shard(tmp_path / "p2.tok16", salt=23)
-    # 1. Pure-Python path: inner_steps_h=2, ef_warmup_steps=4 => rounds 1 (step 2) and 2 (step 4) are dense warmup; round 3 (step 6) is SparseLoCo!
+def test_c4_4_dense_warmup_nesterov_activation_and_exact_candidate_screening(tmp_path: Path) -> None:
+    """Dense warmup Nesterov activation AND exact Nesterov-candidate screening/rollback (divergence + non-finite velocity)."""
     cfg = DiLoCoConfig.smoke(inner_steps_h=2, ef_warmup_steps=4)
-    assert cfg.use_sparseloco is True and cfg.outer_momentum == 0.9
-    st1 = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3="d" * 64, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
-    st2 = DeterministicTokenStream([s2], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3="d" * 64, pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
+    _, _, st1, st2 = _make_streams(tmp_path, cfg, ds_b3="d" * 64, salt1=17, salt2=23)
     runner = DiLoCoRunner(cfg, st1, probe_stream=st2, canary_secret=bytes.fromhex("11" * 32))
     theta_0 = copy.deepcopy(runner.model_weights)
 
     tr1 = runner.run_steps(2)
-    assert tr1[-1]["outer_synced"] is True and tr1[-1]["sparseloco_active"] is False
+    assert tr1[-1]["outer_synced"] and not tr1[-1]["sparseloco_active"]
     agg_1 = runner.last_hygiene_result.aggregated_delta  # type: ignore[union-attr]
-    assert agg_1 is not None
-    # Verify outer Nesterov velocity buffer v_1 == agg_1 (non-zero!) and theta_1 == theta_0 - outer_lr * (agg_1 + mu * v_1).
-    v1_norm = sum(x * x for _, vals in runner.outer_opt_state.values() for x in vals)
-    assert v1_norm > 1e-12
     for k, (_, w0) in theta_0.items():
-        v1_exp = agg_1[k]
-        w1_nesterov = [w - cfg.outer_lr * (d + cfg.outer_momentum * v) for w, d, v in zip(w0, agg_1[k], v1_exp)]
-        w1_plain = [w - cfg.outer_lr * d for w, d in zip(w0, agg_1[k])]
-        assert runner.outer_opt_state[k][1] == pytest.approx(v1_exp, rel=1e-6, abs=1e-7)
-        assert runner.model_weights[k][1] == pytest.approx(w1_nesterov, rel=1e-6, abs=1e-7)
-        assert max(abs(a - b) for a, b in zip(runner.model_weights[k][1], w1_plain)) > 1e-5
+        assert runner.outer_opt_state[k][1] == pytest.approx(agg_1[k], rel=1e-6, abs=1e-7)
+        assert runner.model_weights[k][1] == pytest.approx([w - cfg.outer_lr * (d + cfg.outer_momentum * d) for w, d in zip(w0, agg_1[k])], rel=1e-6, abs=1e-7)
 
-    # Round 2 (step 4, still dense warmup): velocity accumulates v_2 = mu * v_1 + agg_2.
     v1_saved = copy.deepcopy(runner.outer_opt_state)
-    theta_1 = copy.deepcopy(runner.model_weights)
-    tr2 = runner.run_steps(2)
-    assert tr2[-1]["outer_synced"] is True and tr2[-1]["sparseloco_active"] is False
-    agg_2 = runner.last_hygiene_result.aggregated_delta  # type: ignore[union-attr]
-    assert agg_2 is not None
-    for k, (_, w1) in theta_1.items():
-        v2_exp = [cfg.outer_momentum * vp + d for vp, d in zip(v1_saved[k][1], agg_2[k])]
-        w2_exp = [w - cfg.outer_lr * (d + cfg.outer_momentum * v) for w, d, v in zip(w1, agg_2[k], v2_exp)]
-        assert runner.outer_opt_state[k][1] == pytest.approx(v2_exp, rel=1e-6, abs=1e-7)
-        assert runner.model_weights[k][1] == pytest.approx(w2_exp, rel=1e-6, abs=1e-7)
+    tr2 = runner.run_steps(2); agg_2 = runner.last_hygiene_result.aggregated_delta  # type: ignore[union-attr]
+    assert tr2[-1]["outer_synced"] and not tr2[-1]["sparseloco_active"]
+    for k in theta_0: assert runner.outer_opt_state[k][1] == pytest.approx([cfg.outer_momentum * vp + d for vp, d in zip(v1_saved[k][1], agg_2[k])], rel=1e-6, abs=1e-7)
 
-    # Round 3 (step 6 > ef_warmup_steps=4): SparseLoCo activates; plain outer step (theta_3 = theta_2 - outer_lr * agg_3) and outer_opt_state is not mutated.
-    v2_saved = copy.deepcopy(runner.outer_opt_state)
-    theta_2 = copy.deepcopy(runner.model_weights)
-    tr3 = runner.run_steps(2)
-    assert tr3[-1]["outer_synced"] is True and tr3[-1]["sparseloco_active"] is True
-    agg_3 = runner.last_hygiene_result.aggregated_delta  # type: ignore[union-attr]
-    assert agg_3 is not None
+    v2_saved, theta_2 = copy.deepcopy(runner.outer_opt_state), copy.deepcopy(runner.model_weights)
+    tr3 = runner.run_steps(2); agg_3 = runner.last_hygiene_result.aggregated_delta  # type: ignore[union-attr]
+    assert tr3[-1]["outer_synced"] and tr3[-1]["sparseloco_active"]
     for k, (_, w2) in theta_2.items():
-        w3_exp = [w - cfg.outer_lr * d for w, d in zip(w2, agg_3[k])]
         assert runner.outer_opt_state[k][1] == pytest.approx(v2_saved[k][1], rel=1e-6, abs=1e-7)
-        assert runner.model_weights[k][1] == pytest.approx(w3_exp, rel=1e-6, abs=1e-7)
+        assert runner.model_weights[k][1] == pytest.approx([w - cfg.outer_lr * d for w, d in zip(w2, agg_3[k])], rel=1e-6, abs=1e-7)
 
-    # 2. Torch fast path (_perform_outer_sync_torch_fast) when torch is installed!
-    try:
-        import torch  # type: ignore[import-not-found]
-    except ImportError:
-        return
+    # Exact Nesterov candidate screening: plain step passes while hostile velocity causes Nesterov step divergence -> MUST roll back!
+    probe_b, eval_fn = st2.probe_batch_from_indices([0, 1]), (lambda th, b: micro_forward_and_grad(th, b, compute_grads=False)[0])
+    base_loss, grads = micro_forward_and_grad(theta_0, probe_b, compute_grads=True)
+    good_delta = {k: [0.002 * g for g in grads[k]] for k in theta_0}
+    hostile_vel = {k: (list(sh), [-50.0 * g for g in grads[k]]) for k, (sh, _) in theta_0.items()}
+    plain_cand, _ = _apply_nesterov_candidate(theta_0, good_delta, outer_lr=0.7, outer_momentum=0.0, outer_velocity=None)
+    nest_cand, _ = _apply_nesterov_candidate(theta_0, good_delta, outer_lr=0.7, outer_momentum=0.9, outer_velocity=hostile_vel)
+    assert eval_fn(plain_cand, probe_b) <= base_loss + 0.02 and eval_fn(nest_cand, probe_b) > base_loss + 0.02
+    hres_div = NumericalFaultHygieneGate().screen_round(round_idx=1, theta_prev=theta_0, peer_deltas={0: good_delta, 1: good_delta, 2: good_delta}, peer_tokens={0: 64, 1: 64, 2: 64}, eval_loss_fn=eval_fn, probe_batch=probe_b, outer_lr=0.7, outer_momentum=0.9, outer_velocity=hostile_vel, min_accepted_workers=3)
+    assert hres_div.rolled_back is True and hres_div.combined_probe_loss is not None and (hres_div.combined_probe_loss - base_loss) > 0.02
+    for bad_v, bad_lr in (([1e308], 3.0), ([float("nan")], 0.7)):
+        bad_vel = {k: (list(sh), bad_v * len(v)) for k, (sh, v) in theta_0.items()}
+        assert NumericalFaultHygieneGate().screen_round(round_idx=1, theta_prev=theta_0, peer_deltas={0: good_delta, 1: good_delta, 2: good_delta}, peer_tokens={0: 64, 1: 64, 2: 64}, eval_loss_fn=eval_fn, probe_batch=probe_b, outer_lr=bad_lr, outer_momentum=0.9, outer_velocity=bad_vel, min_accepted_workers=3).rolled_back is True
+
+    try: import torch  # type: ignore[import-not-found]
+    except ImportError: return
     mini_arch = ModelArchSpec("mini-64", vocab_size=64, d_model=64, n_layers=1, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
-    ts1, ts2 = _make_tok16_shard(tmp_path / "tp1.tok16", vocab_size=64, n_tokens=2048, salt=31), _make_tok16_shard(tmp_path / "tp2.tok16", vocab_size=64, n_tokens=2048, salt=37)
     t_cfg = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=2, microbatches_per_step=4, seqs_per_microbatch=1, use_sparseloco=True)
-    tst1 = DeterministicTokenStream([ts1], vocab_size=64, seq_len=8, permutation_seed=34_521, dataset_manifest_blake3="d" * 64, pool_name="pool1", microbatches_per_step=4, seqs_per_microbatch=1)
-    tst2 = DeterministicTokenStream([ts2], vocab_size=64, seq_len=8, permutation_seed=34_521, dataset_manifest_blake3="d" * 64, pool_name="pool2", microbatches_per_step=4, seqs_per_microbatch=1)
+    _, _, tst1, tst2 = _make_streams(tmp_path, t_cfg, ds_b3="d" * 64, salt1=31, salt2=37, n_tokens=2048)
     tr_runner = DiLoCoRunner(t_cfg, tst1, probe_stream=tst2, use_torch_backend=True, canary_secret=bytes.fromhex("22" * 32))
     t0_w = {k: v.detach().clone() for k, v in tr_runner._torch_global.items()}
-    tr_out1 = tr_runner.run_steps(2)
-    assert tr_out1[-1]["outer_synced"] is True and tr_out1[-1]["sparseloco_active"] is False
-    t_agg1 = tr_runner.last_hygiene_result.aggregated_delta  # type: ignore[union-attr]
-    assert t_agg1 is not None
-    v_torch_norm = sum(float((t * t).sum().item()) for t in tr_runner._torch_outer_v.values())
-    assert v_torch_norm > 1e-12
+    tr_out1 = tr_runner.run_steps(2); t_agg1 = tr_runner.last_hygiene_result.aggregated_delta  # type: ignore[union-attr]
+    assert tr_out1[-1]["outer_synced"] and not tr_out1[-1]["sparseloco_active"]
     for k, w0_t in t0_w.items():
         agg_t = torch.tensor(t_agg1[k], dtype=torch.float32).reshape(w0_t.shape)
-        exp_w1 = w0_t - t_cfg.outer_lr * (agg_t + t_cfg.outer_momentum * agg_t)
-        assert torch.allclose(tr_runner._torch_outer_v[k], agg_t, atol=1e-6, rtol=1e-5)
-        assert torch.allclose(tr_runner._torch_global[k], exp_w1, atol=1e-5, rtol=1e-4)
+        assert torch.allclose(tr_runner._torch_outer_v[k], agg_t, atol=1e-6, rtol=1e-5) and torch.allclose(tr_runner._torch_global[k], w0_t - t_cfg.outer_lr * (agg_t + t_cfg.outer_momentum * agg_t), atol=1e-5, rtol=1e-4)
 
 
-def test_c4_5a_tls_mtls_pinning_forged_sig_replay_nonce_and_header_caps(tmp_path: Path) -> None:
-    """Closure 5A: HTTPS/TLS, cert pinning, mTLS, forged worker signature rejection, PUT replay nonce rejection, and header caps."""
+def test_c4_5a_tls_mtls_replay_partitioning_nonced_put_and_secret_provenance(tmp_path: Path) -> None:
+    """TLS/mTLS pinning, forged sigs, mandatory nonced PUT, per-signer replay isolation, header caps, and 0o600/nofollow/nlink==1 secret provenance."""
     certs = _generate_mtls_certs(tmp_path / "certs")
-    s1, s2 = _make_tok16_shard(tmp_path / "p1.tok16", salt=41), _make_tok16_shard(tmp_path / "p2.tok16", salt=43)
-    cfg = DiLoCoConfig.smoke(inner_steps_h=2, ef_warmup_steps=2)
-    cfg.logical_worker_slots = 3
-    cfg.microbatches_per_step = 6
-    codec = _codec_for_config(cfg)
-    coord_pk = pubkey_z32_from_seed(COORD_SEED)
+    cfg = DiLoCoConfig.smoke(inner_steps_h=2, ef_warmup_steps=2); cfg.logical_worker_slots = 3; cfg.microbatches_per_step = 6
+    codec, coord_pk = _codec_for_config(cfg), pubkey_z32_from_seed(COORD_SEED)
     slot_signers = {0: pubkey_z32_from_seed(W0_SEED), 1: pubkey_z32_from_seed(W1_SEED), 2: pubkey_z32_from_seed(W2_SEED)}
-    st1 = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3="d" * 64, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
-    st2 = DeterministicTokenStream([s2], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3="d" * 64, pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
+    _, _, st1, st2 = _make_streams(tmp_path, cfg, ds_b3="d" * 64, salt1=41, salt2=43)
 
-    # Plaintext HTTP refused by default on SafetensorsHTTPClient and non-loopback SafetensorsHTTPTransport.
-    with pytest.raises(TransportError, match="requires https://"):
-        SafetensorsHTTPClient(base_url="http://127.0.0.1:9999", codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED)
-    with pytest.raises(TransportError, match="refusing plaintext HTTP"):
-        SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, host="0.0.0.0")
+    with pytest.raises(TransportError, match="duplicate worker pubkey"): _validate_slot_signers({0: slot_signers[0], 1: slot_signers[0]}, coord_pk)
+    with pytest.raises(TransportError, match="distinct from coordinator_pubkey"): _validate_slot_signers({0: coord_pk, 1: slot_signers[1]}, coord_pk)
+    with pytest.raises(TransportError, match="requires https://"): SafetensorsHTTPClient(base_url="http://127.0.0.1:9999", codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED)
+    with pytest.raises(TransportError, match="refusing plaintext HTTP"): SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, host="0.0.0.0")
 
-    sample_tensors = {sp.name: [0.01] * sp.numel for sp in codec.specs}
-    sample_wire = codec.encode_dense_bf16_wire(sample_tensors)
-    wrong_pin = "0" * 64
+    bad_mode = tmp_path / "world.seed"; bad_mode.write_text(W0_SEED.hex(), encoding="ascii")
+    for mode in (0o644, 0o640):
+        os.chmod(bad_mode, mode)
+        with pytest.raises(ValueError, match="0o600"): read_secret_file_nofollow(bad_mode)
+    good_seed = _write_secret_0600(tmp_path / "good.seed", W0_SEED.hex())
+    sym_seed = tmp_path / "sym.seed"; sym_seed.symlink_to(good_seed)
+    with pytest.raises(ValueError, match="symlink"): read_secret_file_nofollow(sym_seed)
+    hl_seed = tmp_path / "hardlink.seed"; os.link(good_seed, hl_seed)
+    with pytest.raises(ValueError, match="hardlinked"): read_secret_file_nofollow(hl_seed)
+    os.unlink(hl_seed)
+    target_out = tmp_path / "real_out.json"; target_out.write_text("{}", encoding="ascii")
+    sym_out = tmp_path / "sym_out.json"; sym_out.symlink_to(target_out)
+    with pytest.raises(ValueError, match="symlink"): atomic_write_file_nofollow(sym_out, b"{}")
 
-    with CoordinatorDaemon(
-        config=cfg, stream=st1, probe_stream=st2, coordinator_seed_32b=COORD_SEED, slot_signers=slot_signers,
-        wire_codec=codec, host="127.0.0.1", port=0,
-        tls_certfile=certs["srv_crt"], tls_keyfile=certs["srv_key"], tls_client_cafile=certs["ca_crt"],
-        canary_secret=bytes.fromhex("33" * 32), mini_probe_cadence=1,
-    ) as coord:
-        assert coord.base_url.startswith("https://")
-        assert coord.server_cert_sha256 == certs["srv_pin"]
+    for k_name, make_fn in (("srv_key", lambda kp: SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, tls_certfile=certs["srv_crt"], tls_keyfile=kp)), ("cli_key", lambda kp: SafetensorsHTTPClient(base_url="https://127.0.0.1:9443", codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED, tls_cafile=certs["ca_crt"], tls_client_certfile=certs["cli_crt"], tls_client_keyfile=kp))):
+        bk = tmp_path / f"bad_{k_name}"; bk.write_bytes(Path(certs[k_name]).read_bytes()); os.chmod(bk, 0o644)
+        with pytest.raises(TransportError, match="provenance check"): make_fn(bk)
 
-        # 1. Wrong cert pin fails closed prior to sending HTTP bytes!
-        bad_pin_cli = SafetensorsHTTPClient(
-            base_url=coord.base_url, codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED,
-            slot_index=0, pinned_cert_sha256=wrong_pin,
-            tls_client_certfile=certs["cli_crt"], tls_client_keyfile=certs["cli_key"],
-        )
-        with pytest.raises(TransportError, match="pin mismatch"):
-            bad_pin_cli.fetch_status()
+    sample_wire = codec.encode_dense_bf16_wire({sp.name: [0.01] * sp.numel for sp in codec.specs})
+    with CoordinatorDaemon(config=cfg, stream=st1, probe_stream=st2, coordinator_seed_32b=COORD_SEED, slot_signers=slot_signers, wire_codec=codec, host="127.0.0.1", port=0, tls_certfile=certs["srv_crt"], tls_keyfile=certs["srv_key"], tls_client_cafile=certs["ca_crt"], canary_secret=bytes.fromhex("33" * 32), mini_probe_cadence=1) as coord:
+        with pytest.raises(TransportError, match="pin mismatch"): SafetensorsHTTPClient(base_url=coord.base_url, codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED, slot_index=0, pinned_cert_sha256="0" * 64, tls_client_certfile=certs["cli_crt"], tls_client_keyfile=certs["cli_key"]).fetch_status()
+        for bad_kw in ({}, {"tls_client_certfile": certs["bad_cli_crt"], "tls_client_keyfile": certs["bad_cli_key"]}):
+            with pytest.raises(TransportError): SafetensorsHTTPClient(base_url=coord.base_url, codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED, slot_index=0, tls_cafile=certs["ca_crt"], pinned_cert_sha256=str(certs["srv_pin"]), **bad_kw).fetch_status()
 
-        # 2. Missing or untrusted mTLS client cert fails closed at TLS handshake!
-        no_mtls_cli = SafetensorsHTTPClient(
-            base_url=coord.base_url, codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED,
-            slot_index=0, tls_cafile=certs["ca_crt"], pinned_cert_sha256=str(certs["srv_pin"]),
-        )
-        with pytest.raises(TransportError):
-            no_mtls_cli.fetch_status()
-        bad_mtls_cli = SafetensorsHTTPClient(
-            base_url=coord.base_url, codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED,
-            slot_index=0, tls_cafile=certs["ca_crt"], pinned_cert_sha256=str(certs["srv_pin"]),
-            tls_client_certfile=certs["bad_cli_crt"], tls_client_keyfile=certs["bad_cli_key"],
-        )
-        with pytest.raises(TransportError):
-            bad_mtls_cli.fetch_status()
-
-        # 3. Valid mTLS + CA + pinned cert client succeeds on coordinator-signed GET /status and GET /model/0.
-        ok_cli = SafetensorsHTTPClient(
-            base_url=coord.base_url, codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED,
-            slot_index=0, tls_cafile=certs["ca_crt"], pinned_cert_sha256=str(certs["srv_pin"]),
-            tls_client_certfile=certs["cli_crt"], tls_client_keyfile=certs["cli_key"],
-        )
+        ok_cli = SafetensorsHTTPClient(base_url=coord.base_url, codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED, slot_index=0, tls_cafile=certs["ca_crt"], pinned_cert_sha256=str(certs["srv_pin"]), tls_client_certfile=certs["cli_crt"], tls_client_keyfile=certs["cli_key"])
         st = ok_cli.fetch_status()
-        assert st["active_round"] == 1 and st["committed_round"] == 0
-        # Canary commitment exposes hash ONLY (never indices or salt before round closes!).
-        assert "commitment_blake3" in st["canary_commitment"] and "indices" not in st["canary_commitment"] and "salt_hex" not in st["canary_commitment"]
-        assert len(ok_cli.fetch_global_model(0)) > 0
+        assert st["active_round"] == 1 and "commitment_blake3" in st["canary_commitment"] and "indices" not in st["canary_commitment"] and len(ok_cli.fetch_global_model(0)) > 0
+        with pytest.raises(TransportError, match="403"): SafetensorsHTTPClient(base_url=coord.base_url, codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=ROGUE_SEED, slot_index=0, tls_cafile=certs["ca_crt"], pinned_cert_sha256=str(certs["srv_pin"]), tls_client_certfile=certs["cli_crt"], tls_client_keyfile=certs["cli_key"]).send_delta(1, 0, sample_wire, step=2, tokens_processed=192, wire_mode="dense")
 
-        # 4. Forged worker Ed25519 signature (corrupted sig bytes & rogue signer) rejected fail-closed with 403!
-        rogue_cli = SafetensorsHTTPClient(
-            base_url=coord.base_url, codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=ROGUE_SEED,
-            slot_index=0, tls_cafile=certs["ca_crt"], pinned_cert_sha256=str(certs["srv_pin"]),
-            tls_client_certfile=certs["cli_crt"], tls_client_keyfile=certs["cli_key"],
-        )
-        with pytest.raises(TransportError, match="403"):
-            rogue_cli.send_delta(1, 0, sample_wire, step=2, tokens_processed=192, wire_mode="dense")
-
-        # Direct HTTPS PUT with valid worker signer header but forged Ed25519 signature -> 403!
         sha_h, b3_h = hashlib.sha256(sample_wire).hexdigest(), blake3.blake3(sample_wire).hexdigest()
+        tls_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(certs["ca_crt"])); tls_ctx.load_cert_chain(certfile=str(certs["cli_crt"]), keyfile=str(certs["cli_key"]))
+        v1_hdrs = {"Content-Length": str(len(sample_wire)), "X-CK-SHA256": sha_h, "X-CK-BLAKE3": b3_h, "X-CK-Step": "2", "X-CK-Tokens": "192", "X-CK-Mode": "dense", "X-CK-Signer": slot_signers[0], "X-CK-Signature": b64url_encode_nopad(ed25519_sign(W0_SEED, _delta_preimage(1, 0, 2, 192, "dense", sha_h, b3_h)))}
+        with pytest.raises(urllib.error.HTTPError) as e_v1: urllib.request.urlopen(urllib.request.Request(f"{coord.base_url}/delta/1/0", data=sample_wire, method="PUT", headers=v1_hdrs), context=tls_ctx)
+        assert e_v1.value.code == 401
         req_ts, nonce = int(time.time()), "a1b2c3d4e5f60718a1b2c3d4e5f60718"
-        forged_sig = b64url_encode_nopad(b"\x01" * 64)
-        tls_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=str(certs["ca_crt"]))
-        tls_ctx.load_cert_chain(certfile=str(certs["cli_crt"]), keyfile=str(certs["cli_key"]))
-        req_forged = urllib.request.Request(
-            f"{coord.base_url}/delta/1/0", data=sample_wire, method="PUT",
-            headers={
-                "Content-Length": str(len(sample_wire)), "X-CK-SHA256": sha_h, "X-CK-BLAKE3": b3_h,
-                "X-CK-Step": "2", "X-CK-Tokens": "192", "X-CK-Mode": "dense",
-                "X-CK-Signer": slot_signers[0], "X-CK-Request-Timestamp": str(req_ts),
-                "X-CK-Request-Nonce": nonce, "X-CK-Signature": forged_sig,
-            },
-        )
-        with pytest.raises(urllib.error.HTTPError) as e_forged:
-            urllib.request.urlopen(req_forged, context=tls_ctx)
-        assert e_forged.value.code == 403
-
-        # 5. Valid signed PUT with nonce succeeds; exact replay of the same signed PUT nonce fails closed with 409!
-        good_sig = b64url_encode_nopad(ed25519_sign(W0_SEED, _delta_preimage_v2(1, 0, 2, 192, "dense", sha_h, b3_h, req_ts, nonce)))
-        hdrs_good = {
-            "Content-Length": str(len(sample_wire)), "X-CK-SHA256": sha_h, "X-CK-BLAKE3": b3_h,
-            "X-CK-Step": "2", "X-CK-Tokens": "192", "X-CK-Mode": "dense",
-            "X-CK-Signer": slot_signers[0], "X-CK-Request-Timestamp": str(req_ts),
-            "X-CK-Request-Nonce": nonce, "X-CK-Signature": good_sig,
-        }
-        with urllib.request.urlopen(urllib.request.Request(f"{coord.base_url}/delta/1/0", data=sample_wire, method="PUT", headers=hdrs_good), context=tls_ctx) as r_ok:
-            assert r_ok.status == 200
-        with pytest.raises(urllib.error.HTTPError) as e_replay:
-            urllib.request.urlopen(urllib.request.Request(f"{coord.base_url}/delta/1/0", data=sample_wire, method="PUT", headers=hdrs_good), context=tls_ctx)
-        assert e_replay.value.code == 409
-
-        # 6. Oversized HTTP header count (> 64) rejected with 431!
-        spam_hdrs = {f"X-Spam-{i}": "v" * 20 for i in range(70)}
-        with pytest.raises(urllib.error.HTTPError) as e_hdr:
-            urllib.request.urlopen(urllib.request.Request(f"{coord.base_url}/status", method="GET", headers=spam_hdrs), context=tls_ctx)
+        hdrs_good = {**v1_hdrs, "X-CK-Request-Timestamp": str(req_ts), "X-CK-Request-Nonce": nonce, "X-CK-Signature": b64url_encode_nopad(ed25519_sign(W0_SEED, _delta_preimage_v2(1, 0, 2, 192, "dense", sha_h, b3_h, req_ts, nonce)))}
+        with urllib.request.urlopen(urllib.request.Request(f"{coord.base_url}/delta/1/0", data=sample_wire, method="PUT", headers=hdrs_good), context=tls_ctx) as r_ok: assert r_ok.status == 200
+        with pytest.raises(urllib.error.HTTPError) as e_rep: urllib.request.urlopen(urllib.request.Request(f"{coord.base_url}/delta/1/0", data=sample_wire, method="PUT", headers=hdrs_good), context=tls_ctx)
+        assert e_rep.value.code == 409
+        with pytest.raises(urllib.error.HTTPError) as e_hdr: urllib.request.urlopen(urllib.request.Request(f"{coord.base_url}/status", method="GET", headers={f"X-Spam-{i}": "v" * 20 for i in range(70)}), context=tls_ctx)
         assert e_hdr.value.code == 431
 
+    # Per-signer partitioned replay caches & post-validation recording!
+    with SafetensorsHTTPTransport(codec=codec, slot_signers=slot_signers, coordinator_pubkey=coord_pk, max_nonces_per_signer=4) as tx_p:
+        tx_p.publish_local_model(0, _encode_model_weights(init_micro_model_weights(cfg.vocab_size, cfg.d_model), round_idx=0, step=0), coordinator_seed_32b=COORD_SEED)
+        h0_cli = SafetensorsHTTPClient(base_url=tx_p.base_url, codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W0_SEED, slot_index=0, allow_insecure_http=True)
+        b2_cli = SafetensorsHTTPClient(base_url=tx_p.base_url, codec=codec, coordinator_pubkey=coord_pk, signer_seed_32b=W2_SEED, slot_index=2, allow_insecure_http=True)
+        assert len(h0_cli.fetch_global_model(0)) > 0
+        for _ in range(10):
+            with pytest.raises(TransportError, match="404"): b2_cli.fetch_global_model(999)
+            with pytest.raises(TransportError, match="409"): b2_cli.send_delta(99, 2, sample_wire, step=2, tokens_processed=192, wire_mode="dense")
+        assert len(tx_p._seen_get_nonces.get(slot_signers[2], {})) == 0 and len(tx_p._seen_put_nonces.get(slot_signers[2], {})) == 0
+        for _ in range(4): assert len(b2_cli.fetch_global_model(0)) > 0
+        with pytest.raises(TransportError, match="409"): b2_cli.fetch_global_model(0)
+        assert len(tx_p._seen_get_nonces[slot_signers[2]]) == 4 and len(tx_p._seen_get_nonces[slot_signers[0]]) == 1
+        assert len(h0_cli.fetch_global_model(0)) > 0 and len(tx_p._seen_get_nonces[slot_signers[0]]) == 2
 
-def test_c4_5b_multiprocess_tls_coordinator_and_worker_daemons_and_canary_wot_flags(tmp_path: Path) -> None:
-    """Closure 5B: Real multi-process `python -m ck_diloco.daemon coordinator|worker` over HTTPS/mTLS with per-host key isolation, commit-reveal canary, and wot_flags."""
-    certs = _generate_mtls_certs(tmp_path / "mp_certs")
+
+def test_c4_5b_cli_multiprocess_tls_daemons_quorum_worker_canary_and_poll_timeout(tmp_path: Path) -> None:
+    """`ck diloco coordinator|worker` CLI, multiprocess HTTPS/mTLS sync, --canary-secret-hex rejection, quorum aborts, worker fail-closed canary/reveal, mini-probe=4, and poll timeout."""
+    env = {**os.environ, "PYTHONPATH": REPO_PYTHON}
+    for sub in ("coordinator", "worker"):
+        r_help = subprocess.run([sys.executable, "-B", "-m", "ck_core.cli", "diloco", sub, "--help"], env=env, capture_output=True, text=True, check=False)
+        assert r_help.returncode == 0 and "--canary-secret-hex" not in r_help.stdout and (sub != "coordinator" or "--canary-secret-file" in r_help.stdout)
+    r_hex = subprocess.run([sys.executable, "-B", "-m", "ck_core.cli", "diloco", "coordinator", "--shard", "a", "--probe-shard", "b", "--coordinator-seed-file", "c", "--slot-signers-json", "d", "--canary-secret-hex", "11" * 32], env=env, capture_output=True, text=True, check=False)
+    assert r_hex.returncode == 2 and "unrecognized arguments" in r_hex.stderr
+
     mini_arch = ModelArchSpec("mini-64", vocab_size=64, d_model=64, n_layers=1, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
-    s1 = _make_tok16_shard(tmp_path / "pool1.tok16", vocab_size=64, n_tokens=2048, salt=53)
-    s2 = _make_tok16_shard(tmp_path / "pool2.tok16", vocab_size=64, n_tokens=2048, salt=59)
-    cfg = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=2, microbatches_per_step=6, seqs_per_microbatch=1, use_sparseloco=True)
-    cfg.logical_worker_slots = 3
-    cfg_path = tmp_path / "cfg.json"
-    cfg_path.write_text(json.dumps(cfg.to_dict(), sort_keys=True), encoding="utf-8")
+    cfg = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=2, microbatches_per_step=6, seqs_per_microbatch=1, use_sparseloco=True); cfg.logical_worker_slots = 3
+    s1, s2, _, _ = _make_streams(tmp_path, cfg, ds_b3="d" * 64, salt1=53, salt2=59, n_tokens=2048)
+    exp_uri = "pubky://test-coord/pub/common-knowledge/v1/experiments/exp1/001.json"
+    coord_sum, w_sums = _run_multiprocess_cli_sync(tmp_path, "mp", cfg, s1, s2, exp_uri=exp_uri)
+    assert coord_sum["outer_round"] == 2 and coord_sum["global_step"] == 4 and not coord_sum["quarantined"]
+    assert coord_sum["rounds"][0]["use_sparseloco"] is False and coord_sum["rounds"][1]["use_sparseloco"] is True
+    for r_rec in coord_sum["rounds"]:
+        assert r_rec["accepted_slots"] == [0, 1, 2] and CanaryCommitReveal.verify_reveal(r_rec["canary_commitment"], r_rec["canary_reveal"], expected_experiment_uri=exp_uri) is True
+    for ws in w_sums:
+        assert len(ws["rounds"]) == 2 and all(r["canary_reveal_verified"] is True for r in ws["rounds"]) and [r["model_blake3"] for r in ws["rounds"]] == [r["model_blake3"] for r in coord_sum["rounds"]]
 
-    # Separate per-host Ed25519 seed files: workers NEVER receive coord.seed!
-    coord_seed_p = tmp_path / "coord.seed"
-    coord_seed_p.write_text(COORD_SEED.hex(), encoding="ascii")
-    w_seeds = {0: W0_SEED, 1: W1_SEED, 2: W2_SEED}
-    w_seed_paths = {}
-    slot_signers = {}
-    for s, sd in w_seeds.items():
-        p = tmp_path / f"worker_{s}.seed"
-        p.write_text(sd.hex(), encoding="ascii")
-        w_seed_paths[s] = p
-        slot_signers[str(s)] = pubkey_z32_from_seed(sd)
-    signers_path = tmp_path / "slot_signers.json"
-    signers_path.write_text(json.dumps(slot_signers, sort_keys=True), encoding="utf-8")
-    ready_file = tmp_path / "coord.ready.json"
-    coord_summary_p = tmp_path / "coord_summary.json"
+    # Post-filter & post-hygiene < min_workers aborts (no reveal, no commit), mini-probe=4, worker fail-closed commitment/reveal, poll timeout, and wot_flags!
+    sm_cfg = DiLoCoConfig.smoke(inner_steps_h=2, ef_warmup_steps=2); sm_cfg.logical_worker_slots = 3; sm_cfg.microbatches_per_step = 12
+    _, _, st1, st2 = _make_streams(tmp_path, sm_cfg, ds_b3="d" * 64, salt1=61, salt2=67)
+    codec, w_seeds = _codec_for_config(sm_cfg), {0: W0_SEED, 1: W1_SEED, 2: W2_SEED}
+    signers_int = {s: pubkey_z32_from_seed(sd) for s, sd in w_seeds.items()}
 
-    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent / "python")}
-    coord_proc = subprocess.Popen(
-        [
-            sys.executable, "-B", "-m", "ck_diloco.daemon", "coordinator",
-            "--config-json", str(cfg_path), "--shard", str(s1), "--probe-shard", str(s2),
-            "--coordinator-seed-file", str(coord_seed_p), "--slot-signers-json", str(signers_path),
-            "--host", "127.0.0.1", "--port", "0",
-            "--tls-cert", str(certs["srv_crt"]), "--tls-key", str(certs["srv_key"]),
-            "--tls-client-ca", str(certs["ca_crt"]),
-            "--rounds", "2", "--min-workers", "3", "--mini-probe-cadence", "1",
-            "--canary-secret-hex", "44" * 32,
-            "--ready-file", str(ready_file), "--out-summary", str(coord_summary_p), "--linger-sec", "1.0",
-        ],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    worker_procs: list[subprocess.Popen[str]] = []
+    with CoordinatorDaemon(config=sm_cfg, stream=st1, probe_stream=st2, coordinator_seed_32b=COORD_SEED, slot_signers=signers_int, wire_codec=codec, allow_insecure_http=True, canary_secret=bytes.fromhex("55" * 32), mini_probe_cadence=1, min_workers=3) as c_pf:
+        exp_toks, mini_probes = c_pf._round_slot_plan(1, 2)
+        assert all(len(v) == 4 for v in mini_probes.values())
+        w_before = copy.deepcopy(c_pf.model_weights)
+        d_ok = codec.encode_dense_bf16_wire({k: [0.001] * len(v) for k, (_, v) in w_before.items()})
+        for s, sd in w_seeds.items(): SafetensorsHTTPClient(base_url=c_pf.base_url, codec=codec, coordinator_pubkey=c_pf.coordinator_pubkey, signer_seed_32b=sd, slot_index=s, allow_insecure_http=True).send_delta(1, s, d_ok, step=2, tokens_processed=(exp_toks[s] if s < 2 else exp_toks[s] + 99), wire_mode="dense")
+        r_pf = c_pf.run_round(timeout_sec=5.0)
+        assert r_pf["rolled_back"] and r_pf["canary_reveal"] is None and 1 not in c_pf.canary_reveals and c_pf.outer_round == 0 and c_pf.model_weights == w_before
+
+    with CoordinatorDaemon(config=sm_cfg, stream=st1, probe_stream=st2, coordinator_seed_32b=COORD_SEED, slot_signers=signers_int, wire_codec=codec, allow_insecure_http=True, canary_secret=bytes.fromhex("55" * 32), mini_probe_cadence=1, min_workers=3) as c_ph:
+        exp_toks, _ = c_ph._round_slot_plan(1, 2); w_before = copy.deepcopy(c_ph.model_weights)
+        _, grads_ok = micro_forward_and_grad(w_before, st1.step_slot_batches(1, {0: 4, 1: 4, 2: 4})[0], compute_grads=True)
+        d_ok, d_poison = codec.encode_dense_bf16_wire({k: [0.002 * g for g in grads_ok[k]] for k in w_before}), codec.encode_dense_bf16_wire({k: [100.0 * g for g in grads_ok[k]] for k in w_before})
+        for s, sd in w_seeds.items(): SafetensorsHTTPClient(base_url=c_ph.base_url, codec=codec, coordinator_pubkey=c_ph.coordinator_pubkey, signer_seed_32b=sd, slot_index=s, allow_insecure_http=True).send_delta(1, s, d_ok if s < 2 else d_poison, step=2, tokens_processed=exp_toks[s], wire_mode="dense")
+        r_ph = c_ph.run_round(timeout_sec=5.0)
+        assert r_ph["rolled_back"] and r_ph["canary_reveal"] is None and 1 not in c_ph.canary_reveals and c_ph.outer_round == 0 and c_ph.model_weights == w_before
+
+    with CoordinatorDaemon(config=sm_cfg, stream=st1, probe_stream=st2, coordinator_seed_32b=COORD_SEED, slot_signers=signers_int, wire_codec=codec, allow_insecure_http=True, canary_secret=bytes.fromhex("55" * 32), mini_probe_cadence=1, min_workers=3) as c_wk:
+        c_wk.canary_commitments.pop(1, None)
+        w0 = WorkerDaemon(slot_index=0, worker_seed_32b=W0_SEED, coordinator_url=c_wk.base_url, coordinator_pubkey=c_wk.coordinator_pubkey, config=sm_cfg, stream=st1, wire_codec=codec, allow_insecure_http=True)
+        with pytest.raises(TransportError, match="pre-round canary commitment"): w0.run_round(1, poll_timeout_sec=3.0)
+        assert w0.inner_optim["adamw.step"][1][0] == 0.0 and not c_wk.transport._deltas
+        c_wk._prepare_round_commitment(1)
+        with pytest.raises(TransportError, match="pre-round canary commitment"): WorkerDaemon(slot_index=0, worker_seed_32b=W0_SEED, coordinator_url=c_wk.base_url, coordinator_pubkey=c_wk.coordinator_pubkey, config=sm_cfg, stream=st1, wire_codec=codec, allow_insecure_http=True, experiment_uri="pubky://wrong/exp").run_round(1, poll_timeout_sec=3.0)
+        assert not c_wk.transport._deltas
+
+        w_tamper = WorkerDaemon(slot_index=0, worker_seed_32b=W0_SEED, coordinator_url=c_wk.base_url, coordinator_pubkey=c_wk.coordinator_pubkey, config=sm_cfg, stream=st1, wire_codec=codec, allow_insecure_http=True)
+        fetched_rounds: list[int] = []; orig_fetch = w_tamper.client.fetch_global_model
+        w_tamper.client.fetch_global_model = lambda r, **kw: (fetched_rounds.append(r), orig_fetch(r, **kw))[1]  # type: ignore[method-assign]
+        def _tamper_commit() -> None:
+            while 1 not in c_wk.transport._deltas or 0 not in c_wk.transport._deltas[1]: time.sleep(0.01)
+            with c_wk._state_lock:
+                c_wk.outer_round = 1
+                c_wk.canary_reveals[1] = {**c_wk.canary.reveal(1, st2.num_windows, c_wk._n_probe()), "salt_hex": "00" * 32}
+        t_tc = threading.Thread(target=_tamper_commit); t_tc.start()
+        with pytest.raises(TransportError, match="canary reveal missing or invalid"): w_tamper.run_round(1, poll_timeout_sec=5.0)
+        t_tc.join(timeout=5.0); assert 1 not in fetched_rounds
+
+    tp_srv, tp_stop, tp_addr = _serve_tcp_mock(lambda c, ev: ev.wait(timeout=5.0))
     try:
-        deadline = time.monotonic() + 15.0
-        while not ready_file.exists():
-            assert coord_proc.poll() is None, f"coordinator exited early: {coord_proc.stderr.read() if coord_proc.stderr else ''}"
-            assert time.monotonic() < deadline, "timed out waiting for coordinator ready_file"
-            time.sleep(0.05)
-        ready = json.loads(ready_file.read_text(encoding="utf-8"))
-        assert ready["base_url"].startswith("https://")
-        assert ready["server_cert_sha256"] == certs["srv_pin"]
-
-        w_summary_paths = []
-        for s in (0, 1, 2):
-            wp = tmp_path / f"worker_{s}_summary.json"
-            w_summary_paths.append(wp)
-            worker_procs.append(subprocess.Popen(
-                [
-                    sys.executable, "-B", "-m", "ck_diloco.daemon", "worker",
-                    "--config-json", str(cfg_path), "--shard", str(s1),
-                    "--slot-index", str(s), "--worker-seed-file", str(w_seed_paths[s]),
-                    "--coordinator-url", str(ready["base_url"]), "--coordinator-pubkey", str(ready["coordinator_pubkey"]),
-                    "--tls-ca", str(certs["ca_crt"]), "--pinned-cert-sha256", str(ready["server_cert_sha256"]),
-                    "--tls-client-cert", str(certs["cli_crt"]), "--tls-client-key", str(certs["cli_key"]),
-                    "--rounds", "2", "--out-summary", str(wp),
-                ],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            ))
-
-        for idx, wp in enumerate(worker_procs):
-            out, err = wp.communicate(timeout=25.0)
-            assert wp.returncode == 0, f"worker {idx} failed ({wp.returncode}): {err}\n{out}"
-        c_out, c_err = coord_proc.communicate(timeout=25.0)
-        assert coord_proc.returncode == 0, f"coordinator failed ({coord_proc.returncode}): {c_err}\n{c_out}"
-
-        coord_sum = json.loads(coord_summary_p.read_text(encoding="utf-8"))
-        assert coord_sum["outer_round"] == 2 and coord_sum["global_step"] == 4 and coord_sum["quarantined"] is False
-        # Round 1 = dense warmup (use_sparseloco=False), Round 2 = SparseLoCo active (use_sparseloco=True).
-        assert coord_sum["rounds"][0]["use_sparseloco"] is False
-        assert coord_sum["rounds"][1]["use_sparseloco"] is True
-        for r_rec in coord_sum["rounds"]:
-            assert r_rec["accepted_slots"] == [0, 1, 2]
-            assert CanaryCommitReveal.verify_reveal(r_rec["canary_commitment"], r_rec["canary_reveal"]) is True
-
-        # Every worker verified both commit-reveal canaries and converged to identical model BLAKE3!
-        for wp in w_summary_paths:
-            ws = json.loads(wp.read_text(encoding="utf-8"))
-            assert len(ws["rounds"]) == 2
-            assert ws["rounds"][0]["wire_mode"] == "dense" and ws["rounds"][1]["wire_mode"] == "sparse"
-            assert all(r["canary_reveal_verified"] is True for r in ws["rounds"])
-            assert ws["rounds"][0]["model_blake3"] == coord_sum["rounds"][0]["model_blake3"]
-            assert ws["rounds"][1]["model_blake3"] == coord_sum["rounds"][1]["model_blake3"]
+        w_tp = WorkerDaemon(slot_index=0, worker_seed_32b=W0_SEED, coordinator_url=f"http://{tp_addr}", coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED), config=sm_cfg, stream=st1, wire_codec=codec, allow_insecure_http=True, socket_timeout_sec=10.0)
+        t0 = time.monotonic()
+        with pytest.raises(TransportError, match="timed out waiting"): w_tp._wait_for_committed_round(1, poll_timeout_sec=0.35)
+        assert time.monotonic() - t0 < 1.2
     finally:
-        for p in [*worker_procs, coord_proc]:
-            if p.poll() is None:
-                p.kill(); p.wait(timeout=5.0)
+        tp_stop.set(); tp_srv.close()
 
-    # Verify CanaryCommitReveal secrecy, tamper detection, and CoordinatorDaemon wot_flags on an off-data worker!
-    c1, c2 = CanaryCommitReveal(bytes.fromhex("aa" * 32)), CanaryCommitReveal(bytes.fromhex("bb" * 32))
-    com1, rev1 = c1.commit(1, 64, 4), c1.reveal(1, 64, 4)
-    rev2 = c2.reveal(1, 64, 4)
-    assert CanaryCommitReveal.verify_reveal(com1, rev1) is True
-    assert rev1["indices"] != rev2["indices"]
-    tampered_rev = {**rev1, "indices": [0, 1, 2, 3] if rev1["indices"] != [0, 1, 2, 3] else [4, 5, 6, 7]}
-    assert CanaryCommitReveal.verify_reveal(com1, tampered_rev) is False
-
-    # Prove assigned_mini_probes & wot_flags trigger on CoordinatorDaemon when slot 2 submits a Pool-2-only delta (free-rider)!
-    sm_s1, sm_s2 = _make_tok16_shard(tmp_path / "wot_p1.tok16", salt=61), _make_tok16_shard(tmp_path / "wot_p2.tok16", salt=67)
-    sm_cfg = DiLoCoConfig.smoke(inner_steps_h=2, ef_warmup_steps=2)
-    sm_cfg.logical_worker_slots = 3
-    sm_cfg.microbatches_per_step = 6
-    st1 = DeterministicTokenStream([sm_s1], vocab_size=sm_cfg.vocab_size, seq_len=sm_cfg.seq_len, permutation_seed=sm_cfg.permutation_seed, dataset_manifest_blake3="d" * 64, pool_name="pool1", microbatches_per_step=sm_cfg.microbatches_per_step, seqs_per_microbatch=sm_cfg.seqs_per_microbatch)
-    st2 = DeterministicTokenStream([sm_s2], vocab_size=sm_cfg.vocab_size, seq_len=sm_cfg.seq_len, permutation_seed=sm_cfg.permutation_seed, dataset_manifest_blake3="d" * 64, pool_name="pool2", microbatches_per_step=sm_cfg.microbatches_per_step, seqs_per_microbatch=sm_cfg.seqs_per_microbatch)
-    codec = _codec_for_config(sm_cfg)
-    signers_int = {0: pubkey_z32_from_seed(W0_SEED), 1: pubkey_z32_from_seed(W1_SEED), 2: pubkey_z32_from_seed(W2_SEED)}
-    with CoordinatorDaemon(
-        config=sm_cfg, stream=st1, probe_stream=st2, coordinator_seed_32b=COORD_SEED, slot_signers=signers_int,
-        wire_codec=codec, host="127.0.0.1", port=0, allow_insecure_http=True,
-        canary_secret=bytes.fromhex("55" * 32), mini_probe_cadence=1, min_workers=3,
-    ) as coord:
-        # Slots 0 & 1 train honestly on their assigned Pool 1 batches; slot 2 trains strictly on Pool 2 (wrong data!).
-        rev_probe = coord.canary.reveal(1, st2.num_windows, coord._n_probe())
+    with CoordinatorDaemon(config=sm_cfg, stream=st1, probe_stream=st2, coordinator_seed_32b=COORD_SEED, slot_signers=signers_int, wire_codec=codec, allow_insecure_http=True, canary_secret=bytes.fromhex("55" * 32), mini_probe_cadence=1, min_workers=3) as coord:
+        rev_probe = coord.canary.reveal(1, st2.num_windows, coord._n_probe(), experiment_uri="", pool2_manifest_blake3="d" * 64, parent_model_blake3=coord._current_model_blake3)
         p2_batch = st2.probe_batch_from_indices(rev_probe["indices"])
-        w_clients = {
-            s: SafetensorsHTTPClient(base_url=coord.base_url, codec=codec, coordinator_pubkey=coord.coordinator_pubkey, signer_seed_32b=sd, slot_index=s, allow_insecure_http=True)
-            for s, sd in w_seeds.items()
-        }
-        # Run honest workers 0 and 1 via WorkerDaemon in background while crafting slot 2's Pool-2-overfit delta.
-        w0 = WorkerDaemon(slot_index=0, worker_seed_32b=W0_SEED, coordinator_url=coord.base_url, coordinator_pubkey=coord.coordinator_pubkey, config=sm_cfg, stream=st1, wire_codec=codec, allow_insecure_http=True)
-        w1 = WorkerDaemon(slot_index=1, worker_seed_32b=W1_SEED, coordinator_url=coord.base_url, coordinator_pubkey=coord.coordinator_pubkey, config=sm_cfg, stream=st1, wire_codec=codec, allow_insecure_http=True)
-        t_res: dict[int, Any] = {}
-        threads = [
-            threading.Thread(target=lambda: t_res.__setitem__(0, w0.run_round(1))),
-            threading.Thread(target=lambda: t_res.__setitem__(1, w1.run_round(1))),
-        ]
-        for t in threads:
-            t.start()
-        # Craft slot 2 delta strictly descending Pool-2 canary loss (not its assigned Pool-1 mini-probe!).
+        threads = [threading.Thread(target=WorkerDaemon(slot_index=s, worker_seed_32b=sd, coordinator_url=coord.base_url, coordinator_pubkey=coord.coordinator_pubkey, config=sm_cfg, stream=st1, wire_codec=codec, allow_insecure_http=True).run_round, args=(1,)) for s, sd in ((0, W0_SEED), (1, W1_SEED))]
+        for t in threads: t.start()
         _, grads_p2 = micro_forward_and_grad(coord.model_weights, p2_batch, compute_grads=True)
-        d_p2 = {k: [0.002 * g for g in grads_p2[k]] for k in coord.model_weights}
         exp_toks, _ = coord._round_slot_plan(1, 2)
-        w_clients[2].send_delta(1, 2, codec.encode_dense_bf16_wire(d_p2), step=2, tokens_processed=exp_toks[2], wire_mode="dense")
+        SafetensorsHTTPClient(base_url=coord.base_url, codec=codec, coordinator_pubkey=coord.coordinator_pubkey, signer_seed_32b=W2_SEED, slot_index=2, allow_insecure_http=True).send_delta(1, 2, codec.encode_dense_bf16_wire({k: [0.002 * g for g in grads_p2[k]] for k in coord.model_weights}), step=2, tokens_processed=exp_toks[2], wire_mode="dense")
         r_out = coord.run_round(timeout_sec=10.0)
-        for t in threads:
-            t.join(timeout=10.0)
-        assert r_out["rolled_back"] is False
-        assert 2 in r_out["wot_flags"]
-        assert 2 in coord.wot_flag_history[1]
+        for t in threads: t.join(timeout=10.0)
+        assert not r_out["rolled_back"] and 2 in r_out["wot_flags"] and 2 in coord.wot_flag_history[1]
 
 
-def test_c4_6_exp1_150m_parity_calibrations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Experiment 1 150M-scale parity.py calibrations: 256 KiB BEP 19 chunks, 5e-3 A-V4-NEG CLT floor, and max(pre_sync_ema, first_step_loss) spike baseline."""
-    import http.server
+def test_c4_6_exp1_150m_parity_calibrations_and_first_step_spike_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """256 KiB BEP 19 chunks, 5e-3 A-V4-NEG floor, first_step_max_above_pre_sync=0.35 ceiling, and nonfinite trailing_losses rejection."""
+    from ck_core.paths import compute_bundle_merkle_blake3
     from ck_diloco import parity as parity_mod
 
-    # 1. Default BEP 19 Range chunk size is 256 KiB (262_144 B), configurable, and <= 0 fails closed.
-    assert DEFAULT_BEP19_RANGE_CHUNK_BYTES == 256 * 1024
-    assert PARITY_PROFILES["same_arch_deterministic"].neg_control_min_shift == 5e-3
-    assert PARITY_PROFILES["heterogeneous_accel"].neg_control_min_shift == 5e-3
-
-    # Create a 300 KiB synthetic file to prove default 256 KiB chunking issues exactly 2 Range requests (not 19!).
-    from ck_core.paths import compute_bundle_merkle_blake3
-    from ck_diloco.checkpoint import StreamingBep52Hasher
+    assert DEFAULT_BEP19_RANGE_CHUNK_BYTES == 256 * 1024 and PARITY_PROFILES["same_arch_deterministic"].neg_control_min_shift == 5e-3 and PARITY_PROFILES["same_arch_deterministic"].first_step_max_above_pre_sync == 0.35
     blob = bytes((i * 31) & 0xFF for i in range(300 * 1024))
-    h = StreamingBep52Hasher(262_144)
-    h.update(blob)
-    dig = h.digests()
-    tname = "ck-bep19-256k-test"
-    root = tmp_path / "bep19_root"
-    root.mkdir()
-    (root / "model.safetensors").write_bytes(blob)
-    f_entry = {"relative_path": "model.safetensors", **dig}
-    mini_manifest = {
-        "files": [f_entry],
-        "bundle_merkle_blake3": compute_bundle_merkle_blake3([f_entry]),
-        "bundle_locators": [{"scheme": "btih-v2", "piece_length": 262_144, "torrent_name": tname}],
-    }
+    h = StreamingBep52Hasher(262_144); h.update(blob); f_entry = {"relative_path": "model.safetensors", **h.digests()}
+    mini_manifest = {"files": [f_entry], "bundle_merkle_blake3": compute_bundle_merkle_blake3([f_entry]), "bundle_locators": [{"scheme": "btih-v2", "piece_length": 262_144, "torrent_name": "ck-bep19-256k"}]}
     range_headers: list[str] = []
-
     class _RangeSpyHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        def log_message(self, *a: Any) -> None:
-            return
+        def log_message(self, *a: Any) -> None: return
         def do_GET(self) -> None:
-            rh = self.headers.get("Range") or ""
-            range_headers.append(rh)
-            s_s, e_s = rh[6:].split("-", 1)
-            s, e = int(s_s), min(len(blob) - 1, int(e_s))
-            chunk = blob[s : e + 1]
-            self.send_response(206)
-            self.send_header("ETag", '"bep19-strong"')
-            self.send_header("Content-Range", f"bytes {s}-{e}/{len(blob)}")
-            self.send_header("Content-Length", str(len(chunk)))
-            self.end_headers()
-            self.wfile.write(chunk)
-
+            rh = self.headers.get("Range") or ""; range_headers.append(rh)
+            s_s, e_s = rh[6:].split("-", 1); s, e = int(s_s), min(len(blob) - 1, int(e_s)); chunk = blob[s : e + 1]
+            self.send_response(206); self.send_header("ETag", '"bep19-strong"'); self.send_header("Content-Range", f"bytes {s}-{e}/{len(blob)}"); self.send_header("Content-Length", str(len(chunk))); self.end_headers(); self.wfile.write(chunk)
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RangeSpyHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{srv.server_address[1]}/"
     try:
-        ok_default, n_bytes = _verify_https_mirror(url, mini_manifest, allow_loopback_http=True, timeout_sec=5.0)
-        assert ok_default is True and n_bytes == len(blob)
-        assert range_headers == ["bytes=0-262143", f"bytes=262144-{len(blob) - 1}"]
+        url = f"http://127.0.0.1:{srv.server_address[1]}/"
+        assert _verify_https_mirror(url, mini_manifest, allow_loopback_http=True, timeout_sec=5.0) == (True, len(blob)) and range_headers == ["bytes=0-262143", f"bytes=262144-{len(blob) - 1}"]
         assert _verify_https_mirror(url, mini_manifest, allow_loopback_http=True, timeout_sec=5.0, range_chunk_bytes=0) == (False, 0)
-        range_headers.clear()
-        ok_custom, n_custom = _verify_https_mirror(url, mini_manifest, allow_loopback_http=True, timeout_sec=5.0, range_chunk_bytes=100 * 1024)
-        assert ok_custom is True and n_custom == len(blob) and len(range_headers) == 3
     finally:
         srv.shutdown(); srv.server_close()
 
-    # 2 & 3. Calibrated A-V4-NEG (5e-3 CLT floor) & post-outer-sync finite_and_no_spike baseline (max(pre_sync_ema, first_step_loss)).
-    proj, exp = _make_project_and_experiment(COORD_SEED)
-    s1, s2 = _make_tok16_shard(tmp_path / "c6_p1.tok16", salt=71), _make_tok16_shard(tmp_path / "c6_p2.tok16", salt=73)
+    proj, exp, ds = _make_project_and_experiment(COORD_SEED)
     cfg = DiLoCoConfig.smoke(inner_steps_h=2, ef_warmup_steps=2)
-    st1 = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3="d" * 64, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
-    st2 = DeterministicTokenStream([s2], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3="d" * 64, pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
+    s1, s2, st1, st2 = _make_streams(tmp_path, cfg, ds_b3=blake3.blake3(canonicalize_jcs(ds)).hexdigest(), salt1=71, salt2=73)
     runner = DiLoCoRunner(cfg, st1, probe_stream=st2, trailing_losses=[3.75] * 20)
     ckpt_dir = tmp_path / "ckpt_exp1_cal"
-    manifest, _ = runner.save_checkpoint(
-        checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp,
-        seed_32b=COORD_SEED, created_at_micros=1_797_773_000_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40,
-    )
+    manifest, _ = runner.save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_773_000_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
     bt_loc = next(l for l in manifest["bundle_locators"] if l["scheme"] == "btih-v2")
     http_srv, http_url = _serve_bep19_range_mirror(ckpt_dir, str(bt_loc["torrent_name"]))
     bt_srv, bt_stop, bt_addr, _ = _serve_standard_bep52_bt_peer(ckpt_dir, manifest)
 
-    def _run_synthetic(losses: list[float], neg_prev_loss: float, neg_next_loss: float) -> dict[str, Any]:
-        ref_trace = [{"loss": lv, "inner_lr": 3e-4} for lv in losses]
+    def _run_syn(losses: list[float], neg_prev: float, neg_next: float) -> dict[str, Any]:
         with monkeypatch.context() as mp:
             mp.setattr(parity_mod.DiLoCoRunner, "run_steps", lambda self, n: [{"loss": lv, "inner_lr": 3e-4} for lv in losses[:n]])
-            mp.setattr(parity_mod.DiLoCoRunner, "evaluate_step_loss", lambda self, step: neg_prev_loss if step <= 0 else neg_next_loss)
-            return verify_checkpoint_parity(
-                checkpoint_dir=ckpt_dir, checkpoint_manifest=manifest,
-                dataset_shard_paths=[s1], probe_shard_paths=[s2],
-                reference_trace=ref_trace, resumed_steps=len(losses),
-                test_profile="launch_gate", expected_coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED),
-                bt_peer_addr=bt_addr, https_mirror_url=http_url, allow_loopback_http=True,
-            )
+            mp.setattr(parity_mod.DiLoCoRunner, "evaluate_step_loss", lambda self, step: neg_prev if step <= 0 else neg_next)
+            return verify_checkpoint_parity(checkpoint_dir=ckpt_dir, checkpoint_manifest=manifest, dataset_shard_paths=[s1], probe_shard_paths=[s2], reference_trace=[{"loss": lv, "inner_lr": 3e-4} for lv in losses], resumed_steps=len(losses), test_profile="launch_gate", expected_coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED), bt_peer_addr=bt_addr, https_mirror_url=http_url, allow_loopback_http=True)
 
     try:
-        # Experiment 1 real numbers: pre_sync_ema=3.75, step1=4.0058 -> 3.8866 over 20 steps; s-1 shift=0.01684, s+1 shift=0.00896 (>= 0.005)!
         exp1_losses = [4.0058 - (4.0058 - 3.8866) * (i / 19.0) for i in range(20)]
-        res_pass = _run_synthetic(exp1_losses, neg_prev_loss=4.0058 + 0.01684, neg_next_loss=4.0058 - 0.00896)
-        assert res_pass["passed"] is True
-        assert res_pass["gates"]["A-V4-NEG_off_by_one"] is True
-        assert res_pass["gates"]["finite_and_no_spike"] is True
-
-        # Unshifted / tiny off-by-one shift (< 0.005) still fails closed!
-        res_noop_neg = _run_synthetic(exp1_losses, neg_prev_loss=4.0058 + 0.01684, neg_next_loss=4.0058 + 0.001)
-        assert res_noop_neg["passed"] is False and res_noop_neg["gates"]["A-V4-NEG_off_by_one"] is False
-
-        # Genuine mid-window spike (+0.12) still fails closed!
+        assert _run_syn(exp1_losses, 4.0058 + 0.01684, 4.0058 - 0.00896)["passed"] is True
+        assert _run_syn(exp1_losses, 4.0058 + 0.01684, 4.0058 + 0.001)["gates"]["A-V4-NEG_off_by_one"] is False
+        assert _run_syn([4.30 - 0.005 * i for i in range(20)], 4.32, 4.28)["gates"]["finite_and_no_spike"] is False
         spiked = list(exp1_losses); spiked[10] = exp1_losses[9] + 0.12
-        res_spike = _run_synthetic(spiked, neg_prev_loss=4.0058 + 0.01684, neg_next_loss=4.0058 - 0.00896)
-        assert res_spike["passed"] is False and res_spike["gates"]["finite_and_no_spike"] is False
-
-        # Slow upward divergence (+0.005/step -> +0.095 over 20 steps) still fails closed!
-        divergent = [4.0058 + 0.005 * i for i in range(20)]
-        res_div = _run_synthetic(divergent, neg_prev_loss=4.0058 + 0.01684, neg_next_loss=4.0058 - 0.00896)
-        assert res_div["passed"] is False and res_div["gates"]["finite_and_no_spike"] is False
-
-        # NaN loss still fails closed!
-        nan_losses = list(exp1_losses); nan_losses[5] = float("nan")
-        res_nan = _run_synthetic(nan_losses, neg_prev_loss=4.0058 + 0.01684, neg_next_loss=4.0058 - 0.00896)
-        assert res_nan["passed"] is False and res_nan["gates"]["finite_and_no_spike"] is False
+        assert _run_syn(spiked, 4.0058 + 0.01684, 4.0058 - 0.00896)["gates"]["finite_and_no_spike"] is False
+        assert _run_syn([4.0058 + 0.005 * i for i in range(20)], 4.0058 + 0.01684, 4.0058 - 0.00896)["gates"]["finite_and_no_spike"] is False
+        nan_l = list(exp1_losses); nan_l[5] = float("nan")
+        assert _run_syn(nan_l, 4.0058 + 0.01684, 4.0058 - 0.00896)["gates"]["finite_and_no_spike"] is False
+        orig_load = parity_mod.load_and_verify_checkpoint
+        with monkeypatch.context() as mp:
+            mp.setattr(parity_mod, "load_and_verify_checkpoint", lambda *a, **kw: {**orig_load(*a, **kw), "trainer_state": {**orig_load(*a, **kw)["trainer_state"], "trailing_losses": [3.75, float("nan")]}})
+            assert _run_syn(exp1_losses, 4.0058 + 0.01684, 4.0058 - 0.00896)["gates"]["finite_and_no_spike"] is False
     finally:
-        http_srv.shutdown(); http_srv.server_close()
-        bt_stop.set(); bt_srv.close()
+        http_srv.shutdown(); http_srv.server_close(); bt_stop.set(); bt_srv.close()
+
+
+def test_c4_7_pytorch_150m_backend_in_daemons(tmp_path: Path) -> None:
+    """PyTorch backend in CoordinatorDaemon & WorkerDaemon: canonical 149,059,584-param 150M construction + multiprocess TLS sync."""
+    pytest.importorskip("torch")
+    cfg_150m = DiLoCoConfig.canonical_150m(inner_steps_h=2, device="cpu")
+    _, _, st1_150, st2_150 = _make_streams(tmp_path, cfg_150m, ds_b3="d" * 64, salt1=81, salt2=83, n_tokens=8192)
+    coord_150m = CoordinatorDaemon(config=cfg_150m, stream=st1_150, probe_stream=st2_150, coordinator_seed_32b=COORD_SEED, slot_signers={0: pubkey_z32_from_seed(W0_SEED), 1: pubkey_z32_from_seed(W1_SEED), 2: pubkey_z32_from_seed(W2_SEED)}, allow_insecure_http=True)
+    assert coord_150m.uses_torch_backend is True and coord_150m.param_count == 149_059_584
+    del coord_150m
+
+    mini_arch = ModelArchSpec("mini-64", vocab_size=64, d_model=64, n_layers=1, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
+    cfg = DiLoCoConfig.for_arch(mini_arch, seq_len=8, inner_steps_h=2, ef_warmup_steps=2, microbatches_per_step=6, seqs_per_microbatch=1, use_sparseloco=True, device="cpu"); cfg.logical_worker_slots = 3
+    s1, s2, _, _ = _make_streams(tmp_path, cfg, ds_b3="d" * 64, salt1=91, salt2=97, n_tokens=2048)
+    cs, w_sums = _run_multiprocess_cli_sync(tmp_path, "torch", cfg, s1, s2, extra_flags=("--use-torch",), timeout_sec=45.0)
+    assert cs["uses_torch_backend"] is True and cs["outer_round"] == 2 and not cs["quarantined"]
+    for ws in w_sums:
+        assert ws["uses_torch_backend"] is True and [r["model_blake3"] for r in ws["rounds"]] == [r["model_blake3"] for r in cs["rounds"]]

@@ -10,6 +10,7 @@ from typing import Any, Sequence
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_diloco.checkpoint import CheckpointError, load_and_verify_checkpoint
 from ck_diloco.codec import CANONICAL_150M_ARCH, CANONICAL_HEADER_BYTES, DENSE_BF16_WIRE_BYTES, SPARSELOCO_WIRE_BYTES
+from ck_diloco.daemon import add_coordinator_args, add_worker_args, run_coordinator_ns, run_worker_ns
 from ck_diloco.parity import PARITY_PROFILES, ParityError, verify_checkpoint_parity
 from ck_diloco.records import read_file_bounded_nofollow, read_seed_file_or_env, write_file_nofollow
 from ck_diloco.runner import EF_WARMUP_STEPS, GLOBAL_BATCH_TOKENS, TOTAL_MICROBATCHES_PER_STEP, ChurnSchedule, DeterministicTokenStream, DiLoCoConfig, DiLoCoRunner
@@ -177,6 +178,12 @@ def register_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]
         ("--expected-parent-checkpoint-blake3", {"default": None}), ("--expected-parent-coordinator-pubkey", {"default": None}),
         ("--dataset-manifest-blake3", {"default": "d" * 64}), ("--trace-out", {"default": None}),
     ), _cmd_diloco_run)
+    coord_p = dl.add_parser("coordinator", help="Run standalone multi-host authenticated DiLoCo coordinator daemon")
+    add_coordinator_args(coord_p)
+    coord_p.set_defaults(func=run_coordinator_ns)
+    worker_p = dl.add_parser("worker", help="Run standalone remote authenticated DiLoCo worker daemon")
+    add_worker_args(worker_p)
+    worker_p.set_defaults(func=run_worker_ns)
 
     pr = sub.add_parser("parity", help="4-slot sequential 1-GPU continuation parity verifier (A-V1..A-V6)").add_subparsers(dest="parity_cmd", required=True)
     _add_flags(pr.add_parser("verify", help="Verify 4-slot checkpoint continuation against external trust anchor and live network locators"), (

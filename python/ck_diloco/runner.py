@@ -85,7 +85,163 @@ def _delta_l2_norm(delta: Mapping[str, Sequence[float]]) -> float:
 def _apply_delta(theta: Mapping[str, tuple[Sequence[int], Sequence[float]]], delta: Mapping[str, Sequence[float]], scale: float) -> dict[str, tuple[list[int], list[float]]]:
     if set(delta.keys()) != set(theta.keys()) or any(len(delta[k]) != len(theta[k][1]) for k in theta):
         raise ValueError("delta tensor keys or shapes do not match theta")
-    return {k: (list(sh), [float(w) - scale * float(d) for w, d in zip(vals, delta[k])]) for k, (sh, vals) in theta.items()}
+    out: dict[str, tuple[list[int], list[float]]] = {}
+    for k, (sh, vals) in theta.items():
+        c = [float(w) - scale * float(d) for w, d in zip(vals, delta[k])]
+        if not all(math.isfinite(v) for v in c):
+            raise ValueError(f"non-finite candidate weight in {k!r}")
+        out[k] = (list(sh), c)
+    return out
+
+
+def _apply_nesterov_candidate(
+    theta: Mapping[str, tuple[Sequence[int], Sequence[float]]],
+    agg: Mapping[str, Sequence[float]],
+    *,
+    outer_lr: float,
+    outer_momentum: float = 0.0,
+    outer_velocity: Mapping[str, tuple[Sequence[int], Sequence[float]]] | None = None,
+) -> tuple[dict[str, tuple[list[int], list[float]]], dict[str, tuple[list[int], list[float]]] | None]:
+    if outer_momentum <= 0.0 or outer_velocity is None:
+        return _apply_delta(theta, agg, outer_lr), None
+    cand: dict[str, tuple[list[int], list[float]]] = {}
+    v_out: dict[str, tuple[list[int], list[float]]] = {}
+    for k, (sh, vals) in theta.items():
+        vp_vals = outer_velocity[k][1]
+        if len(vp_vals) != len(vals) or len(agg[k]) != len(vals):
+            raise ValueError(f"outer velocity or aggregate shape mismatch for {k!r}")
+        v_new = [outer_momentum * float(vp) + float(d) for vp, d in zip(vp_vals, agg[k])]
+        if not all(math.isfinite(v) for v in v_new):
+            raise ValueError(f"non-finite outer velocity in {k!r}")
+        c_new = [float(w) - outer_lr * (float(d) + outer_momentum * vn) for w, d, vn in zip(vals, agg[k], v_new)]
+        if not all(math.isfinite(v) for v in c_new):
+            raise ValueError(f"non-finite Nesterov candidate weight in {k!r}")
+        v_out[k], cand[k] = (list(sh), v_new), (list(sh), c_new)
+    return cand, v_out
+
+
+def screen_round_torch(
+    *,
+    torch_mod: Any,
+    hygiene: NumericalFaultHygieneGate,
+    round_idx: int,
+    theta_global: Mapping[str, Any],
+    outer_v: Mapping[str, Any],
+    peer_tokens: Mapping[int, int],
+    eval_loss_fn: Callable[[Mapping[str, Any], Sequence[Sequence[int]]], float],
+    probe_batch: Sequence[Sequence[int]],
+    outer_lr: float,
+    outer_momentum: float,
+    use_sparseloco: bool,
+    min_accepted_workers: int = 1,
+    peer_wire: Mapping[int, bytes] | None = None,
+    peer_deltas: Mapping[int, dict[str, np.ndarray]] | None = None,
+    wire_codec: SparseLoCoCodec | None = None,
+    expected_k: int | None = None,
+    assigned_mini_probes: Mapping[int, Sequence[Sequence[int]]] | None = None,
+    mini_probe_cadence: int = 4,
+    materialize_agg: bool = False,
+) -> tuple[HygieneRoundResult, dict[str, Any] | None, dict[str, Any] | None]:
+    """Shared PyTorch NumericalFaultHygieneGate + exact Nesterov candidate screener for runner and daemon."""
+    rejected: dict[int, str] = {}
+    norms: dict[int, float] = {}
+    clean: dict[int, dict[str, np.ndarray]] = {}
+    slots = sorted(peer_wire.keys()) if peer_wire is not None else sorted((peer_deltas or {}).keys())
+    for slot in slots:
+        if peer_wire is not None:
+            assert wire_codec is not None
+            try:
+                d_arrs = decode_wire_arrays_fast(wire_codec, peer_wire[slot], expected_k=expected_k) if use_sparseloco else decode_dense_bf16_wire_arrays_fast(wire_codec, peer_wire[slot])
+            except Exception:
+                rejected[slot] = "wire_codec_invalid"; continue
+        else:
+            assert peer_deltas is not None
+            d_arrs = peer_deltas[slot]
+        if set(d_arrs.keys()) != set(theta_global.keys()):
+            rejected[slot] = "tensor_key_mismatch"; continue
+        if any(tuple(d_arrs[k].shape) != tuple(theta_global[k].shape) for k in theta_global):
+            rejected[slot] = "tensor_shape_mismatch"; continue
+        sq_sum, finite = 0.0, True
+        for arr in d_arrs.values():
+            if not np.isfinite(arr).all(): finite = False; break
+            sq_sum += float(np.dot(arr.reshape(-1).astype(np.float64), arr.reshape(-1).astype(np.float64)))
+        if not finite: rejected[slot] = "non_finite"; continue
+        norm, floor = math.sqrt(sq_sum), (1e-8 if hygiene.g_ema is None else (1e-6 * hygiene.g_ema))
+        if norm < floor: rejected[slot] = "stalled_noop"; continue
+        norms[slot], clean[slot] = norm, d_arrs
+
+    base_loss = eval_loss_fn(theta_global, probe_batch)
+    if len(norms) < max(1, int(min_accepted_workers)):
+        return HygieneRoundResult((), rejected, (), {}, None, True, base_loss, None, hygiene.g_ema, ()), None, None
+
+    g_med, g_ema = float(statistics.median(norms.values())), hygiene.g_ema
+    hard_cap = 5.0 * g_med if g_ema is None else min(5.0 * g_med, 4.0 * g_ema)
+    soft_cap = 2.0 * g_med if g_ema is None else min(2.0 * g_med, 2.5 * g_ema)
+    clipped, norm_ok = [], {}
+    for slot in sorted(clean.keys()):
+        gp = norms[slot]
+        if gp > hard_cap: rejected[slot] = "norm_hard_reject"
+        elif gp > soft_cap:
+            fac = np.float32(soft_cap / gp); norm_ok[slot] = {k: (arr * fac) for k, arr in clean[slot].items()}; clipped.append(slot)
+        else: norm_ok[slot] = clean[slot]
+
+    beta_t, loss_scores, accepted = 0.5 * outer_lr, {}, {}
+    for slot in sorted(norm_ok.keys()):
+        cand_theta = {k: (theta_global[k] - beta_t * torch_mod.from_numpy(norm_ok[slot][k])) for k in theta_global}
+        if not all(bool(torch_mod.isfinite(t).all().item()) for t in cand_theta.values()):
+            rejected[slot] = "non_finite"; continue
+        cand_loss = eval_loss_fn(cand_theta, probe_batch)
+        score = base_loss - cand_loss
+        loss_scores[slot] = score
+        if not math.isfinite(cand_loss) or score < -0.02: rejected[slot] = "loss_score_quarantine"
+        else: accepted[slot] = norm_ok[slot]
+
+    if len(accepted) < max(1, int(min_accepted_workers)):
+        return HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, None, hygiene.g_ema, ()), None, None
+
+    total_tok = sum(max(1, int(peer_tokens.get(s, 1))) for s in accepted)
+    agg_t: dict[str, Any] = {k: torch_mod.zeros_like(t) for k, t in theta_global.items()}
+    for slot in sorted(accepted.keys()):
+        w_r = max(1, int(peer_tokens.get(slot, 1))) / total_tok
+        for k, arr in accepted[slot].items():
+            agg_t[k] = agg_t[k] + (w_r * torch_mod.from_numpy(arr))
+
+    staged_g: dict[str, Any] = {}
+    staged_v: dict[str, Any] = {n: t.detach().clone() for n, t in outer_v.items()}
+    with torch_mod.no_grad():
+        for n in theta_global:
+            if use_sparseloco or outer_momentum <= 0.0:
+                cg = theta_global[n] - outer_lr * agg_t[n]
+                if not bool(torch_mod.isfinite(cg).all().item()):
+                    return HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, float("nan"), hygiene.g_ema, ()), None, None
+                staged_g[n] = cg
+            else:
+                v_new = outer_momentum * staged_v[n] + agg_t[n]
+                cg = theta_global[n] - outer_lr * (agg_t[n] + outer_momentum * v_new)
+                if not (bool(torch_mod.isfinite(v_new).all().item()) and bool(torch_mod.isfinite(cg).all().item())):
+                    return HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, float("nan"), hygiene.g_ema, ()), None, None
+                staged_v[n], staged_g[n] = v_new, cg
+
+    combined_loss = eval_loss_fn(staged_g, probe_batch)
+    if not math.isfinite(combined_loss) or (combined_loss - base_loss) > 0.02:
+        return HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, combined_loss, hygiene.g_ema, ()), None, None
+
+    wot_flags: list[int] = []
+    if assigned_mini_probes and (round_idx % max(1, mini_probe_cadence) == 0):
+        for slot in sorted(accepted.keys()):
+            mp = assigned_mini_probes.get(slot)
+            if not mp: continue
+            base_mp = eval_loss_fn(theta_global, mp)
+            cand_mp = eval_loss_fn({k: (theta_global[k] - beta_t * torch_mod.from_numpy(accepted[slot][k])) for k in theta_global}, mp)
+            if ((base_mp - cand_mp) - loss_scores[slot]) <= 0.0: wot_flags.append(slot)
+
+    new_g_ema = g_med if g_ema is None else (hygiene.alpha_ema * g_ema + (1.0 - hygiene.alpha_ema) * float(statistics.median(norms[s] for s in accepted)))
+    agg_payload: Any = None
+    if materialize_agg:
+        total_params = sum(int(t.numel()) for t in agg_t.values())
+        agg_payload = {k: t.detach().cpu().reshape(-1).tolist() for k, t in agg_t.items()} if total_params <= DEFAULT_MAX_MATERIALIZE_PARAMS else {k: t.detach().clone() for k, t in agg_t.items()}
+    hres = HygieneRoundResult(tuple(sorted(accepted.keys())), rejected, tuple(clipped), loss_scores, agg_payload, False, base_loss, combined_loss, new_g_ema, tuple(wot_flags))
+    return hres, staged_g, staged_v
 
 
 class CanaryCommitReveal:
@@ -122,38 +278,125 @@ class CanaryCommitReveal:
         return salt, tuple(selected)
 
     @staticmethod
-    def _commitment_hex(round_idx: int, salt: bytes, indices: Sequence[int]) -> str:
-        body = canonicalize_jcs({"round_idx": int(round_idx), "indices": [int(i) for i in indices]})
+    def _commitment_hex(
+        round_idx: int, salt: bytes, indices: Sequence[int],
+        *, experiment_uri: str = "", pool2_manifest_blake3: str = "", parent_model_blake3: str = "",
+    ) -> str:
+        body = canonicalize_jcs({
+            "round_idx": int(round_idx),
+            "indices": [int(i) for i in indices],
+            "experiment_uri": str(experiment_uri),
+            "pool2_manifest_blake3": str(pool2_manifest_blake3),
+            "parent_model_blake3": str(parent_model_blake3),
+        })
         return blake3.blake3(b"ck-canary-commit-v1\x00" + salt + body).hexdigest()
 
-    def commit(self, round_idx: int, num_windows: int, n_seqs: int) -> dict[str, Any]:
+    def commit(
+        self, round_idx: int, num_windows: int, n_seqs: int,
+        *, experiment_uri: str = "", pool2_manifest_blake3: str = "", parent_model_blake3: str = "",
+    ) -> dict[str, Any]:
         salt, indices = self.select_indices(round_idx, num_windows, n_seqs)
         return {
             "round_idx": int(round_idx),
             "n_seqs": len(indices),
             "num_windows": int(num_windows),
-            "commitment_blake3": self._commitment_hex(round_idx, salt, indices),
+            "experiment_uri": str(experiment_uri),
+            "pool2_manifest_blake3": str(pool2_manifest_blake3),
+            "parent_model_blake3": str(parent_model_blake3),
+            "commitment_blake3": self._commitment_hex(
+                round_idx, salt, indices,
+                experiment_uri=experiment_uri, pool2_manifest_blake3=pool2_manifest_blake3, parent_model_blake3=parent_model_blake3,
+            ),
         }
 
-    def reveal(self, round_idx: int, num_windows: int, n_seqs: int) -> dict[str, Any]:
+    def reveal(
+        self, round_idx: int, num_windows: int, n_seqs: int,
+        *, experiment_uri: str = "", pool2_manifest_blake3: str = "", parent_model_blake3: str = "",
+    ) -> dict[str, Any]:
         salt, indices = self.select_indices(round_idx, num_windows, n_seqs)
         return {
             "round_idx": int(round_idx),
             "n_seqs": len(indices),
             "num_windows": int(num_windows),
+            "experiment_uri": str(experiment_uri),
+            "pool2_manifest_blake3": str(pool2_manifest_blake3),
+            "parent_model_blake3": str(parent_model_blake3),
             "salt_hex": salt.hex(),
             "indices": list(indices),
-            "commitment_blake3": self._commitment_hex(round_idx, salt, indices),
+            "commitment_blake3": self._commitment_hex(
+                round_idx, salt, indices,
+                experiment_uri=experiment_uri, pool2_manifest_blake3=pool2_manifest_blake3, parent_model_blake3=parent_model_blake3,
+            ),
         }
 
     @classmethod
-    def verify_reveal(cls, commitment_doc: Mapping[str, Any], reveal_doc: Mapping[str, Any]) -> bool:
+    def validate_commitment(
+        cls,
+        commitment_doc: Mapping[str, Any] | None,
+        *,
+        expected_round_idx: int | None = None,
+        expected_experiment_uri: str | None = None,
+        expected_pool2_manifest_blake3: str | None = None,
+        expected_parent_model_blake3: str | None = None,
+    ) -> bool:
         try:
-            r_idx = int(commitment_doc["round_idx"])
-            n_seqs = int(commitment_doc["n_seqs"])
-            num_win = int(commitment_doc["num_windows"])
+            if not isinstance(commitment_doc, Mapping):
+                return False
+            r_raw, n_raw, w_raw = commitment_doc["round_idx"], commitment_doc["n_seqs"], commitment_doc["num_windows"]
+            if any(isinstance(v, bool) or not isinstance(v, int) for v in (r_raw, n_raw, w_raw)):
+                return False
+            if r_raw < 1 or n_raw < 1 or w_raw < 1 or n_raw > w_raw:
+                return False
+            c_hex = str(commitment_doc["commitment_blake3"]).lower()
+            if len(c_hex) != 64 or any(ch not in "0123456789abcdef" for ch in c_hex):
+                return False
+            if expected_round_idx is not None and r_raw != expected_round_idx:
+                return False
+            if expected_experiment_uri is not None and str(commitment_doc.get("experiment_uri", "")) != expected_experiment_uri:
+                return False
+            if expected_pool2_manifest_blake3 is not None and str(commitment_doc.get("pool2_manifest_blake3", "")) != expected_pool2_manifest_blake3:
+                return False
+            if expected_parent_model_blake3 is not None and str(commitment_doc.get("parent_model_blake3", "")) != expected_parent_model_blake3:
+                return False
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def verify_reveal(
+        cls,
+        commitment_doc: Mapping[str, Any],
+        reveal_doc: Mapping[str, Any],
+        *,
+        expected_round_idx: int | None = None,
+        expected_experiment_uri: str | None = None,
+        expected_pool2_manifest_blake3: str | None = None,
+        expected_parent_model_blake3: str | None = None,
+    ) -> bool:
+        try:
+            if not cls.validate_commitment(
+                commitment_doc,
+                expected_round_idx=expected_round_idx,
+                expected_experiment_uri=expected_experiment_uri,
+                expected_pool2_manifest_blake3=expected_pool2_manifest_blake3,
+                expected_parent_model_blake3=expected_parent_model_blake3,
+            ):
+                return False
+            if not isinstance(reveal_doc, Mapping):
+                return False
+            r_idx, n_seqs, num_win = int(commitment_doc["round_idx"]), int(commitment_doc["n_seqs"]), int(commitment_doc["num_windows"])
+            exp_uri = str(commitment_doc.get("experiment_uri", ""))
+            p2_b3 = str(commitment_doc.get("pool2_manifest_blake3", ""))
+            pm_b3 = str(commitment_doc.get("parent_model_blake3", ""))
             exp_c = str(commitment_doc["commitment_blake3"]).lower()
-            if int(reveal_doc["round_idx"]) != r_idx or int(reveal_doc["n_seqs"]) != n_seqs or int(reveal_doc["num_windows"]) != num_win:
+            if (
+                isinstance(reveal_doc.get("round_idx"), bool) or int(reveal_doc["round_idx"]) != r_idx
+                or isinstance(reveal_doc.get("n_seqs"), bool) or int(reveal_doc["n_seqs"]) != n_seqs
+                or isinstance(reveal_doc.get("num_windows"), bool) or int(reveal_doc["num_windows"]) != num_win
+                or str(reveal_doc.get("experiment_uri", "")) != exp_uri
+                or str(reveal_doc.get("pool2_manifest_blake3", "")) != p2_b3
+                or str(reveal_doc.get("parent_model_blake3", "")) != pm_b3
+            ):
                 return False
             salt_hex = str(reveal_doc["salt_hex"]).lower()
             if len(salt_hex) != 64:
@@ -162,10 +405,15 @@ class CanaryCommitReveal:
             raw_idx = reveal_doc["indices"]
             if not isinstance(raw_idx, list) or len(raw_idx) != n_seqs:
                 return False
+            if any(isinstance(i, bool) or not isinstance(i, int) for i in raw_idx):
+                return False
             indices = [int(i) for i in raw_idx]
             if len(set(indices)) != n_seqs or any(i < 0 or i >= num_win for i in indices):
                 return False
-            act_c = cls._commitment_hex(r_idx, salt, indices)
+            act_c = cls._commitment_hex(
+                r_idx, salt, indices,
+                experiment_uri=exp_uri, pool2_manifest_blake3=p2_b3, parent_model_blake3=pm_b3,
+            )
             return hmac.compare_digest(act_c, exp_c) and hmac.compare_digest(act_c, str(reveal_doc.get("commitment_blake3", "")).lower())
         except Exception:
             return False
@@ -175,7 +423,18 @@ class NumericalFaultHygieneGate:
     def __init__(self, *, alpha_ema: float = 0.9, g_ema: float | None = None) -> None:
         self.alpha_ema, self.g_ema = alpha_ema, g_ema
 
-    def screen_round(self, *, round_idx: int, theta_prev: Mapping[str, tuple[Sequence[int], Sequence[float]]], peer_deltas: Mapping[int, Mapping[str, Sequence[float]]] | None, peer_tokens: Mapping[int, int], eval_loss_fn: Callable[[Mapping[str, tuple[Sequence[int], Sequence[float]]], Any], float], probe_batch: Any, probe_pool: str = "pool2", outer_lr: float = 0.7, peer_wire_bytes: Mapping[int, bytes] | None = None, wire_codec: SparseLoCoCodec | None = None, wire_mode: str = "sparse", expected_k: int | None = None, assigned_mini_probes: Mapping[int, Any] | None = None, mini_probe_cadence: int = 4) -> HygieneRoundResult:
+    def screen_round(
+        self, *, round_idx: int, theta_prev: Mapping[str, tuple[Sequence[int], Sequence[float]]],
+        peer_deltas: Mapping[int, Mapping[str, Sequence[float]]] | None, peer_tokens: Mapping[int, int],
+        eval_loss_fn: Callable[[Mapping[str, tuple[Sequence[int], Sequence[float]]], Any], float],
+        probe_batch: Any, probe_pool: str = "pool2", outer_lr: float = 0.7,
+        outer_momentum: float = 0.0,
+        outer_velocity: Mapping[str, tuple[Sequence[int], Sequence[float]]] | None = None,
+        min_accepted_workers: int = 1,
+        peer_wire_bytes: Mapping[int, bytes] | None = None, wire_codec: SparseLoCoCodec | None = None,
+        wire_mode: str = "sparse", expected_k: int | None = None,
+        assigned_mini_probes: Mapping[int, Any] | None = None, mini_probe_cadence: int = 4,
+    ) -> HygieneRoundResult:
         if probe_pool != "pool2": raise ValueError(f"LossScore screening probe MUST draw strictly from 'pool2', got {probe_pool!r}")
         if wire_mode not in {"sparse", "dense", "dense_bf16"}: raise ValueError(f"unsupported wire_mode {wire_mode!r}; expected 'sparse', 'dense', or 'dense_bf16'")
         rejected, norms, clean, use_wire = {}, {}, {}, (peer_wire_bytes is not None and wire_codec is not None)
@@ -202,17 +461,27 @@ class NumericalFaultHygieneGate:
             else: norm_ok[slot] = clean[slot]
         base_loss, beta_t, loss_scores, accepted = eval_loss_fn(theta_prev, probe_batch), 0.5 * outer_lr, {}, {}
         for slot in sorted(norm_ok.keys()):
-            cand_loss = eval_loss_fn(_apply_delta(theta_prev, norm_ok[slot], beta_t), probe_batch); loss_scores[slot] = score = base_loss - cand_loss
+            try:
+                cand_slot = _apply_delta(theta_prev, norm_ok[slot], beta_t)
+                cand_loss = eval_loss_fn(cand_slot, probe_batch)
+            except ValueError:
+                rejected[slot] = "non_finite"; continue
+            loss_scores[slot] = score = base_loss - cand_loss
             if not math.isfinite(cand_loss) or score < -0.02: rejected[slot] = "loss_score_quarantine"
             else: accepted[slot] = norm_ok[slot]
-        if not accepted: return HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, None, self.g_ema, ())
+        if len(accepted) < max(1, int(min_accepted_workers)):
+            return HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, None, self.g_ema, ())
         total_tok, agg = sum(max(1, int(peer_tokens.get(s, 1))) for s in accepted), {k: [0.0] * len(theta_prev[k][1]) for k in theta_prev}
         for slot in sorted(accepted.keys()):
             w_r = max(1, int(peer_tokens.get(slot, 1))) / total_tok
             for k, dvals in accepted[slot].items():
                 dst = agg[k]
                 for i, v in enumerate(dvals): dst[i] += w_r * v
-        combined_loss = eval_loss_fn(_apply_delta(theta_prev, agg, outer_lr), probe_batch)
+        try:
+            cand_comb, _ = _apply_nesterov_candidate(theta_prev, agg, outer_lr=outer_lr, outer_momentum=outer_momentum, outer_velocity=outer_velocity)
+            combined_loss = eval_loss_fn(cand_comb, probe_batch)
+        except ValueError:
+            return HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, float("nan"), self.g_ema, ())
         if not math.isfinite(combined_loss) or (combined_loss - base_loss) > 0.02:
             return HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, combined_loss, self.g_ema, ())
         self.g_ema = g_med if self.g_ema is None else (self.alpha_ema * self.g_ema + (1.0 - self.alpha_ema) * float(statistics.median(norms[s] for s in accepted)))
@@ -882,7 +1151,7 @@ class DiLoCoRunner:
                 alloc, s_losses, s_toks = self.step_allocation(step), [], []; batches = self.stream.step_slot_batches(step, alloc)
                 for slot in sorted(alloc.keys()):
                     if batches[slot]:
-                        self._round_mini_probes.setdefault(slot, list(batches[slot][:2]))
+                        self._round_mini_probes.setdefault(slot, list(batches[slot][:4]))
                     if self._torch_model is not None: loss_s = self._torch_inner_adamw_step(slot, batches[slot], lr)
                     else:
                         loss_s, grads_s = self._forward_and_grad(self.slot_weights[slot], batches[slot], compute_grads=True)
@@ -996,111 +1265,36 @@ class DiLoCoRunner:
                     raise ValueError(f"slot {s} signed tokens_processed ({env.tokens_processed}) or round/step != coordinator allocation ({expected_slot_tokens.get(s)})")
             peer_wire, peer_tokens = {s: e.payload for s, e in envelopes.items()}, {s: e.tokens_processed for s, e in envelopes.items()}; peer_deltas.clear()
 
-        rejected, norms, clean = {}, {}, {}
-        for slot in (sorted(peer_wire.keys()) if peer_wire is not None else sorted(peer_deltas.keys())):
-            if peer_wire is not None:
-                assert self.wire_codec is not None
-                try: d_arrs = decode_wire_arrays_fast(self.wire_codec, peer_wire[slot], expected_k=self.config.sparseloco_k) if use_sl else decode_dense_bf16_wire_arrays_fast(self.wire_codec, peer_wire[slot])
-                except Exception: rejected[slot] = "wire_codec_invalid"; continue
-            else: d_arrs = peer_deltas[slot]
-            if set(d_arrs.keys()) != set(self._torch_global.keys()): rejected[slot] = "tensor_key_mismatch"; continue
-            if any(tuple(d_arrs[k].shape) != tuple(self._torch_global[k].shape) for k in self._torch_global): rejected[slot] = "tensor_shape_mismatch"; continue
-            sq_sum, finite = 0.0, True
-            for arr in d_arrs.values():
-                if not np.isfinite(arr).all(): finite = False; break
-                sq_sum += float(np.dot(arr.reshape(-1).astype(np.float64), arr.reshape(-1).astype(np.float64)))
-            if not finite: rejected[slot] = "non_finite"; continue
-            norm, floor = math.sqrt(sq_sum), (1e-8 if self.hygiene.g_ema is None else (1e-6 * self.hygiene.g_ema))
-            if norm < floor: rejected[slot] = "stalled_noop"; continue
-            norms[slot], clean[slot] = norm, d_arrs
-
-        self.canary_reveals[next_round] = canary_reveal
-        base_loss = self._torch_eval_loss(self._torch_global, probe_batch)
-        if not norms:
-            self.last_hygiene_result = HygieneRoundResult((), rejected, (), {}, None, True, base_loss, None, self.hygiene.g_ema, ())
-            self._enter_quarantine("all_peers_rejected_pre_loss_score"); return True
-
-        g_med, g_ema = float(statistics.median(norms.values())), self.hygiene.g_ema
-        hard_cap = 5.0 * g_med if g_ema is None else min(5.0 * g_med, 4.0 * g_ema)
-        soft_cap = 2.0 * g_med if g_ema is None else min(2.0 * g_med, 2.5 * g_ema)
-        clipped, norm_ok = [], {}
-        for slot in sorted(clean.keys()):
-            gp = norms[slot]
-            if gp > hard_cap: rejected[slot] = "norm_hard_reject"
-            elif gp > soft_cap:
-                fac = np.float32(soft_cap / gp); norm_ok[slot] = {k: (arr * fac) for k, arr in clean[slot].items()}; clipped.append(slot)
-            else: norm_ok[slot] = clean[slot]
-
-        beta_t = 0.5 * self.config.outer_lr
-        loss_scores: dict[int, float] = {}
-        accepted: dict[int, dict[str, np.ndarray]] = {}
-        for slot in sorted(norm_ok.keys()):
-            cand_theta = {k: (self._torch_global[k] - beta_t * torch.from_numpy(norm_ok[slot][k])) for k in self._torch_global}
-            cand_loss = self._torch_eval_loss(cand_theta, probe_batch)
-            score = base_loss - cand_loss
-            loss_scores[slot] = score
-            if not math.isfinite(cand_loss) or score < -0.02:
-                rejected[slot] = "loss_score_quarantine"
-            else:
-                accepted[slot] = norm_ok[slot]
-
-        if not accepted:
-            self.last_hygiene_result = HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, None, self.hygiene.g_ema, ())
-            self._enter_quarantine("all_peers_rejected_loss_score")
+        min_accepted = min(3, len(active_slots)) if self.transport is not None else 1
+        hres, staged_global, staged_outer_v = screen_round_torch(
+            torch_mod=torch, hygiene=self.hygiene, round_idx=next_round,
+            theta_global=self._torch_global, outer_v=self._torch_outer_v, peer_tokens=peer_tokens,
+            eval_loss_fn=self._torch_eval_loss, probe_batch=probe_batch,
+            outer_lr=self.config.outer_lr, outer_momentum=self.config.outer_momentum,
+            use_sparseloco=use_sl, min_accepted_workers=min_accepted,
+            peer_wire=peer_wire, peer_deltas=None if peer_wire is not None else peer_deltas,
+            wire_codec=self.wire_codec, expected_k=self.config.sparseloco_k if use_sl else None,
+            assigned_mini_probes=self._round_mini_probes, mini_probe_cadence=self.mini_probe_cadence,
+            materialize_agg=True,
+        )
+        if hres.rolled_back or staged_global is None or staged_outer_v is None:
+            self.last_hygiene_result = hres
+            self._enter_quarantine("hygiene_canary_rollback", preserve_hygiene_result=True)
             return True
 
-        total_tok = sum(max(1, int(peer_tokens.get(s, 1))) for s in accepted)
-        agg_t: dict[str, Any] = {k: torch.zeros_like(t) for k, t in self._torch_global.items()}
-        for slot in sorted(accepted.keys()):
-            w_r = max(1, int(peer_tokens.get(slot, 1))) / total_tok
-            for k, arr in accepted[slot].items():
-                agg_t[k] = agg_t[k] + (w_r * torch.from_numpy(arr))
-
-        cand_comb = {k: (self._torch_global[k] - self.config.outer_lr * agg_t[k]) for k in self._torch_global}
-        combined_loss = self._torch_eval_loss(cand_comb, probe_batch)
-        if not math.isfinite(combined_loss) or (combined_loss - base_loss) > 0.02:
-            self.last_hygiene_result = HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, combined_loss, self.hygiene.g_ema, ())
-            self._enter_quarantine(f"combined_canary_rollback (base={base_loss:.6f}, combined={combined_loss:.6f})")
-            return True
-
-        wot_flags: list[int] = []
-        if self._round_mini_probes and (next_round % self.mini_probe_cadence == 0):
-            for slot in sorted(accepted.keys()):
-                mp = self._round_mini_probes.get(slot)
-                if not mp:
-                    continue
-                base_mp = self._torch_eval_loss(self._torch_global, mp)
-                cand_mp = self._torch_eval_loss({k: (self._torch_global[k] - beta_t * torch.from_numpy(accepted[slot][k])) for k in self._torch_global}, mp)
-                if ((base_mp - cand_mp) - loss_scores[slot]) <= 0.0:
-                    wot_flags.append(slot)
-
-        new_g_ema = g_med if g_ema is None else (self.hygiene.alpha_ema * g_ema + (1.0 - self.hygiene.alpha_ema) * float(statistics.median(norms[s] for s in accepted)))
-        mu = self.config.outer_momentum
-        staged_global: dict[str, Any] = {}
-        staged_outer_v: dict[str, Any] = {n: t.detach().clone() for n, t in self._torch_outer_v.items()}
-        with torch.no_grad():
-            for n in self._torch_global:
-                if use_sl:
-                    staged_global[n] = self._torch_global[n] - self.config.outer_lr * agg_t[n]
-                else:
-                    v_new = mu * staged_outer_v[n] + agg_t[n]
-                    staged_outer_v[n] = v_new
-                    staged_global[n] = self._torch_global[n] - self.config.outer_lr * (agg_t[n] + mu * v_new)
-
+        new_g_ema = hres.g_ema_after
         staged_slots, final_global = self._stage_torch_slots_from_global_fast(staged_global, step, next_round)
-        total_params = sum(int(t.numel()) for t in agg_t.values())
-        agg_payload: Any = {k: t.detach().cpu().reshape(-1).tolist() for k, t in agg_t.items()} if total_params <= DEFAULT_MAX_MATERIALIZE_PARAMS else {k: t.detach().clone() for k, t in agg_t.items()}
         staged_ef_slots = {s: ({**self._torch_ef_slots[s], **staged_ef[s]} if s in staged_ef else self._torch_ef_slots[s]) for s in self._torch_ef_slots}
         next_rt = {s: 0 for s in range(self.config.logical_worker_slots)}
-        next_hres = HygieneRoundResult(tuple(sorted(accepted.keys())), rejected, tuple(clipped), loss_scores, agg_payload, False, base_loss, combined_loss, new_g_ema, tuple(wot_flags))
         # Complete ALL fallible device loads and next-snapshot allocation BEFORE commit_round!
         self._torch_load_params(final_global)
-        next_snap = self._capture_round_snapshot(outer_round=next_round, g_ema=new_g_ema, round_tokens=next_rt, round_mini_probes={}, last_hygiene_result=next_hres, torch_global=final_global, torch_slot_params=staged_slots, torch_outer_v=staged_outer_v, torch_ef_slots=staged_ef_slots)
+        next_snap = self._capture_round_snapshot(outer_round=next_round, g_ema=new_g_ema, round_tokens=next_rt, round_mini_probes={}, last_hygiene_result=hres, torch_global=final_global, torch_slot_params=staged_slots, torch_outer_v=staged_outer_v, torch_ef_slots=staged_ef_slots)
         if self.transport is not None: self.transport.commit_round(next_round); self._pending_transport_round = None
         self.outer_round, self.hygiene.g_ema = next_round, new_g_ema
         self._torch_global, self._torch_outer_v, self._torch_slot_params, self._torch_ef_slots = final_global, staged_outer_v, staged_slots, staged_ef_slots
-        self._round_tokens, self._round_mini_probes, self.last_hygiene_result, self._round_snapshot = next_rt, {}, next_hres, next_snap
-        self.wot_flag_history[next_round] = tuple(wot_flags)
+        self._round_tokens, self._round_mini_probes, self.last_hygiene_result, self._round_snapshot = next_rt, {}, hres, next_snap
+        self.canary_reveals[next_round] = canary_reveal
+        self.wot_flag_history[next_round] = hres.wot_flags
         return False
 
     def _perform_outer_sync(self, step: int, active_slots: Sequence[int]) -> bool:
@@ -1142,19 +1336,23 @@ class DiLoCoRunner:
                     if env.tokens_processed != expected_slot_tokens.get(s) or env.round_idx != next_round or env.step != step:
                         raise ValueError(f"slot {s} signed tokens_processed ({env.tokens_processed}) or round/step != coordinator allocation ({expected_slot_tokens.get(s)})")
                 peer_wire, peer_tokens = {s: e.payload for s, e in envelopes.items()}, {s: e.tokens_processed for s, e in envelopes.items()}
-            self.canary_reveals[next_round] = canary_reveal
             eval_fn = (lambda th, b: self._torch_eval_loss(th, b)) if is_t else (lambda th, b: self._forward_and_grad(th, b, compute_grads=False)[0])
-            hres = self.hygiene.screen_round(round_idx=next_round, theta_prev=g_map, peer_deltas=None if peer_wire is not None else peer_deltas, peer_tokens=peer_tokens, eval_loss_fn=eval_fn, probe_batch=probe_batch, probe_pool="pool2", outer_lr=self.config.outer_lr, peer_wire_bytes=peer_wire, wire_codec=self.wire_codec, wire_mode="sparse" if use_sl else "dense", expected_k=self.config.sparseloco_k if use_sl else None, assigned_mini_probes=self._round_mini_probes, mini_probe_cadence=self.mini_probe_cadence)
+            o_v = self._t_to_map(self._torch_outer_v) if is_t else self.outer_opt_state
+            min_accepted = min(3, len(active_slots)) if self.transport is not None else 1
+            hres = self.hygiene.screen_round(
+                round_idx=next_round, theta_prev=g_map, peer_deltas=None if peer_wire is not None else peer_deltas,
+                peer_tokens=peer_tokens, eval_loss_fn=eval_fn, probe_batch=probe_batch, probe_pool="pool2",
+                outer_lr=self.config.outer_lr, outer_momentum=(0.0 if use_sl else self.config.outer_momentum),
+                outer_velocity=(None if use_sl else o_v), min_accepted_workers=min_accepted,
+                peer_wire_bytes=peer_wire, wire_codec=self.wire_codec,
+                wire_mode="sparse" if use_sl else "dense", expected_k=self.config.sparseloco_k if use_sl else None,
+                assigned_mini_probes=self._round_mini_probes, mini_probe_cadence=self.mini_probe_cadence,
+            )
             if hres.rolled_back or hres.aggregated_delta is None:
                 self.last_hygiene_result = hres; self._enter_quarantine("hygiene_canary_rollback", preserve_hygiene_result=True); return True
-            agg, mu, o_v = hres.aggregated_delta, self.config.outer_momentum, (self._t_to_map(self._torch_outer_v) if is_t else self.outer_opt_state)
-            updated_g: dict[str, tuple[list[int], list[float]]] = {}; staged_ov: dict[str, Any] = {}
-            for n, (sh, vals) in g_map.items():
-                if use_sl: updated_g[n] = (list(sh), [w - self.config.outer_lr * d for w, d in zip(vals, agg[n])])
-                else:
-                    v_new = [mu * vp + d for vp, d in zip(o_v[n][1], agg[n])]
-                    staged_ov[n] = self._t_from_vals(v_new, sh) if is_t else (list(sh), v_new)
-                    updated_g[n] = (list(sh), [w - self.config.outer_lr * (d + mu * vn) for w, d, vn in zip(vals, agg[n], v_new)])
+            agg, mu = hres.aggregated_delta, self.config.outer_momentum
+            updated_g, v_next_map = _apply_nesterov_candidate(g_map, agg, outer_lr=self.config.outer_lr, outer_momentum=(0.0 if use_sl else mu), outer_velocity=(None if use_sl else o_v))
+            staged_ov: dict[str, Any] = ({n: (self._t_from_vals(vn, sh) if is_t else (list(sh), vn)) for n, (sh, vn) in v_next_map.items()} if v_next_map is not None else {})
             staged_slots, synced_g = self._stage_slots_from_global(updated_g, step, next_round)
             next_rt = {s: 0 for s in range(self.config.logical_worker_slots)}
             if is_t:
@@ -1173,6 +1371,7 @@ class DiLoCoRunner:
             if is_t: self._torch_outer_v, self._torch_ef_slots, self._torch_global, self._torch_slot_params = next_ov, next_ef, synced_g, staged_slots
             else: self.outer_opt_state, self.ef_residuals_slots, self.model_weights, self.slot_weights = next_ov, next_ef, next_g, staged_slots
             self._round_tokens, self._round_mini_probes, self.last_hygiene_result, self._round_snapshot = next_rt, {}, hres, next_snap
+            self.canary_reveals[next_round] = canary_reveal
             self.wot_flag_history[next_round] = hres.wot_flags
             return False
         except Exception as exc:
