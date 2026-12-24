@@ -708,20 +708,29 @@ def launch_serve(plan: dict[str, Any]) -> int:
     plan_tpl = plan.get("chat_template_path") if plan.get("chat_template_path") is not None else plan.get("chat_template_file")
     plan_tpl_sha = plan.get("chat_template_sha256")
     env_tpl = exec_env.get("LLAMA_ARG_CHAT_TEMPLATE_FILE")
-    if plan_tpl is not None or plan_tpl_sha is not None or tpl_args or env_tpl is not None:
-        if plan_tpl_sha is not None and (not isinstance(plan_tpl_sha, str) or not hmac.compare_digest(plan_tpl_sha, QWEN3_CK_V1_TEMPLATE_SHA256)):
-            raise ServeSecurityError(f"chat_template_sha256 mismatch in serve plan: {plan_tpl_sha!r}")
-        if not tpl_args:
-            raise ServeSecurityError("serve plan missing --chat-template-file in argv")
-        tpl_val = tpl_args[0]
-        if plan_tpl is not None and tpl_val != str(plan_tpl):
-            raise ServeSecurityError(f"--chat-template-file mismatch: argv={tpl_val!r} != plan={plan_tpl!r}")
-        if env_tpl is not None and env_tpl != tpl_val:
-            raise ServeSecurityError(f"LLAMA_ARG_CHAT_TEMPLATE_FILE mismatch: env={env_tpl!r} != argv={tpl_val!r}")
-        try:
-            load_qwen3_ck_v1_template(Path(tpl_val), expected_sha256=QWEN3_CK_V1_TEMPLATE_SHA256)
-        except ChatTemplateIntegrityError as exc:
-            raise ServeSecurityError(f"launch_serve chat template verification failed: {exc}") from exc
+    if not isinstance(plan_tpl_sha, str) or not hmac.compare_digest(plan_tpl_sha, QWEN3_CK_V1_TEMPLATE_SHA256):
+        raise ServeSecurityError(f"chat_template_sha256 missing or mismatched in serve plan: {plan_tpl_sha!r}")
+    if not tpl_args:
+        raise ServeSecurityError("serve plan missing mandatory --chat-template-file in argv")
+    tpl_val = tpl_args[0]
+    if plan_tpl is None or tpl_val != str(plan_tpl):
+        raise ServeSecurityError(f"--chat-template-file mismatch: argv={tpl_val!r} != plan={plan_tpl!r}")
+    if env_tpl is not None and env_tpl != tpl_val:
+        raise ServeSecurityError(f"LLAMA_ARG_CHAT_TEMPLATE_FILE mismatch: env={env_tpl!r} != argv={tpl_val!r}")
+    tpl_p = Path(tpl_val)
+    try:
+        assert_no_symlink_components(tpl_p)
+        p_st = os.lstat(tpl_p.parent)
+        f_st = os.lstat(tpl_p)
+        if not stat.S_ISDIR(p_st.st_mode) or (p_st.st_mode & 0o022) != 0:
+            raise ServeSecurityError(f"chat template directory must not be group/world-writable: {tpl_p.parent}")
+        if (f_st.st_mode & 0o022) != 0:
+            raise ServeSecurityError(f"chat template file must not be group/world-writable: {tpl_p}")
+        if hasattr(os, "getuid") and (p_st.st_uid != os.getuid() or f_st.st_uid != os.getuid()):
+            raise ServeSecurityError(f"foreign-owned chat template path rejected: {tpl_p}")
+        load_qwen3_ck_v1_template(tpl_p, expected_sha256=QWEN3_CK_V1_TEMPLATE_SHA256)
+    except (ChatTemplateIntegrityError, ArtifactValidationError, OSError) as exc:
+        raise ServeSecurityError(f"launch_serve chat template verification failed: {exc}") from exc
     if "LLAMA_ARG_HOST" in exec_env:
         eh = exec_env["LLAMA_ARG_HOST"]
         if not ((allow_unix_host and eh == unix_host) or (is_strict_loopback_host(eh) and eh == host)):

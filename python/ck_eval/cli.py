@@ -200,6 +200,7 @@ def _cmd_drill_verify_receipts(args: argparse.Namespace) -> int:
         authorized_observer_pubkeys=frozenset(args.authorized_observer_pubkey),
         expected_drill_run_nonce=args.expected_nonce,
         max_age_seconds=args.max_age_seconds,
+        allow_historical_replay=args.allow_historical_replay,
     )
     _emit_json(sc.to_dict()); return 0 if sc.passed else 2
 
@@ -267,4 +268,5 @@ def register_subparsers(sub: argparse._SubParsersAction[Any]) -> None:
     dr_vr.add_argument("--trusted-drill-runner-pubkey", action="append", required=True); dr_vr.add_argument("--authorized-observer-pubkey", action="append", required=True)
     dr_vr.add_argument("--expected-nonce", default=None, help="Require bundle drill_run_nonce to match this fresh external run nonce")
     dr_vr.add_argument("--max-age-seconds", type=int, default=None, help="Require C-01 captured_at and bundle signed_at to be within this age window (seconds)")
+    dr_vr.add_argument("--allow-historical-replay", action="store_true", help="Explicit opt-in to verify archived historical drill bundles without live nonce/age bounds")
     dr_vr.set_defaults(func=_cmd_drill_verify_receipts)

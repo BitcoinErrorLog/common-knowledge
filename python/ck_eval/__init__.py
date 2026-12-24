@@ -14,7 +14,7 @@ from ck_eval.decontaminate import (
     get_bip39_word_to_idx, normalize_code_tokens, preview_scrub, scan_file_safe, scrub_text, winnow_fingerprints,
 )
 from ck_eval.drill import (
-    DrillConfig, DrillContractError, DrillScorecard, bind_drill_receipts, build_signed_fork_record,
+    DEFAULT_MAX_DRILL_AGE_SECONDS, DrillConfig, DrillContractError, DrillScorecard, bind_drill_receipts, build_signed_fork_record,
     build_signed_host_isolation_attestation, build_signed_operator_fork_approval,
     compute_c01_receipt_blake3, compute_host_isolation_attestation_blake3, generate_dnsmasq_config, generate_nftables_ruleset,
     generate_step0_script, parse_nft_blocked_sets, parse_nft_json_counters, verify_cold_cache_attestation,
@@ -35,7 +35,7 @@ from ck_eval.sandbox import (
 )
 
 __all__ = [
-    "BootstrapCI", "Budget", "DecontaminationIndex", "DrillConfig", "DrillContractError",
+    "BootstrapCI", "Budget", "DEFAULT_MAX_DRILL_AGE_SECONDS", "DecontaminationIndex", "DrillConfig", "DrillContractError",
     "DrillScorecard", "EvalGateError", "McNemarResult", "OracleManifest", "PowerPoint",
     "SandboxCommandPlan", "SandboxConfig", "SandboxExecutionReceipt", "SandboxSecurityError",
     "ScrubFinding", "SuiteManifestError", "bencode", "bind_drill_receipts", "build_sandbox_plan",

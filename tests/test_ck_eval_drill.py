@@ -181,7 +181,15 @@ def test_step0_host_isolation_enforces_full_dns_snapshot_daddr_sets_and_dynamic_
     assert parse_nft_json_counters(_nft_snapshot("output", "ck_output_blocked_v4", 5, ["198.51.100.10"], [], include_match=False)) == {}
 
     receipts, obs_pk = _valid_full_receipts(cfg)
-    sc = verify_drill_receipts(receipts, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk})
+    # Default verification fails closed on whole-bundle replay without live nonce/freshness or explicit historical opt-in.
+    sc_default = verify_drill_receipts(receipts, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk})
+    assert sc_default.passed is False and "freshness" in sc_default.errors
+
+    sc = verify_drill_receipts(
+        receipts, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk},
+        expected_drill_run_nonce=receipts["C-01"]["drill_run_nonce"], max_age_seconds=300,
+        now_micros=receipts["bundle_signature"]["signed_at"] + 10_000_000,
+    )
     assert sc.passed is True and all(sc.gates[g] is True for g in REQUIRED_GATES)
 
     host_iso = receipts["C-01"]["host_isolation_attestation"]
@@ -222,14 +230,14 @@ def test_c06_resolves_fork_lineage_verifies_blake3_and_cli_strict_bool(tmp_path:
     # OL17-7c: Missing/unresolvable fork_lineage ForkRecord URI MUST fail closed!
     no_lin = copy.deepcopy(receipts)
     no_lin["C-06"]["record_chain"]["lineage_records"] = {}
-    sc_no_lin = verify_drill_receipts(no_lin, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk})
+    sc_no_lin = verify_drill_receipts(no_lin, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}, allow_historical_replay=True)
     assert sc_no_lin.gates["C-06"] is False and any("unresolvable" in e for e in sc_no_lin.errors["C-06"])
 
     # OL17-7c: Tampered ancestor ForkRecord (digest/signature mismatch) MUST fail closed!
     bad_lin = copy.deepcopy(receipts)
     anc_uri = next(iter(bad_lin["C-06"]["record_chain"]["lineage_records"]))
     bad_lin["C-06"]["record_chain"]["lineage_records"][anc_uri]["rationale"] = "Tampered ancestor rationale"
-    sc_bad_lin = verify_drill_receipts(bad_lin, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk})
+    sc_bad_lin = verify_drill_receipts(bad_lin, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}, allow_historical_replay=True)
     assert sc_bad_lin.gates["C-06"] is False and any("digest" in e or "signature" in e or "payload_blake3" in e for e in sc_bad_lin.errors["C-06"])
 
     # OL17-7c: Validly signed ForkRecord whose fork_lineage fork_record_blake3 disagrees with resolved ancestor MUST fail closed!
@@ -241,16 +249,16 @@ def test_c06_resolves_fork_lineage_verifies_blake3_and_cli_strict_bool(tmp_path:
     fr_bad = _resign(fr_bad, fork_seed, fr_bad["signature"]["canonical_storage_path"])
     wrong_h["C-06"]["fork_record"] = fr_bad
     wrong_h["C-06"]["observer_approval"] = build_signed_operator_fork_approval(observer_seed_hex=obs_seed, fork_record=fr_bad, approved_at=1_797_779_100_000_000)
-    sc_wrong_h = verify_drill_receipts(wrong_h, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk})
+    sc_wrong_h = verify_drill_receipts(wrong_h, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}, allow_historical_replay=True)
     assert sc_wrong_h.gates["C-06"] is False and any("digest/URI mismatch" in e for e in sc_wrong_h.errors["C-06"])
 
     # Missing new_release or bad attestation resumed_steps (<20) MUST fail closed!
     no_rel = copy.deepcopy(receipts); no_rel["C-06"]["record_chain"].pop("new_release")
-    assert verify_drill_receipts(no_rel, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}).gates["C-06"] is False
+    assert verify_drill_receipts(no_rel, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}, allow_historical_replay=True).gates["C-06"] is False
 
     bad_steps = copy.deepcopy(receipts)
     bad_steps["C-06"]["record_chain"]["new_attestation"]["checks"]["continuation_test"]["resumed_steps"] = 5
-    assert verify_drill_receipts(bad_steps, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}).gates["C-06"] is False
+    assert verify_drill_receipts(bad_steps, config=cfg, trusted_drill_runner_pubkeys={RUNNER_PK}, authorized_observer_pubkeys={obs_pk}, allow_historical_replay=True).gates["C-06"] is False
 
     cfg_dict = {
         "orig_coordinator_ipv4": cfg.orig_coordinator_ipv4, "orig_homeserver_ipv4s": list(cfg.orig_homeserver_ipv4s),
@@ -263,5 +271,8 @@ def test_c06_resolves_fork_lineage_verifies_blake3_and_cli_strict_bool(tmp_path:
     ok_cp.write_text(json.dumps(cfg_dict))
     rp.write_text(json.dumps(receipts))
     assert ck_cli_main(["drill", "verify-receipts", "--config", str(bad_cp), "--receipts", str(rp), "--trusted-drill-runner-pubkey", RUNNER_PK, "--authorized-observer-pubkey", obs_pk]) == 2
-    assert ck_cli_main(["drill", "verify-receipts", "--config", str(ok_cp), "--receipts", str(rp), "--trusted-drill-runner-pubkey", RUNNER_PK, "--authorized-observer-pubkey", obs_pk]) == 0
+    assert ck_cli_main(["drill", "verify-receipts", "--config", str(ok_cp), "--receipts", str(rp), "--trusted-drill-runner-pubkey", RUNNER_PK, "--authorized-observer-pubkey", obs_pk]) == 2
+    bare_out = json.loads(capsys.readouterr().out)
+    assert bare_out["passed"] is False and "freshness" in bare_out["errors"]
+    assert ck_cli_main(["drill", "verify-receipts", "--config", str(ok_cp), "--receipts", str(rp), "--trusted-drill-runner-pubkey", RUNNER_PK, "--authorized-observer-pubkey", obs_pk, "--allow-historical-replay"]) == 0
     assert json.loads(capsys.readouterr().out)["passed"] is True

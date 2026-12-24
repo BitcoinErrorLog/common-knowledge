@@ -239,11 +239,14 @@ def evaluate_verifier_assertions(
         if (
             not isinstance(exp_rc, int)
             or isinstance(exp_rc, bool)
+            or exp_rc < 0
+            or exp_rc > 255
+            or exp_rc == 137
             or not isinstance(assertions_run, int)
             or isinstance(assertions_run, bool)
             or assertions_run < 1
         ):
-            raise ValueError("verifier_assertions.json requires integer expected_exit_code and assertions_run >= 1")
+            raise ValueError("verifier_assertions.json requires expected_exit_code in 0..255 (excluding reserved timeout 137) and assertions_run >= 1")
         ok = (candidate_rc == exp_rc)
         has_check = False
         if "required_files" in spec:

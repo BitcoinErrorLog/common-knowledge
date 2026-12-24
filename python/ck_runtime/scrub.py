@@ -60,9 +60,12 @@ _SCRUB01_CTOR_RE = re.compile(
     r"|(?:bytes\s*\.\s*fromhex|Buffer\s*\.\s*from)\s*\([^)\n]{32,200}\)"
 )
 _SCRUB01_RECOVERY_RE = re.compile(r"(?i)(?:sample_recovery\.key|recovery\.key|\S*\.pkarr\b)")
-_SCRUB01_HEX64_RE = re.compile(r"(?<![0-9a-fA-F])(?:0x)?([0-9a-fA-F]{64})(?![0-9a-fA-F])")
+_SCRUB01_MNEMONIC_HINT_RE = re.compile(
+    r"""(?i)(?:mnemonic|seed[\s_]*phrase|recovery[\s_]*phrase)\s*[:=]\s*["']?([a-z]+(?:\s+[a-z]+){11,23})["']?"""
+)
+_SCRUB01_HEX64_RE = re.compile(r"(?<![0-9a-fA-F])(?:0[xX])?([0-9a-fA-F]{64})(?![0-9a-fA-F])")
 _SCRUB01_KEY_IDENT_RE = re.compile(r"(?:(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9]+_)*|[a-z0-9](?=[A-Z]))(?:(?i:secret|priv(?:ate)?|seed|key(?:pair)?|signing|recovery|entropy|wallet)|(?i:sk)(?=$|[^A-Za-z]))")
-_KEY_BEFORE_HEX_RE = re.compile(r"[\"']?([A-Za-z0-9_.-]+)[\"']?\s*[:=(]\s*[\"']?(?:0x)?\Z")
+_KEY_BEFORE_HEX_RE = re.compile(r"[\"']?([A-Za-z0-9_.-]+)[\"']?\s*[:=(]\s*[\"']?(?:0[xX])?\Z")
 _DERIVED_RANGE_RE = re.compile(r"^([0-9A-F]{4,6})(?:\.\.([0-9A-F]{4,6}))?\s*;\s*Default_Ignorable_Code_Point\b")
 _SCRUB02_SESSION_RE = re.compile(r"(?<![a-z0-9])[ybndrfg8ejkmcpqxot1uwisza345h769]{52}:[A-Za-z0-9._~-]{8,}")
 _SCRUB02_SIGNUP_RE = re.compile(r"(?:\b(?=[A-Z0-9-]*[A-Z])(?=[A-Z0-9-]*[0-9])[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}\b)")
@@ -79,7 +82,7 @@ _SCRUB03_RE = re.compile(
     r"|(?i:\b[A-Z0-9_]*(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|API_KEY|API_SECRET|PRIVATE_TOKEN|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN)\s*[:=]\s*[\"']?[A-Za-z0-9/+_=.-]{10,}))"
 )
 _SCRUB03_ENV_RE = re.compile(
-    r"""(?mi)^[ \t]*(?:export\s+)?([A-Z0-9_]*(?:_PASSWORD|_PASSWD|_SECRET|_TOKEN|_API_KEY|_API_SECRET|_CREDENTIAL|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|AUTH_TOKEN))\s*[:=]\s*["']?([^\s"']{6,})["']?"""
+    r"""(?mi)^[ \t]*(?:export\s+)?([A-Z0-9_]*(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|API_KEY|API_SECRET|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|AUTH_TOKEN|PASSWORD|PASSWD|SECRET|CREDENTIAL|_TOKEN)|(?-i:TOKEN))\s*[:=]\s*["']?([^\s"']{6,})["']?"""
 )
 _SCRUB04_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 _SCRUB04_REJECT_RE = re.compile(r"(?:(?<!\w)\+[1-9]\d{9,14}\b|\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b)")
@@ -91,22 +94,22 @@ _SCRUB06_SHELL_RE = re.compile(r"(?i)(?:(?:curl|wget)\s+[^\n|]+\|\s*(?:ba)?sh\b|
 _SCRUB07_RESTRICTIVE_RE = re.compile(r"(?i)(?:\b(?:GPL|LGPL|AGPL|MPL|EPL|CDDL|SSPL|BUSL|GFDL|ODbL)-[0-9.]|\bCC-BY-(?:SA|NC|ND)-[0-9.]|\bAll\s+Rights\s+Reserved\b)")
 _SCRUB07_SPDX_DECL_RE = re.compile(r"(?im)(?:SPDX-License-Identifier\s*:\s*([^\r\n#*`]+)|[\"'](?:license|license_spdx|spdx)[\"']\s*:\s*[\"']([^\"']+)[\"'])")
 _SCRUB08_RE = re.compile(
-    r"(?i)[\"']?\b(?:(?:private|holdout|oracle|gold|reference|expected|secret|hidden|salted|unsalted)_)?(?:answer|output|solution|response|prompt|oracle|holdout)(?:_text)?_(?:sha256|sha512|blake3|hash|digest)\b[\"']?"
-    r"\s*[:=]\s*[\"']?([0-9a-f]{32,128})[\"']?"
+    r"(?i)[\"']?\b(?:(?:private|holdout|oracle|gold|reference|expected|secret|hidden|salted|unsalted)_)?(?:answer|output|solution|response|prompt|oracle|holdout)(?:_text)?_(?:sha1|sha256|sha384|sha512|blake3|md5|hash|digest)\b[\"']?"
+    r"\s*[:=]\s*[\"']?(?:0[xX])?([0-9a-f]{32,128})[\"']?"
 )
 _SCRUB08_KEY_RE = re.compile(
-    r"\b(?:answer|expected_output|private_answer|oracle_answer|holdout_answer|private_prompt|holdout_prompt|ground_truth)_(?:sha256|blake3|sha512|md5|hash|digest)\b",
+    r"\b(?:answer|expected_output|private_answer|oracle_answer|holdout_answer|private_prompt|holdout_prompt|ground_truth)_(?:sha1|sha256|sha384|sha512|blake3|md5|hash|digest)\b",
     re.I,
 )
-_HEX_TOKEN_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]{32,128})\b")
+_HEX_TOKEN_RE = re.compile(r"(?<![0-9a-fA-F])(?:0[xX])?([0-9a-fA-F]{32,128})(?![0-9a-fA-F])")
 _FROM_CHARCODE_RE = re.compile(r"""String\.fromCharCode\s*\(([0-9,\s]{1,512})\)""")
 _B64_CAND_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])([A-Za-z0-9+/_-]{4}(?:[A-Za-z0-9+/_-]|[\r\n]){12,}={0,2})(?![A-Za-z0-9+/_=-])")
-_HEX_CAND_RE = re.compile(r"(?<![0-9a-fA-F])(?:0x)?((?:[0-9a-fA-F]{2}){10,})(?![0-9a-fA-F])")
+_HEX_CAND_RE = re.compile(r"(?<![0-9a-fA-F])(?:0[xX])?((?:[0-9a-fA-F]{2}){10,})(?![0-9a-fA-F])")
 _HEX_ESCAPES_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\U[0-9a-fA-F]{8})+")
 _PCT_CAND_RE = re.compile(r"[^\s\"']*%[0-9a-fA-F]{2}[^\s\"']*")
-_BYTE_ARR_RE = re.compile(r"\[\s*(?:(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*,\s*){7,}(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*\]")
+_BYTE_ARR_RE = re.compile(r"\[\s*(?:(?:0[xX][0-9a-fA-F]{1,2}|\d{1,3})\s*,\s*){7,}(?:0[xX][0-9a-fA-F]{1,2}|\d{1,3})\s*\]")
 _WORD_RE = re.compile(r"\b[A-Za-z]+\b")
-_COLOCATED_SECRET_RES = (_SCRUB01_NSEC_RE, _SCRUB01_CTOR_RE, _SCRUB01_HEX64_RE, _SCRUB02_SESSION_RE, _SCRUB02_SIGNUP_RE, _SCRUB02_ADMIN_RE, _SCRUB02_CONN_RE, _SCRUB03_RE, _SCRUB03_ENV_RE, _SCRUB08_RE)
+_COLOCATED_SECRET_RES = (_SCRUB01_NSEC_RE, _SCRUB01_CTOR_RE, _SCRUB01_MNEMONIC_HINT_RE, _SCRUB01_HEX64_RE, _SCRUB02_SESSION_RE, _SCRUB02_SIGNUP_RE, _SCRUB02_ADMIN_RE, _SCRUB02_CONN_RE, _SCRUB03_RE, _SCRUB03_ENV_RE, _SCRUB08_RE)
 
 
 class ScrubContainmentError(ValueError):
@@ -583,7 +586,7 @@ def _build_collapsed_and_folded_view(text: str, deadline: float) -> str:
     extras.extend(s for s in js_rust_folded if len(s) >= 8)
     for m in _BYTE_ARR_RE.finditer(no_cmt):
         _check_deadline(deadline, "View 3 byte array")
-        vals = [int(tok, 0) for tok in re.findall(r"0x[0-9a-fA-F]{1,2}|\d{1,3}", m.group(0))]
+        vals = [int(tok, 0) for tok in re.findall(r"0[xX][0-9a-fA-F]{1,2}|\d{1,3}", m.group(0))]
         if all(0 <= v <= 255 for v in vals):
             dec = bytes(vals).decode("utf-8", errors="ignore")
             if dec.isprintable():
@@ -761,7 +764,7 @@ def _scan_view(
         findings.append(ScrubFinding(rel_file, rule, action, view_name, ln, detail, replacement=repl, excerpt=_redacted_excerpt(lines, ln, col, col + max(1, end - start), rule)))
 
     _check_deadline(deadline, f"{view_name}:SCRUB-01")
-    for rx, msg in ((_SCRUB01_NSEC_RE, "nsec private key"), (_SCRUB01_CTOR_RE, "raw private key constructor"), (_SCRUB01_RECOVERY_RE, "recovery key/.pkarr secret")):
+    for rx, msg in ((_SCRUB01_NSEC_RE, "nsec private key"), (_SCRUB01_CTOR_RE, "raw private key constructor"), (_SCRUB01_RECOVERY_RE, "recovery key/.pkarr secret"), (_SCRUB01_MNEMONIC_HINT_RE, "explicit mnemonic/seed phrase assignment")):
         for m in rx.finditer(text):
             _add("SCRUB-01", "reject", m.start(), m.end(), msg)
     for m in _SCRUB01_HEX64_RE.finditer(text):
@@ -883,6 +886,7 @@ def _build_private_digest_tables(
             priv_full[b3] = "BLAKE3"
             priv_full[s384] = "SHA-384"
             priv_full[s512] = "SHA-512"
+            priv_pref[s1[:32]] = "SHA-1"
             priv_pref[s256[:32]] = "SHA-256"
             priv_pref[b3[:32]] = "BLAKE3"
             priv_pref[s384[:32]] = "SHA-384"

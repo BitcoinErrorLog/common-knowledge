@@ -549,21 +549,22 @@ def evaluate_pure_cpu_host_oracle(
         raise SandboxSecurityError("invalid pure_cpu_oracle.json header or task_id binding")
     exp_rc = spec.get("expected_exit_code", 0)
     assertions_run = spec.get("assertions_run")
-    if not isinstance(exp_rc, int) or isinstance(exp_rc, bool) or not isinstance(assertions_run, int) or isinstance(assertions_run, bool) or assertions_run < 1:
-        raise SandboxSecurityError("pure_cpu_oracle.json requires integer expected_exit_code and assertions_run >= 1")
-
-    stdout_inspected = any(
-        k in spec for k in ("expected_stdout_sha256", "expected_stdout_blake3", "required_stdout_lines", "expected_json_fields")
-    )
-    if not stdout_inspected and "forbidden_stderr_substrings" not in spec:
-        raise SandboxSecurityError("pure_cpu_oracle.json must declare at least one deterministic output assertion")
+    if (
+        not isinstance(exp_rc, int)
+        or isinstance(exp_rc, bool)
+        or exp_rc < 0
+        or exp_rc > 255
+        or exp_rc == 137
+        or not isinstance(assertions_run, int)
+        or isinstance(assertions_run, bool)
+        or assertions_run < 1
+    ):
+        raise SandboxSecurityError("pure_cpu_oracle.json requires expected_exit_code in 0..255 (excluding reserved timeout 137) and assertions_run >= 1")
 
     has_check = False
     ok = (cand_rc == exp_rc)
-    # Fail closed on capture truncation so forbidden stderr or trailing stdout cannot be pushed past the capture cap.
-    if stderr_truncated:
-        ok = False
-    if stdout_truncated and stdout_inspected:
+    # Fail closed unconditionally on stdout or stderr capture truncation.
+    if stdout_truncated or stderr_truncated:
         ok = False
     if "expected_stdout_sha256" in spec:
         has_check = True
@@ -600,8 +601,9 @@ def evaluate_pure_cpu_host_oracle(
             )
     if "forbidden_stderr_substrings" in spec:
         forb = spec["forbidden_stderr_substrings"]
-        if not isinstance(forb, list) or not all(isinstance(x, str) for x in forb):
-            raise SandboxSecurityError("forbidden_stderr_substrings must be a list of strings")
+        if not isinstance(forb, list) or not forb or not all(isinstance(x, str) and x for x in forb):
+            raise SandboxSecurityError("forbidden_stderr_substrings must be a non-empty list of non-empty strings")
+        has_check = True
         err_txt = stderr_bytes.decode("utf-8", errors="replace")
         ok = ok and not any(sub in err_txt for sub in forb)
     if not has_check:
@@ -822,7 +824,7 @@ def execute_sandbox_plan(
                 run_errors.append("stdout_truncated")
             if stderr_trunc:
                 run_errors.append("stderr_truncated")
-            if cand_rc != 137 and not stderr_trunc:
+            if cand_rc != 137 and not stdout_trunc and not stderr_trunc:
                 if verifier_verdict_fn is not None:
                     if cand_rc == 0:
                         raw_verdict = verifier_verdict_fn(verdict_secret_hex, plan, cand_rc)
@@ -852,10 +854,7 @@ def execute_sandbox_plan(
                     host_oracle_res: tuple[bool, int] | None = None
                     try:
                         if pure_cpu_oracle_fn is not None:
-                            if stdout_trunc:
-                                host_oracle_res = (False, 1)
-                            else:
-                                host_oracle_res = pure_cpu_oracle_fn(config.oracle_dir, pre_oracle, patch_bytes, cand_rc, stdout_b, stderr_b)
+                            host_oracle_res = pure_cpu_oracle_fn(config.oracle_dir, pre_oracle, patch_bytes, cand_rc, stdout_b, stderr_b)
                         else:
                             host_oracle_res = evaluate_pure_cpu_host_oracle(
                                 oracle_dir=config.oracle_dir,
@@ -926,7 +925,7 @@ def execute_sandbox_plan(
                 cleanup_errors.append(f"stage_cleanup_failed: {exc}")
 
     ok_oracle, oracle_errs = verify_oracle_integrity(config.oracle_dir, pre_oracle)
-    should_verify_verdict = executed_in_cand and cand_rc != 137 and not stderr_trunc and ver_rc == 0 and (raw_verdict is not None or cand_rc == 0)
+    should_verify_verdict = executed_in_cand and cand_rc != 137 and not stdout_trunc and not stderr_trunc and ver_rc == 0 and (raw_verdict is not None or cand_rc == 0)
     verdict_ok, assertions_run, v_err = (
         verify_authenticated_verdict(
             raw_verdict,
@@ -945,7 +944,7 @@ def execute_sandbox_plan(
         ("hard_fail", False) if not (verified_by_ver and executed_in_cand) else
         ("timeout", False) if cand_rc == 137 else
         ("cleanup_failed", False) if not cleanup_ok else
-        ("pass", True) if (ver_rc == 0 and verdict_ok and not stderr_trunc and (verifier_verdict_fn is None or cand_rc == 0)) else ("hard_fail", False)
+        ("pass", True) if (ver_rc == 0 and verdict_ok and not stdout_trunc and not stderr_trunc and (verifier_verdict_fn is None or cand_rc == 0)) else ("hard_fail", False)
     )
     salt = secrets.token_hex(16)
     return sign_sandbox_receipt({
@@ -1046,7 +1045,7 @@ def evaluate_synthetic_batch(
         if rec["oracle_tamper"] or rec["verdict"] == "oracle_tamper":
             q_rows.append({"example_id": eid, "task_spec_id": spec_id, "reason": "oracle_tamper"})
             _log(eid, spec_id, "quarantined", "oracle_tamper"); continue
-        if not (rec["passed"] and rec["cleanup_ok"] and rec["assertions_run"] >= 1 and rec["verifier_exit_code"] == 0 and rec["candidate_exit_code"] == 0 and rec["verdict"] == "pass"):
+        if not (rec["passed"] and rec["cleanup_ok"] and rec["assertions_run"] >= 1 and rec["verifier_exit_code"] == 0 and 0 <= rec["candidate_exit_code"] <= 255 and rec["candidate_exit_code"] != 137 and rec["verdict"] == "pass"):
             qr = "case_c_conflict" if (pos_tags > 0 or author_ok) else "verifier_fail"
             q_rows.append({"example_id": eid, "task_spec_id": spec_id, "reason": qr, "positive_tags_ignored": pos_tags, "author_approved_ignored": author_ok})
             _log(eid, spec_id, "quarantined", qr); continue

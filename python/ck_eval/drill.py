@@ -81,6 +81,7 @@ _BUNDLE_SIG_KEYS: frozenset[str] = frozenset({
 })
 _BOUND_GATES: tuple[str, ...] = ("C-02", "C-03", "C-04", "C-05", "C-06", "C-07")
 MAX_FUTURE_SKEW_MICROS: int = 60 * 1_000_000
+DEFAULT_MAX_DRILL_AGE_SECONDS: int = 86_400
 
 
 class DrillContractError(ValueError):
@@ -916,8 +917,9 @@ def verify_drill_receipts(
     expected_drill_run_nonce: str | None = None,
     max_age_seconds: int | None = None,
     now_micros: int | None = None,
+    allow_historical_replay: bool = False,
 ) -> DrillScorecard:
-    """Fail-closed Track C C-01..C-07 verifier enforcing signed C-01 outer claims, mandatory bundle_signature, nonce/freshness, and per-gate Ed25519 signatures."""
+    """Fail-closed Track C C-01..C-07 verifier enforcing signed C-01 outer claims, mandatory bundle_signature, live nonce/freshness by default, and per-gate Ed25519 signatures."""
     if not isinstance(receipts, Mapping):
         return DrillScorecard(False, {g: False for g in REQUIRED_GATES}, {"root": ["receipts must be an object"]})
     try:
@@ -1011,8 +1013,9 @@ def verify_drill_receipts(
             bundle_errs.append("bundle_signature: drill_run_nonce mismatch")
             return
         s_at = bsig.get("signed_at")
-        if not _is_int(s_at) or cap_at is None or s_at < cap_at:
-            bundle_errs.append("bundle_signature: signed_at must be integer >= C-01 captured_at")
+        c1_rec = c1_state["c1_recorded_at"]
+        if not _is_int(s_at) or cap_at is None or s_at < cap_at or (c1_rec is not None and s_at < c1_rec):
+            bundle_errs.append("bundle_signature: signed_at must be integer >= C-01 captured_at and recorded_at")
             return
         gdigs = bsig.get("gate_digests")
         if not isinstance(gdigs, Mapping) or set(gdigs.keys()) != set(REQUIRED_GATES):
@@ -1136,28 +1139,43 @@ def verify_drill_receipts(
     for gid, fn in (("C-02", _c2), ("C-03", _c3), ("C-04", _c4), ("C-05", _c5), ("C-06", _c6), ("C-07", _c7)):
         _run_gate(gid, fn)
 
-    if expected_drill_run_nonce is not None:
-        if not isinstance(expected_drill_run_nonce, str) or not _DRILL_NONCE_RE.match(expected_drill_run_nonce):
-            freshness_errs.append("expected_drill_run_nonce must be 32..128 lowercase hex characters")
-        elif c1_state["nonce"] is None or not hmac.compare_digest(c1_state["nonce"], expected_drill_run_nonce):
-            freshness_errs.append("drill_run_nonce does not match expected_drill_run_nonce (replay rejected)")
+    if not isinstance(allow_historical_replay, bool):
+        freshness_errs.append("allow_historical_replay must be a boolean")
+        hist_opt_in = False
+    else:
+        hist_opt_in = allow_historical_replay
 
-    if max_age_seconds is not None:
-        if not _is_int(max_age_seconds) or max_age_seconds < 0:
+    if expected_drill_run_nonce is None:
+        if not hist_opt_in:
+            freshness_errs.append(
+                "missing expected_drill_run_nonce (pass expected_drill_run_nonce or explicit allow_historical_replay=True for static historical fixtures)"
+            )
+    elif not isinstance(expected_drill_run_nonce, str) or not _DRILL_NONCE_RE.match(expected_drill_run_nonce):
+        freshness_errs.append("expected_drill_run_nonce must be 32..128 lowercase hex characters")
+    elif c1_state["nonce"] is None or not hmac.compare_digest(c1_state["nonce"], expected_drill_run_nonce):
+        freshness_errs.append("drill_run_nonce does not match expected_drill_run_nonce (replay rejected)")
+
+    effective_max_age = (
+        (DEFAULT_MAX_DRILL_AGE_SECONDS if max_age_seconds is None else max_age_seconds)
+        if not hist_opt_in
+        else max_age_seconds
+    )
+    if effective_max_age is not None:
+        if not _is_int(effective_max_age) or effective_max_age < 0:
             freshness_errs.append("max_age_seconds must be a non-negative integer")
         else:
             ref_now = int(time.time() * 1_000_000) if now_micros is None else now_micros
             if not _is_int(ref_now) or ref_now < MIN_TIMESTAMP_MICROS:
                 freshness_errs.append("now_micros must be a valid Unix microsecond timestamp")
             else:
-                max_age_us = max_age_seconds * 1_000_000
+                max_age_us = effective_max_age * 1_000_000
                 cap_at = c1_state["captured_at"]
                 if cap_at is None or (ref_now - cap_at) > max_age_us:
-                    freshness_errs.append(f"C-01 captured_at exceeds max_age_seconds={max_age_seconds} (stale bundle rejected)")
+                    freshness_errs.append(f"C-01 captured_at exceeds max_age_seconds={effective_max_age} (stale bundle rejected)")
                 elif cap_at > ref_now + MAX_FUTURE_SKEW_MICROS:
                     freshness_errs.append("C-01 captured_at exceeds future clock-skew tolerance (60s)")
                 if bundle_signed_at is None or (ref_now - bundle_signed_at) > max_age_us:
-                    freshness_errs.append(f"bundle_signature.signed_at exceeds max_age_seconds={max_age_seconds} (stale bundle rejected)")
+                    freshness_errs.append(f"bundle_signature.signed_at exceeds max_age_seconds={effective_max_age} (stale bundle rejected)")
                 elif bundle_signed_at > ref_now + MAX_FUTURE_SKEW_MICROS:
                     freshness_errs.append("bundle_signature.signed_at exceeds future clock-skew tolerance (60s)")
 

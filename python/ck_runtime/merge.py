@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import contextlib, ctypes, json, math, os, re, sys
+import contextlib, json, math, os, re, sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
@@ -78,46 +78,12 @@ def _probe_numpy_blas_backend_name() -> str:
     return "unknown"
 
 
-def _probe_openblas_single_thread() -> tuple[bool, str]:
-    """Probe OpenBLAS active thread count using literal CDLL names when threadpoolctl is absent."""
-    backend = _probe_numpy_blas_backend_name()
-    if "openblas" not in backend:
-        # Apple Accelerate (vecLib), MKL, BLIS, or unknown BLAS cannot be proven single-threaded post-import without threadpoolctl.
-        return False, f"backend={backend}"
-    loaded: list[tuple[str, Any]] = []
-    try:
-        loaded.append(("libopenblas.so.0", ctypes.CDLL("libopenblas.so.0")))
-    except OSError:
-        pass
-    if not loaded:
-        try:
-            loaded.append(("libopenblas.so", ctypes.CDLL("libopenblas.so")))
-        except OSError:
-            pass
-    if not loaded:
-        try:
-            loaded.append(("libopenblas.dylib", ctypes.CDLL("libopenblas.dylib")))
-        except OSError:
-            pass
-    for lib_name, lib in loaded:
-        fn = getattr(lib, "openblas_get_num_threads", None)
-        if fn is None:
-            continue
-        try:
-            fn.restype = ctypes.c_int
-            threads = int(fn())
-            return (threads == 1), f"{lib_name}:openblas_get_num_threads={threads}"
-        except Exception:
-            continue
-    return False, f"backend={backend}:openblas_get_num_threads_unavailable"
-
-
 def verify_single_thread_blas(
     *,
     check_preimport: bool = True,
     _threadpoolctl_clamped: bool = False,
 ) -> dict[str, Any]:
-    """Verify deterministic single-thread BLAS env vars, optional threadpoolctl/OpenBLAS pools, and loaded Torch settings."""
+    """Verify deterministic single-thread BLAS env vars, threadpoolctl BLAS pools, and loaded Torch settings."""
     env_snapshot: dict[str, str | None] = {}
     for var in SINGLE_THREAD_BLAS_ENV_VARS:
         val = os.environ.get(var)
@@ -125,6 +91,7 @@ def verify_single_thread_blas(
         if val != "1":
             raise MergeConfigError(f"deterministic merge requires {var}=1, got {val!r}")
 
+    backend = _probe_numpy_blas_backend_name()
     tpctl = _load_threadpoolctl()
     tpctl_active = tpctl is not None
     tpctl_proven_single = False
@@ -133,11 +100,22 @@ def verify_single_thread_blas(
         bad_pools = [
             f"{p.get('internal_api', p.get('user_api', 'blas'))}={p.get('num_threads')}"
             for p in infos
-            if p.get("num_threads") != 1
+            if not (
+                isinstance(p.get("num_threads"), int)
+                and not isinstance(p.get("num_threads"), bool)
+                and p.get("num_threads") == 1
+            )
         ]
         if bad_pools:
             raise MergeConfigError(f"active BLAS/OpenMP threadpool exceeds 1 thread: {', '.join(bad_pools)}")
-        tpctl_proven_single = bool(infos)
+        blas_pools = [p for p in infos if p.get("user_api") == "blas"]
+        uncontrollable_backend = ("accelerate" in backend) or ("veclib" in backend) or (backend == "unknown")
+        backend_matched = True
+        for expected_api in ("openblas", "mkl", "blis"):
+            if expected_api in backend:
+                backend_matched = any(str(p.get("internal_api", "")).lower() == expected_api for p in blas_pools)
+                break
+        tpctl_proven_single = (not uncontrollable_backend) and bool(blas_pools) and backend_matched
 
     runtime_probe = "env_pinned_preimport"
     if check_preimport and _NUMPY_IMPORTED_BEFORE_CK_RUNTIME:
@@ -149,15 +127,13 @@ def verify_single_thread_blas(
             elif tpctl_proven_single:
                 runtime_probe = "threadpoolctl_verified"
             else:
-                ok_ob, ob_detail = _probe_openblas_single_thread()
-                if not ok_ob:
-                    mods = ",".join(_PREIMPORT_BLAS_MODULES) or "numpy"
-                    raise MergeConfigError(
-                        f"{mods} was imported before single-thread BLAS pinning with unset/non-1 env {bad_pre!r} "
-                        f"and active library thread count could not be proven == 1 ({ob_detail}); "
-                        "set all 6 BLAS thread env vars to 1 before importing numpy/scipy or install threadpoolctl"
-                    )
-                runtime_probe = ob_detail
+                mods = ",".join(_PREIMPORT_BLAS_MODULES) or "numpy"
+                raise MergeConfigError(
+                    f"{mods} was imported before single-thread BLAS pinning with unset/non-1 env {bad_pre!r} "
+                    f"and active BLAS threadpool could not be proven == 1 via threadpoolctl (backend={backend}); "
+                    "set all 6 BLAS thread env vars to 1 before importing numpy/scipy "
+                    "or use deterministic_single_thread_blas() with threadpoolctl on OpenBLAS/MKL/BLIS"
+                )
 
     torch_mod = sys.modules.get("torch")
     torch_threads: int | None = None

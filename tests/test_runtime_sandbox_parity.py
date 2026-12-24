@@ -433,14 +433,16 @@ def test_serve_seatbelt_zero_outbound_and_live_socket_isolation(tmp_path: Path, 
     monkeypatch.undo()
 
     # Positive controls for valid Linux bwrap and unshare launch_serve plans (mirroring detect_egress_wrapper output).
+    tpl_path, tpl_sha = ensure_pinned_chat_template(tmp_path / "ck_tpl")
+    tpl_meta = {"chat_template_path": str(tpl_path), "chat_template_sha256": tpl_sha}
     seen_runs: list[list[str]] = []
     monkeypatch.setattr(serve_mod.subprocess, "run", lambda argv, **kw: (seen_runs.append(list(argv)), type("P", (), {"returncode": 0})())[1])
-    bw_ok_argv = ["/usr/bin/bwrap", "--unshare-net", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--ro-bind", "/usr", "/usr", "--bind", str(tmp_path), str(tmp_path), "--die-with-parent", "--", sys.executable, "--host", "127.0.0.1", "--port", "8787"]
-    un_ok_argv = ["/usr/bin/unshare", "-r", "-n", "-m", "-p", "-f", "--kill-child=SIGKILL", "--mount-proc", "--", "/bin/sh", "-c", serve_mod._UNSHARE_MOUNT_CMD_RUN_TMP, "--", sys.executable, "--host", "127.0.0.1", "--port", "8787"]
-    un_direct_argv = ["/usr/bin/unshare", "-rnmpf", "--mount-proc", "--", sys.executable, "--host", "127.0.0.1", "--port", "8787"]
-    assert launch_serve({**bw_base, "_exec_argv": bw_ok_argv}) == 0
-    assert launch_serve({**un_base, "_exec_argv": un_ok_argv}) == 0
-    assert launch_serve({**un_base, "_exec_argv": un_direct_argv}) == 0
+    bw_ok_argv = ["/usr/bin/bwrap", "--unshare-net", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--ro-bind", "/usr", "/usr", "--bind", str(tmp_path), str(tmp_path), "--die-with-parent", "--", sys.executable, "--host", "127.0.0.1", "--port", "8787", "--chat-template-file", str(tpl_path)]
+    un_ok_argv = ["/usr/bin/unshare", "-r", "-n", "-m", "-p", "-f", "--kill-child=SIGKILL", "--mount-proc", "--", "/bin/sh", "-c", serve_mod._UNSHARE_MOUNT_CMD_RUN_TMP, "--", sys.executable, "--host", "127.0.0.1", "--port", "8787", "--chat-template-file", str(tpl_path)]
+    un_direct_argv = ["/usr/bin/unshare", "-rnmpf", "--mount-proc", "--", sys.executable, "--host", "127.0.0.1", "--port", "8787", "--chat-template-file", str(tpl_path)]
+    assert launch_serve({**bw_base, **tpl_meta, "_exec_argv": bw_ok_argv}) == 0
+    assert launch_serve({**un_base, **tpl_meta, "_exec_argv": un_ok_argv}) == 0
+    assert launch_serve({**un_base, **tpl_meta, "_exec_argv": un_direct_argv}) == 0
     assert seen_runs == [bw_ok_argv, un_ok_argv, un_direct_argv]
     monkeypatch.undo()
 
@@ -497,7 +499,8 @@ def test_serve_seatbelt_zero_outbound_and_live_socket_isolation(tmp_path: Path, 
             assert launch_serve({
                 "egress_isolated": True, "egress_isolation_kind": "sandbox-exec",
                 "host": "127.0.0.1", "port": 8787, "_llama_bin": sys.executable,
-                "_exec_argv": [sb, "-p", MACOS_SANDBOX_PROFILE, sys.executable, "-c", live_probe, str(lo_probe_port)],
+                **tpl_meta,
+                "_exec_argv": [sb, "-p", MACOS_SANDBOX_PROFILE, sys.executable, "-c", live_probe, str(lo_probe_port), "--chat-template-file", str(tpl_path)],
                 "_exec_env": {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
             }) == 0
         finally:

@@ -68,8 +68,8 @@ _CSTYLE_TOK_RE = re.compile(
     r"""|(?P<op>===|!==|==|!=|<=|>=|=>|->|::|\.\.\.|\.\.=|\.\.|&&|\|\||<<|>>|\+=|-=|\*=|/=|[{}()\[\].,;:+\-*/%&|^~!<>?=@#])""",
 )
 _B64_CHUNK_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])(?:[A-Za-z0-9+/_-]{4}[\r\n]*){3,}[A-Za-z0-9+/_=-]{0,4}(?![A-Za-z0-9+/_=-])")
-_HEX_CHUNK_RE = re.compile(r"(?<![0-9a-fA-F])(?:0x)?([0-9a-fA-F]{16,})(?![0-9a-fA-F])")
-_HEX_BYTE_ARRAY_RE = re.compile(r"(?:0x[0-9a-fA-F]{2}\s*,\s*){5,}0x[0-9a-fA-F]{2}")
+_HEX_CHUNK_RE = re.compile(r"(?<![0-9a-fA-F])(?:0[xX])?([0-9a-fA-F]{16,})(?![0-9a-fA-F])")
+_HEX_BYTE_ARRAY_RE = re.compile(r"(?:0[xX][0-9a-fA-F]{2}\s*,\s*){5,}0[xX][0-9a-fA-F]{2}")
 _PCT_ENCODED_RE = re.compile(r"(?:[A-Za-z0-9._~-]*%[0-9a-fA-F]{2}[A-Za-z0-9._~%-]*)+")
 _JS_STR_CONCAT_RE = re.compile(r"""(["'])((?:\\.|[^\\])*?)\1\s*\+\s*(["'])((?:\\.|[^\\])*?)\3""")
 _JS_TEMPLATE_RE, _JS_TEMPLATE_INTERP_RE = re.compile(r"""`((?:\\.|[^`\\])*)`"""), re.compile(r"""\$\{\s*(["'])((?:\\.|[^\\])*?)\1\s*\}""")
@@ -301,7 +301,7 @@ def _decode_inline_once(text: str, budget: Budget | None = None) -> list[tuple[s
     if _HEX_BYTE_ARRAY_RE.search(text):
         def _sub_ba(m: re.Match[str]) -> str:
             try:
-                dec = bytes(int(h, 16) for h in re.findall(r"0x([0-9a-fA-F]{2})", m.group(0))).decode("utf-8", errors="strict")
+                dec = bytes(int(h, 16) for h in re.findall(r"0[xX]([0-9a-fA-F]{2})", m.group(0))).decode("utf-8", errors="strict")
                 return '"' + dec + '"' if all(c.isprintable() or c in "\r\n\t" for c in dec) else m.group(0)
             except UnicodeDecodeError:
                 return m.group(0)
