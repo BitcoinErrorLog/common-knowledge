@@ -181,21 +181,23 @@ def build_session_settings(v: dict[str, Any]) -> dict[str, Any]:
     # Enforce common-knowledge-runtime-p2p.md:277 in C++ peer_connection::incoming_request
     # by choking all peers (unchoke_slots_limit=0, num_optimistic_unchoke_slots=0, max_uploads=0),
     # disabling BEP 6 allowed-fast blocks (allowed_fast_set_size=0, suggest_mode=0), disabling
-    # incoming listeners, capping upload_rate_limit=1 B/s (0 means unlimited in libtorrent), and
-    # fail-closing on any non-zero total_payload_upload or num_uploads.
+    # incoming TCP/uTP listeners while keeping an ephemeral outbound interface ("0.0.0.0:0") and
+    # uncapped control-frame rate ("upload_rate_limit": 0) so libtorrent 2.0 can open outbound
+    # connect_peer sockets and send Request frames, and fail-closing on any non-zero
+    # total_payload_upload or num_uploads.
     return {
         "enable_dht": False,
         "enable_upnp": False,
         "enable_natpmp": False,
         "enable_lsd": False,
         "anonymous_mode": True,
-        "listen_interfaces": v["listen_interfaces"] if sm else "",
+        "listen_interfaces": v["listen_interfaces"] if sm else "0.0.0.0:0",
         "unchoke_slots_limit": v["unchoke_slots_limit"] if sm else 0,
         "num_optimistic_unchoke_slots": 1 if sm else 0,
         "allowed_fast_set_size": 5 if sm else 0,
         "suggest_mode": 0,
         "active_seeds": 64 if sm else 0,
-        "upload_rate_limit": max(1024, v["max_upload_kib_s"] * 1024) if sm else 1,
+        "upload_rate_limit": max(1024, v["max_upload_kib_s"] * 1024) if sm else 0,
         "choking_algorithm": 0,
         "seed_choking_algorithm": 1,
         "connections_limit": v["max_connections"],
@@ -278,6 +280,9 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, _on_stop)
 
     ses = lt.session(settings)
+    if ses.is_dht_running():
+        print("ERROR: libtorrent DHT running in isolated worker", file=sys.stderr)
+        return 2
     ti = lt.torrent_info(str(args.torrent))
     ih = ti.info_hashes()
     if not ih.has_v2() or ih.has_v1() or str(ih.v2).lower() != validated["btih_v2"]:
@@ -289,27 +294,35 @@ def main(argv: list[str] | None = None) -> int:
         ti.set_web_seeds([])
     atp = lt.add_torrent_params()
     atp.ti, atp.save_path = ti, str(args.dir)
+    if hasattr(lt, "torrent_flags") and hasattr(lt.torrent_flags, "disable_pex"):
+        atp.flags |= lt.torrent_flags.disable_pex
     if args.zero_upload:
         atp.flags &= ~(
             lt.torrent_flags.seed_mode
             | lt.torrent_flags.upload_mode
             | lt.torrent_flags.share_mode
             | lt.torrent_flags.auto_managed
+            | lt.torrent_flags.paused
         )
         atp.max_uploads = 0
-        atp.upload_limit = 1
+        atp.upload_limit = 0
     handle = ses.add_torrent(atp)
     if hasattr(handle, "replace_trackers"):
         handle.replace_trackers([])
     if args.zero_upload:
         handle.set_max_uploads(0)
-        handle.set_upload_limit(1)
+        handle.set_upload_limit(0)
     for ip, port in validated["injected_peers"]:
         handle.connect_peer((ip, port))
     started = time.monotonic()
     while not stop:
         st = handle.status()
         if args.zero_upload:
+            if ses.is_dht_running():
+                handle.pause()
+                ses.remove_torrent(handle)
+                print("ERROR: libtorrent DHT enabled at runtime", file=sys.stderr)
+                return 2
             if st.total_payload_upload > 0 or getattr(st, "num_uploads", 0) > 0:
                 handle.pause()
                 ses.remove_torrent(handle)
@@ -318,7 +331,14 @@ def main(argv: list[str] | None = None) -> int:
             if st.is_seeding:
                 handle.pause()
                 ses.remove_torrent(handle)
-                print(json.dumps({"ok": True, "mode": "zero-upload", "btih_v2": validated["btih_v2"], "bytes": st.total_done}))
+                print(json.dumps({
+                    "ok": True,
+                    "mode": "zero-upload",
+                    "btih_v2": validated["btih_v2"],
+                    "bytes": int(st.total_done),
+                    "dht_running": bool(ses.is_dht_running()),
+                    "total_payload_upload": int(st.total_payload_upload),
+                }))
                 return 0
             if args.timeout_secs > 0 and (time.monotonic() - started) > args.timeout_secs:
                 handle.pause()

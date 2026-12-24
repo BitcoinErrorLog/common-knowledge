@@ -4,15 +4,195 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io, process::ExitCode};
 
+use ck_core::jcs::{parse_strict_ijson, JsonValue};
+use ck_fsm::fsm::{
+    select_auto_fork_candidate_with_domains, ComputeAction, CredibleExitFsm, ForkCandidate,
+    FsmConfig, PaykitAction, RetrievedBundleSource, SeedingAction, SignedFollowEdge,
+    SignedPkarrHomeserverProof, TickInputs, VerifiedAutoForkEndorsement, VerifiedLocatorRetrieval,
+    VerifiedWotGraph,
+};
 use ck_fsm::rwe::*;
+
+fn eval_fork_quorum(inp_path: &str) -> Result<(), String> {
+    let raw = fs::read(inp_path).map_err(es)?;
+    let doc = parse_strict_ijson(&raw).map_err(es)?;
+    let sv: serde_json::Value = serde_json::from_slice(&raw).map_err(es)?;
+    let st: PrivateFsmState = serde_json::from_value(sv["state"].clone()).map_err(es)?;
+    let gu = |k| sv[k].as_u64().ok_or(k);
+    let now = gu("now_unix_us")?;
+    let min_sc = u32::try_from(gu("min_score")?).map_err(|_| "min_score overflow")?;
+    let min_d = usize::try_from(gu("min_distinct_domains")?).map_err(|_| "min_d overflow")?;
+    let min_d_u32 = u32::try_from(min_d).map_err(|_| "min_d overflow")?;
+    if min_sc == 0 || min_d == 0 {
+        return Err("quorum thresholds must be >= 1".into());
+    }
+    let furi = sv["fork_fetched_uri"].as_str().ok_or("furi")?;
+    let tri = |k| -> Result<(&JsonValue, &JsonValue, &JsonValue), String> {
+        let v = doc.get(k).ok_or(k)?;
+        Ok((
+            v.get("project").ok_or("p")?,
+            v.get("experiment").ok_or("e")?,
+            v.get("checkpoint").ok_or("c")?,
+        ))
+    };
+    let (fr, (pp, pe, pc), (np, ne, nc)) = (
+        doc.get("fork_record").ok_or("f")?,
+        tri("parent")?,
+        tri("next")?,
+    );
+    let mk_r = |cp, locs, k: &str| {
+        let s = |f| sv[k][f].as_str().ok_or(f);
+        let (ih, bd, hu, hd) = (
+            s("bep52_infohash_v2")?,
+            s("bep52_dir")?,
+            s("https_url")?,
+            s("https_dir")?,
+        );
+        let bs = RetrievedBundleSource::StagedDir(Path::new(bd));
+        let hs = RetrievedBundleSource::StagedDir(Path::new(hd));
+        VerifiedLocatorRetrieval::verify_from_retrieved_bundles(
+            cp,
+            locs,
+            (ih, bs),
+            (hu, hs),
+            Some(now),
+        )
+        .map_err(es)
+    };
+    let inh_l = fr
+        .get("inherited_checkpoint_locators")
+        .and_then(JsonValue::as_array)
+        .ok_or("il")?;
+    let (inh_r, new_r) = (
+        mk_r(pc, Some(inh_l), "inherited_retrieval")?,
+        mk_r(nc, None, "new_retrieval")?,
+    );
+    let ss = |v: &serde_json::Value| -> Result<HashSet<String>, String> {
+        v.as_array()
+            .ok_or("arr")?
+            .iter()
+            .map(|x| x.as_str().map(str::to_owned).ok_or_else(|| "str".into()))
+            .collect()
+    };
+    let (hop1, muted) = (ss(&sv["wot"]["hop1_follows"])?, ss(&sv["wot"]["muted"])?);
+    let edges: Vec<_> = sv["wot"]["hop2_edges"]
+        .as_array()
+        .ok_or("edges")?
+        .iter()
+        .map(|e| {
+            Ok::<_, String>(SignedFollowEdge {
+                follower_pubkey: e["follower_pubkey"].as_str().ok_or("fp")?.into(),
+                followee_pubkey: e["followee_pubkey"].as_str().ok_or("fe")?.into(),
+                sig_b64url: e["sig_b64url"].as_str().ok_or("sg")?.into(),
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let wot = VerifiedWotGraph::new(
+        sv["wot"]["local_pubkey"].as_str().ok_or("lp")?,
+        hop1,
+        &edges,
+        muted.clone(),
+    )
+    .map_err(es)?;
+    let f64s = |v: &serde_json::Value| -> Result<Vec<f64>, String> {
+        v.as_array()
+            .ok_or("loss")?
+            .iter()
+            .map(|x| {
+                x.as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| "bad loss".into())
+            })
+            .collect()
+    };
+    let mut ends = Vec::new();
+    for (ij, iv) in doc
+        .get("endorsements")
+        .and_then(JsonValue::as_array)
+        .ok_or("ends")?
+        .iter()
+        .zip(sv["endorsements"].as_array().ok_or("ends")?)
+    {
+        let sig: [u8; 64] = hex::decode(iv["pkarr_sig_hex"].as_str().ok_or("ps")?)
+            .map_err(es)?
+            .try_into()
+            .map_err(|_| "sig64")?;
+        let prf = SignedPkarrHomeserverProof {
+            seq_us: iv["pkarr_seq_us"].as_u64().ok_or("pq")?,
+            dns_packet: hex::decode(iv["pkarr_dns_hex"].as_str().ok_or("pd")?).map_err(es)?,
+            sig,
+        };
+        let (lr, lp) = (f64s(&iv["loss_ref"])?, f64s(&iv["loss_repro"])?);
+        ends.push(
+            VerifiedAutoForkEndorsement::verify(
+                ij.get("record").ok_or("rec")?,
+                iv["fetched_uri"].as_str(),
+                &wot,
+                &prf,
+                Some((&lr, &lp)),
+                Some(now),
+            )
+            .map_err(es)?,
+        );
+    }
+    let mr: HashSet<&str> = muted.iter().map(String::as_str).collect();
+    let cand = ForkCandidate {
+        fork_record: fr,
+        fork_fetched_uri: Some(furi),
+        parent: (pp, pe, pc),
+        next: (np, ne, nc),
+        inherited_retrieval: inh_r,
+        new_checkpoint_retrieval: new_r,
+        endorsements: ends,
+    };
+    let (vt, dp) = select_auto_fork_candidate_with_domains(
+        &st,
+        ("auto_follow_quorum", min_sc, min_d, Some(now)),
+        &[cand],
+        &mr,
+    )
+    .ok_or("auto-fork quorum rejected")?;
+    let mut fsm = CredibleExitFsm::new(
+        st,
+        FsmConfig {
+            auto_fork_quorum: true,
+            min_wot_attestations_m: min_d_u32,
+            ..FsmConfig::default()
+        },
+    )
+    .map_err(es)?;
+    let ti = TickInputs {
+        now_unix_ms: now / 1_000,
+        license_clean: true,
+        format_safe: true,
+        independent_mirrors: 3,
+        wot_attestations: u32::try_from(dp).map_err(|_| "dp overflow")?,
+        auto_fork_ready: Some(vt),
+        ..TickInputs::default()
+    };
+    let acts = fsm.tick(&ti).map_err(es)?;
+    if acts
+        != (
+            ComputeAction::SwitchToFork,
+            PaykitAction::EmitAllowanceEnd,
+            SeedingAction::SeedExitAndFork,
+        )
+        || fsm.state.fsm_state != "FORKED"
+    {
+        return Err(format!("FSM tick failed: {}", fsm.state.fsm_state));
+    }
+    println!("{}", serde_json::to_string(&fsm.state).map_err(es)?);
+    Ok(())
+}
 
 fn main() -> ExitCode {
     let a: Vec<String> = env::args().skip(1).collect();
     if a.is_empty() || matches!(a[0].as_str(), "--help" | "-h") {
-        println!("Usage: ck-fsm fsm <validate-state|seal|open|check-grant|init-grant-state|revoke-grant|authorize-req>");
+        println!("Usage: ck-fsm fsm <validate-state|seal|open|check-grant|init-grant-state|revoke-grant|authorize-req|evaluate-fork-quorum>");
         return ExitCode::SUCCESS;
     }
     if let Err(m) = run(&a) {
@@ -168,6 +348,9 @@ fn run(a: &[String]) -> Result<(), String> {
                 auth.map_err(es)?;
                 println!("OK: {who}");
             }
+        }
+        (Some("fsm"), Some("evaluate-fork-quorum")) => {
+            eval_fork_quorum(a.get(2).ok_or("input json")?)?
         }
         _ => return Err("unknown subcommand".into()),
     }

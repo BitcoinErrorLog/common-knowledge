@@ -369,7 +369,11 @@ def _verify_proj_exp_binding(
         raise CryptoContractError("valid ExperimentRecord context is required (fail-closed)")
     exp_b3 = verify_public_record_signature(exp, now_unix_us=now_unix_us)
     exp_uri = _record_uri(exp)
-    if exp.get("project_uri") != proj_uri or exp.get("project_record_blake3") != proj_b3:
+    if (
+        exp.get("author_pubkey") != proj.get("author_pubkey")
+        or exp.get("project_uri") != proj_uri
+        or exp.get("project_record_blake3") != proj_b3
+    ):
         raise CryptoContractError("ExperimentRecord does not belong to supplied ProjectRecord")
     if rec.get("experiment_uri") != exp_uri or rec.get("experiment_record_blake3") != exp_b3:
         raise CryptoContractError("record experiment_uri/experiment_record_blake3 does not match verified ExperimentRecord")

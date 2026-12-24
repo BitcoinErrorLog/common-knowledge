@@ -1100,6 +1100,17 @@ pub fn validate_cyclonedx_sbom_json(val: &JsonValue) -> Result<(), ValidationErr
     Ok(())
 }
 
+pub fn validate_jinja_template_bytes(data: &[u8]) -> Result<(), ValidationError> {
+    ensure(
+        data.len() <= MAX_SOURCE_FILE_BYTES,
+        "jinja template > 1 MiB",
+    )?;
+    reject_banned_magic_and_polyglots(data)?;
+    ensure(!data.contains(&0), "jinja template NUL")?;
+    std::str::from_utf8(data).map_err(|_| verr("jinja template UTF-8"))?;
+    Ok(())
+}
+
 pub fn validate_artifact_file(
     path: &Path,
     relative_path: &str,
@@ -1156,6 +1167,18 @@ pub fn validate_artifact_file_with_role(
                 validate_cyclonedx_sbom_json(&parsed)?;
             }
             Ok(())
+        }
+        Some("jinja") => {
+            let cap = u64::try_from(MAX_SOURCE_FILE_BYTES).unwrap_or(u64::MAX);
+            ensure(tot <= cap, "jinja template > 1 MiB")?;
+            io_err(f.seek(SeekFrom::Start(0)))?;
+            let mut raw = Vec::new();
+            io_err(f.take(cap + 1).read_to_end(&mut raw))?;
+            ensure(
+                u64::try_from(raw.len()).unwrap_or(u64::MAX) == tot,
+                "jinja read mismatch",
+            )?;
+            validate_jinja_template_bytes(&raw)
         }
         Some(
             "jsonl" | "txt" | "md" | "py" | "rs" | "toml" | "sh" | "yml" | "yaml" | "cfg" | "ini"

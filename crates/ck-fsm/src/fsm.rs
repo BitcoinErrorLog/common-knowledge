@@ -1210,13 +1210,72 @@ pub fn verify_fork_target(
     })
 }
 
-pub fn select_auto_fork_candidate(
+fn score_fork_endorsements(
+    vt: &VerifiedForkTarget,
+    c: &ForkCandidate<'_>,
+    muted: &HashSet<&str>,
+) -> Option<(u32, usize)> {
+    let (np, ne, nc) = c.next;
+    let self_pks: HashSet<&str> = [
+        gs(c.fork_record, "author_pubkey"),
+        gs(np, "author_pubkey"),
+        gs(ne, "author_pubkey"),
+        gs(ne, "coordinator_pubkey"),
+        gs(nc, "author_pubkey"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let (mut sc, mut ids, mut h2, mut doms, mut h1) =
+        (0u32, HashSet::new(), HashSet::new(), HashSet::new(), false);
+    for e in &c.endorsements {
+        if !(1..=2).contains(&e.wot_hop) {
+            continue;
+        }
+        let bound = e.target_project_uri == vt.new_project_uri()
+            && e.target_checkpoint_uri == vt.new_checkpoint_uri()
+            && e.target_checkpoint_blake3 == vt.new_checkpoint_blake3()
+            && e.target_bundle_merkle_blake3 == vt.new_checkpoint_bundle_merkle_blake3();
+        if !bound
+            || muted.contains(e.author_pubkey.as_str())
+            || self_pks.contains(e.author_pubkey.as_str())
+        {
+            continue;
+        }
+        if e.verdict_is_hard_fail {
+            return None;
+        }
+        if !ids.insert(e.author_pubkey.as_str()) {
+            continue;
+        }
+        let dom = e.homeserver_domain.to_ascii_lowercase();
+        match e.wot_hop {
+            1 => {
+                sc = sc.saturating_add(2);
+                h1 = true;
+                doms.insert(dom);
+            }
+            2 if h2.insert(dom.clone()) => {
+                sc = sc.saturating_add(1);
+                doms.insert(dom);
+            }
+            _ => {}
+        }
+    }
+    h1.then_some((sc, doms.len()))
+}
+
+pub fn select_auto_fork_candidate_with_domains(
     st: &PrivateFsmState,
-    (mode, min_score, now): (&str, u32, Option<u64>),
+    (mode, min_score, min_distinct_domains, now): (&str, u32, usize, Option<u64>),
     cands: &[ForkCandidate<'_>],
     muted: &HashSet<&str>,
-) -> Option<VerifiedForkTarget> {
-    if st.fsm_state != "PAUSED" || mode != "auto_follow_quorum" {
+) -> Option<(VerifiedForkTarget, usize)> {
+    if st.fsm_state != "PAUSED"
+        || mode != "auto_follow_quorum"
+        || min_score == 0
+        || min_distinct_domains == 0
+    {
         return None;
     }
     let mut elig = Vec::new();
@@ -1224,55 +1283,20 @@ pub fn select_auto_fork_candidate(
         let Ok(vt) = verify_fork_target(st, c, now) else {
             continue;
         };
-        let (np, ne, nc) = c.next;
-        let mut self_pks: HashSet<&str> = HashSet::new();
-        for pk in [
-            gs(c.fork_record, "author_pubkey"),
-            gs(np, "author_pubkey"),
-            gs(ne, "author_pubkey"),
-            gs(ne, "coordinator_pubkey"),
-            gs(nc, "author_pubkey"),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            self_pks.insert(pk);
-        }
-        let (mut sc, mut ids, mut h2, mut h1, mut hard_failed) =
-            (0u32, HashSet::new(), HashSet::new(), false, false);
-        for e in &c.endorsements {
-            if !(1..=2).contains(&e.wot_hop) {
-                continue;
+        if let Some((sc, dcnt)) = score_fork_endorsements(&vt, c, muted) {
+            if sc >= min_score && dcnt >= min_distinct_domains {
+                let cr = gu(c.fork_record, "created_at").unwrap_or(0);
+                elig.push((
+                    sc,
+                    cr,
+                    gs(c.fork_record, "timestamp_id").unwrap_or(""),
+                    vt,
+                    dcnt,
+                ));
             }
-            let bound = e.target_project_uri == vt.new_project_uri()
-                && e.target_checkpoint_uri == vt.new_checkpoint_uri()
-                && e.target_checkpoint_blake3 == vt.new_checkpoint_blake3()
-                && e.target_bundle_merkle_blake3 == vt.new_checkpoint_bundle_merkle_blake3();
-            if !bound
-                || muted.contains(e.author_pubkey.as_str())
-                || self_pks.contains(e.author_pubkey.as_str())
-            {
-                continue;
-            }
-            if e.verdict_is_hard_fail {
-                hard_failed = true;
-                break;
-            }
-            if !ids.insert(e.author_pubkey.as_str()) {
-                continue;
-            }
-            match e.wot_hop {
-                1 => (sc, h1) = (sc + 2, true),
-                2 if h2.insert(e.homeserver_domain.as_str()) => sc += 1,
-                _ => {}
-            }
-        }
-        if !hard_failed && h1 && sc >= min_score {
-            let cr = gu(c.fork_record, "created_at").unwrap_or(0);
-            elig.push((sc, cr, gs(c.fork_record, "timestamp_id").unwrap_or(""), vt));
         }
     }
-    elig.sort_by(|(s1, cr1, tid1, vt1), (s2, cr2, tid2, vt2)| {
+    elig.sort_by(|(s1, cr1, tid1, vt1, _), (s2, cr2, tid2, vt2, _)| {
         (Reverse(*s1), *cr1, *tid1, vt1.fork_uri()).cmp(&(
             Reverse(*s2),
             *cr2,
@@ -1280,7 +1304,17 @@ pub fn select_auto_fork_candidate(
             vt2.fork_uri(),
         ))
     });
-    elig.into_iter().next().map(|(_, _, _, vt)| vt)
+    elig.into_iter().next().map(|(_, _, _, vt, d)| (vt, d))
+}
+
+pub fn select_auto_fork_candidate(
+    st: &PrivateFsmState,
+    (mode, min_score, now): (&str, u32, Option<u64>),
+    cands: &[ForkCandidate<'_>],
+    muted: &HashSet<&str>,
+) -> Option<VerifiedForkTarget> {
+    select_auto_fork_candidate_with_domains(st, (mode, min_score, 2, now), cands, muted)
+        .map(|(vt, _)| vt)
 }
 
 #[derive(Debug, Clone)]
@@ -2356,5 +2390,78 @@ mod tests {
         assert!(fsm.commit_to_wal(&moved_wal).is_ok());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn score_fork_endorsements_binds_distinct_domains_to_contributing_votes() {
+        let s = |x: &str| x.to_owned();
+        let vt = VerifiedForkTarget {
+            fork_uri: s("pubky://p2/pub/common-knowledge/forks/f"),
+            fork_blake3: s("f0"),
+            new_project_uri: s("pubky://p2/pub/common-knowledge/projects/p"),
+            new_checkpoint_uri: s("pubky://p2/pub/common-knowledge/checkpoints/c"),
+            new_checkpoint_blake3: s("c0"),
+            new_checkpoint_bundle_merkle_blake3: s("m0"),
+        };
+        let (fr, ne) = (
+            ck_core::jcs::parse_strict_ijson(br#"{"author_pubkey":"p2"}"#).unwrap(),
+            ck_core::jcs::parse_strict_ijson(
+                br#"{"author_pubkey":"p2","coordinator_pubkey":"coord2"}"#,
+            )
+            .unwrap(),
+        );
+        let ret = VerifiedLocatorRetrieval {
+            target_checkpoint_uri: s(""),
+            target_checkpoint_blake3: s(""),
+            target_bundle_merkle_blake3: s(""),
+            bep52_infohash_v2: s(""),
+            bep52_bytes_verified: 0,
+            https_url: s(""),
+            https_bytes_verified: 0,
+        };
+        let mk = |pk: &str, dom: &str, hop: u8, u: &str| VerifiedAutoForkEndorsement {
+            attestation_blake3: format!("a_{pk}"),
+            author_pubkey: s(pk),
+            target_project_uri: vt.new_project_uri.clone(),
+            target_checkpoint_uri: s(u),
+            target_checkpoint_blake3: vt.new_checkpoint_blake3.clone(),
+            target_bundle_merkle_blake3: vt.new_checkpoint_bundle_merkle_blake3.clone(),
+            homeserver_domain: s(dom),
+            wot_hop: hop,
+            verdict_is_hard_fail: false,
+        };
+        let (u, bu) = (vt.new_checkpoint_uri.as_str(), "pubky://p2/other");
+        let cases = [
+            (vec![mk("v1", "hs1", 1, u), mk("v3", "HS1", 2, u)], (3, 1)),
+            (
+                vec![
+                    mk("v1", "hs1", 1, u),
+                    mk("v3", "hs1", 2, u),
+                    mk("v2", "hs2", 2, bu),
+                ],
+                (3, 1),
+            ),
+            (
+                vec![
+                    mk("v1", "hs1", 1, u),
+                    mk("v3", "hs1", 2, u),
+                    mk("coord2", "hs2", 2, u),
+                ],
+                (3, 1),
+            ),
+            (vec![mk("v1", "hs1", 1, u), mk("v2", "hs2", 2, u)], (3, 2)),
+        ];
+        for (es, exp) in cases {
+            let c = ForkCandidate {
+                fork_record: &fr,
+                fork_fetched_uri: None,
+                parent: (&fr, &ne, &fr),
+                next: (&fr, &ne, &fr),
+                inherited_retrieval: ret.clone(),
+                new_checkpoint_retrieval: ret.clone(),
+                endorsements: es,
+            };
+            assert_eq!(score_fork_endorsements(&vt, &c, &HashSet::new()), Some(exp));
+        }
     }
 }
