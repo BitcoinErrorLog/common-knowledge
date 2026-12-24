@@ -14,6 +14,7 @@ const NAV_ITEMS = [
   { href: "/#pillars", label: "Principles", route: "home" as const },
   { href: "/#architecture", label: "Network", route: "home" as const },
   { href: "/#open-source", label: "Licensing", route: "home" as const },
+  { href: "/#proofs", label: "Proofs", route: "home" as const },
   { href: "/faq", label: "FAQ", route: "faq" as const },
 ];
 

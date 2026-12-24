@@ -24,6 +24,7 @@ node_modules/
 
 # Local SBOM and scratch artifacts
 *.cdx.json
+!proofs/**/*.cdx.json
 .DS_Store
 *.swp
 *.swo

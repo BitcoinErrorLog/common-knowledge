@@ -2,6 +2,7 @@
 
 export const SITE_URL = "https://ck.tools";
 export const GITHUB_REPO_URL = "https://github.com/BitcoinErrorLog/common-knowledge";
+export const GITHUB_PROOFS_URL = `${GITHUB_REPO_URL}/tree/main/docs/proofs`;
 export const PUBKY_ORG_URL = "https://pubky.org";
 
 export const ARCHITECTURE_NODES = [
@@ -129,4 +130,67 @@ export const THREE_RINGS = [
   ["Core & weights", "First-party code, specifications and trained weights use Apache-2.0. You can study, modify, redistribute and use them commercially under its terms."],
   ["Dependencies & data", "Third-party libraries and datasets retain their licenses. SPDX checks, lockfiles and attribution records keep the inputs auditable."],
   ["Optional acceleration", "Hardware-specific vendor bridges stay outside the core. Default builds and recovery bundles don’t require proprietary GPU plugins."],
+];
+
+export interface VerifiedProofCard {
+  id: string;
+  category: string;
+  metric: string;
+  metricLabel: string;
+  title: string;
+  summary: string;
+  facts: string[];
+  linkLabel: string;
+  href: string;
+}
+
+export const VERIFIED_PROOFS: VerifiedProofCard[] = [
+  {
+    id: "wan-pretraining",
+    category: "Distributed pretraining",
+    metric: "16.8x",
+    metricLabel: "WAN upload speedup",
+    title: "Cross-continent training over home uplinks",
+    summary:
+      "Four operator and consumer GPUs across the US, South Korea and Canada trained a 150M-parameter model on 393.2M Common Pile tokens over shaped residential links (7.56 to 8.50 Mbps) using SparseLoCo k=128.",
+    facts: ["27.46x wire compression", "5.58 GiB consumer VRAM", "4 GPUs (US, KR, CA)"],
+    linkLabel: "Read Experiment 1 report",
+    href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-1-150m-wan.md`,
+  },
+  {
+    id: "churn-and-parity",
+    category: "Fault tolerance & parity",
+    metric: "0.0",
+    metricLabel: "Step-1 replay delta",
+    title: "Live node-kill survival and bit-exact replay",
+    summary:
+      "When a consumer worker was killed mid-round at step 560, surviving peers absorbed its microbatches with zero dropped tokens, welcomed a cold-cache rejoin at step 625 and reproduced step-750 checkpoints across 20 GPU continuation steps.",
+    facts: ["0 dropped tokens", "6.03e-6 20-step mean delta", "7.75 GB BEP 52 & BEP 19 verified"],
+    linkLabel: "Inspect signed manifests",
+    href: `${GITHUB_REPO_URL}/tree/main/proofs/exp1-150m-wan`,
+  },
+  {
+    id: "fail-closed-eval",
+    category: "Fail-closed benchmarks",
+    metric: "320",
+    metricLabel: "Sealed evaluation tasks",
+    title: "Governance that ships retrieval when adapters miss latency",
+    summary:
+      "In a two-container isolated verifier suite, the candidate Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but incurred 21.64% decode overhead, so the gate blocked promotion and shipped a signed offline BM25 docs bundle instead.",
+    facts: ["+20.5 pp accuracy lift", "15% latency cap enforced", "1,182-chunk BM25 pack"],
+    linkLabel: "Read Experiment 2 report",
+    href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md`,
+  },
+  {
+    id: "credible-exit-bundles",
+    category: "Credible Exit recovery",
+    metric: "4-slot",
+    metricLabel: "Self-contained checkpoints",
+    title: "Portable checkpoints built to survive coordinator loss",
+    summary:
+      "Every checkpoint bundles weights, optimizer states, SparseLoCo residuals, random streams, data cursors and Apache-2.0 source so independent operators can verify hashes, re-seed over BitTorrent v2 or HTTPS mirrors and resume on a new fork.",
+    facts: ["BEP 52 Merkle trees", "BEP 19 HTTPS mirrors", "Sticky FORKED recovery FSM"],
+    linkLabel: "Browse proof index",
+    href: GITHUB_PROOFS_URL,
+  },
 ];

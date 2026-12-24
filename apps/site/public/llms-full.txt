@@ -2,6 +2,7 @@
 
 Site: https://ck.tools/
 Technical FAQ: https://ck.tools/faq
+Verified Proofs: https://github.com/BitcoinErrorLog/common-knowledge/tree/main/docs/proofs
 Source: https://github.com/BitcoinErrorLog/common-knowledge
 
 Common Knowledge is a distributed network for collaborating on open-source AI. First-party code and trained weights use Apache-2.0.
@@ -78,6 +79,40 @@ Third-party libraries and datasets retain their licenses. SPDX checks, lockfiles
 
 Hardware-specific vendor bridges stay outside the core. Default builds and recovery bundles don’t require proprietary GPU plugins.
 
+## Verified proofs
+
+### Cross-continent training over home uplinks (Distributed pretraining: 16.8x WAN upload speedup)
+
+Four operator and consumer GPUs across the US, South Korea and Canada trained a 150M-parameter model on 393.2M Common Pile tokens over shaped residential links (7.56 to 8.50 Mbps) using SparseLoCo k=128.
+
+Key figures: 27.46x wire compression, 5.58 GiB consumer VRAM, 4 GPUs (US, KR, CA).
+
+[Read Experiment 1 report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/experiment-1-150m-wan.md)
+
+### Live node-kill survival and bit-exact replay (Fault tolerance & parity: 0.0 Step-1 replay delta)
+
+When a consumer worker was killed mid-round at step 560, surviving peers absorbed its microbatches with zero dropped tokens, welcomed a cold-cache rejoin at step 625 and reproduced step-750 checkpoints across 20 GPU continuation steps.
+
+Key figures: 0 dropped tokens, 6.03e-6 20-step mean delta, 7.75 GB BEP 52 & BEP 19 verified.
+
+[Inspect signed manifests](https://github.com/BitcoinErrorLog/common-knowledge/tree/main/proofs/exp1-150m-wan)
+
+### Governance that ships retrieval when adapters miss latency (Fail-closed benchmarks: 320 Sealed evaluation tasks)
+
+In a two-container isolated verifier suite, the candidate Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but incurred 21.64% decode overhead, so the gate blocked promotion and shipped a signed offline BM25 docs bundle instead.
+
+Key figures: +20.5 pp accuracy lift, 15% latency cap enforced, 1,182-chunk BM25 pack.
+
+[Read Experiment 2 report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md)
+
+### Portable checkpoints built to survive coordinator loss (Credible Exit recovery: 4-slot Self-contained checkpoints)
+
+Every checkpoint bundles weights, optimizer states, SparseLoCo residuals, random streams, data cursors and Apache-2.0 source so independent operators can verify hashes, re-seed over BitTorrent v2 or HTTPS mirrors and resume on a new fork.
+
+Key figures: BEP 52 Merkle trees, BEP 19 HTTPS mirrors, Sticky FORKED recovery FSM.
+
+[Browse proof index](https://github.com/BitcoinErrorLog/common-knowledge/tree/main/docs/proofs)
+
 ## Technical FAQ
 
 ### [How do I discover peers for model weights, datasets, and checkpoints?](https://ck.tools/faq#how-do-i-discover-peers)
@@ -130,7 +165,9 @@ To move later, copy your records and publish an updated, signed PKARR packet poi
 
 With `DiLoCo`, a worker takes many local training steps before sending an update. For example, a run can use 125 or 500 local steps per round rather than synchronizing at every step.
 
-`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. The savings depend on the model, update size and connection speed.
+`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. In Experiment 1 across four cross-continent GPUs on shaped residential uplinks (7.56 to 8.50 Mbps), `SparseLoCo k=128` delivered 27.46x wire byte compression and a 16.8x live WAN upload speedup while keeping consumer VRAM at 5.58 GiB.
+
+[Read Experiment 1 proof report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/experiment-1-150m-wan.md)
 
 ### [What happens when a volunteer or spot GPU drops mid-round?](https://ck.tools/faq#volunteer-gpu-drops-mid-round)
 
@@ -142,7 +179,9 @@ Outer synchronization uses two-phase staging (`stage_round`, `commit_round`, and
 
 Yes. Common Knowledge runs base pretraining (`ck diloco`), distributed or single-GPU SFT and preference post-training (`ck lora`), deterministic float64 CPU adapter merging (`ck merge` using `dare_ties` with minimum retained energy guardrails), verifiable `.tok16` datasets, bundled offline `BM25` knowledge packs (`ck bm25`), and deterministic `GGUF` packaging inside one signed provenance graph.
 
-Under `OL10` and `OL12`, candidate LoRA adapters must prove statistically significant paired gains and bounded decode latency over `base + docs` on held-out evaluations; when retrieval alone wins or matches, Common Knowledge ships a signed `documentation_bundle` `ReleaseRecord` rather than adding unnecessary adapter overhead.
+Under `OL10` and `OL12`, candidate LoRA adapters must prove statistically significant paired gains and bounded decode latency over `base + docs` on held-out evaluations. In Experiment 2 across 320 sealed tasks, the candidate adapter cleared accuracy (+20.5 pp) and non-regression floors but incurred 21.64% unmerged decode latency overhead (above the 15% cap), so the gate shipped a signed `documentation_bundle` `ReleaseRecord` with an offline 1,182-chunk BM25 retrieval pack instead.
+
+[Read Experiment 2 proof report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md)
 
 ### [Why is there no native token, blockchain, or per-gradient mining reward?](https://ck.tools/faq#why-no-native-token-or-blockchain)
 

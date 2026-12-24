@@ -1,0 +1,120 @@
+{
+  "author_pubkey": "gjzzzjsuyxcms8krqn4b5hwrhazugst6ormx489yakrtpbzr4ngy",
+  "code_pin": {
+    "commit_sha": "c9cf161abcff176837ac30cf6b06bbe5138b6c46",
+    "first_party_license_spdx": "Apache-2.0",
+    "lockfile_blake3": "3a512ae97e4340588a6e11849333cbb15c61907fbdb3d50e8501e81e034205e0",
+    "repository_url": "https://github.com/BitcoinErrorLog/common-knowledge",
+    "sbom_blake3": "e0061ec98795ebafd705d5203e3e095d6c55f3c50c7701430397c77293a849ec",
+    "sbom_format": "cyclonedx-1.6-json",
+    "source_bundle_locators": [
+      {
+        "infohash_v2": "882baf5fab849a5486ac54414b50b487eddb9521406458cabe9e18d0175ed288",
+        "is_multi_file": true,
+        "piece_length": 16384,
+        "scheme": "btih-v2",
+        "torrent_name": "ck-exp2-sft-v3"
+      },
+      {
+        "bep19_webseed": true,
+        "mirror_operator": "gjzzzjsuyxcms8krqn4b5hwrhazugst6ormx489yakrtpbzr4ngy",
+        "scheme": "https",
+        "supports_range": true,
+        "url": "https://mirror-a.common-knowledge.pubky.org/ck/releases/ck-exp2-v1/"
+      }
+    ]
+  },
+  "coordinator_pubkey": "gjzzzjsuyxcms8krqn4b5hwrhazugst6ormx489yakrtpbzr4ngy",
+  "created_at": 1797962774750508,
+  "credible_exit": {
+    "checkpoint_cadence_sec": 3600,
+    "checkpoint_cadence_steps": 50,
+    "grace_window_sec": 1800,
+    "hardware_parity_profile": "heterogeneous_accel",
+    "max_20step_max_abs_loss_delta": 0.04,
+    "max_20step_max_rel_loss_delta": 0.01,
+    "max_20step_mean_abs_loss_delta": 0.02,
+    "max_20step_mean_rel_loss_delta": 0.005,
+    "max_manifest_staleness_sec": 3600,
+    "max_step1_abs_loss_delta": 0.01,
+    "max_step1_rel_loss_delta": 0.002,
+    "min_independent_mirrors_k": 2,
+    "min_wot_attestations_m": 1,
+    "required_state_roles": [
+      "lora_adapter",
+      "inner_optimizer_state",
+      "data_stream_cursor",
+      "rng_state",
+      "source_file",
+      "sbom_cyclonedx",
+      "license_text",
+      "attribution_notice",
+      "records_bundle"
+    ]
+  },
+  "dataset_manifest_ref": {
+    "blake3": "71522a18e21209314dd7b6f6481875e71eece07e5a722008e5d484a2c59ba1e2",
+    "byte_length": 4737,
+    "dataset_urn": "urn:common-knowledge:dataset:gjzzzjsuyxcms8krqn4b5hwrhazugst6ormx489yakrtpbzr4ngy/exp2-pubky-coding-loop/GJVCP3Q9VC8Z9PJFY9VYRPAZXC",
+    "locators": [
+      {
+        "infohash_v2": "882baf5fab849a5486ac54414b50b487eddb9521406458cabe9e18d0175ed288",
+        "is_multi_file": true,
+        "piece_length": 16384,
+        "scheme": "btih-v2",
+        "torrent_name": "ck-exp2-sft-v3"
+      },
+      {
+        "bep19_webseed": true,
+        "mirror_operator": "gjzzzjsuyxcms8krqn4b5hwrhazugst6ormx489yakrtpbzr4ngy",
+        "scheme": "https",
+        "supports_range": true,
+        "url": "https://mirror-a.common-knowledge.pubky.org/ck/releases/ck-exp2-v1/meta/records/dataset_manifest.json"
+      }
+    ],
+    "manifest_uri": "pubky://gjzzzjsuyxcms8krqn4b5hwrhazugst6ormx489yakrtpbzr4ngy/pub/common-knowledge/v1/datasets/exp2-pubky-coding-loop/GJVCP3Q9VC8Z9PJFY9VYRPAZXC.json",
+    "record_blake3": "71522a18e21209314dd7b6f6481875e71eece07e5a722008e5d484a2c59ba1e2",
+    "sha256": "d86ad7ef8001826dbb71804fc6048b889555752ed325acd50b8d4158176c422e"
+  },
+  "experiment_id": "00366F6MG8JJR",
+  "hyperparameters": {
+    "compression": {
+      "error_feedback": false,
+      "scheme": "none"
+    },
+    "global_batch_tokens": 2420,
+    "inner_lr": 0.0001,
+    "inner_optimizer": "adamw",
+    "inner_steps_h": 1,
+    "logical_worker_slots": 1,
+    "outer_lr": 0.0,
+    "outer_momentum": 0.0,
+    "outer_optimizer": "none",
+    "total_steps": 42
+  },
+  "license_spdx": "Apache-2.0",
+  "model_architecture": {
+    "base_model_blake3": "0914c7ade33b6b88c9901c404b8a5931b0dd4499163722f6fe7df2010aebd8e0",
+    "base_model_license_spdx": "Apache-2.0",
+    "context_length": 4096,
+    "dtype": "bf16",
+    "family": "qwen3",
+    "max_position_embeddings": 40960,
+    "parameter_count": 4022468096,
+    "vocab_size": 151936
+  },
+  "name": "exp2-qwen3-4b-q4_0-pubky-coding-loop",
+  "project_record_blake3": "c33f9ee9042db1e7a36d976c19978bd2a1bf86b7e3349b6ec31d97110988e3ff",
+  "project_slug": "exp2-pubky-coding-loop",
+  "project_uri": "pubky://gjzzzjsuyxcms8krqn4b5hwrhazugst6ormx489yakrtpbzr4ngy/pub/common-knowledge/v1/projects/exp2-pubky-coding-loop.json",
+  "schema_version": "common-knowledge.experiment.v1",
+  "signature": {
+    "alg": "Ed25519",
+    "canonical_storage_path": "/pub/common-knowledge/v1/experiments/exp2-pubky-coding-loop/00366F6MG8JJR.json",
+    "canonicalization": "JCS-RFC8785",
+    "payload_blake3": "034fdc4434f4fb1b9254389da3d16d13d22ce97ee43c4ab63d67327a995becd8",
+    "sig": "iKpFfiFfNjGX8W1W_pTO0DAPlqhlTa6vuCVSG9W8MuX6pCQx7PvAQIwHVQmMfOa9l03rF-BCj1LBQ6lb87wGBA",
+    "signer": "gjzzzjsuyxcms8krqn4b5hwrhazugst6ormx489yakrtpbzr4ngy"
+  },
+  "training_mode": "lora_sft"
+}

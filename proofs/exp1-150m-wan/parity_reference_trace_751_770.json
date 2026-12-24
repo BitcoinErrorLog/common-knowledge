@@ -1,0 +1,442 @@
+[
+  {
+    "global_step": 751,
+    "loss": 4.005753327161074,
+    "inner_lr": 0.000591701500794981,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 752,
+    "loss": 3.980666559189558,
+    "inner_lr": 0.0005916648502883369,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 753,
+    "loss": 3.942573968321085,
+    "inner_lr": 0.0005916281202948201,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 754,
+    "loss": 3.871496006846428,
+    "inner_lr": 0.0005915913108255882,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 755,
+    "loss": 3.9864614866673946,
+    "inner_lr": 0.000591554421891823,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 756,
+    "loss": 3.9432495310902596,
+    "inner_lr": 0.0005915174535047304,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 757,
+    "loss": 3.9130970425903797,
+    "inner_lr": 0.0005914804056755403,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 758,
+    "loss": 3.924546279013157,
+    "inner_lr": 0.000591443278415507,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 759,
+    "loss": 3.996678948402405,
+    "inner_lr": 0.0005914060717359087,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 760,
+    "loss": 3.9823501594364643,
+    "inner_lr": 0.000591368785648048,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 761,
+    "loss": 3.9311180114746094,
+    "inner_lr": 0.000591331420163251,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 762,
+    "loss": 3.9801254495978355,
+    "inner_lr": 0.0005912939752928688,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 763,
+    "loss": 3.932418540120125,
+    "inner_lr": 0.000591256451048276,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 764,
+    "loss": 3.9661191515624523,
+    "inner_lr": 0.0005912188474408713,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 765,
+    "loss": 4.0199127197265625,
+    "inner_lr": 0.0005911811644820779,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 766,
+    "loss": 4.004776209592819,
+    "inner_lr": 0.0005911434021833429,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 767,
+    "loss": 3.9166093692183495,
+    "inner_lr": 0.0005911055605561372,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 768,
+    "loss": 3.942896571010351,
+    "inner_lr": 0.0005910676396119564,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 769,
+    "loss": 3.9805641435086727,
+    "inner_lr": 0.0005910296393623199,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  },
+  {
+    "global_step": 770,
+    "loss": 3.8865728452801704,
+    "inner_lr": 0.0005909915598187709,
+    "active_slots": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "microbatch_allocation": {
+      "0": 16,
+      "1": 16,
+      "2": 16,
+      "3": 16
+    },
+    "global_tokens_step": 524288,
+    "outer_synced": false,
+    "sparseloco_active": false,
+    "rolled_back": false,
+    "quarantined": false
+  }
+]
