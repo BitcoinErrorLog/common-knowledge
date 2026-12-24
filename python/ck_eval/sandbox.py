@@ -47,7 +47,12 @@ _VERDICT_KEYS: frozenset[str] = frozenset({
 
 _IDENT_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
 _OCI_IMAGE_RE = re.compile(r"\A[a-z0-9][a-z0-9._/:@-]{1,255}\Z")
-_IMG_DIGEST_RE, _HEX64_RE, _COMMIT_SHA_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z"), re.compile(r"\A[0-9a-f]{64}\Z"), re.compile(r"\A[0-9a-f]{40}\Z")
+_IMG_DIGEST_RE, _HEX64_RE, _HEX32_RE, _COMMIT_SHA_RE = (
+    re.compile(r"\Asha256:[0-9a-f]{64}\Z"),
+    re.compile(r"\A[0-9a-f]{64}\Z"),
+    re.compile(r"\A[0-9a-f]{32}\Z"),
+    re.compile(r"\A[0-9a-f]{40}\Z"),
+)
 _RECEIPT_KEYS: frozenset[str] = frozenset({
     "example_id", "task_id", "arm", "context_length", "suite_id", "suite_seal_sha256", "oracle_manifest_sha256",
     "candidate_patch_sha256", "base_model_sha256", "adapter_sha256", "retrieval_pack_sha256", "decoding_config_sha256",
@@ -175,7 +180,8 @@ class SandboxCommandPlan:
     candidate_name: str; network_create_cmd: list[str] | None; verifier_cmd: list[str] | None
     verifier_ready_cmd: list[str] | None; candidate_cmd: list[str]; cleanup_cmds: list[list[str]]
     timeout_sec: int; admin_bind: str; forbidden_bridge_ports: tuple[int, ...] = (5432, 6288)
-    run_nonce: str = ""; candidate_patch_sha256: str = ""
+    run_nonce: str = ""; candidate_patch_sha256: str = ""; candidate_image_digest: str = ""
+    verifier_verdict_emit_cmd: list[str] | None = None
     verifier_verdict_read_cmd: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -244,6 +250,8 @@ def build_sandbox_plan(
     verdict_key_path: Path | None = None,
     run_nonce: str | None = None,
     candidate_patch_sha256: str = "",
+    candidate_image_digest: str = "",
+    inspection_only: bool = False,
     eval_command: Sequence[str] = ("node", "/opt/ck/oracle/maintenance/verify.mjs", "--json"),
 ) -> SandboxCommandPlan:
     validate_verifier_security_config(config)
@@ -253,26 +261,37 @@ def build_sandbox_plan(
         raise SandboxSecurityError("run_nonce must be 64 lowercase hex characters")
     if candidate_patch_sha256 and (not isinstance(candidate_patch_sha256, str) or not _HEX64_RE.match(candidate_patch_sha256)):
         raise SandboxSecurityError("candidate_patch_sha256 must be empty or 64 lowercase hex characters")
+    if candidate_image_digest and (not isinstance(candidate_image_digest, str) or not _IMG_DIGEST_RE.match(candidate_image_digest) or candidate_image_digest == _ZERO_IMG_DIGEST):
+        raise SandboxSecurityError("candidate_image_digest must be a non-zero sha256:<64-hex> digest")
     ores, mres, pres = config.oracle_dir.resolve(), oracle_manifest_path.resolve(), staged_patch_dir.resolve()
     if pres == ores or pres.is_relative_to(ores) or ores.is_relative_to(pres):
         raise SandboxSecurityError("staged_patch_dir and oracle_dir must be disjoint")
     mem_limit, cpus, timeout_sec = config.resolved_resources()
     run_id, cand_name = secrets.token_hex(6), f"ck-candidate-{secrets.token_hex(6)}"
     om, mm, pm = f"{ores}:/opt/ck/oracle:ro", f"{mres}:/opt/ck/oracle.sha256.json:ro", f"{pres}:/workspace/patch:ro"
-    net_name = ver_name = net_cmd = ver_cmd = ready_cmd = verdict_read_cmd = None
+    net_name = ver_name = net_cmd = ver_cmd = ready_cmd = verdict_emit_cmd = verdict_read_cmd = None
     cleanup: list[list[str]] = [["podman", "rm", "-f", cand_name]]
 
     if config.task_mode == "pubky_testnet":
+        if not inspection_only:
+            if verdict_key_path is None:
+                raise SandboxSecurityError("pubky_testnet plan requires verdict_key_path (pass inspection_only=True for dry-run inspection)")
+            if not candidate_patch_sha256:
+                raise SandboxSecurityError("pubky_testnet plan requires 64-hex candidate_patch_sha256 (pass inspection_only=True for dry-run inspection)")
+            if not candidate_image_digest:
+                raise SandboxSecurityError("pubky_testnet plan requires non-zero candidate_image_digest (pass inspection_only=True for dry-run inspection)")
         net_name, ver_name = f"{config.network_name}-{run_id}", f"ck-verifier-{run_id}"
         net_cmd = ["podman", "network", "create", "--internal", net_name]
         vkey_args = (
             ["-v", f"{verdict_key_path.resolve()}:{VERDICT_KEY_CONTAINER_PATH}:ro", "-e", f"CK_VERDICT_KEY_FILE={VERDICT_KEY_CONTAINER_PATH}"]
-            if verdict_key_path else []
+            if verdict_key_path is not None else []
         )
-        # In rootless Podman, keep-id:uid=1001,gid=1001 maps host UID -> container UID 1001 so 0400 verdict.key is readable ONLY by ck-verifier!
+        # In rootless Podman, keep-id:uid=1001,gid=1001 maps host UID -> container UID 1001 so 0400 verdict.key is readable ONLY by ck-verifier.
         userns_args = [f"--userns=keep-id:uid={VERIFIER_UID},gid={VERIFIER_UID}"] if os.geteuid() != 0 else []
         binding_env = ["-e", f"CK_RUN_NONCE={resolved_nonce}"] + (
             ["-e", f"CK_CANDIDATE_PATCH_SHA256={candidate_patch_sha256}"] if candidate_patch_sha256 else []
+        ) + (
+            ["-e", f"CK_CANDIDATE_IMAGE_DIGEST={candidate_image_digest}"] if candidate_image_digest else []
         )
         ver_cmd = [
             "podman", "run", "--detach", "--name", ver_name, "--network", net_name, "--read-only", "--cap-drop=ALL",
@@ -290,13 +309,19 @@ def build_sandbox_plan(
             "-e", f"CK_TESTNET_PUBKEY={TESTNET_HOMESERVER_PUBKEY}", "--", config.verifier_image,
         ]
         ready_cmd = ["podman", "exec", ver_name, "/usr/local/bin/ck-verifier-smoke-check.sh"]
+        verdict_emit_cmd = [
+            "podman", "exec", ver_name, "/usr/local/bin/ck-verifier-emit-verdict.py",
+            "--evaluate", "--oracle-dir", "/opt/ck/oracle", "--task-id", config.task_id,
+            "--run-nonce", resolved_nonce, "--candidate-digest", candidate_patch_sha256,
+            "--key-file", VERDICT_KEY_CONTAINER_PATH, "--out-file", VERDICT_FILE_CONTAINER_PATH,
+        ]
         verdict_read_cmd = ["podman", "exec", ver_name, "/usr/local/bin/ck-verifier-emit-verdict.py", "--read", "--out-file", VERDICT_FILE_CONTAINER_PATH]
         cand_net_args = ["--network", net_name, "-e", f"CK_VERIFIER_HOST={ver_name}", "-e", "CK_FORBIDDEN_VERIFIER_PORTS=5432,6288"]
         cleanup.extend([["podman", "rm", "-f", ver_name], ["podman", "network", "rm", "-f", net_name]])
     else:
         cand_net_args = ["--network", "none"]
 
-    # NOTE: verdict_key_path and /run/ck-verdict are NEVER passed to or mounted inside ck-candidate!
+    # verdict_key_path and /run/ck-verdict are never passed to or mounted inside ck-candidate.
     cand_cmd = [
         "podman", "run", "--name", cand_name, *cand_net_args, "--read-only", "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true", f"--pids-limit={config.pids_limit}", f"--user={CANDIDATE_UID}:{CANDIDATE_UID}",
@@ -307,12 +332,14 @@ def build_sandbox_plan(
         "-v", om, "-v", pm, "-e", f"CK_SDK_LANE={config.sdk_lane}", "-e", "CARGO_NET_OFFLINE=true",
         "-e", "NPM_CONFIG_OFFLINE=true", "--", config.resolved_candidate_image(), *eval_command,
     ]
-    if any(tok in arg for arg in cand_cmd for tok in ("verdict.key", "/run/ck-verdict", "CK_VERDICT_KEY_FILE", "CK_VERDICT_FILE")):
+    if any(tok in arg for arg in cand_cmd for tok in ("verdict.key", "/run/ck-verdict", "CK_VERDICT_KEY_FILE", "CK_VERDICT_FILE", "CK_RUN_NONCE", "ck-verifier-emit-verdict")):
         raise SandboxSecurityError("candidate command plan violated verdict secret isolation")
     return SandboxCommandPlan(
         config.task_id, config.task_mode, config.sdk_lane, net_name, ver_name, cand_name,
         net_cmd, ver_cmd, ready_cmd, cand_cmd, cleanup, timeout_sec, config.admin_bind,
         run_nonce=resolved_nonce, candidate_patch_sha256=candidate_patch_sha256,
+        candidate_image_digest=candidate_image_digest,
+        verifier_verdict_emit_cmd=verdict_emit_cmd,
         verifier_verdict_read_cmd=verdict_read_cmd,
     )
 
@@ -489,6 +516,19 @@ def verify_authenticated_verdict(
     return (passed_v, n_assert, None if passed_v else "verifier_verdict_failed")
 
 
+def _strict_json_equal(actual: Any, expected: Any) -> bool:
+    """Deep JSON equality that rejects Python bool/int conflation (True != 1, False != 0) at every nesting level."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return type(actual) is type(expected) and actual == expected
+    if isinstance(actual, dict) and isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(_strict_json_equal(actual[k], expected[k]) for k in actual)
+    if isinstance(actual, list) and isinstance(expected, list):
+        return len(actual) == len(expected) and all(_strict_json_equal(a, b) for a, b in zip(actual, expected))
+    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        return actual == expected
+    return type(actual) is type(expected) and actual == expected
+
+
 def evaluate_pure_cpu_host_oracle(
     *,
     oracle_dir: Path,
@@ -496,6 +536,8 @@ def evaluate_pure_cpu_host_oracle(
     cand_rc: int,
     stdout_bytes: bytes,
     stderr_bytes: bytes,
+    stdout_truncated: bool = False,
+    stderr_truncated: bool = False,
 ) -> tuple[bool, int] | None:
     """Evaluate evaluator-owned pure_cpu_oracle.json on the host (never trusting unverified candidate stdout)."""
     spec_path = oracle_dir / PURE_CPU_ORACLE_SPEC_NAME
@@ -510,8 +552,19 @@ def evaluate_pure_cpu_host_oracle(
     if not isinstance(exp_rc, int) or isinstance(exp_rc, bool) or not isinstance(assertions_run, int) or isinstance(assertions_run, bool) or assertions_run < 1:
         raise SandboxSecurityError("pure_cpu_oracle.json requires integer expected_exit_code and assertions_run >= 1")
 
+    stdout_inspected = any(
+        k in spec for k in ("expected_stdout_sha256", "expected_stdout_blake3", "required_stdout_lines", "expected_json_fields")
+    )
+    if not stdout_inspected and "forbidden_stderr_substrings" not in spec:
+        raise SandboxSecurityError("pure_cpu_oracle.json must declare at least one deterministic output assertion")
+
     has_check = False
     ok = (cand_rc == exp_rc)
+    # Fail closed on capture truncation so forbidden stderr or trailing stdout cannot be pushed past the capture cap.
+    if stderr_truncated:
+        ok = False
+    if stdout_truncated and stdout_inspected:
+        ok = False
     if "expected_stdout_sha256" in spec:
         has_check = True
         exp_s256 = spec["expected_stdout_sha256"]
@@ -541,7 +594,10 @@ def evaluate_pure_cpu_host_oracle(
         except (JsonContractError, ValueError):
             ok = False
         else:
-            ok = ok and isinstance(parsed_out, dict) and all(parsed_out.get(k) == v for k, v in exp_fields.items())
+            ok = ok and isinstance(parsed_out, dict) and all(
+                (k in parsed_out) and _strict_json_equal(parsed_out[k], v)
+                for k, v in exp_fields.items()
+            )
     if "forbidden_stderr_substrings" in spec:
         forb = spec["forbidden_stderr_substrings"]
         if not isinstance(forb, list) or not all(isinstance(x, str) for x in forb):
@@ -595,6 +651,11 @@ def verify_sandbox_receipt(receipt: SandboxExecutionReceipt | Mapping[str, Any],
     for ok in ("adapter_sha256", "retrieval_pack_sha256"):
         if rec[ok] != "none" and (not _HEX64_RE.match(str(rec[ok])) or rec[ok] == _ZERO_HEX64):
             raise SandboxSecurityError(f"receipt.{ok} must be 'none' or non-zero 64-hex digest")
+    for dk in ("stdout_blake3", "stderr_blake3", "salted_oracle_manifest_blake3"):
+        if not isinstance(rec[dk], str) or not _HEX64_RE.match(rec[dk]):
+            raise SandboxSecurityError(f"receipt.{dk} must be a 64-hex digest")
+    if not isinstance(rec["oracle_salt"], str) or not _HEX32_RE.match(rec["oracle_salt"]):
+        raise SandboxSecurityError("receipt.oracle_salt must be a 32-hex nonce")
     signer, sig_str = rec["signer_pubkey"], rec["sig"]
     if not isinstance(signer, str) or signer not in trusted_verifier_pubkeys or not isinstance(sig_str, str):
         raise SandboxSecurityError(f"untrusted or missing receipt signer_pubkey: {signer!r}")
@@ -606,13 +667,16 @@ def verify_sandbox_receipt(receipt: SandboxExecutionReceipt | Mapping[str, Any],
     return rec
 
 
-def _run_bounded(cmd: list[str], timeout_s: int, max_bytes: int = MAX_CAPTURED_OUTPUT_BYTES) -> tuple[int, bytes, bytes]:
+def _run_bounded_ex(cmd: list[str], timeout_s: int, max_bytes: int = MAX_CAPTURED_OUTPUT_BYTES) -> tuple[int, bytes, bytes, bool, bool]:
+    """Run cmd with bounded stdout/stderr capture, draining pipes to EOF and reporting exact truncation flags."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     assert proc.stdout is not None and proc.stderr is not None
     sel = selectors.DefaultSelector()
     sel.register(proc.stdout, selectors.EVENT_READ, data="out")
     sel.register(proc.stderr, selectors.EVENT_READ, data="err")
-    bufs, deadline, timed_out = {"out": bytearray(), "err": bytearray()}, time.monotonic() + timeout_s, False
+    bufs = {"out": bytearray(), "err": bytearray()}
+    trunc = {"out": False, "err": False}
+    deadline, timed_out = time.monotonic() + timeout_s, False
     try:
         while sel.get_map():
             rem = deadline - time.monotonic()
@@ -623,8 +687,17 @@ def _run_bounded(cmd: list[str], timeout_s: int, max_bytes: int = MAX_CAPTURED_O
                 break
             for key, _ in sel.select(timeout=min(rem, 0.25)):
                 chunk = os.read(key.fileobj.fileno(), 65_536)  # type: ignore[union-attr]
-                if not chunk: sel.unregister(key.fileobj); continue
-                if len(buf := bufs[key.data]) < max_bytes: buf.extend(chunk[: max_bytes - len(buf)])
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                buf = bufs[key.data]
+                if len(buf) < max_bytes:
+                    take = min(len(chunk), max_bytes - len(buf))
+                    buf.extend(chunk[:take])
+                    if take < len(chunk):
+                        trunc[key.data] = True
+                else:
+                    trunc[key.data] = True
         rc = 137 if timed_out else proc.wait(timeout=max(0.1, deadline - time.monotonic()))
         if timed_out: proc.wait(timeout=2)
     except subprocess.TimeoutExpired:
@@ -633,7 +706,12 @@ def _run_bounded(cmd: list[str], timeout_s: int, max_bytes: int = MAX_CAPTURED_O
         proc.wait(); rc = 137
     finally:
         sel.close(); proc.stdout.close(); proc.stderr.close()
-    return rc, bytes(bufs["out"]), bytes(bufs["err"])
+    return rc, bytes(bufs["out"]), bytes(bufs["err"]), trunc["out"], trunc["err"]
+
+
+def _run_bounded(cmd: list[str], timeout_s: int, max_bytes: int = MAX_CAPTURED_OUTPUT_BYTES) -> tuple[int, bytes, bytes]:
+    rc, out, err, _, _ = _run_bounded_ex(cmd, timeout_s, max_bytes=max_bytes)
+    return rc, out, err
 
 
 def execute_sandbox_plan(
@@ -643,7 +721,7 @@ def execute_sandbox_plan(
     adapter_sha256: str = "none", retrieval_pack_sha256: str = "none", decoding_config_sha256: str = "3" * 64,
     candidate_image_digest: str | None = None, verifier_image_digest: str | None = None,
     eval_command: Sequence[str] = ("node", "/opt/ck/oracle/maintenance/verify.mjs", "--json"),
-    runner: Callable[[list[str], int], tuple[int, bytes, bytes]] | None = None,
+    runner: Callable[[list[str], int], tuple[Any, ...]] | None = None,
     verifier_verdict_fn: Callable[[str, SandboxCommandPlan, int], Mapping[str, Any] | bytes | None] | None = None,
     pure_cpu_oracle_fn: Callable[[Path, OracleManifest, bytes, int, bytes, bytes], tuple[bool, int]] | None = None,
     readiness_retries: int = 10, readiness_delay_sec: float = 0.05,
@@ -651,12 +729,35 @@ def execute_sandbox_plan(
     """Orchestrate two-container execution with live image-digest inspection, verifier-only HMAC verdicts, and host pure_cpu oracle verification."""
     pre_oracle = snapshot_oracle_digests(config.oracle_dir)
     patch_sha = hashlib.sha256(patch_bytes).hexdigest()
-    exec_fn = runner or _run_bounded
-    cand_dig = candidate_image_digest if candidate_image_digest else inspect_image_digest(config.resolved_candidate_image(), runner=exec_fn)
+
+    def _exec_with_trunc(cmd: list[str], timeout_s: int) -> tuple[int, bytes, bytes, bool, bool]:
+        if runner is None:
+            return _run_bounded_ex(cmd, timeout_s)
+        res = runner(cmd, timeout_s)
+        if len(res) == 5:
+            rc_v, out_v, err_v, out_t, err_t = res
+            return int(rc_v), bytes(out_v), bytes(err_v), bool(out_t), bool(err_t)
+        if len(res) == 3:
+            rc_v, out_v, err_v = res
+            out_b, err_b = bytes(out_v), bytes(err_v)
+            out_t = len(out_b) > MAX_CAPTURED_OUTPUT_BYTES
+            err_t = len(err_b) > MAX_CAPTURED_OUTPUT_BYTES
+            if out_t:
+                out_b = out_b[:MAX_CAPTURED_OUTPUT_BYTES]
+            if err_t:
+                err_b = err_b[:MAX_CAPTURED_OUTPUT_BYTES]
+            return int(rc_v), out_b, err_b, out_t, err_t
+        raise SandboxSecurityError(f"runner must return a 3-tuple or 5-tuple, got length {len(res)}")
+
+    def _exec_simple(cmd: list[str], timeout_s: int) -> tuple[int, bytes, bytes]:
+        rc_v, out_v, err_v, _, _ = _exec_with_trunc(cmd, timeout_s)
+        return rc_v, out_v, err_v
+
+    cand_dig = candidate_image_digest if candidate_image_digest else inspect_image_digest(config.resolved_candidate_image(), runner=_exec_simple)
     if cand_dig == _ZERO_IMG_DIGEST or not _IMG_DIGEST_RE.match(cand_dig):
         raise SandboxSecurityError(f"candidate_image_digest must be resolved non-zero sha256 digest, got {cand_dig!r}")
     if config.task_mode == "pubky_testnet":
-        ver_dig = verifier_image_digest if verifier_image_digest else inspect_image_digest(config.verifier_image, runner=exec_fn)
+        ver_dig = verifier_image_digest if verifier_image_digest else inspect_image_digest(config.verifier_image, runner=_exec_simple)
         if ver_dig == _ZERO_IMG_DIGEST or not _IMG_DIGEST_RE.match(ver_dig):
             raise SandboxSecurityError(f"verifier_image_digest must be resolved non-zero sha256 digest, got {ver_dig!r}")
     else:
@@ -667,6 +768,7 @@ def execute_sandbox_plan(
     run_nonce = secrets.token_hex(32)
     stage_root = patch_dir = verdict_key_file = plan = None
     ver_rc, cand_rc, stdout_b, stderr_b, raw_verdict = 0, 1, b"", b"", None
+    stdout_trunc = stderr_trunc = False
     executed_in_cand = verified_by_ver = False
     run_errors, cleanup_errors = [], []
 
@@ -690,21 +792,22 @@ def execute_sandbox_plan(
             verdict_key_path=verdict_key_file,
             run_nonce=run_nonce,
             candidate_patch_sha256=patch_sha,
+            candidate_image_digest=cand_dig,
             eval_command=eval_command,
         )
 
         if config.task_mode == "pubky_testnet":
             assert plan.network_create_cmd and plan.verifier_cmd and plan.verifier_ready_cmd
-            nrc, _, nerr = exec_fn(plan.network_create_cmd, 15)
+            nrc, _, nerr = _exec_simple(plan.network_create_cmd, 15)
             if nrc != 0:
                 ver_rc = nrc; run_errors.append(f"network_create_failed: rc={nrc} {nerr.decode('utf-8','ignore')[:80]}")
             else:
-                vrc, _, verr = exec_fn(plan.verifier_cmd, 30)
+                vrc, _, verr = _exec_simple(plan.verifier_cmd, 30)
                 if vrc != 0:
                     ver_rc = vrc; run_errors.append(f"verifier_start_failed: rc={vrc} {verr.decode('utf-8','ignore')[:80]}")
                 else:
                     for _ in range(max(1, readiness_retries)):
-                        if exec_fn(plan.verifier_ready_cmd, 10)[0] == 0:
+                        if _exec_simple(plan.verifier_ready_cmd, 10)[0] == 0:
                             verified_by_ver = True; break
                         if readiness_delay_sec > 0: time.sleep(readiness_delay_sec)
                     if not verified_by_ver:
@@ -714,18 +817,45 @@ def execute_sandbox_plan(
 
         if verified_by_ver:
             executed_in_cand = True
-            cand_rc, stdout_b, stderr_b = exec_fn(plan.candidate_cmd, plan.timeout_sec)
-            if cand_rc == 0:
+            cand_rc, stdout_b, stderr_b, stdout_trunc, stderr_trunc = _exec_with_trunc(plan.candidate_cmd, plan.timeout_sec)
+            if stdout_trunc:
+                run_errors.append("stdout_truncated")
+            if stderr_trunc:
+                run_errors.append("stderr_truncated")
+            if cand_rc != 137 and not stderr_trunc:
                 if verifier_verdict_fn is not None:
-                    raw_verdict = verifier_verdict_fn(verdict_secret_hex, plan, cand_rc)
-                elif plan.verifier_name is not None and plan.verifier_verdict_read_cmd is not None:
-                    vfrc, vfout, _ = exec_fn(plan.verifier_verdict_read_cmd, 10)
-                    raw_verdict = vfout if vfrc == 0 else None
+                    if cand_rc == 0:
+                        raw_verdict = verifier_verdict_fn(verdict_secret_hex, plan, cand_rc)
+                elif (
+                    plan.verifier_name is not None
+                    and plan.verifier_verdict_emit_cmd is not None
+                    and plan.verifier_verdict_read_cmd is not None
+                ):
+                    emit_cmd = [*plan.verifier_verdict_emit_cmd, "--candidate-rc", str(cand_rc)]
+                    verc, _, veerr, _, _ = _exec_with_trunc(emit_cmd, 30)
+                    if verc != 0:
+                        ver_rc = verc
+                        run_errors.append(f"verifier_verdict_emit_failed: rc={verc} {veerr.decode('utf-8','ignore')[:80]}")
+                    else:
+                        vfrc, vfout, vferr, vfout_t, _ = _exec_with_trunc(plan.verifier_verdict_read_cmd, 10)
+                        if vfrc != 0:
+                            ver_rc = vfrc
+                            run_errors.append(f"verifier_verdict_read_failed: rc={vfrc} {vferr.decode('utf-8','ignore')[:80]}")
+                            raw_verdict = None
+                        elif vfout_t:
+                            ver_rc = 1
+                            run_errors.append("oversized_verifier_verdict")
+                            raw_verdict = None
+                        else:
+                            raw_verdict = vfout
                 elif config.task_mode == "pure_cpu":
                     host_oracle_res: tuple[bool, int] | None = None
                     try:
                         if pure_cpu_oracle_fn is not None:
-                            host_oracle_res = pure_cpu_oracle_fn(config.oracle_dir, pre_oracle, patch_bytes, cand_rc, stdout_b, stderr_b)
+                            if stdout_trunc:
+                                host_oracle_res = (False, 1)
+                            else:
+                                host_oracle_res = pure_cpu_oracle_fn(config.oracle_dir, pre_oracle, patch_bytes, cand_rc, stdout_b, stderr_b)
                         else:
                             host_oracle_res = evaluate_pure_cpu_host_oracle(
                                 oracle_dir=config.oracle_dir,
@@ -733,6 +863,8 @@ def execute_sandbox_plan(
                                 cand_rc=cand_rc,
                                 stdout_bytes=stdout_b,
                                 stderr_bytes=stderr_b,
+                                stdout_truncated=stdout_trunc,
+                                stderr_truncated=stderr_trunc,
                             )
                     except (SandboxSecurityError, JsonContractError, ValueError) as exc:
                         run_errors.append(f"pure_cpu_oracle_error: {exc}")
@@ -770,25 +902,31 @@ def execute_sandbox_plan(
     finally:
         for ccmd in (plan.cleanup_cmds if plan is not None else ()):
             try:
-                crc, _, cerr = exec_fn(ccmd, 15)
+                crc, _, cerr = _exec_simple(ccmd, 15)
                 if crc != 0: cleanup_errors.append(f"cleanup_failed({' '.join(ccmd[:3])}): rc={crc} {cerr.decode('utf-8','ignore')[:60]}")
             except Exception as exc:
                 cleanup_errors.append(f"cleanup_exception({' '.join(ccmd[:3])}): {exc}")
-        if verdict_key_file is not None and verdict_key_file.exists():
+        if verdict_key_file is not None and (verdict_key_file.exists() or verdict_key_file.is_symlink()):
             try:
                 os.chmod(verdict_key_file, 0o600)
                 write_regular_nofollow(verdict_key_file, b"\x00" * 64, root_dir=stage_root, mode=0o600)
                 verdict_key_file.unlink()
-            except OSError:
-                pass
+            except Exception as exc:
+                cleanup_errors.append(f"verdict_key_cleanup_failed: {exc}")
         _zeroize_bytes(verdict_secret_buf)
         if patch_dir is not None and patch_dir.exists():
-            try: os.chmod(patch_dir, 0o700)
-            except OSError: pass
-        if stage_root is not None:
-            shutil.rmtree(stage_root, ignore_errors=True)
+            try:
+                os.chmod(patch_dir, 0o700)
+            except OSError as exc:
+                cleanup_errors.append(f"patch_dir_cleanup_failed: {exc}")
+        if stage_root is not None and stage_root.exists():
+            try:
+                shutil.rmtree(stage_root)
+            except Exception as exc:
+                cleanup_errors.append(f"stage_cleanup_failed: {exc}")
 
     ok_oracle, oracle_errs = verify_oracle_integrity(config.oracle_dir, pre_oracle)
+    should_verify_verdict = executed_in_cand and cand_rc != 137 and not stderr_trunc and ver_rc == 0 and (raw_verdict is not None or cand_rc == 0)
     verdict_ok, assertions_run, v_err = (
         verify_authenticated_verdict(
             raw_verdict,
@@ -797,7 +935,7 @@ def execute_sandbox_plan(
             expected_run_nonce=run_nonce,
             expected_candidate_patch_sha256=patch_sha,
         )
-        if (executed_in_cand and cand_rc == 0)
+        if should_verify_verdict
         else (False, 0, None)
     )
     if v_err: run_errors.append(v_err)
@@ -807,7 +945,7 @@ def execute_sandbox_plan(
         ("hard_fail", False) if not (verified_by_ver and executed_in_cand) else
         ("timeout", False) if cand_rc == 137 else
         ("cleanup_failed", False) if not cleanup_ok else
-        ("pass", True) if (cand_rc == 0 and verdict_ok) else ("hard_fail", False)
+        ("pass", True) if (ver_rc == 0 and verdict_ok and not stderr_trunc and (verifier_verdict_fn is None or cand_rc == 0)) else ("hard_fail", False)
     )
     salt = secrets.token_hex(16)
     return sign_sandbox_receipt({
@@ -829,7 +967,10 @@ def execute_sandbox_plan(
 
 def scrub_patch_4view(text: str, private_answers: Sequence[str] = ()) -> list[str]:
     """Delegate four-view SCRUB-01..SCRUB-08 patch screening to the single canonical ck_runtime.scrub engine."""
-    findings, _ = CANONICAL_SCRUB_ENGINE(text, private_oracle_answers=private_answers)
+    try:
+        findings, _ = CANONICAL_SCRUB_ENGINE(text, private_oracle_answers=private_answers)
+    except _canonical_scrub.ScrubContainmentError:
+        return ["SCRUB-06:containment"]
     hits: list[str] = []
     for f in findings:
         tag = f"{f.rule_id}:{f.view}" if f.rule_id in {"SCRUB-06", "SCRUB-08"} else f.rule_id

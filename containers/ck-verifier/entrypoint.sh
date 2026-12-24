@@ -16,9 +16,8 @@ PG_PORT="${CK_PG_PORT:-5432}"
 [ "${CK_ADMIN_BIND:-127.0.0.1:6288}" = "127.0.0.1:6288" ] || { echo "FATAL: CK_ADMIN_BIND must be 127.0.0.1:6288" >&2; exit 64; }
 [ -r "${ORACLE_MANIFEST}" ] || { echo "FATAL: missing oracle manifest ${ORACLE_MANIFEST}" >&2; exit 65; }
 [ -d "${VERDICT_DIR}" ] && [ ! -L "${VERDICT_DIR}" ] && [ -w "${VERDICT_DIR}" ] || { echo "FATAL: ${VERDICT_DIR} must be a writable non-symlink directory for UID 1001" >&2; exit 64; }
-if [ -n "${CK_VERDICT_KEY_FILE:-}" ]; then
-  [ -f "${CK_VERDICT_KEY_FILE}" ] && [ ! -L "${CK_VERDICT_KEY_FILE}" ] && [ -r "${CK_VERDICT_KEY_FILE}" ] || { echo "FATAL: verdict key file unreadable or unsafe for UID 1001" >&2; exit 65; }
-fi
+VERDICT_KEY_FILE="${CK_VERDICT_KEY_FILE:-/run/ck-verdict-key/verdict.key}"
+[ -f "${VERDICT_KEY_FILE}" ] && [ ! -L "${VERDICT_KEY_FILE}" ] && [ -r "${VERDICT_KEY_FILE}" ] || { echo "FATAL: verdict key file ${VERDICT_KEY_FILE} unreadable or unsafe for UID 1001" >&2; exit 65; }
 
 # Fail-closed TOCTOU-free SHA-256 + mandatory BLAKE3 verification over /opt/ck/oracle.
 python3 - "${ORACLE_DIR}" "${ORACLE_MANIFEST}" <<'PY'

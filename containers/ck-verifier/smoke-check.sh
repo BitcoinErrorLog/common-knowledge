@@ -13,9 +13,8 @@ test -S "${PGRUN}/.s.PGSQL.${PG_PORT}" || { echo "FAIL: missing PostgreSQL Unix 
 test -r "${ADMIN_TOKEN_FILE}" || { echo "FAIL: missing CSPRNG admin token file" >&2; exit 1; }
 VERDICT_DIR="${CK_VERDICT_DIR:-/run/ck-verdict}"
 [ -d "${VERDICT_DIR}" ] && [ ! -L "${VERDICT_DIR}" ] && [ -w "${VERDICT_DIR}" ] || { echo "FAIL: ${VERDICT_DIR} is not writable by UID 1001" >&2; exit 1; }
-if [ -n "${CK_VERDICT_KEY_FILE:-}" ]; then
-  [ -f "${CK_VERDICT_KEY_FILE}" ] && [ ! -L "${CK_VERDICT_KEY_FILE}" ] && [ -r "${CK_VERDICT_KEY_FILE}" ] || { echo "FAIL: verdict key file unreadable by UID 1001" >&2; exit 1; }
-fi
+VERDICT_KEY_FILE="${CK_VERDICT_KEY_FILE:-/run/ck-verdict-key/verdict.key}"
+[ -f "${VERDICT_KEY_FILE}" ] && [ ! -L "${VERDICT_KEY_FILE}" ] && [ -r "${VERDICT_KEY_FILE}" ] || { echo "FAIL: verdict key file ${VERDICT_KEY_FILE} unreadable or unsafe for UID 1001" >&2; exit 1; }
 
 python3 - "${PG_PORT}" "${CK_DHT_BOOTSTRAP##*:}" "${CK_PKARR_RELAY_PORT:-15411}" "${CK_HTTP_RELAY_PORT:-15412}" "${CK_HOMESERVER_HTTP_PORT:-6286}" "${CK_HOMESERVER_HTTPS_PORT:-6287}" <<'PY'
 import socket, sys, time

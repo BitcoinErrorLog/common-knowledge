@@ -39,7 +39,7 @@ include = ["ck_*"]
 "share/common-knowledge/schemas/v1" = ["schemas/v1/*.schema.json"]
 
 [tool.setuptools.package-data]
-ck_runtime = ["data/*.txt"]
+ck_runtime = ["data/*.txt", "templates/*.jinja"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

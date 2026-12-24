@@ -12,8 +12,10 @@ SINGLE_THREAD_BLAS_ENV_VARS: tuple[str, ...] = (
     "OPENBLAS_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
     "NUMEXPR_NUM_THREADS",
+    "BLIS_NUM_THREADS",
 )
-_NUMPY_IMPORTED_BEFORE_CK_RUNTIME: bool = "numpy" in sys.modules
+_PREIMPORT_BLAS_MODULES: tuple[str, ...] = tuple(m for m in ("numpy", "scipy") if m in sys.modules)
+_NUMPY_IMPORTED_BEFORE_CK_RUNTIME: bool = bool(_PREIMPORT_BLAS_MODULES)
 _PREIMPORT_BLAS_ENV: dict[str, str | None] = {k: os.environ.get(k) for k in SINGLE_THREAD_BLAS_ENV_VARS}
 for _k in SINGLE_THREAD_BLAS_ENV_VARS:
     os.environ[_k] = "1"

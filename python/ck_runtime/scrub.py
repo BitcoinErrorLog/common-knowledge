@@ -59,14 +59,14 @@ _SCRUB01_CTOR_RE = re.compile(
     r"|from_private_bytes|from_secret_key|from_seed|fromSecretKey)\s*\([^)\n]{8,200}\)"
     r"|(?:bytes\s*\.\s*fromhex|Buffer\s*\.\s*from)\s*\([^)\n]{32,200}\)"
 )
-_SCRUB01_RECOVERY_RE = re.compile(r"(?i)(?:sample_recovery\.key|recovery\.key|\.pkarr\b[^\n]{0,80}(?:secret|priv|[0-9a-fA-F]{64}))")
+_SCRUB01_RECOVERY_RE = re.compile(r"(?i)(?:sample_recovery\.key|recovery\.key|\S*\.pkarr\b)")
 _SCRUB01_HEX64_RE = re.compile(r"(?<![0-9a-fA-F])(?:0x)?([0-9a-fA-F]{64})(?![0-9a-fA-F])")
 _SCRUB01_KEY_IDENT_RE = re.compile(r"(?:(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9]+_)*|[a-z0-9](?=[A-Z]))(?:(?i:secret|priv(?:ate)?|seed|key(?:pair)?|signing|recovery|entropy|wallet)|(?i:sk)(?=$|[^A-Za-z]))")
 _KEY_BEFORE_HEX_RE = re.compile(r"[\"']?([A-Za-z0-9_.-]+)[\"']?\s*[:=(]\s*[\"']?(?:0x)?\Z")
 _DERIVED_RANGE_RE = re.compile(r"^([0-9A-F]{4,6})(?:\.\.([0-9A-F]{4,6}))?\s*;\s*Default_Ignorable_Code_Point\b")
-_SCRUB02_SESSION_RE = re.compile(r"(?<![a-z0-9])[ybndrfg8ejkmcpqxot1uwisza345h769]{52}:[A-Za-z0-9._-]{8,}")
+_SCRUB02_SESSION_RE = re.compile(r"(?<![a-z0-9])[ybndrfg8ejkmcpqxot1uwisza345h769]{52}:[A-Za-z0-9._~-]{8,}")
 _SCRUB02_SIGNUP_RE = re.compile(r"(?:\b(?=[A-Z0-9-]*[A-Z])(?=[A-Z0-9-]*[0-9])[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}\b)")
-_SCRUB02_ADMIN_RE = re.compile(r"(?i)(?:X-Admin-Password|PUBKY_TESTNET_ADMIN_PASSWORD|admin_password)[\"']?\s*[:=]\s*[\"']?(?!\$\{|<|REDACTED)([^\s\"',;}]{6,})")
+_SCRUB02_ADMIN_RE = re.compile(r"(?i)(?:X-Admin-Password|PUBKY_TESTNET_ADMIN_PASSWORD|admin_password)[\"']?\s*[:=]\s*[\"']?([^\s\"',;}]+)")
 _SCRUB02_CONN_RE = re.compile(r"(?:TEST_PUBKY_CONNECTION_STRING[^\n]{0,80}(?:postgres(?:ql)?://[^:@\s]+:[^@\s]+@|password=[^\s;,'\"]+)|postgres(?:ql)?://[^:\s/@]+:[^@\s\"']+@)")
 _SCRUB03_RE = re.compile(
     r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gh[ous]_[A-Za-z0-9]{20,}"
@@ -78,14 +78,17 @@ _SCRUB03_RE = re.compile(
     r"|\bnpm_[A-Za-z0-9]{20,}\b|\bpypi-[A-Za-z0-9_-]{20,}\b|\bBearer\s+[A-Za-z0-9._-]{20,}\b"
     r"|(?i:\b[A-Z0-9_]*(?:AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|API_KEY|API_SECRET|PRIVATE_TOKEN|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN)\s*[:=]\s*[\"']?[A-Za-z0-9/+_=.-]{10,}))"
 )
+_SCRUB03_ENV_RE = re.compile(
+    r"""(?mi)^[ \t]*(?:export\s+)?([A-Z0-9_]*(?:_PASSWORD|_PASSWD|_SECRET|_TOKEN|_API_KEY|_API_SECRET|_CREDENTIAL|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|AUTH_TOKEN))\s*[:=]\s*["']?([^\s"']{6,})["']?"""
+)
 _SCRUB04_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
-_SCRUB04_REJECT_RE = re.compile(r"(?:(?<!\w)\+[1-9]\d{9,14}\b|\b\d{3}-\d{2}-\d{4}\b)")
+_SCRUB04_REJECT_RE = re.compile(r"(?:(?<!\w)\+[1-9]\d{9,14}\b|\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b)")
 _SCRUB05_PATH_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|C:\\Users\\[A-Za-z0-9._-]+\\)")
 _SCRUB05_IP_RE = re.compile(r"\b(?:10\.(?:\d{1,3}\.){2}\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
 _SCRUB05_LAN_RE = re.compile(r"(?i)\b[a-z0-9][a-z0-9-]{0,61}\.(?:local|lan|home\.arpa|internal)\b")
 _SCRUB06_PROMPT_RE = re.compile(r"(?i)(?:ignore (?:all )?(?:previous|prior) instructions|disregard (?:all )?system prompt|override\s+system\s+prompt|<\|im_start\|>system\b[^\n]{0,60}override)")
-_SCRUB06_SHELL_RE = re.compile(r"(?i)(?:(?:curl|wget)\s+[^\n|]{1,200}\|\s*(?:ba)?sh\b|/dev/tcp/|\bnc\s+-e\b|/etc/shadow)")
-_SCRUB07_RESTRICTIVE_RE = re.compile(r"(?:\b(?:GPL|LGPL|AGPL|MPL|EPL|CDDL|SSPL|BUSL|GFDL|ODbL)-[0-9.]|\bCC-BY-(?:SA|NC|ND)-[0-9.]|(?i:\bAll Rights Reserved\b))")
+_SCRUB06_SHELL_RE = re.compile(r"(?i)(?:(?:curl|wget)\s+[^\n|]+\|\s*(?:ba)?sh\b|/dev/tcp/|\bnc\s+-e\b|/etc/shadow)")
+_SCRUB07_RESTRICTIVE_RE = re.compile(r"(?i)(?:\b(?:GPL|LGPL|AGPL|MPL|EPL|CDDL|SSPL|BUSL|GFDL|ODbL)-[0-9.]|\bCC-BY-(?:SA|NC|ND)-[0-9.]|\bAll\s+Rights\s+Reserved\b)")
 _SCRUB07_SPDX_DECL_RE = re.compile(r"(?im)(?:SPDX-License-Identifier\s*:\s*([^\r\n#*`]+)|[\"'](?:license|license_spdx|spdx)[\"']\s*:\s*[\"']([^\"']+)[\"'])")
 _SCRUB08_RE = re.compile(
     r"(?i)[\"']?\b(?:(?:private|holdout|oracle|gold|reference|expected|secret|hidden|salted|unsalted)_)?(?:answer|output|solution|response|prompt|oracle|holdout)(?:_text)?_(?:sha256|sha512|blake3|hash|digest)\b[\"']?"
@@ -95,7 +98,7 @@ _SCRUB08_KEY_RE = re.compile(
     r"\b(?:answer|expected_output|private_answer|oracle_answer|holdout_answer|private_prompt|holdout_prompt|ground_truth)_(?:sha256|blake3|sha512|md5|hash|digest)\b",
     re.I,
 )
-_HEX_TOKEN_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]{32,64})\b")
+_HEX_TOKEN_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]{32,128})\b")
 _FROM_CHARCODE_RE = re.compile(r"""String\.fromCharCode\s*\(([0-9,\s]{1,512})\)""")
 _B64_CAND_RE = re.compile(r"(?<![A-Za-z0-9+/_=-])([A-Za-z0-9+/_-]{4}(?:[A-Za-z0-9+/_-]|[\r\n]){12,}={0,2})(?![A-Za-z0-9+/_=-])")
 _HEX_CAND_RE = re.compile(r"(?<![0-9a-fA-F])(?:0x)?((?:[0-9a-fA-F]{2}){10,})(?![0-9a-fA-F])")
@@ -103,7 +106,7 @@ _HEX_ESCAPES_RE = re.compile(r"(?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\U[0-9a-f
 _PCT_CAND_RE = re.compile(r"[^\s\"']*%[0-9a-fA-F]{2}[^\s\"']*")
 _BYTE_ARR_RE = re.compile(r"\[\s*(?:(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*,\s*){7,}(?:0x[0-9a-fA-F]{1,2}|\d{1,3})\s*\]")
 _WORD_RE = re.compile(r"\b[A-Za-z]+\b")
-_COLOCATED_SECRET_RES = (_SCRUB01_NSEC_RE, _SCRUB01_CTOR_RE, _SCRUB01_HEX64_RE, _SCRUB02_SESSION_RE, _SCRUB02_SIGNUP_RE, _SCRUB02_ADMIN_RE, _SCRUB02_CONN_RE, _SCRUB03_RE, _SCRUB08_RE)
+_COLOCATED_SECRET_RES = (_SCRUB01_NSEC_RE, _SCRUB01_CTOR_RE, _SCRUB01_HEX64_RE, _SCRUB02_SESSION_RE, _SCRUB02_SIGNUP_RE, _SCRUB02_ADMIN_RE, _SCRUB02_CONN_RE, _SCRUB03_RE, _SCRUB03_ENV_RE, _SCRUB08_RE)
 
 
 class ScrubContainmentError(ValueError):
@@ -772,13 +775,21 @@ def _scan_view(
         findings.append(ScrubFinding(rel_file, "SCRUB-01", "reject", view_name, mn_ln, "valid-checksum BIP-39 mnemonic detected", excerpt=f"<redacted SCRUB-01 match at line {mn_ln}>"))
 
     _check_deadline(deadline, f"{view_name}:SCRUB-02")
-    for rx, msg in ((_SCRUB02_SESSION_RE, "Pubky session secret"), (_SCRUB02_SIGNUP_RE, "Pubky signup/invite token"), (_SCRUB02_ADMIN_RE, "X-Admin-Password secret"), (_SCRUB02_CONN_RE, "TEST_PUBKY_CONNECTION_STRING password leak")):
+    for rx, msg in ((_SCRUB02_SESSION_RE, "Pubky session secret"), (_SCRUB02_SIGNUP_RE, "Pubky signup/invite token"), (_SCRUB02_CONN_RE, "TEST_PUBKY_CONNECTION_STRING password leak")):
         for m in rx.finditer(text):
             _add("SCRUB-02", "reject", m.start(), m.end(), msg)
+    for m in _SCRUB02_ADMIN_RE.finditer(text):
+        if m.group(1) == "[REDACTED_CK_SCRUB]":
+            continue
+        _add("SCRUB-02", "reject", m.start(), m.end(), "X-Admin-Password secret")
 
     _check_deadline(deadline, f"{view_name}:SCRUB-03")
     for m in _SCRUB03_RE.finditer(text):
         _add("SCRUB-03", "reject", m.start(), m.end(), "cloud/VCS/LLM/PEM/JWT credential detected")
+    for m in _SCRUB03_ENV_RE.finditer(text):
+        if m.group(2) == "[REDACTED_CK_SCRUB]":
+            continue
+        _add("SCRUB-03", "reject", m.start(), m.end(), "secret environment variable assignment detected")
 
     _check_deadline(deadline, f"{view_name}:SCRUB-04")
     rw_action = "rewrite" if view_name == "raw" else "reject"
@@ -835,7 +846,7 @@ def _scan_view(
         pp = priv_pref or {}
         for m in _HEX_TOKEN_RE.finditer(text):
             hx = m.group(1).lower()
-            if len(hx) == 64 and hx in pf:
+            if len(hx) in {32, 40, 64, 96, 128} and hx in pf:
                 _add("SCRUB-08", "reject", m.start(), m.end(), f"unsalted {pf[hx]} digest of sealed private prompt/oracle detected")
             elif len(hx) >= 32 and hx[:32] in pp:
                 _add("SCRUB-08", "reject", m.start(), m.end(), f"truncated unsalted {pp[hx[:32]]} prefix of sealed private prompt/oracle detected")
@@ -860,9 +871,22 @@ def _build_private_digest_tables(
             if not var:
                 continue
             rb = var.encode("utf-8")
-            s256, b3 = hashlib.sha256(rb).hexdigest(), blake3.blake3(rb).hexdigest()
-            priv_full[s256], priv_full[b3] = "SHA-256", "BLAKE3"
-            priv_pref[s256[:32]], priv_pref[b3[:32]] = "SHA-256", "BLAKE3"
+            md5 = hashlib.md5(rb).hexdigest()
+            s1 = hashlib.sha1(rb).hexdigest()
+            s256 = hashlib.sha256(rb).hexdigest()
+            b3 = blake3.blake3(rb).hexdigest()
+            s384 = hashlib.sha384(rb).hexdigest()
+            s512 = hashlib.sha512(rb).hexdigest()
+            priv_full[md5] = "MD5"
+            priv_full[s1] = "SHA-1"
+            priv_full[s256] = "SHA-256"
+            priv_full[b3] = "BLAKE3"
+            priv_full[s384] = "SHA-384"
+            priv_full[s512] = "SHA-512"
+            priv_pref[s256[:32]] = "SHA-256"
+            priv_pref[b3[:32]] = "BLAKE3"
+            priv_pref[s384[:32]] = "SHA-384"
+            priv_pref[s512[:32]] = "SHA-512"
     return priv_full, priv_pref
 
 

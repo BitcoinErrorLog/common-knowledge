@@ -171,16 +171,25 @@ def test_scrub_cli_redacted_preview_omits_raw_diff_and_root_dir_guard(tmp_path: 
     f_sess = scrub_text(f"{TESTNET_KNOWN_PUBKEY}:sess_cookie_9999")
     assert any(f.rule_id == "SCRUB-02" for f in f_sess) and all(f.to_dict()["snippet"] == "[REDACTED]" for f in f_sess)
 
-    # OL17-7d: preview_scrub MUST omit raw unredacted diff & rewritten_preview by default!
+    # OL17-7d: preview_scrub MUST omit raw unredacted diff & rewritten_preview by default,
+    # AND MUST NEVER echo raw rejected secrets even when include_redacted_text=True!
     secret_tok = "ghp_SecretLeakToken999999999999999999"
     secret_doc = "# SPDX-License-" + f"Identifier: Apache-2.0\nhost = 'box.local'\ntok = '{secret_tok}'\n"
     prev_def = preview_scrub(secret_doc, require_permissive_spdx=True)
-    assert prev_def["clean"] is False and prev_def["diff_line_count"] > 0
+    assert prev_def["clean"] is False and prev_def["diff_line_count"] == 0
     assert "diff" not in prev_def and "rewritten_preview" not in prev_def
     assert secret_tok not in json.dumps(prev_def) and "box.local" not in json.dumps(prev_def)
 
     prev_inc = preview_scrub(secret_doc, require_permissive_spdx=True, include_redacted_text=True)
-    assert "diff" in prev_inc and "rewritten_preview" in prev_inc and secret_tok in prev_inc["diff"]
+    assert prev_inc["diff"] == "" and prev_inc.get("diff_suppressed_for_safety") is True
+    assert secret_tok not in json.dumps(prev_inc)
+
+    # Benign rewrite-only doc (no rejected/secret findings) emits unified diff when include_redacted_text=True.
+    benign_rw_doc = "# SPDX-License-" + "Identifier: Apache-2.0\nhost = 'box.local'\n"
+    prev_rw_def = preview_scrub(benign_rw_doc, require_permissive_spdx=True)
+    assert prev_rw_def["clean"] is False and prev_rw_def["diff_line_count"] > 0 and "diff" not in prev_rw_def
+    prev_rw_inc = preview_scrub(benign_rw_doc, require_permissive_spdx=True, include_redacted_text=True)
+    assert "box.local" in prev_rw_inc["diff"] and "localhost" in prev_rw_inc["rewritten_preview"]
 
     # CLI `ck scrub --preview` also omits raw diff by default and catches private prompts + escapes!
     root = tmp_path / "workspace"

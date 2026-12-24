@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import contextlib, json, math, os, re, sys
+import contextlib, ctypes, json, math, os, re, sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
@@ -12,6 +12,7 @@ from ck_runtime import (
     SINGLE_THREAD_BLAS_ENV_VARS,
     _NUMPY_IMPORTED_BEFORE_CK_RUNTIME,
     _PREIMPORT_BLAS_ENV,
+    _PREIMPORT_BLAS_MODULES,
 )
 
 for _blas_env in SINGLE_THREAD_BLAS_ENV_VARS:
@@ -47,7 +48,7 @@ MERGE_MANIFEST_SCHEMA: dict[str, Any] = {
 _MERGE_VALIDATOR = jsonschema.Draft202012Validator(MERGE_MANIFEST_SCHEMA)
 
 
-class MergeConfigError(ValueError):
+class MergeConfigError(RuntimeError, ValueError):
     exit_code: int = EXIT_CLI_PARSE
 
 
@@ -63,12 +64,60 @@ def _load_threadpoolctl() -> Any | None:
     return threadpoolctl
 
 
+def _probe_numpy_blas_backend_name() -> str:
+    try:
+        cfg = np.__config__.show(mode="dicts")
+        if isinstance(cfg, dict):
+            deps = cfg.get("Build Dependencies")
+            if isinstance(deps, dict):
+                blas = deps.get("blas")
+                if isinstance(blas, dict) and isinstance(blas.get("name"), str):
+                    return blas["name"].strip().lower()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _probe_openblas_single_thread() -> tuple[bool, str]:
+    """Probe OpenBLAS active thread count using literal CDLL names when threadpoolctl is absent."""
+    backend = _probe_numpy_blas_backend_name()
+    if "openblas" not in backend:
+        # Apple Accelerate (vecLib), MKL, BLIS, or unknown BLAS cannot be proven single-threaded post-import without threadpoolctl.
+        return False, f"backend={backend}"
+    loaded: list[tuple[str, Any]] = []
+    try:
+        loaded.append(("libopenblas.so.0", ctypes.CDLL("libopenblas.so.0")))
+    except OSError:
+        pass
+    if not loaded:
+        try:
+            loaded.append(("libopenblas.so", ctypes.CDLL("libopenblas.so")))
+        except OSError:
+            pass
+    if not loaded:
+        try:
+            loaded.append(("libopenblas.dylib", ctypes.CDLL("libopenblas.dylib")))
+        except OSError:
+            pass
+    for lib_name, lib in loaded:
+        fn = getattr(lib, "openblas_get_num_threads", None)
+        if fn is None:
+            continue
+        try:
+            fn.restype = ctypes.c_int
+            threads = int(fn())
+            return (threads == 1), f"{lib_name}:openblas_get_num_threads={threads}"
+        except Exception:
+            continue
+    return False, f"backend={backend}:openblas_get_num_threads_unavailable"
+
+
 def verify_single_thread_blas(
     *,
     check_preimport: bool = True,
     _threadpoolctl_clamped: bool = False,
 ) -> dict[str, Any]:
-    """Verify deterministic single-thread BLAS env vars, optional threadpoolctl pools, and loaded Torch settings."""
+    """Verify deterministic single-thread BLAS env vars, optional threadpoolctl/OpenBLAS pools, and loaded Torch settings."""
     env_snapshot: dict[str, str | None] = {}
     for var in SINGLE_THREAD_BLAS_ENV_VARS:
         val = os.environ.get(var)
@@ -78,25 +127,37 @@ def verify_single_thread_blas(
 
     tpctl = _load_threadpoolctl()
     tpctl_active = tpctl is not None
+    tpctl_proven_single = False
     if tpctl is not None:
+        infos = tpctl.threadpool_info()
         bad_pools = [
             f"{p.get('internal_api', p.get('user_api', 'blas'))}={p.get('num_threads')}"
-            for p in tpctl.threadpool_info()
-            if p.get("num_threads") not in (None, 1)
+            for p in infos
+            if p.get("num_threads") != 1
         ]
         if bad_pools:
             raise MergeConfigError(f"active BLAS/OpenMP threadpool exceeds 1 thread: {', '.join(bad_pools)}")
+        tpctl_proven_single = bool(infos)
 
-    if check_preimport and _NUMPY_IMPORTED_BEFORE_CK_RUNTIME and not _threadpoolctl_clamped:
-        bad_pre = {
-            k: v for k, v in _PREIMPORT_BLAS_ENV.items()
-            if v is not None and v != "1"
-        }
+    runtime_probe = "env_pinned_preimport"
+    if check_preimport and _NUMPY_IMPORTED_BEFORE_CK_RUNTIME:
+        # Any pre-import value != "1" (including unset None) lets a multithreaded BLAS pool initialize before ck_runtime pins env.
+        bad_pre = {k: v for k, v in _PREIMPORT_BLAS_ENV.items() if v != "1"}
         if bad_pre:
-            raise MergeConfigError(
-                f"numpy was imported before single-thread BLAS pinning with non-1 env {bad_pre!r}; "
-                "set all BLAS thread env vars to 1 before importing numpy"
-            )
+            if _threadpoolctl_clamped and tpctl_proven_single:
+                runtime_probe = "threadpoolctl_clamped"
+            elif tpctl_proven_single:
+                runtime_probe = "threadpoolctl_verified"
+            else:
+                ok_ob, ob_detail = _probe_openblas_single_thread()
+                if not ok_ob:
+                    mods = ",".join(_PREIMPORT_BLAS_MODULES) or "numpy"
+                    raise MergeConfigError(
+                        f"{mods} was imported before single-thread BLAS pinning with unset/non-1 env {bad_pre!r} "
+                        f"and active library thread count could not be proven == 1 ({ob_detail}); "
+                        "set all 6 BLAS thread env vars to 1 before importing numpy/scipy or install threadpoolctl"
+                    )
+                runtime_probe = ob_detail
 
     torch_mod = sys.modules.get("torch")
     torch_threads: int | None = None
@@ -112,6 +173,7 @@ def verify_single_thread_blas(
     return {
         "env": env_snapshot,
         "threadpoolctl_active": tpctl_active,
+        "runtime_blas_probe": runtime_probe,
         "torch_loaded": torch_mod is not None,
         "torch_num_threads": torch_threads,
         "torch_deterministic_algorithms": torch_det,

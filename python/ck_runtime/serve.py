@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import hashlib, http.client, json, os, re, secrets, shutil, socket, stat, subprocess, sys, tempfile, threading, urllib.parse
+import hashlib, hmac, http.client, json, os, re, secrets, shutil, socket, stat, subprocess, sys, tempfile, threading, urllib.parse
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -659,6 +659,7 @@ def launch_serve(plan: dict[str, Any]) -> int:
     allow_unix_host = plan.get("bridge_mode") == "af_unix_netns" and isinstance(plan.get("unix_socket_path"), str)
     unix_host = str(plan["unix_socket_path"]) if allow_unix_host else None
     child_args = exec_argv[cmd_idx + 1 :]
+    tpl_args: list[str] = []
     idx = 0
     while idx < len(child_args):
         arg = child_args[idx]
@@ -684,12 +685,43 @@ def launch_serve(plan: dict[str, Any]) -> int:
             continue
         if arg == "--api-key" or arg.startswith("--api-key="):
             raise ServeSecurityError("cleartext --api-key on argv rejected; use --api-key-file")
+        if arg == "--chat-template" or arg.startswith("--chat-template="):
+            raise ServeSecurityError("inline --chat-template override rejected; use pinned --chat-template-file")
+        if arg == "--chat-template-file" or arg.startswith("--chat-template-file="):
+            if arg == "--chat-template-file":
+                if idx + 1 >= len(child_args):
+                    raise ServeSecurityError("missing --chat-template-file value in serve argv")
+                tpl_args.append(child_args[idx + 1]); idx += 2
+            else:
+                tpl_args.append(arg.split("=", 1)[1]); idx += 1
+            continue
         idx += 1
 
     raw_env = plan.get("_exec_env")
     if not isinstance(raw_env, dict):
         raise ServeSecurityError("launch_serve requires dict _exec_env")
     exec_env = {str(k): str(v) for k, v in raw_env.items() if str(k) not in _STRIPPED_ENV_KEYS}
+    if "LLAMA_ARG_CHAT_TEMPLATE" in exec_env:
+        raise ServeSecurityError("LLAMA_ARG_CHAT_TEMPLATE env override rejected; use pinned --chat-template-file")
+    if len(tpl_args) > 1:
+        raise ServeSecurityError("duplicate --chat-template-file flags in serve argv rejected")
+    plan_tpl = plan.get("chat_template_path") if plan.get("chat_template_path") is not None else plan.get("chat_template_file")
+    plan_tpl_sha = plan.get("chat_template_sha256")
+    env_tpl = exec_env.get("LLAMA_ARG_CHAT_TEMPLATE_FILE")
+    if plan_tpl is not None or plan_tpl_sha is not None or tpl_args or env_tpl is not None:
+        if plan_tpl_sha is not None and (not isinstance(plan_tpl_sha, str) or not hmac.compare_digest(plan_tpl_sha, QWEN3_CK_V1_TEMPLATE_SHA256)):
+            raise ServeSecurityError(f"chat_template_sha256 mismatch in serve plan: {plan_tpl_sha!r}")
+        if not tpl_args:
+            raise ServeSecurityError("serve plan missing --chat-template-file in argv")
+        tpl_val = tpl_args[0]
+        if plan_tpl is not None and tpl_val != str(plan_tpl):
+            raise ServeSecurityError(f"--chat-template-file mismatch: argv={tpl_val!r} != plan={plan_tpl!r}")
+        if env_tpl is not None and env_tpl != tpl_val:
+            raise ServeSecurityError(f"LLAMA_ARG_CHAT_TEMPLATE_FILE mismatch: env={env_tpl!r} != argv={tpl_val!r}")
+        try:
+            load_qwen3_ck_v1_template(Path(tpl_val), expected_sha256=QWEN3_CK_V1_TEMPLATE_SHA256)
+        except ChatTemplateIntegrityError as exc:
+            raise ServeSecurityError(f"launch_serve chat template verification failed: {exc}") from exc
     if "LLAMA_ARG_HOST" in exec_env:
         eh = exec_env["LLAMA_ARG_HOST"]
         if not ((allow_unix_host and eh == unix_host) or (is_strict_loopback_host(eh) and eh == host)):

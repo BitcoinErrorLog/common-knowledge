@@ -12,12 +12,15 @@ import os
 import re
 import secrets
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
 VERDICT_HMAC_DOMAIN = b"common-knowledge-verdict-v1\x00"
 MAX_VERDICT_JSON_BYTES = 16_384
 MAX_KEY_FILE_BYTES = 256
+MAX_ASSERTION_SPEC_BYTES = 262_144
+VERIFIER_ASSERTIONS_SPEC_NAME = "verifier_assertions.json"
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 
@@ -162,6 +165,121 @@ def emit_verdict_file(
         os.close(dir_fd)
 
 
+def _open_subpath_nofollow(root_dir: Path, rel_path: str) -> bytes:
+    if not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/") or "\\" in rel_path:
+        raise ValueError(f"invalid relative path: {rel_path!r}")
+    parts = [p for p in rel_path.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        raise ValueError(f"unsafe relative path traversal: {rel_path!r}")
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dfd = os.open(root_dir, dflags)
+    try:
+        for seg in parts[:-1]:
+            nxt = os.open(seg, dflags, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nxt
+        return _read_regular_nofollow_in_dir(dfd, parts[-1], max_bytes=MAX_ASSERTION_SPEC_BYTES)
+    finally:
+        os.close(dfd)
+
+
+def _run_verifier_script(oracle_dir: Path, rel_script: str, *, task_id: str, candidate_rc: int) -> tuple[bool, int]:
+    _open_subpath_nofollow(oracle_dir, rel_script)
+    script_path = (oracle_dir / rel_script).resolve()
+    if not script_path.is_relative_to(oracle_dir.resolve()):
+        raise ValueError(f"verifier script escapes oracle_dir: {rel_script!r}")
+    if script_path.suffix == ".py":
+        cmd = [sys.executable, str(script_path)]
+    elif script_path.suffix in {".mjs", ".js"}:
+        cmd = ["node", str(script_path)]
+    else:
+        raise ValueError(f"unsupported verifier script extension: {rel_script!r}")
+    child_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"CK_VERDICT_KEY_FILE", "CK_VERDICT_FILE"}
+    }
+    child_env["CK_TASK_ID"] = task_id
+    child_env["CK_CANDIDATE_RC"] = str(candidate_rc)
+    child_env["CK_ORACLE_DIR"] = str(oracle_dir.resolve())
+    proc = subprocess.run(cmd, env=child_env, capture_output=True, timeout=30, check=False)
+    out = proc.stdout.decode("utf-8", errors="replace").strip()
+    if out:
+        try:
+            doc = json.loads(out)
+        except ValueError:
+            return False, 1
+        if (
+            isinstance(doc, dict)
+            and isinstance(doc.get("passed"), bool)
+            and isinstance(doc.get("assertions_run"), int)
+            and not isinstance(doc.get("assertions_run"), bool)
+            and doc["assertions_run"] >= 1
+        ):
+            return (proc.returncode == 0 and doc["passed"]), doc["assertions_run"]
+        return False, 1
+    return (proc.returncode == 0 and candidate_rc == 0), 1
+
+
+def evaluate_verifier_assertions(
+    *,
+    oracle_dir: Path,
+    task_id: str,
+    candidate_rc: int,
+) -> tuple[bool, int]:
+    """Evaluate evaluator-owned verifier assertions under oracle_dir (failing closed if missing or failing)."""
+    spec_path = oracle_dir / VERIFIER_ASSERTIONS_SPEC_NAME
+    if spec_path.exists() or spec_path.is_symlink():
+        raw = _open_subpath_nofollow(oracle_dir, VERIFIER_ASSERTIONS_SPEC_NAME)
+        spec = json.loads(raw.decode("utf-8", errors="strict"))
+        if not isinstance(spec, dict) or spec.get("schema_version") != 1 or spec.get("task_id") != task_id:
+            raise ValueError("invalid verifier_assertions.json header or task_id binding")
+        exp_rc = spec.get("expected_exit_code", 0)
+        assertions_run = spec.get("assertions_run")
+        if (
+            not isinstance(exp_rc, int)
+            or isinstance(exp_rc, bool)
+            or not isinstance(assertions_run, int)
+            or isinstance(assertions_run, bool)
+            or assertions_run < 1
+        ):
+            raise ValueError("verifier_assertions.json requires integer expected_exit_code and assertions_run >= 1")
+        ok = (candidate_rc == exp_rc)
+        has_check = False
+        if "required_files" in spec:
+            req_files = spec["required_files"]
+            if not isinstance(req_files, list) or not req_files or not all(isinstance(p, str) for p in req_files):
+                raise ValueError("required_files must be a non-empty list of relative paths")
+            has_check = True
+            for rel_f in req_files:
+                try:
+                    _open_subpath_nofollow(oracle_dir, rel_f)
+                except (OSError, ValueError):
+                    ok = False
+        if "verify_script" in spec:
+            rel_s = spec["verify_script"]
+            if not isinstance(rel_s, str) or not rel_s:
+                raise ValueError("verify_script must be a non-empty relative path")
+            has_check = True
+            s_ok, s_count = _run_verifier_script(oracle_dir, rel_s, task_id=task_id, candidate_rc=candidate_rc)
+            ok = ok and s_ok
+            assertions_run = max(assertions_run, s_count)
+        if spec.get("require_admin_loopback", False):
+            has_check = True
+            ok = ok and (os.environ.get("CK_ADMIN_BIND", "127.0.0.1:6288") == "127.0.0.1:6288")
+        if not has_check:
+            raise ValueError("verifier_assertions.json must declare at least one verifier assertion")
+        return ok, assertions_run
+
+    for fallback_rel in ("maintenance/verifier_assert.py", "maintenance/verifier_assert.mjs"):
+        fp = oracle_dir / fallback_rel
+        if fp.exists() or fp.is_symlink():
+            return _run_verifier_script(oracle_dir, fallback_rel, task_id=task_id, candidate_rc=candidate_rc)
+
+    # Fail closed: never mint a passing verdict when no evaluator-owned verifier assertion exists.
+    return False, 1
+
+
 def read_verdict_file(out_path: Path) -> bytes:
     dir_fd = _open_dir_nofollow(out_path.parent)
     try:
@@ -173,6 +291,9 @@ def read_verdict_file(out_path: Path) -> bytes:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Emit or read ck-verifier HMAC-SHA256 verdict.json atomically")
     parser.add_argument("--read", action="store_true", help="Read verdict.json with O_NOFOLLOW and bounded size")
+    parser.add_argument("--evaluate", action="store_true", help="Evaluate evaluator-owned verifier assertions and emit signed verdict.json")
+    parser.add_argument("--oracle-dir", default=os.environ.get("CK_ORACLE_DIR", "/opt/ck/oracle"))
+    parser.add_argument("--candidate-rc", type=int, default=1)
     parser.add_argument("--task-id", default="")
     parser.add_argument("--passed", choices=("true", "false"), default="false")
     parser.add_argument("--assertions-run", type=int, default=0)
@@ -188,6 +309,22 @@ def main(argv: list[str] | None = None) -> int:
             raw = read_verdict_file(out_path)
             sys.stdout.buffer.write(raw)
             sys.stdout.buffer.flush()
+            return 0
+        if args.evaluate:
+            eval_passed, eval_assertions = evaluate_verifier_assertions(
+                oracle_dir=Path(args.oracle_dir),
+                task_id=args.task_id,
+                candidate_rc=args.candidate_rc,
+            )
+            emit_verdict_file(
+                task_id=args.task_id,
+                passed=eval_passed,
+                assertions_run=eval_assertions,
+                run_nonce=args.run_nonce,
+                candidate_patch_sha256=args.candidate_digest,
+                key_path=Path(args.key_file),
+                out_path=out_path,
+            )
             return 0
         emit_verdict_file(
             task_id=args.task_id,

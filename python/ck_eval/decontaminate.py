@@ -75,6 +75,7 @@ _JS_STR_CONCAT_RE = re.compile(r"""(["'])((?:\\.|[^\\])*?)\1\s*\+\s*(["'])((?:\\
 _JS_TEMPLATE_RE, _JS_TEMPLATE_INTERP_RE = re.compile(r"""`((?:\\.|[^`\\])*)`"""), re.compile(r"""\$\{\s*(["'])((?:\\.|[^\\])*?)\1\s*\}""")
 _RUST_CONCAT_RE, _FROM_CHARCODE_RE = re.compile(r"""concat!\s*\(([^)]{1,1024})\)"""), re.compile(r"""String\.fromCharCode\s*\(([0-9,\s]{1,512})\)""")
 _REDACT_RULES: frozenset[str] = frozenset({"SCRUB-01", "SCRUB-02", "SCRUB-03", "SCRUB-04", "SCRUB-05", "SCRUB-08"})
+_SECRET_RULES: frozenset[str] = frozenset({"SCRUB-01", "SCRUB-02", "SCRUB-03", "SCRUB-08"})
 
 
 @dataclass
@@ -581,11 +582,23 @@ def preview_scrub(
         )
         for f in canonical_findings
     ]
-    diff_lines = list(difflib.unified_diff(text.splitlines(keepends=True), rewritten.splitlines(keepends=True), fromfile="before", tofile="after"))
+    has_rejected = any(
+        f.severity == "reject" or f.rule_id in _SECRET_RULES or f.view == "resource_limit"
+        for f in findings
+    )
+    if has_rejected:
+        diff_lines: list[str] = []
+    else:
+        diff_lines = list(difflib.unified_diff(text.splitlines(keepends=True), rewritten.splitlines(keepends=True), fromfile="before", tofile="after"))
     out: dict[str, Any] = {"clean": not findings, "findings": [f.to_dict() for f in findings], "diff_line_count": len(diff_lines)}
     if include_redacted_text:
-        out["diff"] = "".join(diff_lines)
-        out["rewritten_preview"] = rewritten
+        if has_rejected:
+            out["diff"] = ""
+            out["rewritten_preview"] = "[REDACTED_CK_SCRUB: rejected or secret findings suppressed]"
+            out["diff_suppressed_for_safety"] = True
+        else:
+            out["diff"] = "".join(diff_lines)
+            out["rewritten_preview"] = rewritten
     return out
 
 

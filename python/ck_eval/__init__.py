@@ -16,7 +16,7 @@ from ck_eval.decontaminate import (
 from ck_eval.drill import (
     DrillConfig, DrillContractError, DrillScorecard, bind_drill_receipts, build_signed_fork_record,
     build_signed_host_isolation_attestation, build_signed_operator_fork_approval,
-    compute_host_isolation_attestation_blake3, generate_dnsmasq_config, generate_nftables_ruleset,
+    compute_c01_receipt_blake3, compute_host_isolation_attestation_blake3, generate_dnsmasq_config, generate_nftables_ruleset,
     generate_step0_script, parse_nft_blocked_sets, parse_nft_json_counters, verify_cold_cache_attestation,
     verify_drill_receipts, verify_drill_report, verify_fork_record_and_observer_approval,
     verify_host_isolation_attestation, verify_nft_drop_deltas,
@@ -42,7 +42,7 @@ __all__ = [
     "build_signed_documentation_bundle_release", "build_signed_fork_record",
     "build_signed_host_isolation_attestation", "build_signed_operator_fork_approval",
     "build_signed_reproduction_attestation", "check_decontamination", "cluster_bootstrap_ci",
-    "compute_bep52_v2_infohash", "compute_host_isolation_attestation_blake3", "compute_pool_seal_hash",
+    "compute_bep52_v2_infohash", "compute_c01_receipt_blake3", "compute_host_isolation_attestation_blake3", "compute_pool_seal_hash",
     "compute_unicode16_tables_blake3", "compute_verdict_hmac", "evaluate_ol10_gate",
     "evaluate_pure_cpu_host_oracle", "evaluate_synthetic_batch", "exact_mcnemar_fraction",
     "exact_mcnemar_test", "execute_sandbox_plan", "generate_dnsmasq_config",
