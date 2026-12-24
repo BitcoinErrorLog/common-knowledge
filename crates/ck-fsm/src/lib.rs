@@ -61,6 +61,10 @@ pub enum FsmError {
     Schema(String),
     GrantPreflight(String),
     RollbackDetected(String),
+    AuthorizedHardViolation {
+        evidence_blake3: String,
+        reason: String,
+    },
     Io(String),
 }
 impl fmt::Display for FsmError {
@@ -111,13 +115,42 @@ fn pat_ok(pat: &str, s: &str) -> bool {
     let id = |x: &str| !x.is_empty() && x.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-');
     let url = |pfx: &str, nf: bool| {
         s.strip_prefix(pfx).is_some_and(|r| {
+            if r.is_empty() || r.bytes().any(|c| c <= 0x20 || c == 0x7F) {
+                return false;
+            }
             let (hp, p) = r.split_once('/').unwrap_or((r, ""));
-            let (h, pt) = hp.split_once(':').map_or((hp, None), |(a, b)| (a, Some(b)));
-            let hc = |c: u8| c.is_ascii_alphanumeric() || c == b'.' || c == b'-';
-            let pc =
-                |x: &str| !x.starts_with('0') && dg(x) && x.parse::<u16>().is_ok_and(|p| p > 0);
+            if hp.is_empty() || hp.contains('@') {
+                return false;
+            }
+            let pc = |x: &str| {
+                !x.is_empty()
+                    && !x.starts_with('0')
+                    && dg(x)
+                    && x.parse::<u16>().is_ok_and(|p| p > 0)
+            };
+            let (host_ok, pt) = if let Some(rest6) = hp.strip_prefix('[') {
+                let Some((h6, tail)) = rest6.split_once(']') else {
+                    return false;
+                };
+                let pt = if tail.is_empty() {
+                    None
+                } else {
+                    let Some(port_s) = tail.strip_prefix(':') else {
+                        return false;
+                    };
+                    Some(port_s)
+                };
+                (h6.parse::<std::net::Ipv6Addr>().is_ok(), pt)
+            } else {
+                if hp.contains(['[', ']']) {
+                    return false;
+                }
+                let (h, pt) = hp.split_once(':').map_or((hp, None), |(a, b)| (a, Some(b)));
+                let hc = |c: u8| c.is_ascii_alphanumeric() || c == b'.' || c == b'-';
+                (!h.is_empty() && h.bytes().all(hc), pt)
+            };
             let qc = |c: u8| !c.is_ascii_whitespace() && (!nf || (c != b'#' && c != b'@'));
-            !h.is_empty() && h.bytes().all(hc) && pt.is_none_or(pc) && p.bytes().all(qc)
+            host_ok && pt.is_none_or(pc) && p.bytes().all(qc)
         })
     };
     match pat {
@@ -244,9 +277,19 @@ fn eval_schema(val: &Jv, sc: &Jv, defs: &Jv) -> bool {
         "anyOf" => aa(v).iter().any(|s| ev(val, s)),
         "oneOf" => aa(v).iter().filter(|s| ev(val, s)).count() == 1,
         "not" => !ev(val, v),
-        "if" => !ev(val, v) || sc.get("then").is_none_or(|t| ev(val, t)),
+        "if" => {
+            if ev(val, v) {
+                sc.get("then").is_none_or(|t| ev(val, t))
+            } else {
+                sc.get("else").is_none_or(|e| ev(val, e))
+            }
+        }
         _ => true,
     })
+}
+
+pub fn eval_schema_with_defs(val: &Jv, schema: &Jv, defs: &Jv) -> bool {
+    eval_schema(val, schema, defs)
 }
 
 pub(crate) fn validate_schema_v1(key: &str, val: &Jv) -> Result<(), String> {

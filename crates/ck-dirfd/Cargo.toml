@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ck-dirfd"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.83"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Descriptor-anchored POSIX openat/mkdirat/renameat/unlinkat/fstatat safe filesystem helper"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.192"

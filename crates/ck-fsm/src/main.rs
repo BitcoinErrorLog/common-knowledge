@@ -35,20 +35,22 @@ fn vf(r: &[String], k: &str, fk: &str) -> Result<String, String> {
         Err(_) => rf(r, k).map(str::to_owned),
     }
 }
-fn load_key(r: &[String], path: &str) -> Result<[u8; 32], String> {
+fn load_key(r: &[String], path: &str) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
     if r.iter().any(|x| x == "--secret-hex") {
         return Err("--secret-hex forbidden".into());
     }
-    let raw = match rf(r, "--secret-file").ok() {
+    let raw = zeroize::Zeroizing::new(match rf(r, "--secret-file").ok() {
         Some("-") => io::read_to_string(io::stdin()).map_err(es)?,
         Some(p) => fs::read_to_string(p).map_err(es)?,
         None => env::var("CK_IDENTITY_SECRET_HEX").map_err(|_| "secret")?,
-    };
-    let dec = hex::decode(raw.trim()).map_err(es)?;
-    let sec: [u8; 32] = dec.try_into().map_err(|_| "32B")?;
+    });
+    let dec = zeroize::Zeroizing::new(hex::decode(raw.trim()).map_err(es)?);
+    let sec = zeroize::Zeroizing::new(<[u8; 32]>::try_from(dec.as_slice()).map_err(|_| "32B")?);
     let sc = ["/priv/common-knowledge/v1/"];
     let b = ScopedEncryptionKeyBundle::from_identity_secret(&sec, &sc).map_err(es)?;
-    b.derive_for_path(path).map_err(es)
+    Ok(zeroize::Zeroizing::new(
+        b.derive_for_path(path).map_err(es)?,
+    ))
 }
 fn run(a: &[String]) -> Result<(), String> {
     let r = if a.len() >= 2 { &a[2..] } else { &[] };
@@ -77,13 +79,18 @@ fn run(a: &[String]) -> Result<(), String> {
             let (out, ow, path) = (rf(r, "--out")?, rf(r, "--owner")?, rf(r, "--path")?);
             let st_c = NonceCounterStore(PathBuf::from(rf(r, "--counter-file")?));
             let (key, out_p) = (load_key(r, path)?, Path::new(out));
-            let _lk = acquire_file_lock(out_p).map_err(es)?;
-            let old = if out_p.exists() {
-                let raw = fs::read(out_p).map_err(es)?;
-                let pt = open_private_binary(&key, ow, path, &raw).map_err(es)?;
-                serde_json::from_slice::<PrivateFsmState>(&pt).ok()
-            } else {
-                None
+            let (dir, name) =
+                ck_dirfd::VerifiedDir::open_parent_and_name(out_p, true).map_err(es)?;
+            let _lk = acquire_dir_lock(&dir, &name).map_err(es)?;
+            let old = match dir
+                .read_file_bounded_nofollow_optional(&name, MAX_STATE_FILE_BYTES)
+                .map_err(es)?
+            {
+                Some(raw) => {
+                    let pt = open_private_binary(&key, ow, path, &raw).map_err(es)?;
+                    serde_json::from_slice::<PrivateFsmState>(&pt).ok()
+                }
+                None => None,
             };
             let is_st = old.is_some() || path.starts_with("/priv/common-knowledge/v1/state/");
             let parsed = serde_json::from_slice::<PrivateFsmState>(&inp);
@@ -110,13 +117,14 @@ fn run(a: &[String]) -> Result<(), String> {
                 let (w, _) = seal_private_binary(&key, ow, path, &inp, n - 1).map_err(es)?;
                 (w, n)
             };
-            atomic_write_synced(out_p, &wire).map_err(es)?;
+            atomic_write_in_dir(&dir, &name, &wire).map_err(es)?;
             println!("SEALED: {} next={next}", wire.len());
         }
         (Some("fsm"), Some("open")) => {
             let (ow, path) = (rf(r, "--owner")?, rf(r, "--path")?);
             let wire = fs::read(a.get(2).ok_or("file")?).map_err(es)?;
-            let pt = open_private_binary(&load_key(r, path)?, ow, path, &wire).map_err(es)?;
+            let k = load_key(r, path)?;
+            let pt = open_private_binary(&k, ow, path, &wire).map_err(es)?;
             println!("{}", String::from_utf8_lossy(&pt));
         }
         (Some("fsm"), Some("check-grant")) => {
@@ -135,10 +143,7 @@ fn run(a: &[String]) -> Result<(), String> {
             if jti.is_empty() {
                 return Err("empty jti".into());
             }
-            let rv = |rt: &mut GrantAuthRuntime| {
-                rt.revoke_grant(jti);
-                Ok(())
-            };
+            let rv = |rt: &mut GrantAuthRuntime| rt.revoke_grant(jti);
             GrantAuthRuntime::with_state_file(sf()?, true, rv).map_err(es)?;
             println!("REVOKED: {jti}");
         }
@@ -155,7 +160,7 @@ fn run(a: &[String]) -> Result<(), String> {
                 let f = |rt: &mut GrantAuthRuntime| {
                     let s = rt.exchange_session(&gr, &pop, aud, now)?;
                     Ok((
-                        s.owner_z32,
+                        s.owner_z32.clone(),
                         rt.authorize_request(&s.bearer_token, m, ow, p, now),
                     ))
                 };
