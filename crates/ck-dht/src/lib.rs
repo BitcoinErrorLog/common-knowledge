@@ -1020,11 +1020,22 @@ impl ActorState {
         {
             return None;
         }
-        let Ok(tx) = csprng_bytes::<8>() else {
+        let mut tx_vec = Vec::new();
+        for _ in 0..16 {
+            let Ok(tx) = csprng_bytes::<2>() else {
+                self.probing_incumbents.remove(&inc_addr);
+                return None;
+            };
+            let cand = tx.to_vec();
+            if !self.eviction_probes.contains_key(&(cand.clone(), inc_addr)) {
+                tx_vec = cand;
+                break;
+            }
+        }
+        if tx_vec.is_empty() {
             self.probing_incumbents.remove(&inc_addr);
             return None;
-        };
-        let tx_vec = tx.to_vec();
+        }
         let wire = build_krpc_query(
             &tx_vec,
             self.node_id,
@@ -1680,14 +1691,26 @@ impl CkDhtNode {
         stx: &PendingTx,
     ) -> Result<Vec<u8>, DhtError> {
         let target = normalize_socket_addr(target);
-        let tx = csprng_bytes::<8>()?.to_vec();
-        let (nid, ro) = {
+        let (tx, nid, ro) = {
             let mut s = lock_mutex(&self.state, "dht state")?;
             if s.pending.len().saturating_add(1) > MAX_PENDING_QUERIES {
                 return Err(DhtError::PolicyDenied("pending query cap exceeded".into()));
             }
+            let mut tx = Vec::new();
+            for _ in 0..16 {
+                let cand = csprng_bytes::<2>()?.to_vec();
+                if !s.pending.contains_key(&(cand.clone(), target)) {
+                    tx = cand;
+                    break;
+                }
+            }
+            if tx.is_empty() {
+                return Err(DhtError::PolicyDenied(
+                    "pending transaction id space exhausted".into(),
+                ));
+            }
             s.pending.insert((tx.clone(), target), stx.clone());
-            (s.node_id, !s.privacy.serve_dht)
+            (tx, s.node_id, !s.privacy.serve_dht)
         };
         let wire = build_krpc_query(&tx, nid, ro, q, args);
         if let Err(e) = self.socket.send_to(&wire, target) {
@@ -2138,6 +2161,7 @@ impl CkDhtNode {
                     (b"k".to_vec(), BVal::bytes(item.public_key)),
                     (b"seq".to_vec(), BVal::Int(sq)),
                     (b"sig".to_vec(), BVal::bytes(item.signature)),
+                    (b"target".to_vec(), BVal::bytes(tgt)),
                     (b"v".to_vec(), BVal::bytes(item.value.clone())),
                     (b"token".to_vec(), BVal::bytes(tok?)),
                 ]);
@@ -2807,14 +2831,20 @@ fn dispatch_query(
             if v.len() > MAX_DNS_PACKET_BYTES {
                 return Err(ke(205, "message (v field) too big"));
             }
+            if a.get_bytes(b"salt").is_some_and(|s| !s.is_empty()) {
+                return Err(ke(203, "unsupported salt"));
+            }
             let item = parse_item_from_dict(a, MAX_DNS_PACKET_BYTES)
                 .ok_or_else(|| ke(203, "bad k/sig/seq"))?;
+            let tgt = item.target_id();
+            if a.get_bytes(b"target").is_some_and(|t| t != tgt.as_slice()) {
+                return Err(ke(203, "target mismatch"));
+            }
             if !st.rate_limiter.allow_sig_verify(src.ip()) {
                 st.sig_budget_dropped += 1;
                 return Err(ke(201, "signature verification budget exceeded"));
             }
             item.verify_signature().map_err(|_| ke(206, "bad sig"))?;
-            let tgt = item.target_id();
             if let Some(ex) = st.mutable_store.get(&tgt) {
                 let bad_cas = a
                     .get_int(b"cas")

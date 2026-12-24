@@ -18,3 +18,6 @@ license = "Apache-2.0"
 repository = "https://github.com/BitcoinErrorLog/common-knowledge"
 homepage = "https://github.com/BitcoinErrorLog/common-knowledge"
 authors = ["Common Knowledge Contributors"]
+
+[workspace.dependencies]
+self_cell = "=1.2.0"

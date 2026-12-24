@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! BEP 44 PKARR signed DNS packets (`_pubky.<z32>`), strict RFC 8032 verification,
-//! TTL clamping, bounded LRU last-known-good cache, monotonic sequencing, and `2 req/s` relay pacing.
+//! BEP 44 PKARR signed DNS packets (`_pubky.<z32>`), delegating RFC 1035 DNS and PKARR
+//! signed-packet encoding/parsing to upstream `pkarr` (`3.10.0`) with strict RFC 8032 Ed25519
+//! verification, pre-parse header/framing DoS guards, TTL clamping, bounded LRU last-known-good
+//! caching, monotonic sequencing, and `2 req/s` relay pacing.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
+use bytes::Bytes;
 use ck_core::crypto::{ed25519_verify_strict, z32_decode, z32_encode};
 use ck_core::paths::is_valid_pubky_id;
 use ed25519_dalek::{Signer as _, SigningKey};
+pub use pkarr::dns;
+pub use pkarr::{
+    Keypair as PkarrKeypair, PublicKey as PkarrPublicKey, SignedPacket as UpstreamSignedPacket,
+    Timestamp as PkarrTimestamp,
+};
 use sha1::{Digest as _, Sha1};
 
 use crate::DhtError;
@@ -45,7 +53,7 @@ pub struct DnsAnswer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedDnsReply {
     pub answers: Vec<DnsAnswer>,
-    raw_msg: Vec<u8>,
+    homeservers: Vec<(String, String)>,
 }
 
 impl ParsedDnsReply {
@@ -58,94 +66,104 @@ impl ParsedDnsReply {
             .clamp(min_t, max_t)
     }
 
-    /// Extract the first `_pubky` `IN` `HTTPS`/`SVCB` homeserver target matching `owner_z32` (when given),
-    /// resolving compression pointers against the full DNS message buffer.
+    /// Extract the first `_pubky` `IN` `HTTPS`/`SVCB` homeserver target matching `owner_z32`
+    /// (when given), using upstream `pkarr::dns` decompression and RDATA parsing.
     pub fn homeserver_z32(&self, owner_z32: Option<&str>) -> Option<String> {
         let expected_owner = owner_z32.map(|o| format!("_pubky.{o}"));
-        for a in &self.answers {
+        for (name, target) in &self.homeservers {
             let name_ok = match expected_owner.as_deref() {
-                Some(exp) => a.name == exp,
-                None => a.name == "_pubky" || a.name.starts_with("_pubky."),
+                Some(exp) => name == exp,
+                None => name == "_pubky" || name.starts_with("_pubky."),
             };
-            if !name_ok
-                || a.rclass != DNS_CLASS_IN
-                || !matches!(a.rtype, DNS_TYPE_HTTPS | DNS_TYPE_SVCB)
-                || a.rdata.len() < 3
-            {
-                continue;
-            }
-            let rdata_end = a.rdata_offset.checked_add(a.rdata.len())?;
-            if rdata_end > self.raw_msg.len() {
-                continue;
-            }
-            let mut pos = a.rdata_offset + 2;
-            if let Ok(tgt) = read_name(&self.raw_msg, &mut pos) {
-                if pos > rdata_end {
-                    continue;
-                }
-                let c = tgt.strip_prefix("_pubky.").unwrap_or(&tgt);
-                if is_valid_pubky_id(c) {
-                    return Some(c.to_owned());
-                }
+            if name_ok {
+                return Some(target.clone());
             }
         }
         None
     }
 }
 
-fn push_name(name: &str, out: &mut Vec<u8>) -> Result<(), DhtError> {
-    let t = name.trim_end_matches('.');
-    if !t.is_empty() {
-        for lbl in t.split('.') {
-            if lbl.is_empty() || lbl.len() > 63 || !lbl.is_ascii() {
-                return Err(de("bad DNS label"));
-            }
-            out.push(lbl.len() as u8);
-            out.extend_from_slice(lbl.as_bytes());
-        }
-    }
-    out.push(0);
-    Ok(())
-}
-
-fn read_name(p: &[u8], pos: &mut usize) -> Result<String, DhtError> {
-    let (mut ls, mut cur, mut jmp, mut seen, mut tot) =
-        (Vec::new(), *pos, false, HashSet::new(), 0);
+/// Skip the in-place wire bytes of a single RFC 1035 domain name (without decoding or
+/// decompressing labels; full decoding and pointer-cycle validation run in `pkarr::dns`).
+fn skip_wire_name(b: &[u8], pos: &mut usize) -> Result<(), DhtError> {
+    let mut cur = *pos;
+    let mut walked = 0usize;
     loop {
-        let &b = p.get(cur).ok_or_else(|| de("EOF name"))?;
-        if b == 0 {
-            if !jmp {
-                *pos = cur + 1;
-            }
-            break;
+        let &len = b.get(cur).ok_or_else(|| de("EOF name"))?;
+        if len == 0 {
+            *pos = cur + 1;
+            return Ok(());
         }
-        if (b & 0xC0) == 0xC0 {
-            let &b2 = p.get(cur + 1).ok_or_else(|| de("EOF ptr"))?;
-            let ptr = (((b & 0x3F) as usize) << 8) | (b2 as usize);
-            if ptr >= p.len() || !seen.insert(ptr) {
+        if (len & 0xC0) == 0xC0 {
+            let &lo = b.get(cur + 1).ok_or_else(|| de("EOF ptr"))?;
+            let ptr = (((len & 0x3F) as usize) << 8) | (lo as usize);
+            if ptr >= b.len() {
                 return Err(de("bad DNS ptr"));
             }
-            if !jmp {
-                *pos = cur + 2;
-                jmp = true;
-            }
-            cur = ptr;
-            continue;
+            *pos = cur + 2;
+            return Ok(());
         }
-        if (b & 0xC0) != 0 {
+        if (len & 0xC0) != 0 {
             return Err(de("bad label"));
         }
-        let end = cur + 1 + b as usize;
-        let s = std::str::from_utf8(p.get(cur + 1..end).ok_or_else(|| de("EOF lbl"))?)
-            .map_err(|_| de("UTF-8"))?;
-        tot += b as usize + 1;
-        if tot > 255 {
-            return Err(de("name > 255"));
+        let step = 1 + usize::from(len);
+        walked += step;
+        if walked > 255 || cur + step > b.len() {
+            return Err(de("EOF lbl"));
         }
-        ls.push(s.to_ascii_lowercase());
-        cur = end;
+        cur += step;
     }
-    Ok(ls.join("."))
+}
+
+/// Pre-parse defence-in-depth framing check run BEFORE calling `pkarr::dns::Packet::parse`:
+/// - Enforces `12..=1000` byte cap and `QR == 1` DNS response flag.
+/// - Bounds untrusted header section counts against payload length so upstream
+///   `simple-dns` `Vec::with_capacity` cannot preallocate for forged counts (e.g. 65535).
+/// - Verifies exact consumed byte length (`pos == b.len()`) so trailing garbage is rejected.
+/// - Returns `(rtype, rclass, rdata_offset, rdlen)` for each answer RR.
+fn validate_dns_reply_framing(b: &[u8]) -> Result<Vec<(u16, u16, usize, usize)>, DhtError> {
+    if !(12..=MAX_DNS_PACKET_BYTES).contains(&b.len()) || (b[2] & 0x80) == 0 {
+        return Err(de("bad DNS header"));
+    }
+    let u16be = |i| u16::from_be_bytes([b[i], b[i + 1]]) as usize;
+    let (qd, an, ns, ar) = (u16be(4), u16be(6), u16be(8), u16be(10));
+    let min_body = qd
+        .saturating_mul(5)
+        .saturating_add(an.saturating_add(ns).saturating_add(ar).saturating_mul(11));
+    if min_body > b.len() - 12 {
+        return Err(de("bad DNS counts"));
+    }
+    let mut pos = 12;
+    for _ in 0..qd {
+        skip_wire_name(b, &mut pos)?;
+        pos += 4;
+        if pos > b.len() {
+            return Err(de("EOF qd"));
+        }
+    }
+    let mut spans = Vec::with_capacity(an);
+    for idx in 0..(an + ns + ar) {
+        skip_wire_name(b, &mut pos)?;
+        if pos + 10 > b.len() {
+            return Err(de("EOF rr"));
+        }
+        let rtype = u16be(pos) as u16;
+        let rclass = u16be(pos + 2) as u16;
+        let rdlen = u16be(pos + 8);
+        pos += 10;
+        let rdata_offset = pos;
+        if pos + rdlen > b.len() {
+            return Err(de("EOF rdata"));
+        }
+        pos += rdlen;
+        if idx < an {
+            spans.push((rtype, rclass, rdata_offset, rdlen));
+        }
+    }
+    if pos != b.len() {
+        return Err(de("trailing DNS"));
+    }
+    Ok(spans)
 }
 
 pub fn build_pubky_homeserver_dns(
@@ -157,66 +175,71 @@ pub fn build_pubky_homeserver_dns(
     if !is_valid_pubky_id(user) || !is_valid_pubky_id(hs) {
         return Err(ae("bad z32 pubkey"));
     }
-    let mut pkt = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
-    push_name(&format!("_pubky.{user}"), &mut pkt)?;
-    let rt = if svcb { DNS_TYPE_SVCB } else { DNS_TYPE_HTTPS };
-    pkt.extend_from_slice(&rt.to_be_bytes());
-    pkt.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
-    pkt.extend_from_slice(&ttl.to_be_bytes());
-    let mut rdata = vec![0, 0];
-    push_name(hs, &mut rdata)?;
-    pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    pkt.extend_from_slice(&rdata);
-    (pkt.len() <= MAX_DNS_PACKET_BYTES)
-        .then_some(pkt)
+    let mut pkt = dns::Packet::new_reply(0);
+    let owner_fqdn = format!("_pubky.{user}");
+    let owner_name = dns::Name::new(&owner_fqdn).map_err(|_| de("bad DNS label"))?;
+    let target_name = dns::Name::new(hs).map_err(|_| de("bad DNS label"))?;
+    let svcb_val = dns::rdata::SVCB::new(0, target_name);
+    let rdata = if svcb {
+        dns::rdata::RData::SVCB(svcb_val)
+    } else {
+        dns::rdata::RData::HTTPS(dns::rdata::HTTPS(svcb_val))
+    };
+    pkt.answers.push(dns::ResourceRecord::new(
+        owner_name,
+        dns::CLASS::IN,
+        ttl,
+        rdata,
+    ));
+    let wire = pkt
+        .build_bytes_vec_compressed()
+        .map_err(|_| de("DNS encode failed"))?;
+    (wire.len() <= MAX_DNS_PACKET_BYTES)
+        .then_some(wire)
         .ok_or_else(|| de("DNS > 1000 B"))
 }
 
 pub fn parse_dns_reply(b: &[u8]) -> Result<ParsedDnsReply, DhtError> {
-    if !(12..=MAX_DNS_PACKET_BYTES).contains(&b.len()) || (b[2] & 0x80) == 0 {
-        return Err(de("bad DNS header"));
+    let spans = validate_dns_reply_framing(b)?;
+    let pkt = dns::Packet::parse(b).map_err(|_| de("bad DNS packet"))?;
+    if pkt.answers.len() != spans.len() {
+        return Err(de("DNS answer count mismatch"));
     }
-    let u16be = |i| u16::from_be_bytes([b[i], b[i + 1]]) as usize;
-    let (qd, an, ns, ar, mut pos) = (u16be(4), u16be(6), u16be(8), u16be(10), 12);
-    for _ in 0..qd {
-        read_name(b, &mut pos)?;
-        pos += 4;
-        if pos > b.len() {
-            return Err(de("EOF qd"));
+    let mut answers = Vec::with_capacity(spans.len());
+    let mut homeservers = Vec::new();
+    for (rr, (rtype, rclass, rdata_offset, rdlen)) in pkt.answers.iter().zip(spans) {
+        let name = rr
+            .name
+            .to_string()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if rr.class == dns::CLASS::IN {
+            let target = match &rr.rdata {
+                dns::rdata::RData::HTTPS(h) => Some(&h.target),
+                dns::rdata::RData::SVCB(s) => Some(&s.target),
+                _ => None,
+            };
+            if let Some(tgt) = target {
+                let norm = tgt.to_string().trim_end_matches('.').to_ascii_lowercase();
+                let candidate = norm.strip_prefix("_pubky.").unwrap_or(&norm);
+                if is_valid_pubky_id(candidate) {
+                    homeservers.push((name.clone(), candidate.to_owned()));
+                }
+            }
         }
+        answers.push(DnsAnswer {
+            name,
+            rtype,
+            rclass,
+            ttl: rr.ttl,
+            rdata: b[rdata_offset..rdata_offset + rdlen].to_vec(),
+            rdata_offset,
+        });
     }
-    let mut answers = Vec::with_capacity(an.min(64));
-    for idx in 0..(an + ns + ar) {
-        let name = read_name(b, &mut pos)?;
-        if pos + 10 > b.len() {
-            return Err(de("EOF rr"));
-        }
-        let (rtype, rclass, rdlen) = (u16be(pos) as u16, u16be(pos + 2) as u16, u16be(pos + 8));
-        let ttl = u32::from_be_bytes(b[pos + 4..pos + 8].try_into().unwrap());
-        pos += 10;
-        let rdata_offset = pos;
-        if pos + rdlen > b.len() {
-            return Err(de("EOF rdata"));
-        }
-        let rdata = b[pos..pos + rdlen].to_vec();
-        pos += rdlen;
-        if idx < an {
-            answers.push(DnsAnswer {
-                name,
-                rtype,
-                rclass,
-                ttl,
-                rdata,
-                rdata_offset,
-            });
-        }
-    }
-    (pos == b.len())
-        .then(|| ParsedDnsReply {
-            answers,
-            raw_msg: b.to_vec(),
-        })
-        .ok_or_else(|| de("trailing DNS"))
+    Ok(ParsedDnsReply {
+        answers,
+        homeservers,
+    })
 }
 
 pub fn bep44_signable_bytes(seq: u64, v: &[u8]) -> Vec<u8> {
@@ -269,19 +292,70 @@ impl MutableItem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct SignedPacket {
     pub public_key: [u8; 32],
     pub signature: [u8; 64],
     pub timestamp_us: u64,
     pub encoded_dns: Vec<u8>,
     parsed: ParsedDnsReply,
+    inner: UpstreamSignedPacket,
 }
+
+impl PartialEq for SignedPacket {
+    fn eq(&self, other: &Self) -> bool {
+        self.public_key == other.public_key
+            && self.signature == other.signature
+            && self.timestamp_us == other.timestamp_us
+            && self.encoded_dns == other.encoded_dns
+    }
+}
+
+impl Eq for SignedPacket {}
 
 impl SignedPacket {
     pub fn sign_dns(sk: &SigningKey, ts: u64, dns: Vec<u8>) -> Result<Self, DhtError> {
         Self::from_mutable_item(&MutableItem::sign(sk, ts, dns)?)
     }
+
+    /// Build and sign a `_pubky` homeserver PKARR packet directly through upstream
+    /// `pkarr::SignedPacket::builder()` with strict RFC 8032 verification on the result.
+    pub fn build_homeserver(
+        sk: &SigningKey,
+        ts: u64,
+        hs: &str,
+        ttl: u32,
+        svcb: bool,
+    ) -> Result<Self, DhtError> {
+        if !is_valid_pubky_id(hs) {
+            return Err(ae("bad z32 pubkey"));
+        }
+        let kp = PkarrKeypair::from_secret_key(&sk.to_bytes());
+        let name = dns::Name::new("_pubky").map_err(|_| de("bad DNS label"))?;
+        let target = dns::Name::new(hs).map_err(|_| de("bad DNS label"))?;
+        let svcb_val = dns::rdata::SVCB::new(0, target);
+        let builder = UpstreamSignedPacket::builder().timestamp(ts.into());
+        let builder = if svcb {
+            builder.svcb(name, svcb_val, ttl)
+        } else {
+            builder.https(name, svcb_val, ttl)
+        };
+        let up = builder
+            .sign(&kp)
+            .map_err(|e| de(&format!("pkarr build failed: {e}")))?;
+        Self::from_upstream(up)
+    }
+
+    /// Wrap an upstream `pkarr::SignedPacket` after enforcing strict RFC 8032 Ed25519
+    /// verification, `QR == 1`, and zero-trailing-byte DNS framing.
+    pub fn from_upstream(up: UpstreamSignedPacket) -> Result<Self, DhtError> {
+        Self::from_bytes(up.as_bytes())
+    }
+
+    pub fn as_upstream(&self) -> &UpstreamSignedPacket {
+        &self.inner
+    }
+
     pub fn from_relay_payload(pk: &[u8; 32], p: &[u8]) -> Result<Self, DhtError> {
         if !(72..=RELAY_PAYLOAD_MAX_BYTES).contains(&p.len()) {
             return Err(ae("bad relay len"));
@@ -293,23 +367,35 @@ impl SignedPacket {
             value: p[72..].to_vec(),
         })
     }
+
     pub fn from_bytes(b: &[u8]) -> Result<Self, DhtError> {
         if !(104..=SIGNED_PACKET_MAX_BYTES).contains(&b.len()) {
             return Err(ae("bad pkt len"));
         }
         Self::from_relay_payload(&b[0..32].try_into().unwrap(), &b[32..])
     }
+
     pub fn from_mutable_item(it: &MutableItem) -> Result<Self, DhtError> {
         it.verify_signature()?;
         let parsed = parse_dns_reply(&it.value)?;
+        let up_pk = PkarrPublicKey::try_from(&it.public_key[..])
+            .map_err(|e| DhtError::Crypto(format!("invalid pkarr pubkey: {e}")))?;
+        let mut relay = Vec::with_capacity(72 + it.value.len());
+        relay.extend_from_slice(&it.signature);
+        relay.extend_from_slice(&it.seq.to_be_bytes());
+        relay.extend_from_slice(&it.value);
+        let inner = UpstreamSignedPacket::from_relay_payload(&up_pk, &Bytes::from(relay))
+            .map_err(|e| de(&format!("pkarr verify failed: {e}")))?;
         Ok(Self {
             public_key: it.public_key,
             signature: it.signature,
             timestamp_us: it.seq,
             encoded_dns: it.value.clone(),
             parsed,
+            inner,
         })
     }
+
     pub fn to_mutable_item(&self) -> MutableItem {
         MutableItem {
             public_key: self.public_key,
@@ -318,6 +404,7 @@ impl SignedPacket {
             value: self.encoded_dns.clone(),
         }
     }
+
     pub fn to_relay_payload(&self) -> Vec<u8> {
         [
             &self.signature[..],
@@ -326,18 +413,23 @@ impl SignedPacket {
         ]
         .concat()
     }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         [&self.public_key[..], &self.to_relay_payload()].concat()
     }
+
     pub fn public_key_z32(&self) -> String {
         z32_encode(&self.public_key)
     }
+
     pub fn ttl(&self, min_t: u32, max_t: u32) -> u32 {
         self.parsed.clamped_ttl(min_t, max_t)
     }
+
     pub fn homeserver_z32(&self) -> Option<String> {
         self.parsed.homeserver_z32(Some(&self.public_key_z32()))
     }
+
     pub fn more_recent_than(&self, o: &Self) -> bool {
         (self.timestamp_us, self.encoded_dns.as_slice())
             > (o.timestamp_us, o.encoded_dns.as_slice())
