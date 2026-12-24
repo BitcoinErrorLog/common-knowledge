@@ -263,3 +263,19 @@ pub fn canonicalize_jcs(value: &JsonValue) -> Result<Vec<u8>, JcsError> {
     write_jcs(value, &mut out)?;
     Ok(out.into_bytes())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jcs_float_roundtrip_exact_sub_1e8_c05_values() {
+        let raw = br#"{"a":2.7944295766246796e-9,"b":3.2897209964794085e-9}"#;
+        let parsed = parse_strict_ijson(raw).expect("parse strict I-JSON");
+        let jcs = canonicalize_jcs(&parsed).expect("canonicalize JCS");
+        assert_eq!(
+            std::str::from_utf8(&jcs).unwrap(),
+            r#"{"a":2.7944295766246796e-9,"b":3.2897209964794085e-9}"#
+        );
+    }
+}

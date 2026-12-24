@@ -883,7 +883,16 @@ pub fn fetch_verified_bundle(
     let target = broot.join(bid);
     reject_symlink(&target)?;
     if target.exists() {
+        let _ = migrate_legacy_verified_marker(
+            &target,
+            bid,
+            desc.transports
+                .bittorrent_v2
+                .as_ref()
+                .map(|b| b.btih_v2.as_str()),
+        )?;
         verify_existing_bundle_dir(&target, &desc.files)?;
+        ensure_verified_marker(&target, desc)?;
         return Ok(target);
     }
     // Deterministic per-bundle staging directory so verified completed files and BEP 52 verified
@@ -939,6 +948,117 @@ pub fn fetch_verified_bundle(
     Ok(target)
 }
 
+pub fn verified_marker_path(bundle_dir: &Path) -> Result<PathBuf, P2pError> {
+    let parent = some_e(bundle_dir.parent(), I, "bundle dir missing parent")?;
+    let name = some_e(
+        bundle_dir.file_name().and_then(|s| s.to_str()),
+        I,
+        "bundle dir missing utf8 name",
+    )?;
+    ok_e(
+        !name.is_empty() && !name.contains(['/', '\\']),
+        I,
+        "invalid bundle dir name",
+    )?;
+    Ok(parent.join(format!("{name}.verified.json")))
+}
+
+fn write_verified_marker_tmp(
+    target: &Path,
+    desc: &TorrentBundleDescriptor,
+) -> Result<(PathBuf, PathBuf), P2pError> {
+    let vp = verified_marker_path(target)?;
+    reject_symlink(&vp)?;
+    let tmp = vp.with_extension(format!("{}.tmp", crate::seeding::rand_hex16()?));
+    reject_symlink(&tmp)?;
+    let payload = serde_json::to_vec_pretty(desc).map_err(|e| I(e.to_string()))?;
+    let mut vf = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    if let Err(err) = vf.write_all(&payload).and_then(|()| vf.sync_all()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok((tmp, vp))
+}
+
+pub(crate) fn ensure_verified_marker(
+    target: &Path,
+    desc: &TorrentBundleDescriptor,
+) -> Result<(), P2pError> {
+    let (tmp, vp) = write_verified_marker_tmp(target, desc)?;
+    fs::rename(&tmp, &vp).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
+    Ok(())
+}
+
+pub(crate) fn migrate_legacy_verified_marker(
+    target: &Path,
+    expected_bid: &str,
+    expected_btih: Option<&str>,
+) -> Result<bool, P2pError> {
+    let legacy = target.join("verified.json");
+    if verified_marker_path(target)?.exists() || fs::symlink_metadata(&legacy).is_err() {
+        return Ok(false);
+    }
+    const MAX_MARKER_BYTES: u64 = 4 * 1024 * 1024;
+    let (vf, vlen) = ck_core::validators::open_regular_nofollow(&legacy).map_err(|e| I(e.0))?;
+    ok_e(vlen <= MAX_MARKER_BYTES, I, "legacy verified.json > 4 MiB")?;
+    let mut vraw = Vec::new();
+    vf.take(MAX_MARKER_BYTES + 1).read_to_end(&mut vraw)?;
+    ok_e(vraw.len() as u64 == vlen, I, "legacy marker read mismatch")?;
+    let desc: TorrentBundleDescriptor =
+        serde_json::from_slice(&vraw).map_err(|e| I(format!("legacy verified.json: {e}")))?;
+    ok_e(
+        desc.schema == "common-knowledge.torrent-bundle.v1"
+            && desc.bundle_merkle_blake3 == expected_bid
+            && !desc.files.is_empty()
+            && desc.file_count == desc.files.len(),
+        I,
+        "legacy verified.json descriptor mismatch",
+    )?;
+    if let Some(btih) = expected_btih {
+        let bt_ok = desc
+            .transports
+            .bittorrent_v2
+            .as_ref()
+            .is_some_and(|b| b.btih_v2 == btih);
+        ok_e(bt_ok, I, "legacy verified.json btih_v2 mismatch")?;
+    }
+    let refs: Vec<(&str, u64, &str, &str)> = desc
+        .files
+        .iter()
+        .map(|f| {
+            (
+                f.relative_path.as_str(),
+                f.byte_length,
+                f.sha256.as_str(),
+                f.blake3.as_str(),
+            )
+        })
+        .collect();
+    let calc = compute_bundle_merkle_blake3(&refs).map_err(|e| I(e.0))?;
+    ok_e(
+        calc == expected_bid,
+        I,
+        "legacy verified.json merkle mismatch",
+    )?;
+    let mut exp: BTreeSet<&str> = desc
+        .files
+        .iter()
+        .map(|f| f.relative_path.as_str())
+        .collect();
+    exp.insert("verified.json");
+    let got = crate::bep52::walk_regular_files(target).map_err(|e| I(e.to_string()))?;
+    let gs: BTreeSet<&str> = got.iter().map(|(r, _, _)| r.as_str()).collect();
+    ok_e(gs == exp, I, "legacy bundle manifest mismatch")?;
+    for f in &desc.files {
+        verify_single_file_exact(&safe_join(target, &f.relative_path)?, f)?;
+    }
+    ensure_verified_marker(target, &desc)?;
+    fs::remove_file(&legacy)?;
+    Ok(true)
+}
+
 pub(crate) fn finalize_staging_to_target(
     staging: &Path,
     target: &Path,
@@ -949,17 +1069,16 @@ pub(crate) fn finalize_staging_to_target(
         reject_symlink(&mp)?;
         fs::remove_file(&mp)?;
     }
-    let vp = staging.join("verified.json");
-    reject_symlink(&vp)?;
-    let mut vf = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&vp)?;
-    vf.write_all(serde_json::to_string_pretty(desc).unwrap().as_bytes())?;
-    vf.sync_all()?;
     verify_existing_bundle_dir(staging, &desc.files)?;
-    fs::rename(staging, target)?;
+    let (marker_tmp, marker_vp) = write_verified_marker_tmp(target, desc)?;
+    if let Err(err) = fs::rename(staging, target) {
+        let _ = fs::remove_file(&marker_tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&marker_tmp, &marker_vp) {
+        let _ = fs::remove_file(&marker_tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -1012,8 +1131,7 @@ pub(crate) fn preflight_desc(
 }
 
 pub fn verify_staging_exact_manifest(staging: &Path, fs: &[BundleFileEntry]) -> Res<()> {
-    let mut exp: BTreeSet<&str> = fs.iter().map(|f| f.relative_path.as_str()).collect();
-    exp.insert("verified.json");
+    let exp: BTreeSet<&str> = fs.iter().map(|f| f.relative_path.as_str()).collect();
     let got = crate::bep52::walk_regular_files(staging).map_err(|e| I(e.to_string()))?;
     let gs: BTreeSet<&str> = got.iter().map(|(r, _, _)| r.as_str()).collect();
     ok_e(gs == exp, I, "staging manifest mismatch")

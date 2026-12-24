@@ -10,6 +10,7 @@ from typing import Any, Mapping, Sequence
 
 import blake3
 
+from ck_core.constants import A_V4_NEG_MIN_SHIFT
 from ck_core.crypto import record_canonical_blake3
 from ck_core.jcs import loads_strict_ijson
 from ck_core.paths import build_attestation_path, compute_bundle_merkle_blake3, day_bucket, validate_relative_path
@@ -42,7 +43,7 @@ class ParityError(ValueError):
 @dataclass(frozen=True)
 class ParityProfileBounds:
     name: str; step1_rel: float; step1_abs: float; mean_rel: float; mean_abs: float; max_rel: float; max_abs: float
-    lr_rel_tol: float = 1e-6; spike_max_above_ema: float = 0.05; first_step_max_above_pre_sync: float = 0.35; neg_control_min_shift: float = 5e-3
+    lr_rel_tol: float = 1e-6; spike_max_above_ema: float = 0.05; first_step_max_above_pre_sync: float = 0.35; neg_control_min_shift: float = A_V4_NEG_MIN_SHIFT
 
 
 PARITY_PROFILES: dict[str, ParityProfileBounds] = {
@@ -430,7 +431,9 @@ def _verify_bep52_bt_wire_peer(
         hs = b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x14" + ih_trunc + b"-CK0100-000000000000"
         _sendall_with_deadline(sock, hs, deadline)
         peer_hs = _recv_exact_sock(sock, 68, deadline)
-        if len(peer_hs) != 68 or peer_hs[:20] != b"\x13BitTorrent protocol" or (peer_hs[27] & 0x10) == 0 or peer_hs[28:48] != ih_trunc:
+        # BEP 52 v2-only seeders (e.g., libtorrent 2.0.10) do not set reserved[7] & 0x10
+        # on direct v2 infohash handshakes; enforce protocol header + truncated SHA-256 v2 infohash.
+        if len(peer_hs) != 68 or peer_hs[:20] != b"\x13BitTorrent protocol" or peer_hs[28:48] != ih_trunc:
             return False, 0
         _sendall_with_deadline(sock, struct.pack(">IB", 1, 2), deadline)  # Interested
         unchoked, ctrl_seen = False, 0
@@ -589,6 +592,7 @@ def verify_checkpoint_parity(
     range_chunk_bytes: int = DEFAULT_BEP19_RANGE_CHUNK_BYTES,
     locator_verifications: Sequence[Mapping[str, Any]] | None = None, permutation_seed_override: int | None = None,
     cursor_step_offset: int = 0, signer_seed_32b: bytes | None = None, created_at_micros: int | None = None,
+    allow_readonly_cas_hardlinks: bool = False,
 ) -> dict[str, Any]:
     if hardware_parity_profile not in PARITY_PROFILES or test_profile not in {"launch_gate", "smoke"}:
         raise ParityError(f"unknown profile ({hardware_parity_profile!r}, {test_profile!r})")
@@ -612,6 +616,7 @@ def verify_checkpoint_parity(
             expected_parent_checkpoint_blake3=expected_parent_checkpoint_blake3,
             expected_parent_coordinator_pubkey=expected_parent_coordinator_pubkey,
             materialize_tensors=True,
+            allow_readonly_cas_hardlinks=allow_readonly_cas_hardlinks,
         )
         if not loaded["model_weights"]: raise CheckpointError("checkpoint model_weights failed to load")
     except CheckpointError as exc:
@@ -621,61 +626,69 @@ def verify_checkpoint_parity(
             except Exception: att = None
         return {"passed": False, "verdict": "hard_fail", "failure_reasons": dedup, "stages": st, "locators_verified": loc_list, "error": str(exc), "attestation": att}
 
-    pub_auth_ok = bool(loaded["publisher_authorized"])
-    spdx_ok, sbom_ok = _verify_spdx_and_sbom(
-        checkpoint_manifest,
-        loaded["loaded_raw"],
-        dataset_manifests=dataset_manifests,
-        experiment_record=experiment_record,
-    )
-    roles_ok = REQUIRED_CHECKPOINT_ROLES.issubset({str(f["role"]) for f in checkpoint_manifest["files"]})
-    failure_reasons.extend(code for ok_f, code in ((pub_auth_ok, "unauthorized_publisher"), (spdx_ok, "license_violation"), (sbom_ok, "sbom_violation"), (roles_ok, "missing_state_role"), (loc_ok, "locator_unavailable")) if not ok_f)
+    try:
+        pub_auth_ok = bool(loaded["publisher_authorized"])
+        spdx_ok, sbom_ok = _verify_spdx_and_sbom(
+            checkpoint_manifest,
+            loaded["loaded_raw"],
+            dataset_manifests=dataset_manifests,
+            experiment_record=experiment_record,
+        )
+        roles_ok = REQUIRED_CHECKPOINT_ROLES.issubset({str(f["role"]) for f in checkpoint_manifest["files"]})
+        failure_reasons.extend(code for ok_f, code in ((pub_auth_ok, "unauthorized_publisher"), (spdx_ok, "license_violation"), (sbom_ok, "sbom_violation"), (roles_ok, "missing_state_role"), (loc_ok, "locator_unavailable")) if not ok_f)
 
-    cfg, cursor, ts = DiLoCoConfig.from_dict(loaded["config"]), loaded["data_stream_cursor"], loaded["trainer_state"]
-    effective_seed = int(cursor["permutation_seed"]) if permutation_seed_override is None else int(permutation_seed_override)
-    effective_step = int(cursor["global_step"]) + int(cursor_step_offset)
-    if effective_step < 0: return {"passed": False, "verdict": "hard_fail", "failure_reasons": list(dict.fromkeys([*failure_reasons, "loss_divergence"])), "error": "negative effective_step", "attestation": None}
+        cfg, cursor, ts = DiLoCoConfig.from_dict(loaded["config"]), loaded["data_stream_cursor"], loaded["trainer_state"]
+        effective_seed = int(cursor["permutation_seed"]) if permutation_seed_override is None else int(permutation_seed_override)
+        effective_step = int(cursor["global_step"]) + int(cursor_step_offset)
+        if effective_step < 0: return {"passed": False, "verdict": "hard_fail", "failure_reasons": list(dict.fromkeys([*failure_reasons, "loss_divergence"])), "error": "negative effective_step", "attestation": None}
 
-    stream = DeterministicTokenStream(dataset_shard_paths, vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=effective_seed, dataset_manifest_blake3=str(cursor["dataset_manifest_blake3"]), pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
-    p_stream = DeterministicTokenStream(probe_shard_paths, vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=effective_seed, dataset_manifest_blake3=str(cursor["dataset_manifest_blake3"]), pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
-    runner = DiLoCoRunner(cfg, stream, probe_stream=p_stream, churn_schedule=ChurnSchedule(**ts["churn_schedule"]) if isinstance(ts.get("churn_schedule"), Mapping) else None, model_weights=loaded["model_weights"], outer_opt_state=loaded["outer_opt_state"], inner_optim_slots=loaded["inner_optim_slots"], slot_weights_slots=loaded["slot_weights_slots"], ef_residuals_slots=loaded["ef_residuals_slots"], rng_state=loaded["rng_state"], global_step=effective_step, outer_round=int(checkpoint_manifest["outer_round"]), g_ema=ts.get("g_ema"), trailing_losses=ts.get("trailing_losses", ()), round_tokens=ts.get("round_tokens"))
+        stream = DeterministicTokenStream(dataset_shard_paths, vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=effective_seed, dataset_manifest_blake3=str(cursor["dataset_manifest_blake3"]), pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
+        p_stream = DeterministicTokenStream(probe_shard_paths, vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=effective_seed, dataset_manifest_blake3=str(cursor["dataset_manifest_blake3"]), pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
+        runner = DiLoCoRunner(cfg, stream, probe_stream=p_stream, churn_schedule=ChurnSchedule(**ts["churn_schedule"]) if isinstance(ts.get("churn_schedule"), Mapping) else None, model_weights=loaded["model_weights"], outer_opt_state=loaded["outer_opt_state"], inner_optim_slots=loaded["inner_optim_slots"], slot_weights_slots=loaded["slot_weights_slots"], ef_residuals_slots=loaded["ef_residuals_slots"], rng_state=loaded["rng_state"], global_step=effective_step, outer_round=int(checkpoint_manifest["outer_round"]), g_ema=ts.get("g_ema"), trailing_losses=ts.get("trailing_losses", ()), round_tokens=ts.get("round_tokens"))
 
-    first_step, ref_step1_loss = effective_step + 1, float(reference_trace[0]["loss"])
-    neg_prev_shift, neg_next_shift = abs(runner.evaluate_step_loss(max(0, first_step - 1)) - ref_step1_loss), abs(runner.evaluate_step_loss(first_step + 1) - ref_step1_loss)
-    neg_ok = (neg_prev_shift >= bounds.neg_control_min_shift) and (neg_next_shift >= bounds.neg_control_min_shift)
+        first_step, ref_step1_loss = effective_step + 1, float(reference_trace[0]["loss"])
+        neg_prev_shift, neg_next_shift = abs(runner.evaluate_step_loss(max(0, first_step - 1)) - ref_step1_loss), abs(runner.evaluate_step_loss(first_step + 1) - ref_step1_loss)
+        neg_ok = (neg_prev_shift >= bounds.neg_control_min_shift) and (neg_next_shift >= bounds.neg_control_min_shift)
 
-    replayed, rel_deltas, abs_deltas, lr_ok, finite_ok, spike_ok = runner.run_steps(resumed_steps), [], [], True, True, True
-    raw_trailing = [float(x) for x in list(ts.get("trailing_losses", ()))[-20:]]
-    if any(not math.isfinite(x) for x in raw_trailing):
-        finite_ok = False
-        spike_ok = False
-    prior_losses = [x for x in raw_trailing if math.isfinite(x)]
-    pre_sync_ema = (sum(prior_losses) / len(prior_losses)) if prior_losses else None
-    first_step_loss = float(replayed[0]["loss"])
-    if pre_sync_ema is not None and (not math.isfinite(first_step_loss) or (first_step_loss - pre_sync_ema) > bounds.first_step_max_above_pre_sync):
-        spike_ok = False
-    spike_baseline = (
-        max(pre_sync_ema, first_step_loss)
-        if (pre_sync_ema is not None and math.isfinite(first_step_loss))
-        else (first_step_loss if math.isfinite(first_step_loss) else pre_sync_ema)
-    )
-    ema_val, ema_alpha = spike_baseline, 2.0 / 21.0
-    for idx in range(resumed_steps):
-        got_loss, ref_loss, got_lr, ref_lr = float(replayed[idx]["loss"]), float(reference_trace[idx]["loss"]), float(replayed[idx]["inner_lr"]), float(reference_trace[idx]["inner_lr"])
-        finite_ok = finite_ok and math.isfinite(got_loss) and math.isfinite(ref_loss) and math.isfinite(got_lr)
-        lr_ok = lr_ok and (abs(got_lr - ref_lr) / max(abs(ref_lr), 1e-12) <= bounds.lr_rel_tol)
-        spike_ok = spike_ok and math.isfinite(got_loss) and (ema_val is None or (got_loss - ema_val) <= bounds.spike_max_above_ema) and (spike_baseline is None or (got_loss - spike_baseline) <= bounds.spike_max_above_ema)
-        if math.isfinite(got_loss):
-            ema_val = got_loss if ema_val is None else (ema_alpha * got_loss + (1.0 - ema_alpha) * ema_val)
-        rd, ad = compute_loss_deltas(got_loss, ref_loss); rel_deltas.append(rd); abs_deltas.append(ad)
+        replayed, rel_deltas, abs_deltas, lr_ok, finite_ok, spike_ok = runner.run_steps(resumed_steps), [], [], True, True, True
+        raw_trailing = [float(x) for x in list(ts.get("trailing_losses", ()))[-20:]]
+        if any(not math.isfinite(x) for x in raw_trailing):
+            finite_ok = False
+            spike_ok = False
+        prior_losses = [x for x in raw_trailing if math.isfinite(x)]
+        pre_sync_ema = (sum(prior_losses) / len(prior_losses)) if prior_losses else None
+        first_step_loss = float(replayed[0]["loss"])
+        if pre_sync_ema is not None and (not math.isfinite(first_step_loss) or (first_step_loss - pre_sync_ema) > bounds.first_step_max_above_pre_sync):
+            spike_ok = False
+        spike_baseline = (
+            max(pre_sync_ema, first_step_loss)
+            if (pre_sync_ema is not None and math.isfinite(first_step_loss))
+            else (first_step_loss if math.isfinite(first_step_loss) else pre_sync_ema)
+        )
+        ema_val, ema_alpha = spike_baseline, 2.0 / 21.0
+        for idx in range(resumed_steps):
+            got_loss, ref_loss, got_lr, ref_lr = float(replayed[idx]["loss"]), float(reference_trace[idx]["loss"]), float(replayed[idx]["inner_lr"]), float(reference_trace[idx]["inner_lr"])
+            finite_ok = finite_ok and math.isfinite(got_loss) and math.isfinite(ref_loss) and math.isfinite(got_lr)
+            lr_ok = lr_ok and (abs(got_lr - ref_lr) / max(abs(ref_lr), 1e-12) <= bounds.lr_rel_tol)
+            spike_ok = spike_ok and math.isfinite(got_loss) and (ema_val is None or (got_loss - ema_val) <= bounds.spike_max_above_ema) and (spike_baseline is None or (got_loss - spike_baseline) <= bounds.spike_max_above_ema)
+            if math.isfinite(got_loss):
+                ema_val = got_loss if ema_val is None else (ema_alpha * got_loss + (1.0 - ema_alpha) * ema_val)
+            rd, ad = compute_loss_deltas(got_loss, ref_loss); rel_deltas.append(rd); abs_deltas.append(ad)
 
-    step1_rel, step1_abs, mean_rel, mean_abs, max_rel, max_abs = rel_deltas[0], abs_deltas[0], sum(rel_deltas) / len(rel_deltas), sum(abs_deltas) / len(abs_deltas), max(rel_deltas), max(abs_deltas)
-    gates = {"A-V1_spdx_sbom": spdx_ok and sbom_ok, "A-V3_bundle_hashes": True, "publisher_authorized": pub_auth_ok, "state_roles_complete": roles_ok, "locators_verified": loc_ok, "A-V4_step1": step1_rel <= bounds.step1_rel and step1_abs <= bounds.step1_abs, "A-V4-NEG_off_by_one": neg_ok, "A-V6-LR": lr_ok, "A-V6-20_mean": mean_rel <= bounds.mean_rel and mean_abs <= bounds.mean_abs, "A-V6-20_max": max_rel <= bounds.max_rel and max_abs <= bounds.max_abs, "finite_and_no_spike": finite_ok and spike_ok}
-    cont_passed = all(gates[k] for k in ("A-V4_step1", "A-V4-NEG_off_by_one", "A-V6-LR", "A-V6-20_mean", "A-V6-20_max", "finite_and_no_spike"))
-    dedup_reasons = list(dict.fromkeys([*failure_reasons, *([] if cont_passed else ["loss_divergence"])]))
-    verdict = "pass" if (cont_passed and not dedup_reasons) else "hard_fail"
-    attestation = _maybe_sign_attestation(signer_seed_32b, _next_unique_micros(created_at_micros), checkpoint_manifest, verdict, dedup_reasons, pub_auth_ok, spdx_ok, sbom_ok, True, True, roles_ok, loc_list, test_profile, hardware_parity_profile, hardware_profile, resumed_steps, ref_step1_loss, float(replayed[0]["loss"]), step1_rel, step1_abs, mean_rel, mean_abs, max_rel, max_abs, cont_passed)
-    return {"passed": verdict == "pass", "verdict": verdict, "failure_reasons": dedup_reasons, "gates": gates, "locators_verified": loc_list, "tensor_storage_mode": loaded["tensor_storage_mode"], "metrics": {"resumed_steps": resumed_steps, "step1_rel_loss_delta": step1_rel, "step1_abs_loss_delta": step1_abs, "mean_rel_loss_delta": mean_rel, "mean_abs_loss_delta": mean_abs, "max_rel_loss_delta": max_rel, "max_abs_loss_delta": max_abs, "neg_prev_shift": neg_prev_shift, "neg_next_shift": neg_next_shift}, "attestation": attestation}
+        step1_rel, step1_abs, mean_rel, mean_abs, max_rel, max_abs = rel_deltas[0], abs_deltas[0], sum(rel_deltas) / len(rel_deltas), sum(abs_deltas) / len(abs_deltas), max(rel_deltas), max(abs_deltas)
+        gates = {"A-V1_spdx_sbom": spdx_ok and sbom_ok, "A-V3_bundle_hashes": True, "publisher_authorized": pub_auth_ok, "state_roles_complete": roles_ok, "locators_verified": loc_ok, "A-V4_step1": step1_rel <= bounds.step1_rel and step1_abs <= bounds.step1_abs, "A-V4-NEG_off_by_one": neg_ok, "A-V6-LR": lr_ok, "A-V6-20_mean": mean_rel <= bounds.mean_rel and mean_abs <= bounds.mean_abs, "A-V6-20_max": max_rel <= bounds.max_rel and max_abs <= bounds.max_abs, "finite_and_no_spike": finite_ok and spike_ok}
+        cont_passed = all(gates[k] for k in ("A-V4_step1", "A-V4-NEG_off_by_one", "A-V6-LR", "A-V6-20_mean", "A-V6-20_max", "finite_and_no_spike"))
+        dedup_reasons = list(dict.fromkeys([*failure_reasons, *([] if cont_passed else ["loss_divergence"])]))
+        verdict = "pass" if (cont_passed and not dedup_reasons) else "hard_fail"
+        attestation = _maybe_sign_attestation(signer_seed_32b, _next_unique_micros(created_at_micros), checkpoint_manifest, verdict, dedup_reasons, pub_auth_ok, spdx_ok, sbom_ok, True, True, roles_ok, loc_list, test_profile, hardware_parity_profile, hardware_profile, resumed_steps, ref_step1_loss, float(replayed[0]["loss"]), step1_rel, step1_abs, mean_rel, mean_abs, max_rel, max_abs, cont_passed)
+        return {"passed": verdict == "pass", "verdict": verdict, "failure_reasons": dedup_reasons, "gates": gates, "locators_verified": loc_list, "tensor_storage_mode": loaded["tensor_storage_mode"], "metrics": {"resumed_steps": resumed_steps, "step1_rel_loss_delta": step1_rel, "step1_abs_loss_delta": step1_abs, "mean_rel_loss_delta": mean_rel, "mean_abs_loss_delta": mean_abs, "max_rel_loss_delta": max_rel, "max_abs_loss_delta": max_abs, "neg_prev_shift": neg_prev_shift, "neg_next_shift": neg_next_shift}, "attestation": attestation}
+    finally:
+        for obj in (loaded.get("model_weights"), loaded.get("outer_opt_state")):
+            if hasattr(obj, "close"): obj.close()
+        for slot_map in (loaded.get("inner_optim_slots"), loaded.get("slot_weights_slots"), loaded.get("ef_residuals_slots")):
+            if isinstance(slot_map, Mapping):
+                for obj in slot_map.values():
+                    if hasattr(obj, "close"): obj.close()
 
 
 def _maybe_sign_attestation(signer_seed_32b: bytes | None, created_at_micros: int, checkpoint_manifest: Mapping[str, Any], verdict: str, failure_reasons: Sequence[str], publisher_auth_ok: bool, spdx_ok: bool, sbom_ok: bool, zero_pickle_ok: bool, bundle_hashes_ok: bool, state_roles_ok: bool, locators_verified: list[dict[str, Any]], test_profile: str, hardware_parity_profile: str, hardware_profile: str, resumed_steps: int, reported_loss: float, reproduced_loss: float, step1_rel: float, step1_abs: float, mean_rel: float, mean_abs: float, max_rel: float, max_abs: float, cont_passed: bool) -> dict[str, Any] | None:

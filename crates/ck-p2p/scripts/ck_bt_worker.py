@@ -312,6 +312,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.zero_upload:
         handle.set_max_uploads(0)
         handle.set_upload_limit(0)
+        if hasattr(handle, "unset_flags"):
+            handle.unset_flags(lt.torrent_flags.auto_managed | lt.torrent_flags.paused)
+        handle.resume()
     for ip, port in validated["injected_peers"]:
         handle.connect_peer((ip, port))
     started = time.monotonic()

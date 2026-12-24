@@ -167,6 +167,9 @@ pub fn pack_directory(
     let mut fs_list = walk_regular_files(dir)?;
     fs_list.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     validate_fileset_paths(fs_list.iter().map(|i| i.0.as_str()))?;
+    for (rel, _, _) in &fs_list {
+        ck_core::validators::validate_artifact_extension(rel).map_err(|e| B(e.0))?;
+    }
     let sum = fs_list.iter().try_fold(0u64, |a, i| a.checked_add(i.2));
     let total = some_e(sum, B, "ovf")?;
     let pl = pl_ov.unwrap_or(match total {
@@ -226,6 +229,7 @@ pub fn pack_directory(
             "tok16" => ("dataset_shard", "application/octet-stream"),
             "jsonl" => ("records_bundle", "application/x-ndjson"),
             "json" => ("metadata_json", "application/json"),
+            "jinja" => ("chat_template", "text/plain; charset=utf-8"),
             _ => ("source_file", "text/plain; charset=utf-8"),
         };
         es.push(BundleFileEntry {

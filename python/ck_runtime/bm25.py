@@ -15,6 +15,8 @@ from ck_runtime.merge import kbn_sum
 from ck_runtime.tensor_io import atomic_write_bytes, read_regular_nofollow
 
 DEFAULT_K1, DEFAULT_B = 1.5, 0.75
+DEFAULT_TOP_K = 5
+BPE_BYTES_PER_TOKEN_FLOOR = 3.5
 _IDENT_RE = re.compile(r"[A-Za-z0-9_]+")
 _CAMEL_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|\b)|[A-Z]?[a-z]+|\d+")
 
@@ -151,18 +153,27 @@ def load_bm25_index(index_path: Path) -> dict[str, Any]:
     return data
 
 
+def estimate_bpe_tokens(text: str) -> int:
+    """Conservative offline BPE token estimate (ceil(utf8_bytes / 3.5) >= word count)."""
+    utf8_len = len(text.encode("utf-8"))
+    return max(1, len(text.split()), math.ceil(utf8_len / BPE_BYTES_PER_TOKEN_FLOOR))
+
+
 def query_bm25_index(
     index: Mapping[str, Any],
     query: str,
     *,
-    top_k: int = 5,
+    top_k: int = DEFAULT_TOP_K,
     max_tokens: int | None = None,
+    max_bpe_tokens: int | None = None,
 ) -> list[dict[str, Any]]:
     """Query a BM25 index deterministically with strict (score_desc, doc_id_asc) tie-breaking."""
     if top_k < 1:
         raise ValueError(f"top_k must be >= 1, got {top_k}")
     if max_tokens is not None and max_tokens < 1:
         raise ValueError(f"max_tokens must be >= 1, got {max_tokens}")
+    if max_bpe_tokens is not None and max_bpe_tokens < 1:
+        raise ValueError(f"max_bpe_tokens must be >= 1, got {max_bpe_tokens}")
 
     q_tokens = tokenize_bm25(query)
     if not q_tokens:
@@ -211,14 +222,19 @@ def query_bm25_index(
 
     results: list[dict[str, Any]] = []
     used_tokens = 0
+    used_bpe_tokens = 0
     for score, doc_id in scored:
         if len(results) >= top_k:
             break
         doc = docs_by_id[doc_id]
         est = int(doc["token_estimate"])
+        bpe_est = estimate_bpe_tokens(str(doc["text"]))
         if max_tokens is not None and used_tokens + est > max_tokens:
             continue
+        if max_bpe_tokens is not None and used_bpe_tokens + bpe_est > max_bpe_tokens:
+            continue
         used_tokens += est
+        used_bpe_tokens += bpe_est
         results.append({
             "doc_id": doc_id,
             "score": round(score, 12),
@@ -226,5 +242,6 @@ def query_bm25_index(
             "source": doc["source"],
             "text": doc["text"],
             "token_estimate": est,
+            "bpe_token_estimate": bpe_est,
         })
     return results

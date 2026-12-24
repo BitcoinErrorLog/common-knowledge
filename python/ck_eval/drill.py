@@ -10,7 +10,7 @@ from typing import Any, Mapping, Sequence
 
 import blake3
 
-from ck_core.constants import RECORD_SIG_DOMAIN
+from ck_core.constants import A_V4_NEG_MIN_SHIFT, RECORD_SIG_DOMAIN
 from ck_core.contract_gen import EXPECTED_SCHEMA_FILENAMES, build_schema_registry, make_ecma_validator
 from ck_core.crypto import (
     MIN_TIMESTAMP_MICROS, CryptoContractError, b64url_encode_nopad, decode_canonical_ed25519_sig,
@@ -20,6 +20,7 @@ from ck_core.crypto import (
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import CROCKFORD_ALPHABET, build_common_knowledge_uri, build_fork_path
 from ck_eval.benchmark import resolve_schemas_dir
+from ck_eval.sandbox import SandboxSecurityError, derive_sandbox_receipt_outcome, verify_sandbox_receipt
 
 OPERATOR_APPROVAL_SIG_DOMAIN = b"common-knowledge-fork-approval-v1\x00"
 HOST_ISOLATION_SIG_DOMAIN = b"common-knowledge-host-isolation-v1\x00"
@@ -831,6 +832,40 @@ def compute_c01_receipt_blake3(c1_receipt: Mapping[str, Any]) -> str:
     return blake3.blake3(canonicalize_jcs(dict(c1_receipt))).hexdigest()
 
 
+def _flatten_c07_task_receipts(raw_receipts: Mapping[str, Sequence[Mapping[str, Any]]] | Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    if isinstance(raw_receipts, Mapping):
+        c4096, cmulti = raw_receipts.get("ctx_4096"), raw_receipts.get("multi_ctx")
+        if not isinstance(c4096, Sequence) or isinstance(c4096, (str, bytes)) or not isinstance(cmulti, Sequence) or isinstance(cmulti, (str, bytes)):
+            raise DrillContractError("c07_task_receipts mapping must provide ctx_4096 and multi_ctx lists")
+        flat: list[Mapping[str, Any]] = [*c4096, *cmulti]
+    elif isinstance(raw_receipts, Sequence) and not isinstance(raw_receipts, (str, bytes)):
+        flat = list(raw_receipts)
+    else:
+        raise DrillContractError("c07_task_receipts must be a sequence or {ctx_4096, multi_ctx} mapping")
+    if not flat or len(flat) > 256:
+        raise DrillContractError(f"c07_task_receipts count {len(flat)} out of bounds [1, 256]")
+    return flat
+
+
+def compute_c07_task_receipts_blake3(raw_receipts: Mapping[str, Sequence[Mapping[str, Any]]] | Sequence[Mapping[str, Any]]) -> str:
+    """Compute canonical order-independent BLAKE3 over sorted [task_id, context_length, receipt_canonical_blake3]."""
+    entries: list[list[Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for idx, item in enumerate(_flatten_c07_task_receipts(raw_receipts)):
+        if not isinstance(item, Mapping):
+            raise DrillContractError(f"c07_task_receipts[{idx}] must be an object")
+        tid, ctx = item.get("task_id"), item.get("context_length")
+        if not isinstance(tid, str) or not tid or not _is_int(ctx) or ctx <= 0:
+            raise DrillContractError(f"c07_task_receipts[{idx}] missing valid task_id/context_length")
+        key = (tid, ctx)
+        if key in seen:
+            raise DrillContractError(f"duplicate C-07 task receipt for {key!r}")
+        seen.add(key)
+        entries.append([tid, ctx, blake3.blake3(canonicalize_jcs(dict(item))).hexdigest()])
+    entries.sort(key=lambda row: (row[0], row[1]))
+    return blake3.blake3(canonicalize_jcs(entries)).hexdigest()
+
+
 def bind_drill_receipts(
     receipts: Mapping[str, Any],
     *,
@@ -838,6 +873,7 @@ def bind_drill_receipts(
     drill_run_nonce: str | None = None,
     gate_timestamps: Mapping[str, int] | None = None,
     signed_at: int | None = None,
+    c07_task_receipts: Mapping[str, Sequence[Mapping[str, Any]]] | Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Cryptographically bind and sign Track C C-01..C-07 receipts + mandatory bundle_signature."""
     if not isinstance(receipts, Mapping) or not isinstance(receipts.get("C-01"), Mapping):
@@ -857,6 +893,7 @@ def bind_drill_receipts(
     c1_ts = ts_map.get("C-01", base_ts)
     if not _is_int(c1_ts) or c1_ts < base_ts:
         raise DrillContractError("C-01 recorded_at must be integer >= host_isolation_attestation.captured_at")
+    c1.setdefault("rehearsal_mode", False)
     c1["host_isolation_attestation_blake3"] = host_iso_b3
     c1["drill_run_nonce"] = nonce
     c1["recorded_at"] = c1_ts
@@ -866,6 +903,7 @@ def bind_drill_receipts(
     c01_signed_b3 = blake3.blake3(canonicalize_jcs(dict(c1))).hexdigest()
     prev_ts = c1_ts
 
+    c07_tr_b3 = compute_c07_task_receipts_blake3(c07_task_receipts) if c07_task_receipts is not None else None
     for gid in _BOUND_GATES:
         sec = out.get(gid)
         if not isinstance(sec, dict):
@@ -873,9 +911,13 @@ def bind_drill_receipts(
         gts = ts_map.get(gid, prev_ts + 1_000_000)
         if not _is_int(gts) or gts < prev_ts:
             raise DrillContractError(f"{gid} recorded_at ({gts!r}) must be monotonically >= {prev_ts}")
+        sec.setdefault("rehearsal_mode", False)
+        sec["host_isolation_attestation_blake3"] = host_iso_b3
         sec["c01_attestation_blake3"] = c01_signed_b3
         sec["drill_run_nonce"] = nonce
         sec["recorded_at"] = gts
+        if gid == "C-07" and c07_tr_b3 is not None:
+            sec["c07_task_receipts_blake3"] = c07_tr_b3
         sec.pop("gate_signature", None)
         prev_ts = gts
         if runner_seed_hex is not None:
@@ -909,6 +951,75 @@ def _check_bools(section: Mapping[str, Any], keys: Sequence[str], errs: list[str
             errs.append(f"{prefix}: required check {k!r} is not true")
 
 
+def _is_nonzero_hex64(v: Any) -> bool: return isinstance(v, str) and bool(_HEX64_RE.match(v)) and v != "0" * 64
+def _is_nonzero_img_digest(v: Any) -> bool: return isinstance(v, str) and bool(_DIGEST_RE.match(v)) and v != "sha256:" + "0" * 64
+
+
+def _verify_c07_task_receipts(
+    c7: Mapping[str, Any], raw_receipts: Mapping[str, Sequence[Mapping[str, Any]]] | Sequence[Mapping[str, Any]],
+    trusted_verifier_pubkeys: frozenset[str] | set[str] | None, e: list[str], *,
+    c01_nonce: str | None, allow_historical_replay: bool, expected_c07_task_receipts_blake3: str | None = None,
+) -> None:
+    if not trusted_verifier_pubkeys: e.append("C-07: trusted_verifier_pubkeys required when c07_task_receipts are supplied"); return
+    try: flat = _flatten_c07_task_receipts(raw_receipts); actual_b3 = compute_c07_task_receipts_blake3(flat)
+    except DrillContractError as exc: e.append(f"C-07: {exc}"); return
+
+    verified: list[tuple[dict[str, Any], bool]] = []
+    seen_keys, uniform_fields, oracle_by_task, all_have_nonce = set(), {}, {}, True
+    for idx, item in enumerate(flat):
+        try: rec = verify_sandbox_receipt(item, trusted_verifier_pubkeys); derived_passed = derive_sandbox_receipt_outcome(rec)
+        except (SandboxSecurityError, TypeError, ValueError) as exc: e.append(f"C-07: task_receipt[{idx}] failed verification: {exc}"); return
+        if rec["verifier_exit_code"] != 0 or rec["assertions_run"] < 1: e.append(f"C-07: task_receipt[{idx}] requires verifier_exit_code==0 and assertions_run>=1"); return
+        tid, ctx = rec.get("task_id"), rec.get("context_length")
+        if not isinstance(tid, str) or not tid or not _is_int(ctx) or ctx <= 0: e.append(f"C-07: task_receipt[{idx}] invalid task_id or context_length"); return
+        if (tid, ctx) in seen_keys: e.append(f"C-07: duplicate task receipt for {(tid, ctx)!r}"); return
+        seen_keys.add((tid, ctx))
+        if (
+            rec["candidate_image_digest"] != c7.get("candidate_image_digest") or rec["base_model_sha256"] != c7.get("gguf_sha256")
+            or (rec["verifier_image_digest"] != "none" and rec["verifier_image_digest"] != c7.get("verifier_image_digest"))
+            or any(ck in c7 and rec[rk] != c7.get(ck) for ck, rk in (("model_digest", "base_model_sha256"), ("suite_id", "suite_id"), ("suite_seal_sha256", "suite_seal_sha256"), ("verifier_pubkey", "signer_pubkey"), ("oracle_pubkey", "signer_pubkey")))
+        ): e.append(f"C-07: task_receipt[{idx}] image/model/suite/signer binding mismatch"); return
+        for uf in ("suite_id", "suite_seal_sha256", "arm", "base_model_sha256", "adapter_sha256", "retrieval_pack_sha256", "decoding_config_sha256", "signer_pubkey"):
+            uval = rec.get(uf)
+            if not isinstance(uval, str) or not uval or uniform_fields.setdefault(uf, uval) != uval: e.append(f"C-07: task_receipt[{idx}] missing or inconsistent {uf}"); return
+        if oracle_by_task.setdefault(tid, rec["oracle_manifest_sha256"]) != rec["oracle_manifest_sha256"]: e.append(f"C-07: task_receipt[{idx}] oracle_manifest_sha256 mismatch for {tid!r}"); return
+        r_nonce = rec.get("drill_run_nonce")
+        if r_nonce is not None:
+            if c01_nonce is None or not hmac.compare_digest(r_nonce, c01_nonce): e.append(f"C-07: task_receipt[{idx}] drill_run_nonce mismatch vs C-01 (replay rejected)"); return
+        else: all_have_nonce = False
+        verified.append((rec, derived_passed))
+
+    c7_b3 = c7.get("c07_task_receipts_blake3")
+    if c7_b3 is not None and (not _is_nonzero_hex64(c7_b3) or not hmac.compare_digest(actual_b3, c7_b3)): e.append("C-07: c07_task_receipts_blake3 mismatch against supplied task receipts"); return
+    if expected_c07_task_receipts_blake3 is not None and (not _is_nonzero_hex64(expected_c07_task_receipts_blake3) or not hmac.compare_digest(actual_b3, expected_c07_task_receipts_blake3)): e.append("C-07: supplied task receipts do not match expected_c07_task_receipts_blake3"); return
+    if not allow_historical_replay:
+        if not all_have_nonce or c7_b3 is None: e.append("C-07: live verification requires signed drill_run_nonce on every task receipt and c07_task_receipts_blake3 in C-07"); return
+    elif not (all_have_nonce and c7_b3 is not None) and expected_c07_task_receipts_blake3 is None:
+        e.append("C-07: historical C-07 task receipts lacking drill_run_nonce/c07_task_receipts_blake3 require expected_c07_task_receipts_blake3"); return
+
+    by_4096 = {r["task_id"]: (r, dp) for r, dp in verified if r["context_length"] == 4096}
+    pts = c7.get("per_task_summary_4096") if isinstance(c7.get("per_task_summary_4096"), list) else []
+    pts_ids = [row.get("task_id") for row in pts if isinstance(row, Mapping) and isinstance(row.get("task_id"), str)]
+    if len(by_4096) != 20 or len(pts) != 20 or len(set(pts_ids)) != 20 or set(by_4096.keys()) != set(pts_ids):
+        e.append(f"C-07: 4096 task receipt set does not exactly match 20 unique per_task_summary_4096 entries (got {len(by_4096)})"); return
+    for row in pts:
+        r, dp = by_4096[row["task_id"]]
+        if dp is not row.get("passed") or any(r[k] != row.get(k) for k in ("verifier_exit_code", "candidate_exit_code", "assertions_run", "candidate_patch_sha256")):
+            e.append(f"C-07: task receipt mismatch for 4096 task {row['task_id']!r}"); return
+    if sum(1 for _, dp in by_4096.values() if dp) != c7.get("smoke_pass_count"): e.append("C-07: verified 4096 task receipt pass count disagrees with smoke_pass_count")
+
+    by_mc = {(r["task_id"], r["context_length"]): (r, dp) for r, dp in verified if r["context_length"] != 4096}
+    mcs = c7.get("multi_ctx_results") if isinstance(c7.get("multi_ctx_results"), list) else []
+    mc_keys = [(row.get("task_id"), row.get("ctx")) for row in mcs if isinstance(row, Mapping) and isinstance(row.get("task_id"), str) and _is_int(row.get("ctx"))]
+    if not {ctx for _, ctx in by_mc}.issuperset({2048, 8192}) or len(mc_keys) != len(mcs) or len(set(mc_keys)) != len(mcs) or set(by_mc.keys()) != set(mc_keys):
+        e.append("C-07: verified multi-context task receipt set does not exactly match multi_ctx_results covering {2048, 8192}"); return
+    for row in mcs:
+        r, dp = by_mc[(row["task_id"], row["ctx"])]
+        if dp is not row.get("passed") or any(k in row and r[k] != row[k] for k in ("verifier_exit_code", "candidate_exit_code", "assertions_run", "candidate_patch_sha256")):
+            e.append(f"C-07: multi-context task receipt mismatch for {row!r}"); return
+    if len(verified) != len(by_4096) + len(by_mc): e.append("C-07: unexpected extra task receipts outside verified 4096 and multi-context sets")
+
+
 def verify_drill_receipts(
     receipts: Mapping[str, Any], *, config: DrillConfig,
     trusted_drill_runner_pubkeys: frozenset[str] | set[str],
@@ -918,10 +1029,16 @@ def verify_drill_receipts(
     max_age_seconds: int | None = None,
     now_micros: int | None = None,
     allow_historical_replay: bool = False,
+    allow_rehearsal: bool = False,
+    c07_task_receipts: Mapping[str, Sequence[Mapping[str, Any]]] | Sequence[Mapping[str, Any]] | None = None,
+    trusted_verifier_pubkeys: frozenset[str] | set[str] | None = None,
+    expected_c07_task_receipts_blake3: str | None = None,
 ) -> DrillScorecard:
     """Fail-closed Track C C-01..C-07 verifier enforcing signed C-01 outer claims, mandatory bundle_signature, live nonce/freshness by default, and per-gate Ed25519 signatures."""
     if not isinstance(receipts, Mapping):
         return DrillScorecard(False, {g: False for g in REQUIRED_GATES}, {"root": ["receipts must be an object"]})
+    if not isinstance(allow_rehearsal, bool):
+        return DrillScorecard(False, {g: False for g in REQUIRED_GATES}, {"config": ["allow_rehearsal must be a boolean"]})
     try:
         validate_drill_config(config)
     except DrillContractError as exc:
@@ -929,11 +1046,16 @@ def verify_drill_receipts(
 
     gate_pass: dict[str, bool] = {}
     gate_errs: dict[str, list[str]] = {}
-    c1_state: dict[str, Any] = {"c01_b3": None, "nonce": None, "captured_at": None, "prev_ts": None, "c1_recorded_at": None}
+    c1_state: dict[str, Any] = {"c01_b3": None, "host_iso_b3": None, "nonce": None, "captured_at": None, "prev_ts": None, "c1_recorded_at": None}
     bundle_errs: list[str] = []
     freshness_errs: list[str] = []
     bundle_verified = False
     bundle_signed_at: int | None = None
+
+    def _check_rehearsal(gid: str, sec: Mapping[str, Any], e: list[str]) -> None:
+        reh = sec.get("rehearsal_mode")
+        if not isinstance(reh, bool): e.append(f"{gid}: missing or non-boolean rehearsal_mode")
+        elif reh is True and not allow_rehearsal: e.append(f"{gid}: rehearsal_mode=true rejected unless allow_rehearsal=True")
 
     def _run_gate(gid: str, fn: Any) -> None:
         errs: list[str] = []
@@ -941,29 +1063,23 @@ def verify_drill_receipts(
             sec = receipts.get(gid)
             if not isinstance(sec, Mapping): errs.append(f"missing {gid} receipt")
             else: fn(sec, errs)
-        except Exception as exc:
-            errs.append(f"{gid}: malformed receipt ({type(exc).__name__}: {exc})")
+        except Exception as exc: errs.append(f"{gid}: malformed receipt ({type(exc).__name__}: {exc})")
         gate_pass[gid], gate_errs[gid] = (not errs), errs
 
     def _c1(c1: Mapping[str, Any], e: list[str]) -> None:
+        _check_rehearsal("C-01", c1, e)
         _check_bools(c1, ("dnsmasq_sinkhole_verified",), e, "C-01")
         ports = set(c1["blocked_ports_enforced"]) if isinstance(c1.get("blocked_ports_enforced"), list) else set()
-        if missing := sorted(set(REQUIRED_BLOCKED_PORTS) - ports):
-            e.append(f"C-01: missing default-drop ports {missing}")
+        if missing := sorted(set(REQUIRED_BLOCKED_PORTS) - ports): e.append(f"C-01: missing default-drop ports {missing}")
         att = c1.get("host_isolation_attestation") or {}
-        ok_iso, iso_e = verify_host_isolation_attestation(
-            att, config=config, trusted_drill_runner_pubkeys=trusted_drill_runner_pubkeys,
-        )
+        ok_iso, iso_e = verify_host_isolation_attestation(att, config=config, trusted_drill_runner_pubkeys=trusted_drill_runner_pubkeys)
         cap_at: int | None = None
-        if not ok_iso:
-            e.extend(f"C-01: {m}" for m in iso_e)
+        if not ok_iso: e.extend(f"C-01: {m}" for m in iso_e)
         else:
-            host_iso_b3 = compute_host_isolation_attestation_blake3(att)
-            cap_at = int(att["captured_at"])
-            c1_state["captured_at"] = cap_at
-            decl_b3 = c1.get("host_isolation_attestation_blake3")
-            if not isinstance(decl_b3, str) or not _HEX64_RE.match(decl_b3) or not hmac.compare_digest(decl_b3, host_iso_b3):
-                e.append("C-01: missing or mismatched host_isolation_attestation_blake3")
+            host_iso_b3, cap_at = compute_host_isolation_attestation_blake3(att), int(att["captured_at"])
+            c1_state["captured_at"], decl_b3 = cap_at, c1.get("host_isolation_attestation_blake3")
+            if not _is_nonzero_hex64(decl_b3) or not hmac.compare_digest(decl_b3, host_iso_b3): e.append("C-01: missing, zeroed, or mismatched host_isolation_attestation_blake3")
+            else: c1_state["host_iso_b3"] = host_iso_b3
 
         rec_ts = c1.get("recorded_at")
         if not _is_int(rec_ts) or rec_ts < MIN_TIMESTAMP_MICROS:
@@ -1045,16 +1161,14 @@ def verify_drill_receipts(
         bundle_signed_at = s_at
 
     def _verify_bound_gate_header(gid: str, sec: Mapping[str, Any], e: list[str]) -> None:
-        exp_b3, exp_nonce, cap_at, prev_ts = c1_state["c01_b3"], c1_state["nonce"], c1_state["captured_at"], c1_state["prev_ts"]
-        got_b3 = sec.get("c01_attestation_blake3")
-        if exp_b3 is None:
-            e.append(f"{gid}: cannot bind c01_attestation_blake3 because signed C-01 verification failed")
-        elif not isinstance(got_b3, str) or not _HEX64_RE.match(got_b3) or not hmac.compare_digest(got_b3, exp_b3):
-            e.append(f"{gid}: missing or mismatched c01_attestation_blake3")
-
-        got_nonce = sec.get("drill_run_nonce")
-        if exp_nonce is None or not isinstance(got_nonce, str) or not _DRILL_NONCE_RE.match(got_nonce) or not hmac.compare_digest(got_nonce, exp_nonce):
-            e.append(f"{gid}: missing or mismatched drill_run_nonce")
+        _check_rehearsal(gid, sec, e)
+        exp_b3, exp_iso, exp_nonce, cap_at, prev_ts = c1_state["c01_b3"], c1_state["host_iso_b3"], c1_state["nonce"], c1_state["captured_at"], c1_state["prev_ts"]
+        got_b3, got_iso, got_nonce = sec.get("c01_attestation_blake3"), sec.get("host_isolation_attestation_blake3"), sec.get("drill_run_nonce")
+        if exp_b3 is None: e.append(f"{gid}: cannot bind c01_attestation_blake3 because signed C-01 verification failed")
+        elif not _is_nonzero_hex64(got_b3) or not hmac.compare_digest(got_b3, exp_b3): e.append(f"{gid}: missing or mismatched c01_attestation_blake3")
+        if exp_iso is None: e.append(f"{gid}: cannot bind host_isolation_attestation_blake3 because C-01 isolation verification failed")
+        elif not _is_nonzero_hex64(got_iso) or not hmac.compare_digest(got_iso, exp_iso): e.append(f"{gid}: missing, zeroed, or mismatched host_isolation_attestation_blake3")
+        if exp_nonce is None or not isinstance(got_nonce, str) or not _DRILL_NONCE_RE.match(got_nonce) or not hmac.compare_digest(got_nonce, exp_nonce): e.append(f"{gid}: missing or mismatched drill_run_nonce")
 
         rec_ts = sec.get("recorded_at")
         if not _is_int(rec_ts) or rec_ts < MIN_TIMESTAMP_MICROS:
@@ -1085,22 +1199,39 @@ def verify_drill_receipts(
         if not (_is_int(c2.get("hermetic_dht_seeder_count")) and c2["hermetic_dht_seeder_count"] >= 2): e.append("C-02: hermetic_dht_seeder_count >= 2 required")
         if not (_is_int(c2.get("public_mainline_seeder_count")) and c2["public_mainline_seeder_count"] >= 2): e.append("C-02: public_mainline_seeder_count >= 2 required")
         if c2.get("synonym_relays_contacted") != 0: e.append("C-02: synonym_relays_contacted must be 0")
+        dht_ev = c2.get("dht_evidence")
+        if not isinstance(dht_ev, Mapping) or not dht_ev or any(not isinstance(v, Mapping) or not _is_nonzero_hex64(v.get("btih_v2")) or not isinstance(v.get("hermetic_peers"), list) or len(v["hermetic_peers"]) < 2 or not isinstance(v.get("public_peers"), list) or len(v["public_peers"]) < 2 for v in dht_ev.values()):
+            e.append("C-02: substantive dht_evidence with valid btih_v2 and >=2 hermetic/public peers required")
+        idx_recs = c2.get("indexer_verified_records")
+        if not isinstance(idx_recs, list) or not idx_recs or any(not isinstance(r, Mapping) or not isinstance(r.get("path"), str) or not r["path"] or not isinstance(r.get("schema"), str) or not r["schema"] or not _is_nonzero_hex64(r.get("blake3")) for r in idx_recs):
+            e.append("C-02: non-empty indexer_verified_records with path, schema, and non-zero blake3 required")
 
     def _c3(c3: Mapping[str, Any], e: list[str]) -> None:
         _verify_bound_gate_header("C-03", c3, e)
         _check_bools(c3, ("bt_v2_retrieved", "https_bep19_mirror_retrieved", "bt_https_byte_identical", "one_byte_corruption_rejected", "exp1_bundle_complete", "exp2_bundle_complete"), e, "C-03")
+        timings = c3.get("retrieval_timings")
+        if not isinstance(timings, Mapping) or not timings or any(not isinstance(v, Mapping) or not _is_finite_num(v.get("bt_sec")) or float(v["bt_sec"]) <= 0.0 or not _is_finite_num(v.get("https_sec")) or float(v["https_sec"]) <= 0.0 for v in timings.values()):
+            e.append("C-03: non-empty retrieval_timings with positive bt_sec and https_sec required")
+        if not (_is_int(c3.get("corrupt_piece_negative_control_rc")) and c3["corrupt_piece_negative_control_rc"] != 0):
+            e.append("C-03: non-zero integer corrupt_piece_negative_control_rc required")
 
     def _c4(c4: Mapping[str, Any], e: list[str]) -> None:
         _verify_bound_gate_header("C-04", c4, e)
         _check_bools(c4, ("pieces_root_verified", "sha256_blake3_verified", "bundle_merkle_verified", "zero_pickle_verified", "sbom_verified"), e, "C-04")
         if c4.get("banned_extensions_count") != 0 or c4.get("ol9_spdx_violations") != 0:
             e.append("C-04: banned_extensions_count and ol9_spdx_violations must be 0")
+        mc = c4.get("merkle_checks")
+        if not isinstance(mc, Mapping) or not mc or any(not isinstance(v, Mapping) or not _is_nonzero_hex64(v.get("bundle_merkle_blake3")) or not _is_int(v.get("files")) or v["files"] < 1 or not _is_int(v.get("total_bytes")) or v["total_bytes"] < 1 for v in mc.values()):
+            e.append("C-04: non-empty merkle_checks with bundle_merkle_blake3, files >= 1, and total_bytes >= 1 required")
+        pr = c4.get("purity_results")
+        if not isinstance(pr, Mapping) or not pr or any(not ((isinstance(v, str) and v.startswith("PASS") and "sbom_errors=0" in v and "banned_artifact_errors=0" in v) or (isinstance(v, Mapping) and v.get("passed") is True)) for v in pr.values()):
+            e.append("C-04: non-empty passing purity_results required")
 
     def _c5(c5: Mapping[str, Any], e: list[str]) -> None:
         _verify_bound_gate_header("C-05", c5, e)
         _check_bools(c5, ("a_v3_passed", "a_v4_passed"), e, "C-05")
-        if not (_is_finite_num(c5.get("a_v4_neg_prev_shift")) and float(c5["a_v4_neg_prev_shift"]) >= 1e-2): e.append("C-05: A-V4-NEG (s-1) >= 1e-2 required")
-        if not (_is_finite_num(c5.get("a_v4_neg_next_shift")) and float(c5["a_v4_neg_next_shift"]) >= 1e-2): e.append("C-05: A-V4-NEG (s+1) >= 1e-2 required")
+        if not (_is_finite_num(c5.get("a_v4_neg_prev_shift")) and float(c5["a_v4_neg_prev_shift"]) >= A_V4_NEG_MIN_SHIFT): e.append(f"C-05: A-V4-NEG (s-1) >= {A_V4_NEG_MIN_SHIFT} required")
+        if not (_is_finite_num(c5.get("a_v4_neg_next_shift")) and float(c5["a_v4_neg_next_shift"]) >= A_V4_NEG_MIN_SHIFT): e.append(f"C-05: A-V4-NEG (s+1) >= {A_V4_NEG_MIN_SHIFT} required")
         if not (_is_int(c5.get("resumed_steps")) and c5["resumed_steps"] >= 20): e.append("C-05: resumed_steps >= 20 required")
         if not (_is_finite_num(c5.get("lr_rel_diff")) and 0.0 <= float(c5["lr_rel_diff"]) <= 1e-6): e.append("C-05: lr_rel_diff outside [0, 1e-6]")
         if not (_is_finite_num(c5.get("max_loss_spike")) and 0.0 <= float(c5["max_loss_spike"]) <= 0.05): e.append("C-05: max_loss_spike outside [0, 0.05]")
@@ -1112,10 +1243,35 @@ def verify_drill_receipts(
             for mk, lim in LOCKED_PARITY_LIMITS[prof].items():
                 if not (_is_finite_num(c5.get(mk)) and 0.0 <= float(c5[mk]) <= lim):
                     e.append(f"C-05: {prof} {mk} outside [0, {lim}]")
+        tsnc = c5.get("tampered_slot_negative_control")
+        if not isinstance(tsnc, Mapping) or tsnc.get("passed") is not False or tsnc.get("verdict") != "hard_fail" or not isinstance(tsnc.get("failure_reasons"), list) or not tsnc["failure_reasons"]:
+            e.append("C-05: tampered_slot_negative_control with passed=false, verdict='hard_fail', and failure_reasons required")
+        if not isinstance(c5.get("live_bep19_mirror"), str) or not c5["live_bep19_mirror"].startswith("https://") or not isinstance(c5.get("live_bep52_peer"), str) or ":" not in c5["live_bep52_peer"]:
+            e.append("C-05: live_bep19_mirror (https://) and live_bep52_peer (host:port) required")
+        mb = c5.get("fortification1_150m_live_microbatch")
+        if not isinstance(mb, Mapping) or mb.get("finite_loss") is not True or not _is_finite_num(mb.get("forward_loss")) or float(mb["forward_loss"]) <= 0.0 or not _is_nonzero_hex64(mb.get("checkpoint_dir_bundle_merkle_blake3")) or not _is_int(mb.get("safetensors_files_verified")) or mb["safetensors_files_verified"] < 1:
+            e.append("C-05: fortification1_150m_live_microbatch evidence required")
 
     def _c6(c6: Mapping[str, Any], e: list[str]) -> None:
         _verify_bound_gate_header("C-06", c6, e)
-        _check_bools(c6, ("open_reg_signup_without_synonym", "pkarr_published_via_ck_dht"), e, "C-06")
+        _check_bools(c6, ("open_reg_signup_without_synonym", "pkarr_published_via_ck_dht", "zero_invite_signup", "pause_only_default_respected"), e, "C-06")
+        if c6.get("silent_fork_attempted") is not False: e.append("C-06: silent_fork_attempted must be false")
+        if not _is_nonzero_hex64(c6.get("observer_host_isolation_attestation_blake3")):
+            e.append("C-06: non-zero observer_host_isolation_attestation_blake3 required")
+        oir = c6.get("observer_indexer_result")
+        if not isinstance(oir, Mapping) or not _is_int(oir.get("records_indexed")) or oir["records_indexed"] < 1 or oir.get("rejected_count") != 0 or oir.get("pending_count") != 0:
+            e.append("C-06: observer_indexer_result with records_indexed >= 1 and 0 rejected/pending required")
+        rwe = c6.get("observer_rwe_seal")
+        if not isinstance(rwe, Mapping) or rwe.get("opened_state") != "FORKED" or rwe.get("paused_rc") != 0 or not _is_int(rwe.get("rollback_rejected_rc")) or rwe["rollback_rejected_rc"] == 0:
+            e.append("C-06: observer_rwe_seal with FORKED, paused_rc=0, and non-zero rollback_rejected_rc required")
+        pkf = c6.get("observer_pkarr_fork")
+        if not isinstance(pkf, Mapping) or not isinstance(pkf.get("pubkey_z32"), str) or not pkf["pubkey_z32"] or not isinstance(pkf.get("homeserver_z32"), str) or not pkf["homeserver_z32"] or not _is_int(pkf.get("seq")) or pkf["seq"] <= 0 or not _is_int(pkf.get("encoded_dns_bytes")) or pkf["encoded_dns_bytes"] <= 0:
+            e.append("C-06: observer_pkarr_fork evidence required")
+        fsm_raw = c6.get("observer_rust_fsm_probe")
+        try: fsm = loads_strict_ijson(fsm_raw) if isinstance(fsm_raw, str) else fsm_raw
+        except Exception: fsm = None
+        if not isinstance(fsm, Mapping) or fsm.get("ok") is not True or fsm.get("allowance_ended") is not True or fsm.get("auto_follow_quorum_bound_to_new_checkpoint_uri") is not True:
+            e.append("C-06: observer_rust_fsm_probe with ok/allowance_ended/auto_follow_quorum_bound_to_new_checkpoint_uri required")
         ok_fk, fk_e = verify_fork_record_and_observer_approval(
             c6.get("fork_record") or {}, c6.get("observer_approval") or {},
             authorized_observer_pubkeys=authorized_observer_pubkeys,
@@ -1133,6 +1289,38 @@ def verify_drill_receipts(
             e.append("C-07: requires agent_skills_smoke_task_count==20 and pass counts in [0, 20]")
         elif abs(sp - pp) > 1:
             e.append(f"C-07: smoke_pass_count ({sp}) diverges from published_pass_count ({pp}) by > 1")
+        if not _is_nonzero_hex64(c7.get("gguf_sha256")) or not _is_nonzero_hex64(c7.get("bm25_index_blake3")):
+            e.append("C-07: non-zero gguf_sha256 and bm25_index_blake3 required")
+        if not _is_nonzero_img_digest(c7.get("candidate_image_digest")) or not _is_nonzero_img_digest(c7.get("verifier_image_digest")):
+            e.append("C-07: non-zero candidate_image_digest and verifier_image_digest required")
+        ts_p, rs_p = c7.get("ts_pubky_testnet_pass_count"), c7.get("rust_pure_cpu_pass_count")
+        if not _is_int(ts_p) or not _is_int(rs_p) or ts_p < 0 or rs_p < 0 or (_is_int(sp) and ts_p + rs_p != sp):
+            e.append("C-07: ts_pubky_testnet_pass_count + rust_pure_cpu_pass_count must equal smoke_pass_count")
+        pts = c7.get("per_task_summary_4096")
+        if not isinstance(pts, list) or len(pts) != 20 or any(not isinstance(r, Mapping) or not isinstance(r.get("task_id"), str) or not r["task_id"] or not isinstance(r.get("passed"), bool) or r.get("verifier_exit_code") != 0 or not _is_int(r.get("assertions_run")) or r["assertions_run"] < 1 or not _is_nonzero_hex64(r.get("candidate_patch_sha256")) for r in pts) or (_is_int(sp) and sum(1 for r in pts if r["passed"]) != sp):
+            e.append("C-07: per_task_summary_4096 with 20 valid tasks matching smoke_pass_count required")
+        mcs = c7.get("multi_ctx_results")
+        if not isinstance(mcs, list) or not mcs or any(not isinstance(r, Mapping) or not isinstance(r.get("task_id"), str) or not r["task_id"] or not _is_int(r.get("ctx")) or not isinstance(r.get("passed"), bool) for r in mcs) or not {2048, 8192}.issubset({r["ctx"] for r in mcs if isinstance(r, Mapping)}):
+            e.append("C-07: multi_ctx_results covering {2048, 8192} required")
+        gs = c7.get("generation_summary")
+        if not isinstance(gs, Mapping) or any(not isinstance(gs.get(k), Mapping) or not _is_int(gs[k].get("task_count")) or gs[k]["task_count"] < 1 or gs[k].get("ifaces") != ["lo"] for k in ("2048", "4096", "8192")):
+            e.append("C-07: generation_summary for 2048/4096/8192 with loopback-only ifaces required")
+        inc = c7.get("isolation_and_negative_controls")
+        nn = inc.get("network_none_probe") if isinstance(inc, Mapping) else None
+        ib = inc.get("internal_bridge_probe") if isinstance(inc, Mapping) else None
+        if not isinstance(inc, Mapping) or inc.get("neg_verdict_key_env_rejected") is not True or inc.get("neg_verdict_mount_rejected") is not True or not isinstance(nn, Mapping) or nn.get("ext_reachable") is not False or not isinstance(ib, Mapping) or ib.get("ext_1_1_1_1_443_reachable") is not False or ib.get("verifier_6288_admin_reachable") is not False or ib.get("verifier_5432_postgres_reachable") is not False:
+            e.append("C-07: isolation_and_negative_controls evidence required")
+        if "c07_task_receipts_blake3" in c7 and not _is_nonzero_hex64(c7.get("c07_task_receipts_blake3")):
+            e.append("C-07: malformed or zeroed c07_task_receipts_blake3")
+        if c07_task_receipts is not None:
+            _verify_c07_task_receipts(
+                c7, c07_task_receipts, trusted_verifier_pubkeys, e,
+                c01_nonce=c1_state["nonce"],
+                allow_historical_replay=(allow_historical_replay is True),
+                expected_c07_task_receipts_blake3=expected_c07_task_receipts_blake3,
+            )
+        elif expected_c07_task_receipts_blake3 is not None:
+            e.append("C-07: expected_c07_task_receipts_blake3 requires c07_task_receipts")
 
     _run_gate("C-01", _c1)
     _verify_bundle_sig()

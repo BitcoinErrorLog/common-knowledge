@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse, json, os, secrets, sys
+import argparse, json, os, secrets, stat, sys
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -190,9 +190,25 @@ def _cmd_drill_verify_drops(args: argparse.Namespace) -> int:
     _emit_json({"passed": ok, "errors": errs}); return 0 if ok else 2
 
 
+def _load_c07_task_receipts_safe(path_str: str) -> Any:
+    p = Path(path_str)
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode):
+        raise SandboxSecurityError(f"symlink disallowed for --c07-task-receipts: {p}")
+    if stat.S_ISDIR(st.st_mode):
+        files = sorted(c for c in p.iterdir() if c.name.endswith(".json"))
+        if not files or len(files) > 256:
+            raise SandboxSecurityError(f"--c07-task-receipts directory must contain 1..256 .json files (got {len(files)})")
+        return [_load_json_safe(str(c), root_dir=p) for c in files]
+    return _load_json_safe(path_str)
+
+
 def _cmd_drill_verify_receipts(args: argparse.Namespace) -> int:
-    try: cfg, receipts = _drill_config_from_json(args.config), _load_json_safe(args.receipts)
-    except (ValueError, KeyError, SandboxSecurityError, DrillContractError) as exc: print(f"REJECTED: {exc}", file=sys.stderr); return 2
+    try:
+        cfg, receipts = _drill_config_from_json(args.config), _load_json_safe(args.receipts)
+        c07_tr = _load_c07_task_receipts_safe(args.c07_task_receipts) if args.c07_task_receipts else None
+    except (OSError, ValueError, KeyError, SandboxSecurityError, DrillContractError) as exc:
+        print(f"REJECTED: {exc}", file=sys.stderr); return 2
     sc = verify_drill_receipts(
         receipts,
         config=cfg,
@@ -201,6 +217,9 @@ def _cmd_drill_verify_receipts(args: argparse.Namespace) -> int:
         expected_drill_run_nonce=args.expected_nonce,
         max_age_seconds=args.max_age_seconds,
         allow_historical_replay=args.allow_historical_replay,
+        c07_task_receipts=c07_tr,
+        trusted_verifier_pubkeys=frozenset(args.trusted_verifier_pubkey) if args.trusted_verifier_pubkey else None,
+        expected_c07_task_receipts_blake3=args.expected_c07_task_receipts_blake3,
     )
     _emit_json(sc.to_dict()); return 0 if sc.passed else 2
 
@@ -269,4 +288,7 @@ def register_subparsers(sub: argparse._SubParsersAction[Any]) -> None:
     dr_vr.add_argument("--expected-nonce", default=None, help="Require bundle drill_run_nonce to match this fresh external run nonce")
     dr_vr.add_argument("--max-age-seconds", type=int, default=None, help="Require C-01 captured_at and bundle signed_at to be within this age window (seconds)")
     dr_vr.add_argument("--allow-historical-replay", action="store_true", help="Explicit opt-in to verify archived historical drill bundles without live nonce/age bounds")
+    dr_vr.add_argument("--c07-task-receipts", default=None, help="Path to C-07 signed SandboxExecutionReceipt JSON file or directory of JSON files")
+    dr_vr.add_argument("--trusted-verifier-pubkey", action="append", default=[], help="Trusted Ed25519 verifier z32 pubkey for --c07-task-receipts (repeatable)")
+    dr_vr.add_argument("--expected-c07-task-receipts-blake3", default=None, help="Expected canonical BLAKE3 digest pinning C-07 task receipts (required for pre-R3 historical archives)")
     dr_vr.set_defaults(func=_cmd_drill_verify_receipts)

@@ -75,7 +75,7 @@ fn leech_verify(
     hs[48..68].copy_from_slice(b"-CK0100-interopcheck");
     c.write_all(&hs).map_err(|e| e.to_string())?;
     let phs = rx(&mut c, 68).map_err(|e| e.to_string())?;
-    if &phs[..20] != b"\x13BitTorrent protocol" || (phs[27] & 0x10) == 0 || phs[28..48] != ih {
+    if &phs[..20] != b"\x13BitTorrent protocol" || phs[28..48] != ih {
         return Err("bad BEP 52 handshake".into());
     }
     c.write_all(&[0, 0, 0, 1, 2]).map_err(|e| e.to_string())?;

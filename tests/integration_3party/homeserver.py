@@ -144,7 +144,7 @@ def start_bep52_seeder(bundle_dir: Path, manifest: dict[str, Any], *, tamper_fir
     def _serve(conn: socket.socket) -> None:
         with conn:
             conn.settimeout(5.0); hs = _rx_exact(conn, 68)
-            if len(hs) != 68 or hs[:20] != b"\x13BitTorrent protocol" or (hs[27] & 0x10) == 0 or hs[28:48] != ih_trunc: return
+            if len(hs) != 68 or hs[:20] != b"\x13BitTorrent protocol" or hs[28:48] != ih_trunc: return
             conn.sendall(b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x14" + ih_trunc + b"-LT20A0-123456789012" + struct.pack(">IBIB", 1, 14, 1, 1))
             while not stop.is_set():
                 if len(lb := _rx_exact(conn, 4)) != 4: break
@@ -170,7 +170,7 @@ def download_bep52_bundle(peer_addr: str, manifest: dict[str, Any], out_dir: Pat
     with socket.create_connection((host, int(port_s)), timeout=timeout_sec) as c:
         c.settimeout(timeout_sec); c.sendall(b"\x13BitTorrent protocol\x00\x00\x00\x00\x00\x10\x00\x10" + ih + b"-CK0100-3partyclient")
         phs = _rx_exact(c, 68, strict=True)
-        if phs[:20] != b"\x13BitTorrent protocol" or (phs[27] & 0x10) == 0 or phs[28:48] != ih: raise RuntimeError("bad BEP 52 handshake")
+        if phs[:20] != b"\x13BitTorrent protocol" or phs[28:48] != ih: raise RuntimeError("bad BEP 52 handshake")
         c.sendall(struct.pack(">IB", 1, 2))
         while not ((ln := struct.unpack(">I", _rx_exact(c, 4, strict=True))[0]) and _rx_exact(c, ln, strict=True)[0] == 1): pass
         for f in ordered:

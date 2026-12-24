@@ -496,11 +496,11 @@ def test_c4_5b_cli_multiprocess_tls_daemons_quorum_worker_canary_and_poll_timeou
 
 
 def test_c4_6_exp1_150m_parity_calibrations_and_first_step_spike_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """256 KiB BEP 19 chunks, 5e-3 A-V4-NEG floor, first_step_max_above_pre_sync=0.35 ceiling, and nonfinite trailing_losses rejection."""
+    """256 KiB BEP 19 chunks, 1e-2 A-V4-NEG floor, first_step_max_above_pre_sync=0.35 ceiling, and nonfinite trailing_losses rejection."""
     from ck_core.paths import compute_bundle_merkle_blake3
     from ck_diloco import parity as parity_mod
 
-    assert DEFAULT_BEP19_RANGE_CHUNK_BYTES == 256 * 1024 and PARITY_PROFILES["same_arch_deterministic"].neg_control_min_shift == 5e-3 and PARITY_PROFILES["same_arch_deterministic"].first_step_max_above_pre_sync == 0.35
+    assert DEFAULT_BEP19_RANGE_CHUNK_BYTES == 256 * 1024 and PARITY_PROFILES["same_arch_deterministic"].neg_control_min_shift == 1e-2 and PARITY_PROFILES["same_arch_deterministic"].first_step_max_above_pre_sync == 0.35
     blob = bytes((i * 31) & 0xFF for i in range(300 * 1024))
     h = StreamingBep52Hasher(262_144); h.update(blob); f_entry = {"relative_path": "model.safetensors", **h.digests()}
     mini_manifest = {"files": [f_entry], "bundle_merkle_blake3": compute_bundle_merkle_blake3([f_entry]), "bundle_locators": [{"scheme": "btih-v2", "piece_length": 262_144, "torrent_name": "ck-bep19-256k"}]}
@@ -539,18 +539,19 @@ def test_c4_6_exp1_150m_parity_calibrations_and_first_step_spike_bounds(tmp_path
 
     try:
         exp1_losses = [4.0058 - (4.0058 - 3.8866) * (i / 19.0) for i in range(20)]
-        assert _run_syn(exp1_losses, 4.0058 + 0.01684, 4.0058 - 0.00896)["passed"] is True
-        assert _run_syn(exp1_losses, 4.0058 + 0.01684, 4.0058 + 0.001)["gates"]["A-V4-NEG_off_by_one"] is False
+        assert _run_syn(exp1_losses, 4.0058 + 0.01684, 4.0058 - 0.012)["passed"] is True
+        assert _run_syn(exp1_losses, 4.0058 + 0.01684, 4.0058 - 0.0099)["gates"]["A-V4-NEG_off_by_one"] is False
+        assert _run_syn(exp1_losses, 4.0058 + 0.0099, 4.0058 - 0.012)["gates"]["A-V4-NEG_off_by_one"] is False
         assert _run_syn([4.30 - 0.005 * i for i in range(20)], 4.32, 4.28)["gates"]["finite_and_no_spike"] is False
         spiked = list(exp1_losses); spiked[10] = exp1_losses[9] + 0.12
-        assert _run_syn(spiked, 4.0058 + 0.01684, 4.0058 - 0.00896)["gates"]["finite_and_no_spike"] is False
-        assert _run_syn([4.0058 + 0.005 * i for i in range(20)], 4.0058 + 0.01684, 4.0058 - 0.00896)["gates"]["finite_and_no_spike"] is False
+        assert _run_syn(spiked, 4.0058 + 0.01684, 4.0058 - 0.012)["gates"]["finite_and_no_spike"] is False
+        assert _run_syn([4.0058 + 0.005 * i for i in range(20)], 4.0058 + 0.01684, 4.0058 - 0.012)["gates"]["finite_and_no_spike"] is False
         nan_l = list(exp1_losses); nan_l[5] = float("nan")
-        assert _run_syn(nan_l, 4.0058 + 0.01684, 4.0058 - 0.00896)["gates"]["finite_and_no_spike"] is False
+        assert _run_syn(nan_l, 4.0058 + 0.01684, 4.0058 - 0.012)["gates"]["finite_and_no_spike"] is False
         orig_load = parity_mod.load_and_verify_checkpoint
         with monkeypatch.context() as mp:
             mp.setattr(parity_mod, "load_and_verify_checkpoint", lambda *a, **kw: {**orig_load(*a, **kw), "trainer_state": {**orig_load(*a, **kw)["trainer_state"], "trailing_losses": [3.75, float("nan")]}})
-            assert _run_syn(exp1_losses, 4.0058 + 0.01684, 4.0058 - 0.00896)["gates"]["finite_and_no_spike"] is False
+            assert _run_syn(exp1_losses, 4.0058 + 0.01684, 4.0058 - 0.012)["gates"]["finite_and_no_spike"] is False
     finally:
         http_srv.shutdown(); http_srv.server_close(); bt_stop.set(); bt_srv.close()
 

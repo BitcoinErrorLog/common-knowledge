@@ -277,10 +277,40 @@ fn bootstrap_non_bep42_router_refers_strict_bep42_swarm_nodes() {
         c1.find_node(c1.node_id(), &[r1]),
         Err(DhtError::PolicyDenied(_))
     ));
+    let btih = "ab".repeat(32);
+    assert!(matches!(
+        c1.get_peers(&btih, &[r1]),
+        Err(DhtError::PolicyDenied(_))
+    ));
+    assert!(matches!(
+        c1.announce_peer(&btih, 51413, &[r1]),
+        Err(DhtError::PolicyDenied(_))
+    ));
+    assert_eq!(c1.announce_peer(&btih, 51413, &[]).unwrap(), 1);
+    let handoff = c2
+        .build_libtorrent_handoff(&btih, &[r1], vec![], "127.0.0.1:0")
+        .unwrap();
+    assert_eq!(handoff.injected_peers, vec!["127.0.0.1:51413"]);
+    let rnodes = c2.routing_nodes();
+    assert!(!rnodes.is_empty());
+    assert!(rnodes
+        .iter()
+        .all(|n| n.addr != r1 && is_valid_bep42_node_id(&n.id, n.addr.ip())));
+    assert!(rnodes.iter().any(|n| n.addr == swarm.local_addr()));
     assert!(matches!(
         c2.bootstrap(&[r2]),
         Err(DhtError::PolicyDenied(_))
     ));
+    // Stale-route recovery: seed c3 with a dead BEP-42 peer, then verify handoff re-bootstraps via r1.
+    let mut dead = CkDhtNode::bind(lo, cfg).unwrap();
+    let dead_a = dead.local_addr();
+    let c3 = CkDhtNode::bind(lo, cfg).unwrap();
+    assert_eq!(c3.bootstrap(&[dead_a]).unwrap(), 1);
+    let _ = dead.shutdown();
+    let h_stale = c3
+        .build_libtorrent_handoff(&btih, &[r1], vec![], "127.0.0.1:0")
+        .unwrap();
+    assert_eq!(h_stale.injected_peers, vec!["127.0.0.1:51413"]);
     s1.store(true, Ordering::Relaxed);
     s2.store(true, Ordering::Relaxed);
     let _ = (h1.join(), h2.join());

@@ -21,8 +21,9 @@ use crate::bep52::{
     parse_and_verify_v2_torrent, verify_torrent_matches_descriptor, TorrentBundleDescriptor,
 };
 use crate::https_range::{
-    create_dir_0700, create_parent_dirs_safe, fetch_verified_bundle, finalize_staging_to_target,
-    is_public_unicast_ip, parse_and_validate_url, preflight_desc, reject_symlink, safe_join,
+    create_dir_0700, create_parent_dirs_safe, ensure_verified_marker, fetch_verified_bundle,
+    finalize_staging_to_target, is_public_unicast_ip, migrate_legacy_verified_marker,
+    parse_and_validate_url, preflight_desc, reject_symlink, safe_join, verified_marker_path,
     verify_existing_bundle_dir, HttpMirrorClient, MirrorFetchConfig,
 };
 use crate::{
@@ -159,6 +160,16 @@ impl SeedingRegistry {
                 let (cr, cp) = (fs::canonicalize(root)?, fs::canonicalize(&p)?);
                 ok_e(cp.starts_with(&cr) && cp != cr, P, "outside store_root")?;
                 fs::remove_dir_all(&cp)?;
+                if let Ok(mp) = verified_marker_path(&cp) {
+                    if let Ok(mm) = fs::symlink_metadata(&mp) {
+                        ok_e(!mm.file_type().is_symlink(), P, "symlink")?;
+                        let mp_parent = some_e(mp.parent(), P, "marker parent")?;
+                        let mp_name = some_e(mp.file_name(), P, "marker name")?;
+                        let cmp = fs::canonicalize(mp_parent)?.join(mp_name);
+                        ok_e(cmp.starts_with(&cr) && cmp != cr, P, "outside store_root")?;
+                        fs::remove_file(&cmp)?;
+                    }
+                }
             }
         }
         Ok(self.bundles.remove(id))
@@ -392,7 +403,7 @@ fn check_worker_script(p: &Path) -> Result<(), P2pError> {
     ok_e(ok, SU, "libtorrent worker script missing or symlink")
 }
 
-fn rand_hex16() -> Result<String, P2pError> {
+pub(crate) fn rand_hex16() -> Result<String, P2pError> {
     let mut rnd = [0u8; 16];
     getrandom::getrandom(&mut rnd).map_err(|e| P2pError::Io(e.to_string()))?;
     Ok(hex::encode(rnd))
@@ -488,7 +499,9 @@ fn fetch_verified_bundle_bt(
     let target = broot.join(bid);
     reject_symlink(&target)?;
     if target.exists() {
+        let _ = migrate_legacy_verified_marker(&target, bid, Some(&bt.btih_v2))?;
         verify_existing_bundle_dir(&target, &desc.files)?;
+        ensure_verified_marker(&target, desc)?;
         return Ok(target);
     }
 
@@ -506,7 +519,7 @@ fn fetch_verified_bundle_bt(
         )
         .map_err(|e| R(format!("ck-dht bind: {e}")))?;
         for p in dht
-            .get_peers(&bt.btih_v2, &bt_opts.dht_bootstrap)
+            .get_peers_with_bootstrap(&bt.btih_v2, &bt_opts.dht_bootstrap)
             .map_err(|e| R(format!("ck-dht get_peers: {e}")))?
         {
             if let SocketAddr::V4(v4) = p {
@@ -611,10 +624,18 @@ fn revalidate_seeded_bundle(
     let dir_ok =
         fs::symlink_metadata(vdir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
     ok_e(dir_ok, I, "verified_dir missing or symlink")?;
-    let vpath = vdir.join("verified.json");
-    let (mut vf, _) = ck_core::validators::open_regular_nofollow(&vpath).map_err(|e| I(e.0))?;
+    let _ = migrate_legacy_verified_marker(vdir, bid, Some(&entry.btih_v2))?;
+    let vpath = verified_marker_path(vdir)?;
+    let (vf, vlen) = ck_core::validators::open_regular_nofollow(&vpath).map_err(|e| I(e.0))?;
+    const MAX_MARKER_BYTES: u64 = 4 * 1024 * 1024;
+    ok_e(vlen <= MAX_MARKER_BYTES, I, "verified marker > 4 MiB")?;
     let mut vraw = Vec::new();
-    vf.read_to_end(&mut vraw)?;
+    vf.take(MAX_MARKER_BYTES + 1).read_to_end(&mut vraw)?;
+    ok_e(
+        u64::try_from(vraw.len()).unwrap_or(u64::MAX) == vlen,
+        I,
+        "verified marker read mismatch",
+    )?;
     let desc: TorrentBundleDescriptor =
         serde_json::from_slice(&vraw).map_err(|e| I(format!("verified.json invalid: {e}")))?;
     ok_e(
@@ -649,7 +670,7 @@ pub fn run_seed_announce_once(
             failed.insert(bid.clone(), e.to_string());
             continue;
         }
-        match dht.announce_peer(&entry.btih_v2, entry.bt_listen_port, bootstrap) {
+        match dht.announce_peer_with_bootstrap(&entry.btih_v2, entry.bt_listen_port, bootstrap) {
             Ok(n) => {
                 announced.insert(bid.clone(), n);
             }

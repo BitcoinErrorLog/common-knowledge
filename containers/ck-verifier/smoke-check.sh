@@ -16,11 +16,14 @@ VERDICT_DIR="${CK_VERDICT_DIR:-/run/ck-verdict}"
 VERDICT_KEY_FILE="${CK_VERDICT_KEY_FILE:-/run/ck-verdict-key/verdict.key}"
 [ -f "${VERDICT_KEY_FILE}" ] && [ ! -L "${VERDICT_KEY_FILE}" ] && [ -r "${VERDICT_KEY_FILE}" ] || { echo "FAIL: verdict key file ${VERDICT_KEY_FILE} unreadable or unsafe for UID 1001" >&2; exit 1; }
 
-python3 - "${PG_PORT}" "${CK_DHT_BOOTSTRAP##*:}" "${CK_PKARR_RELAY_PORT:-15411}" "${CK_HTTP_RELAY_PORT:-15412}" "${CK_HOMESERVER_HTTP_PORT:-6286}" "${CK_HOMESERVER_HTTPS_PORT:-6287}" <<'PY'
-import socket, sys, time
+python3 - "${PG_PORT}" "${CK_DHT_BOOTSTRAP##*:}" "${CK_PKARR_RELAY_PORT:-15411}" "${CK_HTTP_RELAY_PORT:-15412}" "${CK_HOMESERVER_HTTP_PORT:-6286}" "${CK_HOMESERVER_HTTPS_PORT:-6287}" "${EXPECTED_PUBKEY}" <<'PY'
+import http.client, re, socket, sys, time
 from pathlib import Path
 
 pg_p, dht_p, pk_p, hr_p, hs_h, hs_s = (int(x) for x in sys.argv[1:7])
+exp_pk = sys.argv[7]
+if not re.fullmatch(r"[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]", exp_pk):
+    raise SystemExit(f"FAIL: invalid EXPECTED_PUBKEY format: {exp_pk!r}")
 for port in (pg_p, pk_p, hr_p, hs_h, hs_s, 6288):
     for _ in range(40):
         try:
@@ -39,6 +42,25 @@ t4, t6 = _proc("/proc/net/tcp", "0A"), _proc("/proc/net/tcp6", "0A")
 for fp in (pg_p, 6288):
     if any(p == fp and a != "0100007F" for a, p in t4) or any(p == fp for _, p in t6):
         raise SystemExit(f"FAIL: port {fp} bound outside 127.0.0.1")
+
+pkarr_url = f"http://127.0.0.1:{pk_p}/{exp_pk}"
+for _ in range(40):
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", pk_p, timeout=1.0)
+        conn.request("GET", f"/{exp_pk}", headers={"Host": f"127.0.0.1:{pk_p}", "Connection": "close"})
+        resp = conn.getresponse()
+        body = resp.read(1)
+        if resp.status == 200 and body:
+            break
+    except (OSError, http.client.HTTPException):
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+    time.sleep(0.25)
+else:
+    raise SystemExit(f"FAIL: PKARR relay {pkarr_url} did not return HTTP 200")
 PY
 
 ADMIN_PASS="$(cat "${ADMIN_TOKEN_FILE}")"
