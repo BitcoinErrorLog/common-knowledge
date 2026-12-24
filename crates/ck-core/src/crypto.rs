@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -22,6 +23,7 @@ const Z32: &[u8; 32] = b"ybndrfg8ejkmcpqxot1uwisza345h769";
 const CROCK: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CANONICAL_SIG_LAST: &[u8] = b"AEIMQUYcgkosw048";
 pub const MIN_TIMESTAMP_MICROS: u64 = 1_727_740_800_000_000;
+pub const MAX_SAFE_TIMESTAMP_MICROS: u64 = 9_007_199_254_740_991;
 pub const MAX_FUTURE_SKEW_MICROS: u64 = 7_200_000_000;
 
 const DELEGATION_KEYS: &[&str] = &[
@@ -171,7 +173,7 @@ pub fn ed25519_verify_strict(pk: &[u8; 32], sig: &[u8; 64], msg: &[u8]) -> Resul
         .map_err(|e| cerr(e.to_string()))
 }
 
-fn verify_domain_sig(
+pub(crate) fn verify_domain_sig(
     signer_z32: &str,
     sig: &[u8; 64],
     domain: &[u8],
@@ -186,7 +188,10 @@ fn verify_domain_sig(
     ed25519_verify_strict(&pk, sig, &pre)
 }
 
-fn check_compact_sig(sig_obj: &JsonValue, expected_signer: &str) -> Result<[u8; 64], CryptoError> {
+pub(crate) fn check_compact_sig(
+    sig_obj: &JsonValue,
+    expected_signer: &str,
+) -> Result<[u8; 64], CryptoError> {
     let entries = sig_obj
         .as_object()
         .ok_or_else(|| cerr("signature must be object"))?;
@@ -257,18 +262,29 @@ pub fn verify_public_record_signature(
     }
 
     let created = req_u64(rec, "created_at")?;
-    ensure(created >= MIN_TIMESTAMP_MICROS, "created_at below minimum")?;
+    ensure(
+        (MIN_TIMESTAMP_MICROS..=MAX_SAFE_TIMESTAMP_MICROS).contains(&created),
+        "created_at out of valid UnixMicros range",
+    )?;
     if let Some(upd) = rec
         .get("updated_at")
         .filter(|v| !matches!(v, JsonValue::Null))
     {
+        let u = some_c(upd.as_u64(), "updated_at not u64")?;
         ensure(
-            some_c(upd.as_u64(), "updated_at not u64")? >= created,
-            "updated_at < created",
+            u >= created && u <= MAX_SAFE_TIMESTAMP_MICROS,
+            "updated_at out of range",
         )?;
     }
-    let skew_ok = now.is_none_or(|n| created <= n.saturating_add(MAX_FUTURE_SKEW_MICROS));
-    ensure(skew_ok, "created_at > now + 2h")?;
+    let eff_now = now.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+    });
+    ensure(
+        created <= eff_now.saturating_add(MAX_FUTURE_SKEW_MICROS),
+        "created_at > now + 2h",
+    )?;
 
     if let Some(sb) = parsed.params.get("step_bucket") {
         let st_v = rec.get("global_step").or_else(|| rec.get("target_step"));
@@ -287,6 +303,8 @@ pub fn verify_public_record_signature(
         "common-knowledge.contribution.v1"
         | "common-knowledge.attestation.v1"
         | "common-knowledge.fork.v1" => Some("timestamp_id"),
+        "common-knowledge.key-rotation.v1.1" => Some("rotation_id"),
+        "common-knowledge.key-delegation.v1.1" => Some("delegation_id"),
         _ => None,
     };
     if let Some(tk) = tid_key {
@@ -433,6 +451,24 @@ pub struct ParentAuthContext<'a> {
     pub release_experiment: Option<&'a JsonValue>,
     pub release_delegation: Option<&'a JsonValue>,
     pub release_checkpoint: Option<&'a JsonValue>,
+    pub key_graph: Option<&'a crate::key_lifecycle::KeyAuthorityGraph>,
+}
+
+fn is_direct_or_rotated(
+    rec: &JsonValue,
+    principal: &str,
+    kg: Option<&crate::key_lifecycle::KeyAuthorityGraph>,
+) -> Result<bool, CryptoError> {
+    if let Some(g) = kg {
+        Ok(matches!(
+            g.resolve_record_authority(rec, Some(principal))
+                .map(|r| r.mode),
+            Ok(crate::key_lifecycle::AuthorityMode::Direct
+                | crate::key_lifecycle::AuthorityMode::Rotated)
+        ))
+    } else {
+        Ok(req_str(rec, "author_pubkey")? == principal)
+    }
 }
 
 fn verify_proj_binding(
@@ -462,6 +498,7 @@ fn verify_exp_binding(
     proj_author: &str,
     exp_opt: Option<&JsonValue>,
     now_unix_us: Option<u64>,
+    kg: Option<&crate::key_lifecycle::KeyAuthorityGraph>,
 ) -> Result<String, CryptoError> {
     let ExperimentBinding::Trained {
         experiment_uri,
@@ -479,7 +516,7 @@ fn verify_exp_binding(
         verify_public_record_signature(exp, None, now_unix_us)?,
         record_uri(exp)?,
     );
-    let ok = req_str(exp, "author_pubkey")? == proj_author
+    let ok = is_direct_or_rotated(exp, proj_author, kg)?
         && req_str(exp, "project_uri")? == proj_uri
         && req_str(exp, "project_record_blake3")? == proj_b3
         && experiment_uri == euri
@@ -492,6 +529,7 @@ fn verify_checkpoint_signer(
     ckpt: &JsonValue,
     coord: &str,
     explicit_del: Option<&JsonValue>,
+    kg: Option<&crate::key_lifecycle::KeyAuthorityGraph>,
 ) -> Result<(), CryptoError> {
     let embedded = ckpt
         .get("publisher_delegation")
@@ -504,7 +542,7 @@ fn verify_checkpoint_signer(
         (Some(ed), None) => Some(ed),
         (None, em) => em,
     };
-    match (req_str(ckpt, "author_pubkey")? == coord, deleg) {
+    match (is_direct_or_rotated(ckpt, coord, kg)?, deleg) {
         (true, None) => Ok(()),
         (_, Some(d)) => verify_publisher_delegation(d, coord, ckpt, "checkpoint"),
         _ => Err(cerr("unauthorized CheckpointManifest publisher")),
@@ -538,7 +576,7 @@ fn verify_auth_inner(
     ensure(depth <= 8, "parent_release lineage depth exceeded")?;
     verify_public_record_signature(rec, None, now)?;
     let (p_uri, p_b3, p_auth) = verify_proj_binding(rec, proj, now)?;
-    let author = req_str(rec, "author_pubkey")?;
+    let kg = pctx.key_graph;
     let nn = |k: &str| rec.get(k).filter(|x| !matches!(x, JsonValue::Null));
     let emb_del = nn("publisher_delegation");
     if let (Some(ed), Some(em)) = (explicit_del, emb_del) {
@@ -548,8 +586,8 @@ fn verify_auth_inner(
 
     match req_str(rec, "schema_version")? {
         "common-knowledge.checkpoint.v1" => {
-            let coord = verify_exp_binding(rec, &p_uri, &p_b3, &p_auth, exp, now)?;
-            verify_checkpoint_signer(rec, &coord, explicit_del)?;
+            let coord = verify_exp_binding(rec, &p_uri, &p_b3, &p_auth, exp, now, kg)?;
+            verify_checkpoint_signer(rec, &coord, explicit_del, kg)?;
             let seq = req_u64(rec, "checkpoint_seq")?;
             let step = req_u64(rec, "global_step")?;
             let pu_v = nn("parent_checkpoint_uri");
@@ -579,8 +617,8 @@ fn verify_auth_inner(
                 && par.get("experiment_uri") == rec.get("experiment_uri");
             if same {
                 let (u, b, pa) = verify_proj_binding(par, proj, now)?;
-                let pc = verify_exp_binding(par, &u, &b, &pa, exp, now)?;
-                verify_checkpoint_signer(par, &pc, pctx.delegation)?;
+                let pc = verify_exp_binding(par, &u, &b, &pa, exp, now, kg)?;
+                verify_checkpoint_signer(par, &pc, pctx.delegation, kg)?;
                 ensure(
                     ps.checked_add(1) == Some(seq) && step > pst,
                     "bad monotonicity",
@@ -592,8 +630,8 @@ fn verify_auth_inner(
                 )?;
                 let pp = some_c(pctx.project, "fork anchor requires parent_project")?;
                 let (u, b, pa) = verify_proj_binding(par, pp, now)?;
-                let pc = verify_exp_binding(par, &u, &b, &pa, pctx.experiment, now)?;
-                verify_checkpoint_signer(par, &pc, pctx.delegation)?;
+                let pc = verify_exp_binding(par, &u, &b, &pa, pctx.experiment, now, kg)?;
+                verify_checkpoint_signer(par, &pc, pctx.delegation, kg)?;
                 ensure(seq == 1 && step >= pst, "invalid fork anchor lineage")
             } else {
                 Err(cerr(
@@ -628,28 +666,34 @@ fn verify_auth_inner(
                 let same_e =
                     |e: &&JsonValue| record_uri(e).ok().as_deref() == opt_str(pr, "experiment_uri");
                 let pr_exp = pctx.release_experiment.or_else(|| exp.filter(same_e));
-                let empty = ParentAuthContext::default();
+                let rctx = ParentAuthContext {
+                    key_graph: kg,
+                    ..Default::default()
+                };
                 let (rc, rd) = (pctx.release_checkpoint, pctx.release_delegation);
-                verify_auth_inner(pr, pr_proj, pr_exp, rc, false, now, empty, rd, depth + 1)?;
+                verify_auth_inner(pr, pr_proj, pr_exp, rc, false, now, rctx, rd, depth + 1)?;
             } else {
                 let ok = pru.is_none() && prb.is_none() && prs.is_none() && pctx.release.is_none();
                 ensure(ok, "orphaned parent_release fields")?;
             }
             match extract_experiment_binding(rec)? {
                 ExperimentBinding::Trained { .. } => {
-                    let coord = verify_exp_binding(rec, &p_uri, &p_b3, &p_auth, exp, now)?;
-                    let direct = author == p_auth.as_str() || author == coord.as_str();
+                    let coord = verify_exp_binding(rec, &p_uri, &p_b3, &p_auth, exp, now, kg)?;
+                    let direct = is_direct_or_rotated(rec, &p_auth, kg)?
+                        || is_direct_or_rotated(rec, &coord, kg)?;
                     match (direct, del) {
                         (true, None) => Ok(()),
                         (_, Some(d)) => verify_publisher_delegation(d, &coord, rec, "release"),
                         _ => Err(cerr("unauthorized trained ReleaseRecord publisher")),
                     }
                 }
-                ExperimentBinding::Untrained => match (author == p_auth.as_str(), del) {
-                    (true, None) => Ok(()),
-                    (_, Some(d)) => verify_publisher_delegation(d, &p_auth, rec, "release"),
-                    _ => Err(cerr("unauthorized untrained ReleaseRecord publisher")),
-                },
+                ExperimentBinding::Untrained => {
+                    match (is_direct_or_rotated(rec, &p_auth, kg)?, del) {
+                        (true, None) => Ok(()),
+                        (_, Some(d)) => verify_publisher_delegation(d, &p_auth, rec, "release"),
+                        _ => Err(cerr("unauthorized untrained ReleaseRecord publisher")),
+                    }
+                }
             }
         }
         _ => Err(cerr("unsupported schema for publisher authorization")),

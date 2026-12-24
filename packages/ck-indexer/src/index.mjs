@@ -2,12 +2,16 @@
 
 export { blake3, blake3Base64, blake3Hex } from "./blake3.mjs";
 export {
-  BANNED_ARTIFACT_EXTENSIONS, BANNED_LOCATOR_SCHEMES, canonicalizeJcs, computeBundleMerkleBlake3,
+  ALLOWED_DELEGATED_RECORD_TYPES, BANNED_ARTIFACT_EXTENSIONS, BANNED_LOCATOR_SCHEMES,
+  buildKeyAuthorityGraph, canonicalizeJcs, computeBundleMerkleBlake3,
   computeDatasetId, computeDatasetUrn, computeSocialTagId, crockfordDecodeTimestampId,
-  crockfordEncodeHashId, CryptoError, dayBucket, decodeCanonicalEd25519Sig, ed25519VerifyStrict,
-  isValidHashId, isValidPubkyId, isValidSlugId, isValidTimestampId, parseCanonicalStoragePath,
-  parseStrictIJson, recordCanonicalBlake3, resolveNowUnixUs, stepBucket, validateRecordArtifacts,
-  validateRelativeSafePath, verifyDatasetIdentity, verifyFetchedPublicRecord,
+  crockfordEncodeHashId, CryptoError, DATASET_ROLES, dayBucket, decodeCanonicalEd25519Sig,
+  ed25519VerifyStrict, isValidHashId, isValidPubkyId, isValidSlugId, isValidTimestampId,
+  KEY_DELEGATION_COUNTERSIG_DOMAIN, KEY_ROTATION_NEW_KEY_DOMAIN, MAX_KEY_DELEGATION_TTL_MICROS,
+  parseCanonicalStoragePath, parseStrictIJson, recordCanonicalBlake3, resolveNowUnixUs,
+  resolveRecordAuthority, SCHEMA_TO_RECORD_TYPE, stepBucket, validateRecordArtifacts,
+  validateRelativeSafePath, verifyDatasetIdentity, verifyDatasetRoleProfile,
+  verifyFetchedPublicRecord, verifyKeyDelegationRecord, verifyKeyRotationRecord,
   verifyMirrorChallengeProof, verifyPublicRecordObject, verifyPublisherAuthorization,
   verifyPublisherDelegation, z32Decode,
 } from "./crypto.mjs";

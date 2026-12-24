@@ -18,6 +18,7 @@ from ck_core.jcs import loads_strict_ijson
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_SPEC_REL, DEFAULT_SCHEMAS_REL, DEFAULT_VECTORS_REL = Path("docs/spec/common-knowledge-v1.md"), Path("schemas/v1"), Path("vectors/v1")
+DEFAULT_SPEC_V1_1_REL, DEFAULT_SCHEMAS_V1_1_REL = Path("docs/spec/common-knowledge-v1.1.md"), Path("schemas/v1.1")
 
 EXPECTED_SCHEMA_FILENAMES: tuple[str, ...] = (
     "common-knowledge.common.v1.schema.json", "common-knowledge.project.v1.schema.json",
@@ -27,6 +28,10 @@ EXPECTED_SCHEMA_FILENAMES: tuple[str, ...] = (
     "common-knowledge.fork.v1.schema.json", "common-knowledge.metadata-torrent.v1.schema.json",
     "common-knowledge.priv.node_policy.v1.schema.json", "common-knowledge.priv.sponsor_allowances.v1.schema.json",
     "common-knowledge.priv.fsm_state.v1.schema.json",
+)
+EXPECTED_V1_1_SCHEMA_FILENAMES: tuple[str, ...] = (
+    "common-knowledge.key-rotation.v1.1.schema.json",
+    "common-knowledge.key-delegation.v1.1.schema.json",
 )
 FIXED_WIDTH_BOUNDS: dict[str, tuple[int, int]] = {
     "PubkyId": (52, 52), "TimestampId": (13, 13), "HashId": (26, 26), "SlugId": (1, 64),
@@ -269,19 +274,51 @@ def generate_or_check(spec_path: Path, schemas_dir: Path, vectors_dir: Path, che
     return len(schemas), n_examples
 
 
+def generate_or_check_v1_1(spec_v1_1_path: Path, schemas_v1_1_dir: Path, v1_schemas_dir: Path, check_only: bool = False) -> int:
+    v1 = {f: loads_strict_ijson((v1_schemas_dir / f).read_text(encoding="utf-8")) for f in EXPECTED_SCHEMA_FILENAMES}
+    schemas: dict[str, dict[str, Any]] = {}
+    for _, obj in extract_json_blocks_strict(spec_v1_1_path):
+        if isinstance(obj, dict) and obj.get("$schema") == "https://json-schema.org/draft/2020-12/schema":
+            fn = str(obj.get("$id", "")).rsplit("/", 1)[-1]
+            if fn in schemas: raise ContractGenError(f"duplicate v1.1 schema $id: {fn}")
+            schemas[fn] = obj
+    if tuple(schemas.keys()) != EXPECTED_V1_1_SCHEMA_FILENAMES: raise ContractGenError(f"v1.1 schema set mismatch: {tuple(schemas.keys())}")
+    reg, patterns = build_schema_registry({**v1, **schemas}), set()
+    for sc in schemas.values():
+        Draft202012Validator.check_schema(sc); make_ecma_validator(sc, reg); _collect_patterns(sc, patterns)
+    for pat in sorted(patterns): re.compile(ecma262_pattern_to_python(pat))
+    if node_bin := shutil.which("node"):
+        proc = subprocess.run([node_bin, "-e", "for (const p of JSON.parse(require('fs').readFileSync(0,'utf8'))) new RegExp(p,'u');"], input=json.dumps(sorted(patterns)), capture_output=True, text=True, check=False)
+        if proc.returncode != 0: raise ContractGenError(f"ECMA-262 v1.1 regex check failed: {proc.stderr.strip()}")
+    if check_only:
+        if not schemas_v1_1_dir.exists() or sorted(p.name for p in schemas_v1_1_dir.glob("*.schema.json")) != sorted(EXPECTED_V1_1_SCHEMA_FILENAMES): raise ContractGenError("schemas/v1.1 file set mismatch")
+        for fn, sc in schemas.items():
+            if (schemas_v1_1_dir / fn).read_text(encoding="utf-8") != _fmt(sc): raise ContractGenError(f"v1.1 schema drift in {fn}")
+        return len(schemas)
+    schemas_v1_1_dir.mkdir(parents=True, exist_ok=True)
+    for fn, sc in schemas.items(): (schemas_v1_1_dir / fn).write_text(_fmt(sc), encoding="utf-8")
+    return len(schemas)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="ck-contract-gen", description="Emit or verify Common Knowledge v1 schemas and golden vectors")
+    p = argparse.ArgumentParser(prog="ck-contract-gen", description="Emit or verify Common Knowledge v1 and v1.1 schemas and golden vectors")
     p.add_argument("--spec", default=str(DEFAULT_REPO_ROOT / DEFAULT_SPEC_REL))
     p.add_argument("--schemas-dir", default=str(DEFAULT_REPO_ROOT / DEFAULT_SCHEMAS_REL))
     p.add_argument("--vectors-dir", default=str(DEFAULT_REPO_ROOT / DEFAULT_VECTORS_REL))
+    p.add_argument("--spec-v1-1", default=str(DEFAULT_REPO_ROOT / DEFAULT_SPEC_V1_1_REL))
+    p.add_argument("--schemas-v1-1-dir", default=str(DEFAULT_REPO_ROOT / DEFAULT_SCHEMAS_V1_1_REL))
     p.add_argument("--check", action="store_true")
     a = p.parse_args(argv)
     try:
         ns, ne = generate_or_check(Path(a.spec).resolve(), Path(a.schemas_dir).resolve(), Path(a.vectors_dir).resolve(), check_only=a.check)
+        spec_v1_1 = Path(a.spec_v1_1).resolve()
+        if not spec_v1_1.exists():
+            raise ContractGenError(f"missing required v1.1 specification: {spec_v1_1}")
+        ns11 = generate_or_check_v1_1(spec_v1_1, Path(a.schemas_v1_1_dir).resolve(), Path(a.schemas_dir).resolve(), check_only=a.check)
     except ContractGenError as exc:
         print(f"CONTRACT-GEN FAILED: {exc}", file=sys.stderr)
         return 1
-    print(f"CONTRACT-GEN {'VERIFIED' if a.check else 'GENERATED'}: {ns} Draft 2020-12 schemas and {ne} golden examples.")
+    print(f"CONTRACT-GEN {'VERIFIED' if a.check else 'GENERATED'}: {ns} v1 + {ns11} v1.1 Draft 2020-12 schemas and {ne} golden examples.")
     return 0
 
 

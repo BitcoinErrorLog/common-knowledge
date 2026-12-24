@@ -1,0 +1,108 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1.1/common-knowledge.key-delegation.v1.1.schema.json",
+  "title": "KeyDelegationRecord",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "delegation_id",
+    "created_at",
+    "author_pubkey",
+    "issuer_pubkey",
+    "delegate_pubkey",
+    "allowed_record_types",
+    "not_before",
+    "expires_at",
+    "project_uri",
+    "experiment_uri",
+    "delegate_signature",
+    "signature"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "common-knowledge.key-delegation.v1.1"
+    },
+    "delegation_id": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/TimestampId"
+    },
+    "created_at": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "author_pubkey": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+    },
+    "issuer_pubkey": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+    },
+    "delegate_pubkey": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+    },
+    "allowed_record_types": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "ContributionRecord",
+          "ReproductionAttestation"
+        ]
+      }
+    },
+    "not_before": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "expires_at": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "project_uri": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        }
+      ]
+    },
+    "experiment_uri": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/CommonKnowledgeUri"
+        }
+      ]
+    },
+    "delegate_signature": {
+      "$ref": "common-knowledge.key-rotation.v1.1.schema.json#/$defs/CompactSig"
+    },
+    "ext": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "signature": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "experiment_uri": {
+            "type": "string"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "project_uri": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -38,14 +38,14 @@ export interface PublisherAuthContext {
   parentRelease?: Record<string, unknown> | null; parentReleaseProject?: Record<string, unknown> | null;
   parentReleaseExperiment?: Record<string, unknown> | null; parentReleaseCheckpoint?: Record<string, unknown> | null;
   allowForkAnchor?: boolean; nowUnixUs?: number; revokedDelegationIds?: Set<string> | null;
+  keyRotations?: ReadonlyArray<Record<string, unknown>>; keyDelegations?: ReadonlyArray<Record<string, unknown>>;
+  recoveryKeys?: Map<string, string> | Record<string, string> | null; preCompromiseAnchors?: Iterable<string> | null;
+  keyGraph?: KeyAuthorityGraph | null;
   resolveRecord?: (uri: string) => Record<string, unknown> | null;
 }
-export interface PerspectiveAst {
-  kind: "perspective_ast_v1";
-  collection: "projects" | "experiments" | "datasets" | "checkpoints" | "contributions" | "attestations" | "releases" | "forks";
-  filters?: ReadonlyArray<{ field: string; op: "eq" | "in" | "gte"; value: string | number | string[] }>;
-  limit?: number;
-}
+export interface AuthorityResolution { mode: "direct" | "rotated" | "delegated"; principalPubkey: string; signerPubkey: string; delegationId: string | null; rotationSeq: number; }
+export interface KeyAuthorityGraph { rootOf(pubkey: string): string; resolveRecordAuthority(record: Record<string, unknown>, expectedPrincipal?: string | null): AuthorityResolution; }
+export interface PerspectiveAst { kind: "perspective_ast_v1"; collection: "projects" | "experiments" | "datasets" | "checkpoints" | "contributions" | "attestations" | "releases" | "forks" | "keys"; filters?: ReadonlyArray<{ field: string; op: "eq" | "in" | "gte"; value: string | number | string[] }>; limit?: number; }
 export interface IndexedRecordEntry { uri: string; path: string; group: string; schemaVersion: string; recordBlake3: string; etag: string; links: string[]; record: Record<string, unknown>; }
 export interface CursorMark { cursor: bigint; author: string; type: string; path: string; uri: string; contentHash: string | null; }
 export interface DomainState {
@@ -56,6 +56,8 @@ export interface DomainState {
   pendingStats: { evictedCapacity: number; evictedExpired: number; replayedAccepted: number; replayedRejected: number };
   reseedRequired: Map<string, CursorReseedInfo>;
   revokedDelegationIds: Set<string>;
+  recoveryKeys: Map<string, string>;
+  preCompromiseAnchors: Set<string>;
   rejected: Array<{ uri: string; reason: string }>; cursors: Map<string, CursorMark>;
 }
 export interface ReduceEvent {
@@ -68,6 +70,7 @@ export interface ReduceResult {
   entry?: IndexedRecordEntry; tag?: DiscoveryOnlySocialTag; collection?: DiscoveryOnlySocialCollection;
   mute?: SocialMuteEntry; follow?: DiscoveryOnlySocialFollow;
   missingParents?: string[]; replayedAccepted?: string[]; replayedRejected?: Array<{ uri: string; reason: string }>;
+  evictedRecords?: string[];
 }
 export type ListPageFetcher = (req: { path: string; query: string; limit: number; reverse: boolean; shallow: boolean; cursor: string | null }) =>
   Promise<string[] | null | { status?: number; entries?: string[]; body?: string }>;
@@ -95,11 +98,17 @@ export interface CommonKnowledgeDomain {
   }): Promise<{ verified: IndexedRecordEntry[]; rejected: Array<{ uri: string; reason: string }>; usedSovereignFallback: boolean }>;
 }
 
+export const ALLOWED_DELEGATED_RECORD_TYPES: readonly string[];
 export const BANNED_ARTIFACT_EXTENSIONS: readonly string[];
 export const BANNED_LOCATOR_SCHEMES: ReadonlySet<string>;
 export const COMMON_KNOWLEDGE_PATH_GROUPS: readonly PathGroup[];
 export const COMPACT_RECORD_MAX_BYTES: number;
 export const DATASET_AND_BASE_WEIGHTS_SPDX: readonly string[];
+export const DATASET_ROLES: readonly string[];
+export const KEY_DELEGATION_COUNTERSIG_DOMAIN: Uint8Array;
+export const KEY_ROTATION_NEW_KEY_DOMAIN: Uint8Array;
+export const MAX_KEY_DELEGATION_TTL_MICROS: number;
+export const SCHEMA_TO_RECORD_TYPE: Readonly<Record<string, string>>;
 export const DEFAULT_CHECKPOINT_STRIDE: number;
 export const DEFAULT_LIST_LIMIT: number;
 export const DEFAULT_MAX_CHECKPOINT_SNAPSHOTS: number;
@@ -142,6 +151,11 @@ export function computeBundleMerkleBlake3(entries: ReadonlyArray<Record<string, 
 export function computeDatasetId(authorPubkey: string, projectSlug: string, shardsMerkleHex: string): string;
 export function computeDatasetUrn(authorPubkey: string, projectSlug: string, datasetId: string): string;
 export function verifyDatasetIdentity(rec: Record<string, unknown>): void;
+export function verifyDatasetRoleProfile(rec: Record<string, unknown>): void;
+export function verifyKeyRotationRecord(rec: Record<string, unknown>, fetchedUri?: string | null, nowUnixUs?: number): string;
+export function verifyKeyDelegationRecord(rec: Record<string, unknown>, fetchedUri?: string | null, nowUnixUs?: number): string;
+export function buildKeyAuthorityGraph(opts?: { rotations?: ReadonlyArray<Record<string, unknown>>; delegations?: ReadonlyArray<Record<string, unknown>>; recoveryKeys?: Map<string, string> | Record<string, string> | null; preCompromiseAnchors?: Iterable<string> | null; nowUnixUs?: number }): KeyAuthorityGraph;
+export function resolveRecordAuthority(graph: KeyAuthorityGraph, record: Record<string, unknown>, expectedPrincipal?: string | null): AuthorityResolution;
 export function verifyMirrorChallengeProof(rec: Record<string, unknown>): void;
 export function verifyFetchedPublicRecord(rawBytes: Uint8Array | string, fetchedUri: string, nowUnixUs?: number): VerifiedPublicRecord;
 export function verifyPublicRecordObject(rec: Record<string, unknown>, fetchedUri?: string | null, nowUnixUs?: number): VerifiedPublicRecord & { recordUri: string };

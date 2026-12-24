@@ -36,6 +36,8 @@ PATH_TEMPLATES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("common-knowledge.attestation.v1", re.compile(rf"\A/pub/common-knowledge/v1/attestations/(?P<project_slug>{_S})/(?P<day_bucket>d[0-9]{{8}})/(?P<timestamp_id>{_T})\.json\Z")),
     ("common-knowledge.release.v1", re.compile(rf"\A/pub/common-knowledge/v1/releases/(?P<project_slug>{_S})/(?P<release_id>{_S})\.json\Z")),
     ("common-knowledge.fork.v1", re.compile(rf"\A/pub/common-knowledge/v1/forks/(?P<parent_project_slug>{_S})/(?P<timestamp_id>{_T})\.json\Z")),
+    ("common-knowledge.key-rotation.v1.1", re.compile(rf"\A/pub/common-knowledge/v1/keys/rotations/(?P<rotation_id>{_T})\.json\Z")),
+    ("common-knowledge.key-delegation.v1.1", re.compile(rf"\A/pub/common-knowledge/v1/keys/delegations/(?P<delegation_id>{_T})\.json\Z")),
 )
 
 CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -113,6 +115,14 @@ def build_release_path(project_slug: str, release_id: str) -> str:
 
 def build_fork_path(parent_project_slug: str, timestamp_id: str) -> str:
     return _check_path_ceiling(f"{PUB_NAMESPACE}forks/{_require_match(SLUG_ID_RE, parent_project_slug, 'parent_project_slug')}/{_require_match(TIMESTAMP_ID_RE, timestamp_id, 'timestamp_id')}.json")
+
+
+def build_key_rotation_path(rotation_id: str) -> str:
+    return _check_path_ceiling(f"{PUB_NAMESPACE}keys/rotations/{_require_match(TIMESTAMP_ID_RE, rotation_id, 'rotation_id')}.json")
+
+
+def build_key_delegation_path(delegation_id: str) -> str:
+    return _check_path_ceiling(f"{PUB_NAMESPACE}keys/delegations/{_require_match(TIMESTAMP_ID_RE, delegation_id, 'delegation_id')}.json")
 
 
 def build_common_knowledge_uri(owner_pubkey: str, storage_path: str) -> str:

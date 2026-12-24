@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import base64, hashlib, re
+import base64, hashlib, re, time
 from typing import Any, Mapping
 
 import blake3
@@ -16,7 +16,7 @@ Z32_ALPHABET = "ybndrfg8ejkmcpqxot1uwisza345h769"
 Z32_DECODE = {ch: idx for idx, ch in enumerate(Z32_ALPHABET)}
 CROCKFORD_DECODE = {ch: idx for idx, ch in enumerate(CROCKFORD_ALPHABET)}
 CANONICAL_SIG_RE = re.compile(r"\A[A-Za-z0-9_-]{85}[AEIMQUYcgkosw048]\Z")
-MIN_TIMESTAMP_MICROS, MAX_FUTURE_SKEW_MICROS = 1_727_740_800_000_000, 7_200_000_000
+MIN_TIMESTAMP_MICROS, MAX_SAFE_TIMESTAMP_MICROS, MAX_FUTURE_SKEW_MICROS = 1_727_740_800_000_000, 9_007_199_254_740_991, 7_200_000_000
 _DELEGATION_KEYS = frozenset({
     "schema_version", "delegation_id", "project_uri", "project_record_blake3",
     "experiment_uri", "experiment_record_blake3", "coordinator_pubkey",
@@ -254,17 +254,17 @@ def verify_public_record_signature(
             raise CryptoContractError(f"path param {field_name}={path_val!r} != body {record.get(field_name)!r}")
 
     created_at = record.get("created_at")
-    if not _is_int(created_at) or created_at < MIN_TIMESTAMP_MICROS:
+    if not _is_int(created_at) or created_at < MIN_TIMESTAMP_MICROS or created_at > MAX_SAFE_TIMESTAMP_MICROS:
         raise CryptoContractError(f"invalid created_at timestamp: {created_at!r}")
     if "updated_at" in record and record["updated_at"] is not None:
         updated_at = record["updated_at"]
-        if not _is_int(updated_at) or updated_at < created_at:
+        if not _is_int(updated_at) or updated_at < created_at or updated_at > MAX_SAFE_TIMESTAMP_MICROS:
             raise CryptoContractError("updated_at must be an integer >= created_at")
-    if now_unix_us is not None:
-        if not _is_int(now_unix_us):
-            raise CryptoContractError("now_unix_us must be an integer")
-        if created_at > now_unix_us + MAX_FUTURE_SKEW_MICROS:
-            raise CryptoContractError("created_at exceeds allowed +2h clock-skew window")
+    effective_now = int(time.time() * 1_000_000) if now_unix_us is None else now_unix_us
+    if not _is_int(effective_now):
+        raise CryptoContractError("now_unix_us must be an integer")
+    if created_at > effective_now + MAX_FUTURE_SKEW_MICROS:
+        raise CryptoContractError("created_at exceeds allowed +2h clock-skew window")
 
     if "step_bucket" in params:
         step_val = record.get("global_step") if "global_step" in record else record.get("target_step")
@@ -279,6 +279,8 @@ def verify_public_record_signature(
         "common-knowledge.contribution.v1": "timestamp_id",
         "common-knowledge.attestation.v1": "timestamp_id",
         "common-knowledge.fork.v1": "timestamp_id",
+        "common-knowledge.key-rotation.v1.1": "rotation_id",
+        "common-knowledge.key-delegation.v1.1": "delegation_id",
     }.get(path_schema)
     if own_tid_key is not None and own_tid_key in record:
         if crockford_decode_timestamp_id(str(record[own_tid_key])) != created_at:
@@ -353,11 +355,17 @@ def verify_publisher_delegation(
     ed25519_verify_strict(z32_decode(expected_coordinator_pubkey, 32), sig_bytes, preimage)
 
 
+def _is_direct_or_rotated(rec: Mapping[str, Any], principal: str, key_graph: Any = None) -> bool:
+    if key_graph is None: return rec.get("author_pubkey") == principal
+    try: return key_graph.resolve_record_authority(rec, expected_principal=principal).mode in {"direct", "rotated"}
+    except Exception: return False
+
 def _verify_proj_exp_binding(
     rec: Mapping[str, Any],
     proj: Mapping[str, Any] | None,
     exp: Mapping[str, Any] | None,
     now_unix_us: int | None,
+    key_graph: Any = None,
 ) -> tuple[str, str, str]:
     if not isinstance(proj, Mapping) or proj.get("schema_version") != "common-knowledge.project.v1":
         raise CryptoContractError("valid ProjectRecord context is required")
@@ -370,7 +378,7 @@ def _verify_proj_exp_binding(
     exp_b3 = verify_public_record_signature(exp, now_unix_us=now_unix_us)
     exp_uri = _record_uri(exp)
     if (
-        exp.get("author_pubkey") != proj.get("author_pubkey")
+        not _is_direct_or_rotated(exp, str(proj["author_pubkey"]), key_graph)
         or exp.get("project_uri") != proj_uri
         or exp.get("project_record_blake3") != proj_b3
     ):
@@ -384,8 +392,8 @@ def _verify_checkpoint_signer(
     ckpt: Mapping[str, Any],
     coord: str,
     explicit_delegation: Mapping[str, Any] | None = None,
+    key_graph: Any = None,
 ) -> None:
-    author = ckpt.get("author_pubkey")
     embedded = ckpt.get("publisher_delegation")
     if explicit_delegation is not None:
         if embedded is not None and embedded != explicit_delegation:
@@ -393,7 +401,7 @@ def _verify_checkpoint_signer(
         deleg = explicit_delegation
     else:
         deleg = embedded
-    if author == coord and deleg is None:
+    if _is_direct_or_rotated(ckpt, coord, key_graph) and deleg is None:
         return
     if isinstance(deleg, Mapping):
         verify_publisher_delegation(deleg, coord, ckpt, required_role="checkpoint")
@@ -418,6 +426,7 @@ def verify_publisher_authorization(
     parent_release_checkpoint: Mapping[str, Any] | None = None,
     _explicit_delegation: Mapping[str, Any] | None = None,
     _depth: int = 0,
+    key_graph: Any = None,
 ) -> None:
     """Context-bound Stage-2 publisher authorization and parent-checkpoint/release lineage verification."""
     if _depth > 8:
@@ -431,15 +440,14 @@ def verify_publisher_authorization(
         raise CryptoContractError("record project_uri/project_record_blake3 does not match verified ProjectRecord")
 
     schema = record.get("schema_version")
-    author = record.get("author_pubkey")
     emb_del = record.get("publisher_delegation")
     if _explicit_delegation is not None and emb_del is not None and emb_del != _explicit_delegation:
         raise CryptoContractError("explicit delegation disagrees with embedded publisher_delegation")
     delegation = _explicit_delegation if _explicit_delegation is not None else emb_del
 
     if schema == "common-knowledge.checkpoint.v1":
-        _, _, coord = _verify_proj_exp_binding(record, project, experiment, now_unix_us)
-        _verify_checkpoint_signer(record, coord)
+        _, _, coord = _verify_proj_exp_binding(record, project, experiment, now_unix_us, key_graph=key_graph)
+        _verify_checkpoint_signer(record, coord, key_graph=key_graph)
 
         seq, step = record.get("checkpoint_seq"), record.get("global_step")
         p_uri, p_b3, p_merkle = (
@@ -471,8 +479,8 @@ def verify_publisher_authorization(
             and parent_checkpoint.get("experiment_uri") == record.get("experiment_uri")
         )
         if same_chain:
-            _, _, p_coord = _verify_proj_exp_binding(parent_checkpoint, project, experiment, now_unix_us)
-            _verify_checkpoint_signer(parent_checkpoint, p_coord, parent_delegation)
+            _, _, p_coord = _verify_proj_exp_binding(parent_checkpoint, project, experiment, now_unix_us, key_graph=key_graph)
+            _verify_checkpoint_signer(parent_checkpoint, p_coord, parent_delegation, key_graph=key_graph)
             if seq != p_seq + 1:
                 raise CryptoContractError("checkpoint_seq must equal parent.checkpoint_seq + 1")
             if step <= p_step:
@@ -482,8 +490,8 @@ def verify_publisher_authorization(
                 raise CryptoContractError("cross-project fork anchor requires a distinct parent project")
             if parent_project is None or parent_experiment is None:
                 raise CryptoContractError("cross-project fork anchor requires parent_project and parent_experiment")
-            _, _, p_coord = _verify_proj_exp_binding(parent_checkpoint, parent_project, parent_experiment, now_unix_us)
-            _verify_checkpoint_signer(parent_checkpoint, p_coord, parent_delegation)
+            _, _, p_coord = _verify_proj_exp_binding(parent_checkpoint, parent_project, parent_experiment, now_unix_us, key_graph=key_graph)
+            _verify_checkpoint_signer(parent_checkpoint, p_coord, parent_delegation, key_graph=key_graph)
             if seq != 1 or step < p_step:
                 raise CryptoContractError("fork anchor must have checkpoint_seq == 1 and global_step >= parent.global_step")
         else:
@@ -511,14 +519,14 @@ def verify_publisher_authorization(
             pr_exp = parent_release_experiment if parent_release_experiment is not None else (experiment if isinstance(experiment, Mapping) and parent_release.get("experiment_uri") == _record_uri(experiment) else None)
             verify_publisher_authorization(
                 parent_release, pr_proj, pr_exp, parent_checkpoint=parent_release_checkpoint,
-                now_unix_us=now_unix_us, _explicit_delegation=parent_release_delegation, _depth=_depth + 1,
+                now_unix_us=now_unix_us, _explicit_delegation=parent_release_delegation, _depth=_depth + 1, key_graph=key_graph,
             )
         elif pr_b3 is not None or pr_sha is not None or parent_release is not None:
             raise CryptoContractError("parent_release fields require non-null parent_release_uri")
 
         if record.get("experiment_uri") is not None:
-            _, proj_author, coord = _verify_proj_exp_binding(record, project, experiment, now_unix_us)
-            if author in {proj_author, coord} and delegation is None:
+            _, proj_author, coord = _verify_proj_exp_binding(record, project, experiment, now_unix_us, key_graph=key_graph)
+            if (_is_direct_or_rotated(record, proj_author, key_graph) or _is_direct_or_rotated(record, coord, key_graph)) and delegation is None:
                 return
             if not isinstance(delegation, Mapping):
                 raise CryptoContractError("unauthorized trained ReleaseRecord publisher")
@@ -528,7 +536,7 @@ def verify_publisher_authorization(
         if record.get("experiment_record_blake3") is not None:
             raise CryptoContractError("untrained release with null experiment_uri must have null experiment_record_blake3")
         proj_author = str(project["author_pubkey"])
-        if author == proj_author and delegation is None:
+        if _is_direct_or_rotated(record, proj_author, key_graph) and delegation is None:
             return
         if not isinstance(delegation, Mapping):
             raise CryptoContractError("unauthorized documentation/base ReleaseRecord publisher")

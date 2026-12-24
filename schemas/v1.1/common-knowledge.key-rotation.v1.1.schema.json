@@ -1,0 +1,240 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://common-knowledge.pubky.org/schemas/v1.1/common-knowledge.key-rotation.v1.1.schema.json",
+  "title": "KeyRotationRecord",
+  "type": "object",
+  "additionalProperties": false,
+  "$defs": {
+    "CompactSig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alg",
+        "signer",
+        "canonicalization",
+        "sig"
+      ],
+      "properties": {
+        "alg": {
+          "const": "Ed25519"
+        },
+        "signer": {
+          "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+        },
+        "canonicalization": {
+          "const": "JCS-RFC8785"
+        },
+        "sig": {
+          "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/CanonicalEd25519Sig"
+        }
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "rotation_id",
+    "seq",
+    "prev_rotation_blake3",
+    "mode",
+    "created_at",
+    "author_pubkey",
+    "old_pubkey",
+    "new_pubkey",
+    "effective_at",
+    "revoked_from",
+    "recovery_pubkey",
+    "revoked_delegation_id",
+    "new_key_signature",
+    "signature"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "common-knowledge.key-rotation.v1.1"
+    },
+    "rotation_id": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/TimestampId"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000
+    },
+    "prev_rotation_blake3": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "mode": {
+      "enum": [
+        "rotate",
+        "revoke",
+        "revoke_delegation"
+      ]
+    },
+    "created_at": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/UnixMicros"
+    },
+    "author_pubkey": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+    },
+    "old_pubkey": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/PubkyId"
+    },
+    "new_pubkey": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]$"
+    },
+    "effective_at": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1727740800000000,
+      "maximum": 9007199254740991
+    },
+    "revoked_from": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1727740800000000,
+      "maximum": 9007199254740991
+    },
+    "recovery_pubkey": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]$"
+    },
+    "revoked_delegation_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]$"
+    },
+    "new_key_signature": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/CompactSig"
+        }
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "ext": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "signature": {
+      "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "rotate"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "new_pubkey": {
+            "type": "string"
+          },
+          "effective_at": {
+            "type": "integer"
+          },
+          "revoked_from": {
+            "type": "null"
+          },
+          "new_key_signature": {
+            "$ref": "#/$defs/CompactSig"
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "new_pubkey": {
+            "type": "null"
+          },
+          "effective_at": {
+            "type": "null"
+          },
+          "revoked_from": {
+            "type": "integer"
+          },
+          "recovery_pubkey": {
+            "type": "null"
+          },
+          "new_key_signature": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "mode": {
+            "const": "revoke_delegation"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "revoked_delegation_id": {
+            "type": "string"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "revoked_delegation_id": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "seq": {
+            "const": 1
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "prev_rotation_blake3": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "prev_rotation_blake3": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -227,6 +227,9 @@ export function validateRecordSpdx(rec) {
     case "common-knowledge.attestation.v1":
       validateAttestationSemantics(rec);
       return;
+    case "common-knowledge.key-rotation.v1.1":
+    case "common-knowledge.key-delegation.v1.1":
+      return;
     default: throw new SpdxError(`unsupported schema_version '${rec.schema_version}' for OL9 SPDX check`);
   }
 }
