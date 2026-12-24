@@ -105,13 +105,13 @@ Key figures: +20.5 pp accuracy lift, 15% latency cap enforced, 1,182-chunk BM25 
 
 [Read Experiment 2 report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md)
 
-### Portable checkpoints built to survive coordinator loss (Credible Exit recovery: 4-slot Self-contained checkpoints)
+### Verified exit across four severed hosts (Credible Exit drill: 7/7 Disconnect gates passed)
 
-Every checkpoint bundles weights, optimizer states, SparseLoCo residuals, random streams, data cursors and Apache-2.0 source so independent operators can verify hashes, re-seed over BitTorrent v2 or HTTPS mirrors and resume on a new fork.
+Under kernel nftables severance with zero upstream coordinator or homeserver bytes, independent hosts recovered 10.05 GB over BitTorrent v2 and HTTPS mirrors, verified 20-step checkpoint parity, crawled a sovereign fork and reproduced air-gapped Qwen3 4B evaluation (10/20 vs 9/20 published).
 
-Key figures: BEP 52 Merkle trees, BEP 19 HTTPS mirrors, Sticky FORKED recovery FSM.
+Key figures: 0 upstream bytes, 19/20 task-level match, 24/24 signed verifier receipts.
 
-[Browse proof index](https://github.com/BitcoinErrorLog/common-knowledge/tree/main/docs/proofs)
+[Read Track C report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/track-c-credible-exit.md)
 
 ## Technical FAQ
 

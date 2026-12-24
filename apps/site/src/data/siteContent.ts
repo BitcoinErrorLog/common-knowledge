@@ -183,14 +183,14 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
   },
   {
     id: "credible-exit-bundles",
-    category: "Credible Exit recovery",
-    metric: "4-slot",
-    metricLabel: "Self-contained checkpoints",
-    title: "Portable checkpoints built to survive coordinator loss",
+    category: "Credible Exit drill",
+    metric: "7/7",
+    metricLabel: "Disconnect gates passed",
+    title: "Verified exit across four severed hosts",
     summary:
-      "Every checkpoint bundles weights, optimizer states, SparseLoCo residuals, random streams, data cursors and Apache-2.0 source so independent operators can verify hashes, re-seed over BitTorrent v2 or HTTPS mirrors and resume on a new fork.",
-    facts: ["BEP 52 Merkle trees", "BEP 19 HTTPS mirrors", "Sticky FORKED recovery FSM"],
-    linkLabel: "Browse proof index",
-    href: GITHUB_PROOFS_URL,
+      "Under kernel nftables severance with zero upstream coordinator or homeserver bytes, independent hosts recovered 10.05 GB over BitTorrent v2 and HTTPS mirrors, verified 20-step checkpoint parity, crawled a sovereign fork and reproduced air-gapped Qwen3 4B evaluation (10/20 vs 9/20 published).",
+    facts: ["0 upstream bytes", "19/20 task-level match", "24/24 signed verifier receipts"],
+    linkLabel: "Read Track C report",
+    href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/track-c-credible-exit.md`,
   },
 ];

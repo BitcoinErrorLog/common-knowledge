@@ -107,7 +107,7 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("16.8x");
   await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("0.0");
   await expect(page.getByTestId("proof-card-fail-closed-eval")).toContainText("320");
-  await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("4-slot");
+  await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7/7");
   await expect(page.locator('a[href="https://pubky.org"]')).toBeVisible();
   await assertCleanCopyAndLayout(page);
 
