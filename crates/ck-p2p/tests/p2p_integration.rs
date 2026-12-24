@@ -1259,11 +1259,7 @@ fn bt_worker_transport_dispatch_and_live_dht_seeding_loop() {
     // 4. Live local ck-dht testnet: run_seeding_loop announces btih_v2 and read-only get_peers discovers our listen port!
     let mut boot = ck_dht::CkDhtNode::bind(
         "127.0.0.1:0".parse().unwrap(),
-        ck_dht::DhtPrivacyConfig {
-            serve_dht: true,
-            announce_peer: false,
-            publish_pkarr: false,
-        },
+        ck_dht::DhtPrivacyConfig::local_testnet(true, false, false),
     )
     .unwrap();
     let boot_addr: SocketAddr = boot.local_addr();
@@ -1271,6 +1267,7 @@ fn bt_worker_transport_dispatch_and_live_dht_seeding_loop() {
     let mut reg = SeedingRegistry::default();
     let np_on = NodePrivacyPolicy {
         allow_seeding: true,
+        allow_private_ip_mirrors: true,
         ..Default::default()
     };
     reg.add_bundle(&pk.descriptor, &bt_dir, 6889, true, &np_on)
@@ -1306,15 +1303,18 @@ fn bt_worker_transport_dispatch_and_live_dht_seeding_loop() {
 
     let reader = ck_dht::CkDhtNode::bind(
         "127.0.0.1:0".parse().unwrap(),
-        ck_dht::DhtPrivacyConfig::default(),
+        ck_dht::DhtPrivacyConfig::local_testnet(false, false, false),
     )
     .unwrap();
     let found = reader.get_peers(&bt.btih_v2, &[boot_addr]).unwrap();
     assert!(
-        found.contains(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6889)),
+        found.contains(&SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            6889
+        ))),
         "read-only get_peers must discover announced peer 127.0.0.1:6889, got {found:?}"
     );
-    boot.shutdown();
+    boot.shutdown().unwrap();
 
     for d in [src, dry, st_auto, st_bt_ok, st_bt_bad] {
         let _ = fs::remove_dir_all(d);
@@ -1580,11 +1580,7 @@ fn round2_bt_parity_ssrf_deadlines_persistent_resume_wire_budget_and_sbom() {
     // R2-11: Persistent seed loop with max_cycles: None runs >= 2 cycles & revalidates tampered bundle!
     let mut boot = ck_dht::CkDhtNode::bind(
         "127.0.0.1:0".parse().unwrap(),
-        ck_dht::DhtPrivacyConfig {
-            serve_dht: true,
-            announce_peer: false,
-            publish_pkarr: false,
-        },
+        ck_dht::DhtPrivacyConfig::local_testnet(true, false, false),
     )
     .unwrap();
     let boot_addr = boot.local_addr();
@@ -1602,6 +1598,7 @@ fn round2_bt_parity_ssrf_deadlines_persistent_resume_wire_budget_and_sbom() {
     let mut reg = SeedingRegistry::default();
     let np_on = NodePrivacyPolicy {
         allow_seeding: true,
+        allow_private_ip_mirrors: true,
         ..Default::default()
     };
     reg.add_bundle(&d_seed, &vdir, 6891, true, &np_on).unwrap();
@@ -1652,7 +1649,7 @@ fn round2_bt_parity_ssrf_deadlines_persistent_resume_wire_budget_and_sbom() {
     .unwrap();
     assert!(bad_rep[0].announced.is_empty());
     assert!(bad_rep[0].failed.contains_key(&d_seed.bundle_merkle_blake3));
-    boot.shutdown();
+    boot.shutdown().unwrap();
 
     // R2-12: Persistent bundle-level crash/retry resume (.part + .part.json)!
     let nm = &pk.descriptor.info_name;
@@ -2036,11 +2033,7 @@ fn round3_pooled_accounting_control_body_caps_chunked_redirect_and_seed_worker_q
 
     let mut boot = ck_dht::CkDhtNode::bind(
         "127.0.0.1:0".parse().unwrap(),
-        ck_dht::DhtPrivacyConfig {
-            serve_dht: true,
-            announce_peer: false,
-            publish_pkarr: false,
-        },
+        ck_dht::DhtPrivacyConfig::local_testnet(true, false, false),
     )
     .unwrap();
     let boot_addr = boot.local_addr();
@@ -2106,7 +2099,7 @@ fn round3_pooled_accounting_control_body_caps_chunked_redirect_and_seed_worker_q
     .unwrap();
     loop_done.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = tamper_h.join();
-    boot.shutdown();
+    boot.shutdown().unwrap();
 
     assert_eq!(reps.len(), 3);
     assert!(reps[0].announced.contains_key(&d.bundle_merkle_blake3));

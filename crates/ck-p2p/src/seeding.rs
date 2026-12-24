@@ -492,21 +492,30 @@ fn fetch_verified_bundle_bt(
         return Ok(target);
     }
 
+    let mut eff_node = bt_opts.node_policy.clone();
+    eff_node.allow_private_ip_mirrors |= mirror_cfg.allow_private_mirror;
+
     let mut peers = bt_opts.explicit_peers.clone();
     if !bt_opts.dht_bootstrap.is_empty() {
-        let dht = CkDhtNode::bind("0.0.0.0:0".parse().unwrap(), DhtPrivacyConfig::default())
-            .map_err(|e| R(format!("ck-dht bind: {e}")))?;
+        let dht = CkDhtNode::bind(
+            "0.0.0.0:0".parse().unwrap(),
+            DhtPrivacyConfig {
+                allow_private_addrs: eff_node.allow_private_ip_mirrors,
+                ..DhtPrivacyConfig::default()
+            },
+        )
+        .map_err(|e| R(format!("ck-dht bind: {e}")))?;
         for p in dht
             .get_peers(&bt.btih_v2, &bt_opts.dht_bootstrap)
             .map_err(|e| R(format!("ck-dht get_peers: {e}")))?
         {
-            if !peers.contains(&p) {
-                peers.push(p);
+            if let SocketAddr::V4(v4) = p {
+                if !peers.contains(&v4) {
+                    peers.push(v4);
+                }
             }
         }
     }
-    let mut eff_node = bt_opts.node_policy.clone();
-    eff_node.allow_private_ip_mirrors |= mirror_cfg.allow_private_mirror;
     let iso = build_libtorrent_config(desc, &peers, &bt_opts.seeding_policy, &eff_node)?;
 
     let tag = rand_hex16()?;
@@ -708,6 +717,8 @@ pub fn run_seeding_loop(
         serve_dht: cfg.seeding_policy.serve_dht,
         announce_peer: true,
         publish_pkarr: cfg.seeding_policy.publish_pkarr,
+        allow_private_addrs: cfg.node_policy.allow_private_ip_mirrors,
+        strict_bep42_on_private: false,
     };
     let dht =
         CkDhtNode::bind(cfg.dht_bind_addr, privacy).map_err(|e| R(format!("ck-dht bind: {e}")))?;
