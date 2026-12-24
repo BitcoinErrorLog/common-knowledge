@@ -1093,6 +1093,12 @@ impl VerifiedAutoForkEndorsement {
     pub fn is_hard_fail(&self) -> bool {
         self.verdict_is_hard_fail
     }
+    pub fn homeserver_domain(&self) -> &str {
+        &self.homeserver_domain
+    }
+    pub fn wot_hop(&self) -> u8 {
+        self.wot_hop
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

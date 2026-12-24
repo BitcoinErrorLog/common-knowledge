@@ -1704,6 +1704,7 @@ impl CkDhtNode {
         target: [u8; 20],
         seeds: &[SocketAddr],
         kind: LookupKind,
+        allow_bootstrap_referral: bool,
     ) -> Result<LookupResult, DhtError> {
         let _slot = LookupSlotGuard::acquire(&self.active_lookups)?;
         let privacy = self.privacy_config();
@@ -1711,6 +1712,7 @@ impl CkDhtNode {
         let local_is_v4 = self.local_addr.is_ipv4();
         let mut cands: Vec<(Option<[u8; 20]>, SocketAddr)> = Vec::new();
         let mut seen = HashSet::from([self.local_addr]);
+        let mut explicit_seeds = HashSet::new();
         if !seeds.is_empty() {
             for &raw_a in seeds {
                 let a = normalize_socket_addr(raw_a);
@@ -1718,6 +1720,7 @@ impl CkDhtNode {
                     && is_routable_dht_addr_with_policy(a, allow_priv)
                     && seen.insert(a)
                 {
+                    explicit_seeds.insert(a);
                     cands.push((None, a));
                 }
             }
@@ -1861,29 +1864,46 @@ impl CkDhtNode {
                         continue;
                     };
                     // Reject responders violating advertised cand_id binding or BEP 42 / routability policy.
-                    if expected_cand_id.is_some_and(|exp| exp != id)
-                        || !responder_id_valid(&id, src, privacy)
-                    {
+                    // Explicitly configured bootstrap routers (e.g., router.bittorrent.com) may use static
+                    // non-BEP-42 IDs: read their `nodes`/`nodes6` referrals ONLY (never inserting the router
+                    // into the routing table or accepting `values`/`token`/items from it), while enforcing
+                    // strict BEP 42 + cand_id binding on every referred swarm peer.
+                    let cand_mismatch = expected_cand_id.is_some_and(|exp| exp != id);
+                    let id_valid = responder_id_valid(&id, src, privacy);
+                    let bootstrap_referral_only = !cand_mismatch
+                        && !id_valid
+                        && allow_bootstrap_referral
+                        && matches!(kind, LookupKind::FindNode)
+                        && expected_cand_id.is_none()
+                        && explicit_seeds.contains(&src);
+                    if cand_mismatch || (!id_valid && !bootstrap_referral_only) {
                         last_err = Some(DhtError::PolicyDenied(
                             "responder failed BEP 42 or cand_id binding".into(),
                         ));
                         continue;
                     }
-                    ok_r += 1;
-                    schedule_or_insert_node(
-                        &self.socket,
-                        &self.state,
-                        CompactNodeInfo { id, addr: src },
-                    );
-                    let tok = r.get_bytes(b"token").map(ToOwned::to_owned);
-                    responded
-                        .entry(src)
-                        .and_modify(|(eid, etok)| {
-                            if *eid == id && tok.is_some() {
-                                *etok = tok.clone();
-                            }
-                        })
-                        .or_insert((id, tok));
+                    if bootstrap_referral_only {
+                        last_err = Some(DhtError::PolicyDenied(
+                            "bootstrap router failed BEP 42; no valid BEP 42 referrals responded"
+                                .into(),
+                        ));
+                    } else {
+                        ok_r += 1;
+                        schedule_or_insert_node(
+                            &self.socket,
+                            &self.state,
+                            CompactNodeInfo { id, addr: src },
+                        );
+                        let tok = r.get_bytes(b"token").map(ToOwned::to_owned);
+                        responded
+                            .entry(src)
+                            .and_modify(|(eid, etok)| {
+                                if *eid == id && tok.is_some() {
+                                    *etok = tok.clone();
+                                }
+                            })
+                            .or_insert((id, tok));
+                    }
                     let mut found_nodes = r
                         .get_bytes(b"nodes")
                         .map(|raw| decode_compact_nodes_v4_with_policy(raw, allow_priv))
@@ -1900,6 +1920,9 @@ impl CkDhtNode {
                         {
                             cands.push((Some(n.id), n.addr));
                         }
+                    }
+                    if bootstrap_referral_only {
+                        continue;
                     }
                     if matches!(kind, LookupKind::GetPeers) {
                         if let Some(vs) = r.dict_get(b"values").and_then(BVal::as_list) {
@@ -1951,7 +1974,7 @@ impl CkDhtNode {
         tgt: [u8; 20],
         seeds: &[SocketAddr],
     ) -> Result<Vec<CompactNodeInfo>, DhtError> {
-        let lr = self.iterative_lookup(tgt, seeds, LookupKind::FindNode)?;
+        let lr = self.iterative_lookup(tgt, seeds, LookupKind::FindNode, false)?;
         Ok(lr.responded.into_iter().map(|(n, _)| n).collect())
     }
 
@@ -1983,13 +2006,13 @@ impl CkDhtNode {
                 "no bootstrap addresses resolved".into(),
             ));
         }
-        self.find_node(self.node_id(), &addrs)?;
+        self.iterative_lookup(self.node_id(), &addrs, LookupKind::FindNode, true)?;
         Ok(self.routing_table_len())
     }
 
     pub fn bootstrap(&self, seeds: &[SocketAddr]) -> Result<usize, DhtError> {
         if !seeds.is_empty() {
-            self.find_node(self.node_id(), seeds)?;
+            self.iterative_lookup(self.node_id(), seeds, LookupKind::FindNode, true)?;
             return Ok(self.routing_table_len());
         }
         self.bootstrap_hostnames(DEFAULT_BOOTSTRAP_NODES)
@@ -1998,7 +2021,7 @@ impl CkDhtNode {
     pub fn get_peers(&self, btih: &str, nodes: &[SocketAddr]) -> Result<Vec<SocketAddr>, DhtError> {
         let ih = btih_v2_to_dht_id(btih)?;
         Ok(self
-            .iterative_lookup(ih, nodes, LookupKind::GetPeers)?
+            .iterative_lookup(ih, nodes, LookupKind::GetPeers, false)?
             .peers
             .into_iter()
             .collect())
@@ -2017,7 +2040,7 @@ impl CkDhtNode {
             return Err(DhtError::InvalidArg("non-zero port required".into()));
         }
         let ih = btih_v2_to_dht_id(btih)?;
-        let lr = self.iterative_lookup(ih, nodes, LookupKind::GetPeers)?;
+        let lr = self.iterative_lookup(ih, nodes, LookupKind::GetPeers, false)?;
         let batch: Vec<_> = lr
             .responded
             .into_iter()
@@ -2062,7 +2085,7 @@ impl CkDhtNode {
             .map(|c| i64::try_from(c).map_err(|_| DhtError::InvalidArg("cas > i64::MAX".into())))
             .transpose()?;
         let tgt = item.target_id();
-        let lr = self.iterative_lookup(tgt, nodes, LookupKind::GetMutable)?;
+        let lr = self.iterative_lookup(tgt, nodes, LookupKind::GetMutable, false)?;
 
         let mut verified_higher: Option<u64> = None;
         let mut verified_eq_conflict = false;
@@ -2306,7 +2329,8 @@ impl CkDhtNode {
                 return Ok(Some(hit));
             }
         }
-        let lr = self.iterative_lookup(bep44_target_id(&pk), nodes, LookupKind::GetMutable)?;
+        let lr =
+            self.iterative_lookup(bep44_target_id(&pk), nodes, LookupKind::GetMutable, false)?;
         let res = match resolve_most_recent_items(&pk, &lr.items) {
             Ok(v) => v,
             Err(DhtError::InvalidSignedPacket { seq }) => {

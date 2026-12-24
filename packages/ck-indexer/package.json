@@ -8,6 +8,10 @@
     ".": {
       "types": "./src/index.d.ts",
       "import": "./src/index.mjs"
+    },
+    "./validators": {
+      "types": "./src/validators.d.ts",
+      "import": "./src/validators.mjs"
     }
   },
   "types": "./src/index.d.ts",

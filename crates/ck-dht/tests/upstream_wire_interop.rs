@@ -1,374 +1,287 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Live zero-mock UDP loopback wire-interop smoke tests between `ck-dht` and independent
-//! clean-room upstream `pubky/pkarr` (`SignedPacket` / BEP 44) and `pubky/mainline` KRPC codecs.
+//! Live UDP wire-interop between `ck-dht` and real upstream `pubky/mainline`, `simple-dns`,
+//! and `z32`, plus strict BEP 42 bootstrap router referral enforcement.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::time::Duration;
-
-use ck_core::crypto::z32_encode;
-use ck_dht::bencode::{decode, encode, BVal};
-use ck_dht::pkarr::{
-    bep44_target_id, build_pubky_homeserver_dns, SignedPacket, DNS_CLASS_IN, DNS_TYPE_HTTPS,
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
-use ck_dht::{btih_v2_to_dht_id, CkDhtNode, DhtError, DhtPrivacyConfig};
-use ed25519_dalek::{Signer as _, SigningKey};
-use sha1::{Digest as _, Sha1};
+use std::{thread, time::Duration};
 
-fn upstream_pkarr_dns_https(owner_z32: &str, hs_z32: &str, ttl: u32) -> Vec<u8> {
-    fn labels(name: &str, out: &mut Vec<u8>) {
-        for l in name.split('.') {
-            out.push(l.len() as u8);
-            out.extend_from_slice(l.as_bytes());
-        }
-        out.push(0);
+use ck_core::crypto::z32_encode as ck_z32_encode;
+use ck_dht::{
+    bencode::{decode as ck_bdecode, encode as ck_bencode, BVal},
+    btih_v2_to_dht_id, is_valid_bep42_node_id,
+    pkarr::{bep44_target_id, SignedPacket as CkSignedPacket},
+    CkDhtNode, DhtError, DhtPrivacyConfig,
+};
+use ed25519_dalek::SigningKey;
+use mainline::{Dht as UpstreamMainlineDht, Id as MainlineId, MutableItem as UpstreamMutableItem};
+use simple_dns::rdata::{RData, HTTPS, SVCB};
+use simple_dns::{Name, Packet as DnsPacket, ResourceRecord, CLASS};
+
+fn pkarr_dns_wire(host: &str) -> Vec<u8> {
+    let mut pkt = DnsPacket::new_reply(0);
+    let rdata = RData::HTTPS(HTTPS(SVCB::new(1, Name::new(host).unwrap())));
+    pkt.answers.push(ResourceRecord::new(
+        Name::new("_pubky").unwrap(),
+        CLASS::IN,
+        300,
+        rdata,
+    ));
+    pkt.build_bytes_vec_compressed().unwrap()
+}
+fn local_cfg(strict: bool) -> DhtPrivacyConfig {
+    DhtPrivacyConfig {
+        serve_dht: true,
+        announce_peer: true,
+        publish_pkarr: true,
+        allow_private_addrs: true,
+        strict_bep42_on_private: strict,
     }
-    let mut pkt = vec![0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
-    labels(&format!("_pubky.{owner_z32}"), &mut pkt);
-    pkt.extend_from_slice(&DNS_TYPE_HTTPS.to_be_bytes());
-    pkt.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
-    pkt.extend_from_slice(&ttl.to_be_bytes());
-    let mut rdata = vec![0, 0];
-    labels(hs_z32, &mut rdata);
-    pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    pkt.extend_from_slice(&rdata);
-    pkt
 }
-
-fn upstream_pkarr_build_wire(sk: &SigningKey, ts: u64, hs: &str) -> (Vec<u8>, Vec<u8>, [u8; 64]) {
-    let pk = sk.verifying_key().to_bytes();
-    let dns = upstream_pkarr_dns_https(&z32_encode(&pk), hs, 3600);
-    let mut signable = format!("3:seqi{ts}e1:v{}:", dns.len()).into_bytes();
-    signable.extend_from_slice(&dns);
-    let sig = sk.sign(&signable).to_bytes();
-    let mut wire = Vec::with_capacity(104 + dns.len());
-    wire.extend_from_slice(&pk);
-    wire.extend_from_slice(&sig);
-    wire.extend_from_slice(&ts.to_be_bytes());
-    wire.extend_from_slice(&dns);
-    (wire, dns, sig)
-}
-
-fn krpc(
-    sock: &UdpSocket,
-    target: SocketAddr,
-    tx: &[u8],
-    q: &str,
-    args: BTreeMap<Vec<u8>, BVal>,
-    ro: bool,
-) -> BTreeMap<Vec<u8>, BVal> {
-    let mut msg = BTreeMap::from([
-        (b"t".to_vec(), BVal::bytes(tx)),
-        (b"y".to_vec(), BVal::bytes(b"q")),
-        (b"q".to_vec(), BVal::bytes(q.as_bytes())),
-        (b"a".to_vec(), BVal::Dict(args)),
-    ]);
-    if ro {
-        msg.insert(b"ro".to_vec(), BVal::Int(1));
-    }
-    sock.send_to(&encode(&BVal::Dict(msg)), target).unwrap();
-    let mut buf = [0u8; 2048];
-    let (n, from) = sock.recv_from(&mut buf).unwrap();
-    assert_eq!(from, target);
-    let BVal::Dict(resp) = decode(&buf[..n]).unwrap() else {
-        panic!("dict expected")
-    };
-    assert_eq!(resp.get(b"t".as_slice()), Some(&BVal::bytes(tx)));
-    resp
-}
-
-fn r_dict(resp: &BTreeMap<Vec<u8>, BVal>) -> &BTreeMap<Vec<u8>, BVal> {
-    let BVal::Dict(d) = resp.get(b"r".as_slice()).unwrap() else {
-        panic!("r dict expected")
-    };
-    d
-}
-
-fn bind_local(en: bool) -> CkDhtNode {
-    CkDhtNode::bind(
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
-        DhtPrivacyConfig::local_testnet(en, en, en),
+fn bdict(entries: impl IntoIterator<Item = (&'static str, BVal)>) -> BVal {
+    BVal::Dict(
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.as_bytes().to_vec(), v))
+            .collect::<BTreeMap<_, _>>(),
     )
-    .unwrap()
 }
-
-#[test]
-fn upstream_mainline_bep5_btih_v2_and_bep44_pkarr_udp_wire_interop() {
-    let node = bind_local(true);
-    let target = node.local_addr();
+fn raw_rpc(to: SocketAddr, msg: &BVal) -> BVal {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    let cid = [0x5Au8; 20];
-
-    // 1. Raw mainline KRPC ping + BEP 43 ro=1
-    let ping_r = krpc(
-        &sock,
-        target,
-        b"p1",
-        "ping",
-        BTreeMap::from([(b"id".to_vec(), BVal::bytes(cid))]),
-        true,
-    );
-    assert_eq!(ping_r.get(b"y".as_slice()), Some(&BVal::bytes(b"r")));
-    assert!(node.ro_queries_seen() >= 1);
-
-    // 2. Raw mainline BEP 5 get_peers -> token -> announce_peer -> get_peers on btih_v2[0..20]
-    let ih20 = btih_v2_to_dht_id(&"a5".repeat(32)).unwrap();
-    let gp1 = krpc(
-        &sock,
-        target,
-        b"g1",
-        "get_peers",
-        BTreeMap::from([
-            (b"id".to_vec(), BVal::bytes(cid)),
-            (b"info_hash".to_vec(), BVal::bytes(ih20)),
-            (b"want".to_vec(), BVal::List(vec![BVal::bytes(b"n4")])),
+    sock.send_to(&ck_bencode(msg), to).unwrap();
+    let mut buf = [0u8; 4096];
+    let (n, _) = sock.recv_from(&mut buf).unwrap();
+    ck_bdecode(&buf[..n]).unwrap()
+}
+fn krpc_put_forged(to: SocketAddr, pk: [u8; 32], seq: u64, dns: Vec<u8>) -> BVal {
+    let ga = bdict([
+        ("id", BVal::bytes([0x99u8; 20])),
+        ("target", BVal::bytes(bep44_target_id(&pk))),
+    ]);
+    let g = raw_rpc(
+        to,
+        &bdict([
+            ("a", ga),
+            ("q", BVal::str("get")),
+            ("ro", BVal::Int(1)),
+            ("t", BVal::bytes(*b"g1")),
+            ("y", BVal::str("q")),
         ]),
-        false,
     );
-    let BVal::Bytes(tok) = r_dict(&gp1).get(b"token".as_slice()).unwrap() else {
-        panic!("token")
-    };
-    assert!(!tok.is_empty());
-
-    let port: u16 = 51413;
-    let ann = krpc(
-        &sock,
-        target,
-        b"a1",
-        "announce_peer",
-        BTreeMap::from([
-            (b"id".to_vec(), BVal::bytes(cid)),
-            (b"info_hash".to_vec(), BVal::bytes(ih20)),
-            (b"implied_port".to_vec(), BVal::Int(0)),
-            (b"port".to_vec(), BVal::Int(i64::from(port))),
-            (b"token".to_vec(), BVal::Bytes(tok.clone())),
-        ]),
-        false,
-    );
-    assert_eq!(ann.get(b"y".as_slice()), Some(&BVal::bytes(b"r")));
-
-    let gp2 = krpc(
-        &sock,
-        target,
-        b"g2",
-        "get_peers",
-        BTreeMap::from([
-            (b"id".to_vec(), BVal::bytes(cid)),
-            (b"info_hash".to_vec(), BVal::bytes(ih20)),
-        ]),
-        false,
-    );
-    let BVal::List(vals) = r_dict(&gp2).get(b"values".as_slice()).unwrap() else {
-        panic!("values")
-    };
-    assert!(vals.contains(&BVal::bytes([
-        127u8,
-        0,
-        0,
-        1,
-        (port >> 8) as u8,
-        port as u8
-    ])));
-
-    // 3. Upstream pubky/pkarr SignedPacket BEP 44 put/get + CAS + rollback 302 + forged-sig rejection
-    let owner_sk = SigningKey::from_bytes(&[0x31u8; 32]);
-    let owner_pk = owner_sk.verifying_key().to_bytes();
-    let owner_z32 = z32_encode(&owner_pk);
-    let hs1 = z32_encode(
-        &SigningKey::from_bytes(&[0x61u8; 32])
-            .verifying_key()
-            .to_bytes(),
-    );
-    let hs2 = z32_encode(
-        &SigningKey::from_bytes(&[0x62u8; 32])
-            .verifying_key()
-            .to_bytes(),
-    );
-    let (ts1, ts2) = (1_766_188_800_000_000u64, 1_766_188_805_000_000u64);
-
-    let (wire1, dns1, sig1) = upstream_pkarr_build_wire(&owner_sk, ts1, &hs1);
-    assert_eq!(
-        SignedPacket::from_bytes(&wire1)
-            .unwrap()
-            .homeserver_z32()
-            .as_deref(),
-        Some(hs1.as_str())
-    );
-    assert_eq!(
-        SignedPacket::from_relay_payload(&owner_pk, &wire1[32..])
-            .unwrap()
-            .to_bytes(),
-        wire1
-    );
-
-    let target_id: [u8; 20] = Sha1::digest(owner_pk).into();
-    assert_eq!(target_id, bep44_target_id(&owner_pk));
-
-    let g_tok = krpc(
-        &sock,
-        target,
-        b"m0",
-        "get",
-        BTreeMap::from([
-            (b"id".to_vec(), BVal::bytes(cid)),
-            (b"target".to_vec(), BVal::bytes(target_id)),
-        ]),
-        false,
-    );
-    let BVal::Bytes(bep44_tok) = r_dict(&g_tok).get(b"token".as_slice()).unwrap() else {
-        panic!("tok")
-    };
-
-    let mk_put = |seq: u64, sig: [u8; 64], v: Vec<u8>, cas: Option<u64>| {
-        let mut a = BTreeMap::from([
-            (b"id".to_vec(), BVal::bytes(cid)),
-            (b"k".to_vec(), BVal::bytes(owner_pk)),
-            (b"seq".to_vec(), BVal::Int(seq as i64)),
-            (b"sig".to_vec(), BVal::bytes(sig)),
-            (b"token".to_vec(), BVal::Bytes(bep44_tok.clone())),
-            (b"v".to_vec(), BVal::Bytes(v)),
-        ]);
-        if let Some(c) = cas {
-            a.insert(b"cas".to_vec(), BVal::Int(c as i64));
-        }
-        a
-    };
-    assert_eq!(
-        krpc(
-            &sock,
-            target,
-            b"p4",
-            "put",
-            mk_put(ts1, sig1, dns1.clone(), None),
-            false
-        )
-        .get(b"y".as_slice()),
-        Some(&BVal::bytes(b"r"))
-    );
-    let g1 = krpc(
-        &sock,
-        target,
-        b"m1",
-        "get",
-        BTreeMap::from([
-            (b"id".to_vec(), BVal::bytes(cid)),
-            (b"target".to_vec(), BVal::bytes(target_id)),
-        ]),
-        false,
-    );
-    assert_eq!(
-        r_dict(&g1).get(b"seq".as_slice()),
-        Some(&BVal::Int(ts1 as i64))
-    );
-    assert_eq!(
-        r_dict(&g1).get(b"v".as_slice()),
-        Some(&BVal::Bytes(dns1.clone()))
-    );
-    assert_eq!(r_dict(&g1).get(b"sig".as_slice()), Some(&BVal::bytes(sig1)));
-
-    let (_w2, dns2, sig2) = upstream_pkarr_build_wire(&owner_sk, ts2, &hs2);
-    assert_eq!(
-        krpc(
-            &sock,
-            target,
-            b"p5",
-            "put",
-            mk_put(ts2, sig2, dns2, Some(ts1)),
-            false
-        )
-        .get(b"y".as_slice()),
-        Some(&BVal::bytes(b"r"))
-    );
-
-    let rb = krpc(
-        &sock,
-        target,
-        b"p6",
-        "put",
-        mk_put(ts1, sig1, dns1, None),
-        false,
-    );
-    assert_eq!(rb.get(b"y".as_slice()), Some(&BVal::bytes(b"e")));
-    let BVal::List(el) = rb.get(b"e".as_slice()).unwrap() else {
-        panic!("err list")
-    };
-    assert_eq!(el.first(), Some(&BVal::Int(302)));
-
-    let mut forged_sig = sig2;
-    forged_sig[0] ^= 0xFF;
-    let forged = krpc(
-        &sock,
-        target,
-        b"p7",
-        "put",
-        mk_put(
-            ts2 + 10,
-            forged_sig,
-            build_pubky_homeserver_dns(&owner_z32, &hs2, 3600, false).unwrap(),
-            None,
-        ),
-        false,
-    );
-    assert_eq!(forged.get(b"y".as_slice()), Some(&BVal::bytes(b"e")));
-
-    let resolved = bind_local(false)
-        .get_pkarr(&owner_z32, &[target])
+    let tok = g
+        .dict_get(b"r")
         .unwrap()
-        .unwrap();
-    assert_eq!(resolved.homeserver_z32().as_deref(), Some(hs2.as_str()));
-    assert_eq!(resolved.timestamp_us, ts2);
+        .get_bytes(b"token")
+        .unwrap()
+        .to_vec();
+    let pa = bdict([
+        ("id", BVal::bytes([0x99u8; 20])),
+        ("k", BVal::bytes(pk)),
+        ("seq", BVal::Int(seq as i64)),
+        ("sig", BVal::bytes([0xAAu8; 64])),
+        ("token", BVal::Bytes(tok)),
+        ("v", BVal::Bytes(dns)),
+    ]);
+    raw_rpc(
+        to,
+        &bdict([
+            ("a", pa),
+            ("q", BVal::str("put")),
+            ("t", BVal::bytes(*b"p1")),
+            ("y", BVal::str("q")),
+        ]),
+    )
 }
 
 #[test]
-fn three_node_local_testnet_dht_bootstrap_pkarr_and_btih_v2_roundtrip() {
-    let (mut n1, mut n2, mut n3) = (bind_local(true), bind_local(true), bind_local(true));
-    assert!(n2.bootstrap(&[n1.local_addr()]).unwrap() >= 1);
-    assert!(n3.bootstrap(&[n1.local_addr(), n2.local_addr()]).unwrap() >= 2);
-    assert!(n1.bootstrap(&[n2.local_addr(), n3.local_addr()]).unwrap() >= 2);
-
-    let sk = SigningKey::from_bytes(&[0x77u8; 32]);
-    let owner_z32 = z32_encode(&sk.verifying_key().to_bytes());
-    let hs_z32 = z32_encode(
-        &SigningKey::from_bytes(&[0x78u8; 32])
-            .verifying_key()
-            .to_bytes(),
+fn upstream_mainline_and_pkarr_live_udp_wire_interop() {
+    let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let cfg = local_cfg(false);
+    let (ck1, ck2, cli) = (
+        CkDhtNode::bind(lo, cfg).unwrap(),
+        CkDhtNode::bind(lo, cfg).unwrap(),
+        CkDhtNode::bind(lo, cfg).unwrap(),
     );
-    let dns = build_pubky_homeserver_dns(&owner_z32, &hs_z32, 3600, true).unwrap();
-    let pkt = SignedPacket::sign_dns(&sk, 1_780_000_000_000_000, dns.clone()).unwrap();
-    assert!(
-        n1.put_pkarr(&pkt, None, &[n2.local_addr(), n3.local_addr()])
-            .unwrap()
-            >= 1
-    );
+    let (a1, a2) = (ck1.local_addr(), ck2.local_addr());
     assert_eq!(
-        n3.get_pkarr(&owner_z32, &[n1.local_addr(), n2.local_addr()])
-            .unwrap()
-            .unwrap()
-            .homeserver_z32()
-            .as_deref(),
-        Some(hs_z32.as_str())
+        (ck2.bootstrap(&[a1]).unwrap(), ck1.bootstrap(&[a2]).unwrap()),
+        (1, 1)
     );
+    let mut up = UpstreamMainlineDht::builder()
+        .bootstrap(&[a1.to_string(), a2.to_string()])
+        .server()
+        .request_timeout(Duration::from_millis(600))
+        .build()
+        .unwrap();
+    let up_addr = *up.info().unwrap().local_addr().unwrap();
+    let _ = up.find_node(*up.info().unwrap().id());
+    let all = [a1, a2, up_addr];
 
-    let btih = "b7".repeat(32);
-    assert!(
-        n2.announce_peer(&btih, 52020, &[n1.local_addr(), n3.local_addr()])
-            .unwrap()
-            >= 1
-    );
-    assert!(n3
-        .get_peers(&btih, &[n1.local_addr(), n2.local_addr()])
+    let btih = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let ml_ih = MainlineId::from_bytes(btih_v2_to_dht_id(btih).unwrap()).unwrap();
+    assert!(cli.announce_peer(btih, 44_556, &[a1, a2]).unwrap() >= 1);
+    let up_peers: Vec<_> = up.get_peers(ml_ih).unwrap().flatten().collect();
+    assert!(up_peers.iter().any(|p| p.port() == 44_556));
+    up.announce_peer(ml_ih, Some(44_778)).unwrap();
+    assert!(cli
+        .get_peers(btih, &all)
         .unwrap()
         .iter()
-        .any(|p| p.port() == 52020));
+        .any(|p| p.port() == 44_778));
 
-    let stale = SignedPacket::sign_dns(&sk, 1_779_999_999_000_000, dns).unwrap();
-    let err = n1.put_pkarr(&stale, None, &[n2.local_addr(), n3.local_addr()]);
-    assert!(matches!(
-        err,
-        Err(DhtError::KrpcError { code: 302, .. }) | Err(DhtError::SequenceRollback { .. })
+    let seed = [0x42u8; 32];
+    let sk = SigningKey::from_bytes(&seed);
+    let pk32 = sk.verifying_key().to_bytes();
+    let pk_z32 = z32::encode(&pk32);
+    assert_eq!(pk_z32, ck_z32_encode(&pk32));
+
+    let (dns1, seq1) = (
+        pkarr_dns_wire("hs1.interop.example"),
+        1_797_773_400_000_000i64,
+    );
+    let item1 = UpstreamMutableItem::new(
+        SigningKey::from_bytes(&seed),
+        dns1.clone().into(),
+        seq1,
+        None,
+    );
+    up.put_mutable(item1).unwrap();
+    let rck = cli
+        .get_pkarr(&pk_z32, &all)
+        .unwrap()
+        .expect("resolve upstream PKARR");
+    assert_eq!((rck.timestamp_us, &rck.encoded_dns), (seq1 as u64, &dns1));
+    assert_eq!(
+        DnsPacket::parse(&rck.encoded_dns).unwrap().answers[0]
+            .name
+            .to_string(),
+        "_pubky"
+    );
+
+    let (dns2, seq2) = (
+        pkarr_dns_wire("hs2.interop.example"),
+        (seq1 as u64) + 5_000_000,
+    );
+    let pkt2 = CkSignedPacket::sign_dns(&sk, seq2, dns2.clone()).unwrap();
+    assert!(cli.put_pkarr(&pkt2, None, &all).unwrap() >= 2);
+    let got_up = up
+        .get_mutable(&pk32, None, None)
+        .unwrap()
+        .max_by_key(|m| *m.seq())
+        .unwrap();
+    assert_eq!(
+        (*got_up.seq(), got_up.value().as_ref()),
+        (seq2 as i64, dns2.as_slice())
+    );
+
+    let stale = UpstreamMutableItem::new(
+        SigningKey::from_bytes(&seed),
+        dns1.clone().into(),
+        seq1,
+        None,
+    );
+    assert!(format!("{:?}", up.put_mutable(stale).unwrap_err()).contains("302"));
+    assert_eq!(
+        cli.get_pkarr(&pk_z32, &all).unwrap().unwrap().timestamp_us,
+        seq2
+    );
+
+    let bad = krpc_put_forged(a1, pk32, seq2 + 10_000_000, dns1);
+    let code = bad.dict_get(b"e").unwrap().as_list().unwrap()[0].as_int();
+    assert_eq!((bad.get_str(b"y"), code), (Some("e"), Some(206)));
+    assert_eq!(
+        cli.get_pkarr(&pk_z32, &all).unwrap().unwrap().timestamp_us,
+        seq2
+    );
+    up.shutdown();
+}
+
+fn spawn_non_bep42_router(
+    refs: Vec<([u8; 20], SocketAddr)>,
+) -> (SocketAddr, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let addr = sock.local_addr().unwrap();
+    let mut bad_id = [0xEEu8; 20];
+    while is_valid_bep42_node_id(&bad_id, addr.ip()) {
+        bad_id[0] = bad_id[0].wrapping_add(1);
+    }
+    let mut nodes = Vec::with_capacity(refs.len() * 26);
+    for (nid, sa) in refs {
+        if let SocketAddr::V4(v4) = sa {
+            nodes.extend_from_slice(&nid);
+            nodes.extend_from_slice(&v4.ip().octets());
+            nodes.extend_from_slice(&v4.port().to_be_bytes());
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let sc = Arc::clone(&stop);
+    let h = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while !sc.load(Ordering::Relaxed) {
+            let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            let Ok(req) = ck_bdecode(&buf[..n]) else {
+                continue;
+            };
+            let Some(tx) = req.get_bytes(b"t") else {
+                continue;
+            };
+            let r = bdict([
+                ("id", BVal::bytes(bad_id)),
+                ("nodes", BVal::Bytes(nodes.clone())),
+            ]);
+            let resp = bdict([
+                ("r", r),
+                ("t", BVal::Bytes(tx.to_vec())),
+                ("y", BVal::str("r")),
+            ]);
+            let _ = sock.send_to(&ck_bencode(&resp), from);
+        }
+    });
+    (addr, stop, h)
+}
+
+#[test]
+fn bootstrap_non_bep42_router_refers_strict_bep42_swarm_nodes() {
+    let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let cfg = local_cfg(true);
+    let (swarm, c1, c2) = (
+        CkDhtNode::bind(lo, cfg).unwrap(),
+        CkDhtNode::bind(lo, cfg).unwrap(),
+        CkDhtNode::bind(lo, cfg).unwrap(),
+    );
+    assert!(is_valid_bep42_node_id(
+        &swarm.node_id(),
+        swarm.local_addr().ip()
     ));
-
-    let _ = (n1.shutdown(), n2.shutdown(), n3.shutdown());
+    let mut spoof = [0x11u8; 20];
+    while is_valid_bep42_node_id(&spoof, swarm.local_addr().ip()) {
+        spoof[0] = spoof[0].wrapping_add(1);
+    }
+    let (r1, s1, h1) = spawn_non_bep42_router(vec![
+        (spoof, "127.0.0.1:59999".parse().unwrap()),
+        (swarm.node_id(), swarm.local_addr()),
+    ]);
+    let (r2, s2, h2) = spawn_non_bep42_router(vec![(spoof, "127.0.0.1:59998".parse().unwrap())]);
+    assert_eq!(c1.bootstrap(&[r1]).unwrap(), 1);
+    assert!(matches!(
+        c1.find_node(c1.node_id(), &[r1]),
+        Err(DhtError::PolicyDenied(_))
+    ));
+    assert!(matches!(
+        c2.bootstrap(&[r2]),
+        Err(DhtError::PolicyDenied(_))
+    ));
+    s1.store(true, Ordering::Relaxed);
+    s2.store(true, Ordering::Relaxed);
+    let _ = (h1.join(), h2.join());
 }

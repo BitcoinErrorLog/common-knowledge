@@ -485,6 +485,21 @@ def validate_tok16_bytes(
     return {"byte_length": len(data), "token_count": token_count, "max_token_id": max_tok}
 
 
+def validate_jinja_template_bytes(data: bytes, max_bytes: int = MAX_SOURCE_FILE_BYTES) -> dict[str, int]:
+    """Validate bounded UTF-8 .jinja template bytes (no banned magic, polyglots, or NUL)."""
+    raw = bytes(data)
+    if len(raw) > min(max_bytes, MAX_SOURCE_FILE_BYTES):
+        raise ArtifactValidationError("jinja template exceeds 1 MiB cap")
+    reject_banned_magic_and_polyglots(raw)
+    if b"\x00" in raw:
+        raise ArtifactValidationError("NUL byte rejected in .jinja template")
+    try:
+        raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ArtifactValidationError(f"invalid UTF-8 in .jinja template: {exc}") from exc
+    return {"byte_length": len(raw)}
+
+
 def validate_archive_entry_paths(
     entries: Sequence[tuple[str, int]],
     allow_executables: bool = False,

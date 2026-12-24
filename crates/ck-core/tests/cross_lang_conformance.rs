@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared cross-language v1 conformance runner consuming `tests/conformance/v1_conformance_pack.json`.
+//! Shared cross-language v1 conformance runner consuming `tests/conformance/v1_conformance_pack.json`
+//! via production `ck_core` + `ck_fsm::fsm::stage2_validate_authorized_content`.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
+use std::{fs, path::PathBuf};
 
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
-use sha2::{Digest, Sha256};
-
 use ck_core::crypto::{
     decode_canonical_ed25519_sig, ed25519_verify_strict, record_canonical_blake3,
     verify_fetched_public_record, verify_publisher_authorization, z32_decode, ParentAuthContext,
@@ -19,12 +17,17 @@ use ck_core::paths::{
     validate_relative_path,
 };
 use ck_core::spdx::{evaluate_spdx, LicenseCategory};
-use ck_core::validators::{validate_gguf_bytes, validate_safetensors_bytes, validate_tok16_bytes};
+use ck_core::validators::{
+    validate_artifact_file_with_role, validate_gguf_bytes, validate_jinja_template_bytes,
+    validate_safetensors_bytes, validate_tok16_bytes, MAX_SOURCE_FILE_BYTES,
+};
+use ck_fsm::fsm::stage2_validate_authorized_content;
+use sha2::{Digest, Sha256};
 
 fn pack() -> JsonValue {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/conformance/v1_conformance_pack.json");
-    parse_strict_ijson(&fs::read(p).expect("read pack")).expect("parse pack")
+    parse_strict_ijson(&fs::read(p).unwrap()).unwrap()
 }
 fn s<'a>(v: &'a JsonValue, k: &str) -> &'a str {
     v.get(k).and_then(JsonValue::as_str).unwrap()
@@ -32,110 +35,69 @@ fn s<'a>(v: &'a JsonValue, k: &str) -> &'a str {
 fn arr<'a>(v: &'a JsonValue, k: &str) -> &'a [JsonValue] {
     v.get(k).unwrap().as_array().unwrap()
 }
+fn u64f(v: &JsonValue, k: &str) -> u64 {
+    v.get(k).unwrap().as_u64().unwrap()
+}
 fn spdx_cat(name: &str) -> LicenseCategory {
     match name {
         "first_party" => LicenseCategory::FirstParty,
         "third_party_code" => LicenseCategory::ThirdPartyCode,
         "dataset_and_base_weights" => LicenseCategory::DatasetAndBaseWeights,
-        other => panic!("unknown SPDX category: {other}"),
+        o => panic!("unknown SPDX category: {o}"),
     }
 }
-
-fn validate_record_spdx_fields(rec: &JsonValue) -> Result<(), String> {
-    match s(rec, "schema_version") {
-        "common-knowledge.project.v1" => {
-            let lp = rec.get("license_policy").ok_or("missing license_policy")?;
-            evaluate_spdx(
-                s(lp, "first_party_code_and_weights_spdx"),
-                LicenseCategory::FirstParty,
-                None,
-            )
-            .map_err(|e| e.message)?;
-            for item in arr(lp, "third_party_code_spdx") {
-                evaluate_spdx(
-                    item.as_str().unwrap(),
-                    LicenseCategory::ThirdPartyCode,
-                    None,
-                )
-                .map_err(|e| e.message)?;
-            }
-            for item in arr(lp, "dataset_and_base_weights_spdx") {
-                let expr = item.as_str().unwrap();
-                let prov = match expr {
-                    "CC0-1.0" | "Unlicense" => Some("cc0_dedication"),
-                    "PDM-1.0" => Some("pdm_1_0"),
-                    _ => None,
-                };
-                evaluate_spdx(expr, LicenseCategory::DatasetAndBaseWeights, prov)
-                    .map_err(|e| e.message)?;
-            }
-        }
-        "common-knowledge.dataset.v1" => {
-            let prov = rec
-                .get("public_domain_provenance")
-                .and_then(JsonValue::as_str);
-            evaluate_spdx(
-                s(rec, "aggregate_license_spdx"),
-                LicenseCategory::DatasetAndBaseWeights,
-                prov,
-            )
-            .map_err(|e| e.message)?;
-        }
-        "common-knowledge.experiment.v1"
-        | "common-knowledge.checkpoint.v1"
-        | "common-knowledge.contribution.v1"
-        | "common-knowledge.release.v1"
-        | "common-knowledge.fork.v1" => {
-            evaluate_spdx(s(rec, "license_spdx"), LicenseCategory::FirstParty, None)
-                .map_err(|e| e.message)?;
-        }
-        "common-knowledge.attestation.v1" => {}
-        other => return Err(format!("unexpected schema {other}")),
-    }
-    Ok(())
+fn sig_pre(rec: &JsonValue, path: &str) -> Vec<u8> {
+    let jcs = canonicalize_jcs(&rec.without_key("signature").unwrap()).unwrap();
+    [ck_core::RECORD_SIG_DOMAIN, path.as_bytes(), b"\0", &jcs].concat()
+}
+fn strict_sig(rec: &JsonValue, author: &str, pre: &[u8]) -> Result<(), String> {
+    let pk: [u8; 32] = z32_decode(author, 32).unwrap().try_into().unwrap();
+    let sig = decode_canonical_ed25519_sig(s(rec.get("signature").unwrap(), "sig")).unwrap();
+    ed25519_verify_strict(&pk, &sig, pre).map_err(|e| e.0)
+}
+fn check_auth(rec: &JsonValue, proj: &JsonValue, exp: &JsonValue, now: u64) -> Result<(), String> {
+    let ctx = ParentAuthContext::default();
+    verify_publisher_authorization(rec, proj, Some(exp), None, false, Some(now), ctx)
+        .map_err(|e| e.0)
 }
 
 #[test]
-fn positive_eight_v1_records_jcs_ed25519_paths_and_spdx() {
+fn positive_eight_v1_records_jcs_schema_ed25519_paths_and_spdx() {
     let root = pack();
-    let now_us = root.get("now_unix_us").unwrap().as_u64().unwrap();
-    let pos = arr(&root, "positive_records");
+    let (now, pos) = (u64f(&root, "now_unix_us"), arr(&root, "positive_records"));
     assert_eq!(pos.len(), 8);
-
-    let (mut seen, mut by_kind) = (HashSet::new(), HashMap::new());
-    for entry in pos {
-        let (kind, rec, path, author) = (
-            s(entry, "kind"),
-            entry.get("record").unwrap(),
-            s(entry, "canonical_path"),
-            s(entry, "author_pubkey"),
+    let (mut seen, mut by_k) = (HashSet::new(), HashMap::new());
+    for e in pos {
+        let (id, kind, path, au) = (
+            s(e, "id"),
+            s(e, "kind"),
+            s(e, "canonical_path"),
+            s(e, "author_pubkey"),
         );
+        let rec = e.get("record").unwrap();
         seen.insert(kind);
-        by_kind.insert(kind, rec.clone());
-        let uri = build_common_knowledge_uri(author, path).unwrap();
+        by_k.insert(kind, rec.clone());
+        let uri = build_common_knowledge_uri(au, path).unwrap();
         parse_canonical_storage_path(path).unwrap();
-
+        stage2_validate_authorized_content(rec, None).unwrap_or_else(|m| panic!("{id}: {m}"));
         let jcs = canonicalize_jcs(&rec.without_key("signature").unwrap()).unwrap();
         assert_eq!(
             blake3::hash(&jcs).to_hex().as_str(),
-            s(entry, "expected_payload_blake3")
+            s(e, "expected_payload_blake3")
         );
-        let pre = [ck_core::RECORD_SIG_DOMAIN, path.as_bytes(), b"\0", &jcs].concat();
+        let pre = sig_pre(rec, path);
         assert_eq!(
             hex::encode(Sha256::digest(&pre)),
-            s(entry, "expected_preimage_sha256")
+            s(e, "expected_preimage_sha256")
         );
-
-        let rec_b3 = verify_fetched_public_record(rec, &uri, Some(now_us)).unwrap();
-        assert_eq!(rec_b3, s(entry, "expected_record_blake3"));
-        assert_eq!(record_canonical_blake3(rec).unwrap(), rec_b3);
-
-        let pk: [u8; 32] = z32_decode(author, 32).unwrap().try_into().unwrap();
-        let sig = decode_canonical_ed25519_sig(s(rec.get("signature").unwrap(), "sig")).unwrap();
-        ed25519_verify_strict(&pk, &sig, &pre).unwrap();
-        validate_record_spdx_fields(rec).unwrap();
+        let rb3 = verify_fetched_public_record(rec, &uri, Some(now)).unwrap();
+        assert_eq!(
+            (rb3.as_str(), record_canonical_blake3(rec).unwrap()),
+            (s(e, "expected_record_blake3"), rb3.clone())
+        );
+        strict_sig(rec, au, &pre).unwrap();
     }
-    for req in [
+    let reqs = [
         "project",
         "experiment",
         "dataset",
@@ -144,57 +106,36 @@ fn positive_eight_v1_records_jcs_ed25519_paths_and_spdx() {
         "attestation",
         "release",
         "fork",
-    ] {
-        assert!(seen.contains(req), "missing schema {req}");
-    }
-    verify_publisher_authorization(
-        &by_kind["checkpoint"],
-        &by_kind["project"],
-        Some(&by_kind["experiment"]),
-        None,
-        false,
-        Some(now_us),
-        ParentAuthContext::default(),
+    ];
+    assert!(reqs.iter().all(|k| seen.contains(k)));
+    check_auth(
+        &by_k["checkpoint"],
+        &by_k["project"],
+        &by_k["experiment"],
+        now,
     )
     .unwrap();
-    verify_publisher_authorization(
-        &by_kind["release"],
-        &by_kind["project"],
-        Some(&by_kind["experiment"]),
-        None,
-        false,
-        Some(now_us),
-        ParentAuthContext::default(),
-    )
-    .unwrap();
+    check_auth(&by_k["release"], &by_k["project"], &by_k["experiment"], now).unwrap();
 }
 
 #[test]
 fn path_buckets_and_ol9_spdx_matrix() {
     let root = pack();
-    let buckets = root.get("path_bucket_vectors").unwrap();
-    for sb in arr(buckets, "step_buckets") {
-        assert_eq!(
-            step_bucket(sb.get("step").unwrap().as_u64().unwrap()).unwrap(),
-            s(sb, "expected")
-        );
+    let (bk, sp) = (
+        root.get("path_bucket_vectors").unwrap(),
+        root.get("spdx_vectors").unwrap(),
+    );
+    for sb in arr(bk, "step_buckets") {
+        assert_eq!(step_bucket(u64f(sb, "step")).unwrap(), s(sb, "expected"));
     }
-    for db in arr(buckets, "day_buckets") {
-        assert_eq!(
-            day_bucket(db.get("unix_us").unwrap().as_u64().unwrap()),
-            s(db, "expected")
-        );
+    for db in arr(bk, "day_buckets") {
+        assert_eq!(day_bucket(u64f(db, "unix_us")), s(db, "expected"));
     }
-    let spdx = root.get("spdx_vectors").unwrap();
-    for v in arr(spdx, "valid") {
-        evaluate_spdx(
-            s(v, "expr"),
-            spdx_cat(s(v, "category")),
-            v.get("provenance").and_then(JsonValue::as_str),
-        )
-        .unwrap();
+    for v in arr(sp, "valid") {
+        let pv = v.get("provenance").and_then(JsonValue::as_str);
+        evaluate_spdx(s(v, "expr"), spdx_cat(s(v, "category")), pv).unwrap();
     }
-    for v in arr(spdx, "invalid") {
+    for v in arr(sp, "invalid") {
         assert!(
             evaluate_spdx(s(v, "expr"), spdx_cat(s(v, "category")), None).is_err(),
             "{}",
@@ -206,88 +147,97 @@ fn path_buckets_and_ol9_spdx_matrix() {
 #[test]
 fn adversarial_records_and_binary_artifacts_fail_closed() {
     let root = pack();
-    let now_us = root.get("now_unix_us").unwrap().as_u64().unwrap();
-    let pos_project = arr(&root, "positive_records")
+    let now = u64f(&root, "now_unix_us");
+    let proj = arr(&root, "positive_records")
         .iter()
         .find(|e| s(e, "kind") == "project")
         .unwrap()
         .get("record")
         .unwrap();
-
     for v in arr(&root, "adversarial_record_vectors") {
-        let (id, fc, rec, path) = (
-            s(v, "id"),
-            s(v, "failure_class"),
-            v.get("record").unwrap(),
-            s(v, "canonical_path"),
-        );
-        let uri = build_common_knowledge_uri(s(rec, "author_pubkey"), path).unwrap();
+        let (id, fc, path) = (s(v, "id"), s(v, "failure_class"), s(v, "canonical_path"));
+        let rec = v.get("record").unwrap();
+        let au = s(rec, "author_pubkey");
+        let uri = build_common_knowledge_uri(au, path).unwrap();
         match fc {
-            "signature_preimage_path_mismatch" => {
-                assert!(
-                    verify_fetched_public_record(rec, &uri, Some(now_us)).is_err(),
-                    "{id}"
-                );
-            }
+            "signature_preimage_path_mismatch" => assert!(
+                verify_fetched_public_record(rec, &uri, Some(now)).is_err(),
+                "{id}"
+            ),
             "ed25519_non_canonical_s" | "ed25519_small_order_point" => {
-                let pk: [u8; 32] = z32_decode(s(rec, "author_pubkey"), 32)
-                    .unwrap()
-                    .try_into()
-                    .unwrap();
-                let sig =
-                    decode_canonical_ed25519_sig(s(rec.get("signature").unwrap(), "sig")).unwrap();
-                let jcs = canonicalize_jcs(&rec.without_key("signature").unwrap()).unwrap();
-                let pre = [ck_core::RECORD_SIG_DOMAIN, path.as_bytes(), b"\0", &jcs].concat();
-                assert!(ed25519_verify_strict(&pk, &sig, &pre).is_err(), "{id}");
+                assert!(strict_sig(rec, au, &sig_pre(rec, path)).is_err(), "{id}");
                 assert!(
-                    verify_fetched_public_record(rec, &uri, Some(now_us)).is_err(),
+                    verify_fetched_public_record(rec, &uri, Some(now)).is_err(),
                     "{id}"
                 );
             }
-            "ol9_forbidden_spdx" => assert!(validate_record_spdx_fields(rec).is_err(), "{id}"),
+            "ol9_forbidden_spdx" | "schema_invalid" | "attestation_semantics" => {
+                assert!(
+                    stage2_validate_authorized_content(rec, None).is_err(),
+                    "{id}"
+                );
+            }
             "publisher_authorization_mismatch" => {
-                let bound = v
+                let bnd = v
                     .get("parent_context")
                     .unwrap()
                     .get("bound_checkpoint")
                     .unwrap();
-                assert_ne!(s(rec, "author_pubkey"), s(pos_project, "author_pubkey"));
-                assert!(
-                    verify_publisher_authorization(
-                        bound,
-                        pos_project,
-                        Some(rec),
-                        None,
-                        false,
-                        Some(now_us),
-                        ParentAuthContext::default()
-                    )
-                    .is_err(),
-                    "{id}"
-                );
+                assert_ne!(au, s(proj, "author_pubkey"));
+                assert!(check_auth(bnd, proj, rec, now).is_err(), "{id}");
             }
             "banned_artifact_extension" => {
                 let rel = s(&arr(rec, "files")[0], "relative_path");
-                assert!(validate_relative_path(rel, true).is_err(), "{id}");
+                assert!(
+                    stage2_validate_authorized_content(rec, None).is_err()
+                        && validate_relative_path(rel, true).is_err(),
+                    "{id}"
+                );
             }
-            other => panic!("unhandled failure_class: {other}"),
+            o => panic!("unhandled failure_class: {o}"),
         }
     }
-
+    let td = std::env::temp_dir().join(format!("ck-jinja-conf-{}", std::process::id()));
+    fs::create_dir_all(&td).unwrap();
     for bv in arr(&root, "binary_artifact_vectors") {
         let raw = B64_STD.decode(s(bv, "payload_b64")).unwrap();
-        let expect_valid = matches!(bv.get("expect_valid"), Some(JsonValue::Bool(true)));
         let ok = match s(bv, "format") {
             "safetensors" => validate_safetensors_bytes(&raw).is_ok(),
             "gguf" => validate_gguf_bytes(&raw, true, false).is_ok(),
-            "tok16" => validate_tok16_bytes(
-                &raw,
-                bv.get("vocab_size").unwrap().as_u64().unwrap() as u32,
-                None,
-            )
-            .is_ok(),
-            other => panic!("unknown format {other}"),
+            "tok16" => validate_tok16_bytes(&raw, u64f(bv, "vocab_size") as u32, None).is_ok(),
+            "jinja" => {
+                let fp = td.join(format!("{}.jinja", s(bv, "id")));
+                fs::write(&fp, &raw).unwrap();
+                let r1 = validate_jinja_template_bytes(&raw).is_ok();
+                let r2 = validate_artifact_file_with_role(
+                    &fp,
+                    "config/qwen3-ck-v1-nothink.jinja",
+                    raw.len() as u64,
+                    Some("documentation_bundle"),
+                )
+                .is_ok();
+                assert_eq!(r1, r2, "{}", s(bv, "id"));
+                r1
+            }
+            o => panic!("unknown format {o}"),
         };
-        assert_eq!(ok, expect_valid, "{}", s(bv, "id"));
+        assert_eq!(
+            ok,
+            matches!(bv.get("expect_valid"), Some(JsonValue::Bool(true))),
+            "{}",
+            s(bv, "id")
+        );
     }
+    let big = vec![b'a'; MAX_SOURCE_FILE_BYTES + 1];
+    let big_p = td.join("oversized.jinja");
+    fs::write(&big_p, &big).unwrap();
+    assert!(validate_jinja_template_bytes(&big).is_err());
+    assert!(validate_artifact_file_with_role(
+        &big_p,
+        "config/qwen3-ck-v1-nothink.jinja",
+        big.len() as u64,
+        Some("documentation_bundle")
+    )
+    .is_err());
+    let _ = fs::remove_dir_all(&td);
 }
