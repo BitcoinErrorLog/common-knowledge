@@ -76,7 +76,7 @@ See [`docs/VERIFY.md`](docs/VERIFY.md) for the standalone CLI verification comma
 ```bash
 # 0. Set up a lightweight Python environment for offline verification (no GPU or PyTorch required)
 python3 -m venv .venv && . .venv/bin/activate
-pip install pytest blake3 cryptography jsonschema
+pip install pytest blake3 cryptography jsonschema numpy ijson
 
 # 1. Verify all signed proof packs and 7/7 disconnect-drill receipts offline
 PYTHONPATH=python pytest -q tests/test_published_proof_manifests.py
