@@ -665,16 +665,18 @@ pub fn evaluate_attestation_quorum(
 }
 
 fn is_valid_homeserver_domain(dom: &str) -> bool {
-    let d = dom.trim();
-    if is_pk(d) {
+    if dom != dom.trim() {
+        return false;
+    }
+    if is_pk(dom) {
         return true;
     }
-    !d.is_empty()
-        && d.len() <= 253
-        && d.contains('.')
-        && !d.starts_with('.')
-        && !d.ends_with('.')
-        && d.split('.').all(|l| {
+    !dom.is_empty()
+        && dom.len() <= 253
+        && dom.contains('.')
+        && !dom.starts_with('.')
+        && !dom.ends_with('.')
+        && dom.split('.').all(|l| {
             (1..=63).contains(&l.len())
                 && !l.starts_with('-')
                 && !l.ends_with('-')
@@ -1661,6 +1663,7 @@ impl CredibleExitFsm {
             &name,
             &self.state,
             self.allowance_ended,
+            self.wal_id.is_some(),
         )?;
         self.state = anc.state.clone();
         self.allowance_ended = anc.allowance_ended || state_implies_allowance_ended(&anc.state);
@@ -1680,6 +1683,7 @@ impl CredibleExitFsm {
             &name,
             &next.state,
             next.allowance_ended,
+            self.wal_id.is_some(),
         )?;
         let eff_ae = anc.allowance_ended || state_implies_allowance_ended(&anc.state);
         let safe_act = sanitize_actions_for_state(act, &anc.state, eff_ae);
@@ -1715,7 +1719,12 @@ impl CredibleExitFsm {
         next.validate()?;
         let anc = match opened_wal {
             Some((dir, name, wid)) => {
-                let a = LocalStateWal::reauthorize_allowance_in_dir(&dir, &name, &next)?;
+                let a = LocalStateWal::reauthorize_allowance_in_dir(
+                    &dir,
+                    &name,
+                    &next,
+                    self.wal_id.is_some(),
+                )?;
                 self.wal_id = Some(wid);
                 Some(a)
             }
@@ -2001,17 +2010,22 @@ impl LocalStateWal {
         allowance_ended: bool,
     ) -> Res<WalAnchor> {
         let (dir, name, _) = self.open_verified(true)?;
-        Self::commit_with_allowance_in_dir(&dir, &name, st, allowance_ended)
+        Self::commit_with_allowance_in_dir(&dir, &name, st, allowance_ended, false)
     }
     fn commit_with_allowance_in_dir(
         dir: &VerifiedDir,
         name: &CStr,
         st: &PrivateFsmState,
         allowance_ended: bool,
+        require_existing: bool,
     ) -> Res<WalAnchor> {
         let _lk = acquire_dir_lock(dir, name)?;
         st.validate()?;
         let (st_b3, cur) = (Self::state_hash(st)?, Self::load_in_dir(dir, name)?);
+        chk!(
+            !require_existing || cur.is_some(),
+            RollbackDetected("bound WAL file missing".into())
+        );
         let prev_ae = cur.as_ref().is_some_and(|a| a.allowance_ended);
         let mut eff = st.clone();
         if let Some(ref an) = cur {
@@ -2077,12 +2091,13 @@ impl LocalStateWal {
     }
     pub fn reauthorize_allowance(&self, st: &PrivateFsmState) -> Res<WalAnchor> {
         let (dir, name, _) = self.open_verified(true)?;
-        Self::reauthorize_allowance_in_dir(&dir, &name, st)
+        Self::reauthorize_allowance_in_dir(&dir, &name, st, false)
     }
     fn reauthorize_allowance_in_dir(
         dir: &VerifiedDir,
         name: &CStr,
         st: &PrivateFsmState,
+        require_existing: bool,
     ) -> Res<WalAnchor> {
         let _lk = acquire_dir_lock(dir, name)?;
         st.validate()?;
@@ -2093,6 +2108,10 @@ impl LocalStateWal {
             RollbackDetected("cannot reauthorize allowance".into())
         );
         let (state_blake3, cur) = (Self::state_hash(st)?, Self::load_in_dir(dir, name)?);
+        chk!(
+            !require_existing || cur.is_some(),
+            RollbackDetected("bound WAL file missing".into())
+        );
         if let Some(ref an) = cur {
             Self::check_tip(an, st, &state_blake3)?;
         }
@@ -2232,6 +2251,10 @@ mod tests {
 
         assert!(!is_valid_homeserver_domain(""));
         assert!(!is_valid_homeserver_domain("localhost"));
+        assert!(!is_valid_homeserver_domain(" hs1.example.org"));
+        assert!(!is_valid_homeserver_domain("hs1.example.org "));
+        assert!(!is_valid_homeserver_domain(&format!(" {hs_z32}")));
+        assert!(!is_valid_homeserver_domain(&format!("{hs_z32}\n")));
         assert!(!is_valid_homeserver_domain(".leading.org"));
         assert!(!is_valid_homeserver_domain("trailing.org."));
         assert!(!is_valid_homeserver_domain(&hs_z32.to_ascii_uppercase()));
@@ -2296,7 +2319,8 @@ mod tests {
         st1.state_seq += 1;
         st1.prev_state_blake3 = Some(a0.state_blake3().to_owned());
         st1.updated_at += 1_000;
-        let a1 = LocalStateWal::commit_with_allowance_in_dir(&dir, &name, &st1, true).unwrap();
+        let a1 =
+            LocalStateWal::commit_with_allowance_in_dir(&dir, &name, &st1, true, true).unwrap();
         assert!(a1.allowance_ended());
 
         let mut st2 = a1.state().clone();
@@ -2304,7 +2328,7 @@ mod tests {
         st2.prev_state_blake3 = Some(a1.state_blake3().to_owned());
         st2.allowance_end_deadline_unix_ms = None;
         st2.updated_at += 1_000;
-        let a2 = LocalStateWal::reauthorize_allowance_in_dir(&dir, &name, &st2).unwrap();
+        let a2 = LocalStateWal::reauthorize_allowance_in_dir(&dir, &name, &st2, true).unwrap();
         assert!(!a2.allowance_ended());
 
         // Attacker directory was never touched; original moved_dir holds the committed WAL tip.

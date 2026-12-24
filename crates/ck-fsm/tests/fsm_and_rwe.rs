@@ -1588,6 +1588,27 @@ fn tick_checkpoint_progression_emergency_grace_and_zero_delay_pause() {
         fsm_a.reauthorize_allowance(bms + 5_000, Some(&wal_other)),
         Err(FsmError::RollbackDetected(_))
     ));
+    // Unlinking a bound WAL file inside its intact parent dir MUST fail closed on commit, tick, and reauth
+    // without recreating the WAL file from stale in-memory state.
+    let wal_unlink = LocalStateWal(td.join("wal_unlink_leaf"));
+    let mut fsm_unlink = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
+    fsm_unlink.commit_to_wal(&wal_unlink).unwrap();
+    assert!(wal_unlink.0.is_file());
+    fs::remove_file(&wal_unlink.0).unwrap();
+    assert!(!wal_unlink.0.exists());
+    assert!(matches!(
+        fsm_unlink.commit_to_wal(&wal_unlink),
+        Err(FsmError::RollbackDetected(_))
+    ));
+    assert!(matches!(
+        fsm_unlink.tick_and_commit(&hi_tick(bms + 5_000), &wal_unlink),
+        Err(FsmError::RollbackDetected(_))
+    ));
+    assert!(matches!(
+        fsm_unlink.reauthorize_allowance(bms + 5_000, Some(&wal_unlink)),
+        Err(FsmError::RollbackDetected(_))
+    ));
+    assert!(!wal_unlink.0.exists());
     // Stale anchor fails from_anchor once WAL advances past it.
     let mut fsm_stale = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
     wal_coh.commit_with_allowance(&st0, true).unwrap();
@@ -2042,23 +2063,28 @@ fn grant_revocation_fail_closed_and_replay_cache_expiry_pruning() {
         "sessions": {}
     });
     fs::write(&legacy_path, legacy_json.to_string()).unwrap();
-    // Replaying the legacy-tracked approval fails even after its original expiry window (sticky retention).
+    // Replaying the legacy-tracked approval fails while still within its validity window (t0 + 2020 < t0 + 2600).
     assert!(
         GrantAuthRuntime::with_state_file(&legacy_path, false, |rt| {
             rt.open_approval(&w3, &rx_sk, (&uz, cid, &cz), (t0 + 2_020, true))
         })
         .is_err()
     );
-    // Accepting a fresh approval succeeds and persists upgraded JSON maps on disk.
-    let w4 = seal_grant_approval_v1(&usk, &cz, &rx_pk, (g5, cid), (t0 + 2_000, 600, true)).unwrap();
+    // Advancing past w3's original expiry window (t0 + 3010 > t0 + 2600) accepts a fresh approval,
+    // persists upgraded JSON maps, and retains both legacy entries at u64::MAX without pruning them.
+    let w4 = seal_grant_approval_v1(&usk, &cz, &rx_pk, (g5, cid), (t0 + 3_000, 600, true)).unwrap();
     GrantAuthRuntime::with_state_file(&legacy_path, false, |rt| {
-        rt.open_approval(&w4, &rx_sk, (&uz, cid, &cz), (t0 + 2_020, true))
+        rt.open_approval(&w4, &rx_sk, (&uz, cid, &cz), (t0 + 3_010, true))
     })
     .unwrap();
     let upgraded: serde_json::Value =
         serde_json::from_slice(&fs::read(&legacy_path).unwrap()).unwrap();
     assert!(upgraded["seen_approvals"].is_object());
     assert!(upgraded["pop_jtis"].is_object());
+    assert_eq!(
+        upgraded["seen_approvals"][&vga3.jti].as_u64(),
+        Some(u64::MAX)
+    );
     assert_eq!(
         upgraded["pop_jtis"]["legacy-pop-jti-sticky"].as_u64(),
         Some(u64::MAX)

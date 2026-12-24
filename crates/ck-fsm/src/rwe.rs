@@ -993,6 +993,17 @@ mod tests {
         });
         assert!(serde_json::from_value::<GrantAuthRuntime>(over_json).is_err());
 
+        let over_map: serde_json::Map<String, serde_json::Value> = (0..=MAX_GRANT_TRACKED)
+            .map(|i| (format!("id-{i}"), serde_json::Value::from(1_800_000_000u64)))
+            .collect();
+        let over_map_json = serde_json::json!({
+            "seen_approvals": {},
+            "revoked": [],
+            "pop_jtis": over_map,
+            "sessions": {}
+        });
+        assert!(serde_json::from_value::<GrantAuthRuntime>(over_map_json).is_err());
+
         // Non-array / non-map value fails closed.
         let bad_type = serde_json::json!({
             "seen_approvals": "not-an-array-or-map",
