@@ -72,13 +72,26 @@ function checkFiniteFloats(dt, data, s, e) {
   else if (dt === "F8_E5M2" || dt === "F8_E4M3") { const m = dt === "F8_E5M2" ? 0x7c : 0x7f; for (let i = s; i < e; i++) ensure((data[i] & m) !== m, `non-finite ${dt}`); }
 }
 
+function assertExactIntHeaderTokens(src) {
+  for (let i = 0; i < src.length; ) {
+    const c = src.charCodeAt(i);
+    if (c === 34) { i++; while (i < src.length) { const q = src.charCodeAt(i++); if (q === 92) i++; else if (q === 34) break; } }
+    else if ((c >= 48 && c <= 57) || c === 45) {
+      const s = i; while (i < src.length && /[0-9eE.+\-]/.test(src[i])) i++;
+      const tok = src.slice(s, i);
+      ensure(/^(?:0|[1-9][0-9]*)$/.test(tok) && BigInt(tok) <= 9007199254740991n, `non-integer safetensors token '${tok}'`);
+    } else i++;
+  }
+}
+
 export function validateSafetensorsBytes(input, maxHeaderBytes = SAFETENSORS_HEADER_HARD_CAP) {
   const data = toBytes(input); rejectBannedMagicAndPolyglots(data); ensure(data.length >= 10, "safetensors too short");
   const hlenBig = new DataView(data.buffer, data.byteOffset, data.byteLength).getBigUint64(0, true);
   const cap = BigInt(Math.min(maxHeaderBytes, SAFETENSORS_HEADER_HARD_CAP));
   ensure(hlenBig >= 2n && hlenBig <= cap && 8n + hlenBig <= BigInt(data.length), "invalid safetensors header_len");
-  const headerLen = Number(hlenBig);
-  let header; try { header = parseStrictIJson(data.subarray(8, 8 + headerLen)); } catch (e) { fail(`invalid header: ${e.message}`); }
+  const headerLen = Number(hlenBig), headerSlice = data.subarray(8, 8 + headerLen);
+  let header; try { header = parseStrictIJson(headerSlice); } catch (e) { fail(`invalid header: ${e.message}`); }
+  assertExactIntHeaderTokens(UTF8_STRICT.decode(headerSlice));
   ensure(header && typeof header === "object" && !Array.isArray(header) && maxDepth(header, 4) <= 4, "invalid header obj/depth");
   const dataBase = 8 + headerLen, dataLen = data.length - dataBase, intervals = []; let tensorCount = 0;
   for (const [k, v] of Object.entries(header)) {

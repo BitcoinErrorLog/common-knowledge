@@ -1,65 +1,41 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared cross-language v1 conformance runner consuming tests/conformance/v1_conformance_pack.json."""
-
 from __future__ import annotations
-
 import base64, hashlib, json
 from pathlib import Path
 from typing import Any
-
 import blake3, pytest
-
 from ck_core.contract_gen import build_schema_registry, make_ecma_validator
-from ck_core.crypto import (
-    CryptoContractError, RECORD_SIG_DOMAIN, decode_canonical_ed25519_sig, ed25519_verify_strict,
-    record_canonical_blake3, verify_fetched_public_record, verify_publisher_authorization, z32_decode,
-)
+from ck_core.crypto import CryptoContractError, RECORD_SIG_DOMAIN, decode_canonical_ed25519_sig, ed25519_verify_strict, record_canonical_blake3, verify_fetched_public_record, verify_publisher_authorization, z32_decode
 from ck_core.jcs import canonicalize_jcs
 from ck_core.paths import PathContractError, day_bucket, parse_canonical_storage_path, step_bucket, validate_relative_path
 from ck_core.spdx import SpdxError, evaluate_spdx
-from ck_core.validators import (
-    ArtifactValidationError, MAX_SOURCE_FILE_BYTES, validate_gguf_bytes,
-    validate_jinja_template_bytes, validate_safetensors_bytes, validate_tok16_bytes,
-)
-
+from ck_core.validators import ArtifactValidationError, MAX_SOURCE_FILE_BYTES, validate_gguf_bytes, validate_jinja_template_bytes, validate_safetensors_bytes, validate_tok16_bytes
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACK_PATH = REPO_ROOT / "tests" / "conformance" / "v1_conformance_pack.json"
-
-
 def _load_pack() -> dict[str, Any]: return json.loads(PACK_PATH.read_text(encoding="utf-8"))
-
-
 def _build_validators() -> tuple[dict[str, Any], Any, dict[str, str]]:
     schemas = {p.name: json.loads(p.read_text(encoding="utf-8")) for p in sorted((REPO_ROOT / "schemas" / "v1").glob("*.schema.json"))}
     return schemas, build_schema_registry(schemas), {f"common-knowledge.{k}.v1": f"common-knowledge.{k}.v1.schema.json" for k in ("project", "experiment", "dataset", "contribution", "checkpoint", "attestation", "release", "fork")}
-
-
 def _validate_record_semantics(rec: dict[str, Any]) -> None:
     sv = rec["schema_version"]
     if sv == "common-knowledge.project.v1":
-        lp = rec["license_policy"]
-        evaluate_spdx(lp["first_party_code_and_weights_spdx"], "first_party")
+        lp = rec["license_policy"]; evaluate_spdx(lp["first_party_code_and_weights_spdx"], "first_party")
         for x in lp["third_party_code_spdx"]: evaluate_spdx(x, "third_party_code")
-        for x in lp["dataset_and_base_weights_spdx"]:
-            evaluate_spdx(x, "dataset_and_base_weights", public_domain_provenance="cc0_dedication" if x in ("CC0-1.0", "Unlicense") else ("pdm_1_0" if x == "PDM-1.0" else None))
+        for x in lp["dataset_and_base_weights_spdx"]: evaluate_spdx(x, "dataset_and_base_weights", public_domain_provenance="cc0_dedication" if x in ("CC0-1.0", "Unlicense") else ("pdm_1_0" if x == "PDM-1.0" else None))
     elif sv == "common-knowledge.dataset.v1":
         evaluate_spdx(rec["aggregate_license_spdx"], "dataset_and_base_weights", public_domain_provenance=rec.get("public_domain_provenance"))
         evaluate_spdx(rec["tokenizer"]["license_spdx"], "dataset_and_base_weights")
-        for sh in rec["shards"]:
-            pv = sh["provenance"]; evaluate_spdx(pv["license_spdx"], "dataset_and_base_weights", public_domain_provenance=pv.get("public_domain_provenance"))
+        for sh in rec["shards"]: pv = sh["provenance"]; evaluate_spdx(pv["license_spdx"], "dataset_and_base_weights", public_domain_provenance=pv.get("public_domain_provenance"))
     elif sv == "common-knowledge.attestation.v1":
         checks, ct = rec["checks"], rec["checks"]["continuation_test"]
         if rec["verdict"] == "pass":
             for k in ("publisher_authorized", "spdx_transitive_clean", "sbom_verified", "zero_pickle_verified", "bundle_hashes_verified", "state_roles_complete"):
                 if checks.get(k) is not True: raise SpdxError(f"checks.{k} must be True")
             for sch in ("btih-v2", "https"):
-                if not any(l.get("scheme") == sch and l.get("reachable") is True and isinstance(l.get("bytes_verified"), int) and l["bytes_verified"] >= 1 for l in checks.get("locators_verified", [])):
-                    raise SpdxError(f"missing reachable {sch}")
+                if not any(l.get("scheme") == sch and l.get("reachable") is True and isinstance(l.get("bytes_verified"), int) and l["bytes_verified"] >= 1 for l in checks.get("locators_verified", [])): raise SpdxError(f"missing reachable {sch}")
             if not (ct.get("executed") is True and ct.get("passed") is True): raise SpdxError("continuation_test must pass")
-    else:
-        evaluate_spdx(rec["license_spdx"], "first_party")
-
-
+    else: evaluate_spdx(rec["license_spdx"], "first_party")
 def test_positive_eight_v1_records_jcs_schema_ed25519_and_spdx() -> None:
     pack = _load_pack(); now_us, pos = int(pack["now_unix_us"]), pack["positive_records"]
     assert len(pos) == 8; schemas, reg, by_sv = _build_validators(); by_kind: dict[str, dict[str, Any]] = {}
@@ -67,15 +43,12 @@ def test_positive_eight_v1_records_jcs_schema_ed25519_and_spdx() -> None:
         rec, path, author = entry["record"], entry["canonical_path"], entry["author_pubkey"]
         by_kind[entry["kind"]] = rec; uri = f"pubky://{author}{path}"
         parse_canonical_storage_path(path); make_ecma_validator(schemas[by_sv[rec["schema_version"]]], reg).validate(rec); _validate_record_semantics(rec)
-        jcs_b = canonicalize_jcs({k: v for k, v in rec.items() if k != "signature"})
-        pre = RECORD_SIG_DOMAIN + path.encode("utf-8") + b"\x00" + jcs_b
+        jcs_b = canonicalize_jcs({k: v for k, v in rec.items() if k != "signature"}); pre = RECORD_SIG_DOMAIN + path.encode("utf-8") + b"\x00" + jcs_b
         assert blake3.blake3(jcs_b).hexdigest() == entry["expected_payload_blake3"] and hashlib.sha256(pre).hexdigest() == entry["expected_preimage_sha256"]
         assert verify_fetched_public_record(rec, fetched_uri=uri, now_unix_us=now_us) == entry["expected_record_blake3"] == record_canonical_blake3(rec)
         ed25519_verify_strict(z32_decode(author, 32), decode_canonical_ed25519_sig(rec["signature"]["sig"]), pre)
     assert set(by_kind) == {"project", "experiment", "dataset", "contribution", "checkpoint", "attestation", "release", "fork"}
     for k in ("checkpoint", "release"): verify_publisher_authorization(by_kind[k], by_kind["project"], by_kind["experiment"], now_unix_us=now_us)
-
-
 def test_path_buckets_and_ol9_spdx_matrix() -> None:
     pack = _load_pack()
     for sb in pack["path_bucket_vectors"]["step_buckets"]: assert step_bucket(int(sb["step"])) == sb["expected"]
@@ -83,8 +56,6 @@ def test_path_buckets_and_ol9_spdx_matrix() -> None:
     for v in pack["spdx_vectors"]["valid"]: evaluate_spdx(v["expr"], v["category"], public_domain_provenance=v.get("provenance"))
     for v in pack["spdx_vectors"]["invalid"]:
         with pytest.raises(SpdxError): evaluate_spdx(v["expr"], v["category"])
-
-
 def test_adversarial_records_and_binary_artifacts_fail_closed() -> None:
     pack = _load_pack(); now_us = int(pack["now_unix_us"]); schemas, reg, by_sv = _build_validators()
     pos_proj = next(e["record"] for e in pack["positive_records"] if e["kind"] == "project")

@@ -294,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
         ti.set_web_seeds([])
     atp = lt.add_torrent_params()
     atp.ti, atp.save_path = ti, str(args.dir)
+    if hasattr(lt, "torrent_flags") and hasattr(lt.torrent_flags, "disable_pex"):
+        atp.flags |= lt.torrent_flags.disable_pex
     if args.zero_upload:
         atp.flags &= ~(
             lt.torrent_flags.seed_mode
