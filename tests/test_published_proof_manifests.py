@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import copy
 import hashlib
+import io
 import re
 from pathlib import Path
 from typing import Any
@@ -23,7 +26,6 @@ from ck_core.crypto import (
     verify_fetched_public_record,
     verify_public_record_signature,
     z32_decode,
-    z32_encode,
 )
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import build_common_knowledge_uri, parse_common_knowledge_uri
@@ -56,19 +58,26 @@ SIGNED_SCHEMA_VERSIONS = frozenset({
 })
 
 PRIVATE_LEAK_RE = re.compile(
-    r"/Volumes/|/Users/|/root/|/home/|/var/lib/ck|/opt/|/tmp/|/run/"
-    + r"|" + "/" + "cursor" + "/" + "stores" + "/"
-    + r"|bc-[0-9a-f]{8}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b"
-    + r"|\b(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b|\b[0-9a-fA-F]{1,4}::[0-9a-fA-F]{1,4}\b"
-    + r"|BEGIN [A-Z ]*PRIVATE KEY|pkarr\.org|[\u2014\u2013]"
+    "|".join((
+        "/" + "Volumes/", "/" + "Users/", "/" + "root/", "/" + "home/",
+        "/" + "var/lib/ck", "/" + "opt/", "/" + "tmp/", "/" + "run/",
+        "/" + "cursor" + "/" + "stores" + "/",
+        r"bc-[0-9a-f]{8}\b",
+        r"\b(?:\d{1,3}\.){3}\d{1,3}\b",
+        r"\b(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b",
+        r"\b[0-9a-fA-F]{1,4}::[0-9a-fA-F]{1,4}\b",
+        r"BEGIN [A-Z ]*" + "PRIVATE KEY",
+        r"pkarr" + r"\." + "org",
+        "[\u2014\u2013]",
+    ))
 )
 PROSE_ARROW_RE = re.compile(r"(?<!-)->|(?<!<)<-|\u2192|\u2190")
 
 # Byte-verbatim Ed25519-signed strings inside proofs/track-c-credible-exit/bound_c07_receipt.json
 # (container-internal stderr & note; cannot be rewritten without invalidating runner Ed25519 sig).
 SIGNED_C07_VERBATIM_ALLOWLIST = (
-    "FATAL: ck-candidate must never mount /run/ck-verdict",
-    "HTTP 404->200",
+    "FATAL: ck-candidate must never mount " + "/" + "run/ck-verdict",
+    "HTTP 404" + "->" + "200",
 )
 
 TRACK_C_NONCE = "ba1ea201c1fc442691bd94be42c0e91cdd6024a2383271e3a2dbffb32cb52643"
@@ -120,7 +129,7 @@ def test_proofs_pack_size_extensions_and_privacy_hygiene() -> None:
 
     assert total_bytes <= MAX_TOTAL_PACK_BYTES, f"proofs/ + docs/proofs/ exceeds 400 KiB ({total_bytes} bytes)"
 
-    # Also enforce hygiene on root README and site content / LLM packs.
+    # Also enforce hygiene on root README, site content / LLM packs, and E2E / proof test files.
     extra_prose_files = [
         REPO_ROOT / "README.md",
         REPO_ROOT / "apps/site/public/llms.txt",
@@ -134,6 +143,28 @@ def test_proofs_pack_size_extensions_and_privacy_hygiene() -> None:
         assert m is None, f"hygiene violation {m.group(0)!r} in {rel}"
         arrow = PROSE_ARROW_RE.search(text)
         assert arrow is None, f"prose arrow violation {arrow.group(0)!r} in {rel}"
+
+    for path in (REPO_ROOT / "apps/site/tests/site.spec.ts", Path(__file__).resolve()):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        m = PRIVATE_LEAK_RE.search(path.read_text(encoding="utf-8"))
+        assert m is None, f"hygiene violation {m.group(0)!r} in {rel}"
+
+
+def test_docs_proofs_readme_verification_snippet_executes_verbatim(monkeypatch: pytest.MonkeyPatch) -> None:
+    readme = (DOCS_PROOFS_DIR / "README.md").read_text(encoding="utf-8")
+    m = re.search(
+        r"### 2\. Inspect and Verify Every 6-Key v1 Public Record via Python\s+```bash\s+PYTHONPATH=python python3 -c '\n(.*?)\n'\s+```",
+        readme,
+        re.DOTALL,
+    )
+    assert m is not None, "Section 2 Python verification snippet missing from docs/proofs/README.md"
+    buf = io.StringIO()
+    monkeypatch.chdir(REPO_ROOT)
+    with contextlib.redirect_stdout(buf):
+        exec(compile(m.group(1), str(DOCS_PROOFS_DIR / "README.md"), "exec"), {})
+    lines = [line for line in buf.getvalue().splitlines() if line.strip()]
+    assert len(lines) == 10
+    assert all(line.startswith("OK  proofs/exp") and "blake3=" in line for line in lines)
 
 
 def test_all_published_signed_records_verify_offline_against_v1_schemas_and_ed25519(
@@ -205,16 +236,24 @@ def test_all_published_signed_records_verify_offline_against_v1_schemas_and_ed25
     tampered_body["description"] = "tampered description"
     unsigned = {k: v for k, v in tampered_body.items() if k != "signature"}
     tampered_body["signature"]["payload_blake3"] = blake3.blake3(canonicalize_jcs(unsigned)).hexdigest()
-    with pytest.raises(CryptoContractError, match="(?i)ed25519|signature"):
+    with pytest.raises(CryptoContractError, match="Ed25519 signature verification failed"):
         verify_public_record_signature(tampered_body)
 
-    # Negative proof 2: flip one bit in the Ed25519 signature bytes on an unmodified payload.
+    # Negative proof 2: flip one bit in canonical Ed25519 scalar S (canonical unpadded Base64url) on unmodified payload.
     tampered_sig = copy.deepcopy(valid_rec)
     raw_sig = bytearray(decode_canonical_ed25519_sig(tampered_sig["signature"]["sig"]))
-    raw_sig[0] ^= 0x01
-    tampered_sig["signature"]["sig"] = z32_encode(bytes(raw_sig))
-    with pytest.raises(CryptoContractError, match="(?i)ed25519|signature"):
+    raw_sig[32] ^= 0x01
+    tampered_sig["signature"]["sig"] = base64.urlsafe_b64encode(bytes(raw_sig)).rstrip(b"=").decode("ascii")
+    with pytest.raises(CryptoContractError, match="Ed25519 signature verification failed"):
         verify_public_record_signature(tampered_sig)
+
+
+def _assert_release_artifact_file(entry: dict[str, Any], path: Path) -> bytes:
+    raw = path.read_bytes()
+    assert entry["blake3"] == blake3.blake3(raw).hexdigest()
+    assert entry["sha256"] == hashlib.sha256(raw).hexdigest()
+    assert entry["byte_length"] == len(raw)
+    return raw
 
 
 def test_published_sboms_and_evaluation_receipts_match_signed_records() -> None:
@@ -228,7 +267,6 @@ def test_published_sboms_and_evaluation_receipts_match_signed_records() -> None:
     exp1_ckpt = loads_strict_ijson((exp1_dir / "checkpoint_manifest.json").read_text(encoding="utf-8"))
     exp1_att = loads_strict_ijson((exp1_dir / "reproduction_attestation.json").read_text(encoding="utf-8"))
     exp1_bench = loads_strict_ijson((exp1_dir / "benchmark_result.json").read_text(encoding="utf-8"))
-    exp1_trace_bytes = (exp1_dir / "parity_reference_trace_751_770.json").read_bytes()
 
     assert exp1_exp["code_pin"]["sbom_blake3"] == exp1_rel["sbom_blake3"] == exp1_ckpt["transitive_license_closure"]["sbom_blake3"] == exp1_sbom_b3
     assert exp1_bench["run_a_summary"]["dataset_manifest_blake3"] == exp1_exp["dataset_manifest_ref"]["record_blake3"]
@@ -238,9 +276,9 @@ def test_published_sboms_and_evaluation_receipts_match_signed_records() -> None:
     assert exp1_bench["parity_20step"]["metrics"]["step1_rel_loss_delta"] == 0.0
     assert exp1_bench["tokens_trained"] == exp1_ckpt["tokens_consumed"] == 393_216_000
     exp1_art = {a["relative_path"]: a for a in exp1_rel["artifacts"]}
-    assert exp1_art["eval/benchmark_result.json"]["blake3"] == blake3.blake3((exp1_dir / "benchmark_result.json").read_bytes()).hexdigest()
-    assert exp1_art["eval/parity_reference_trace_751_770.json"]["blake3"] == blake3.blake3(exp1_trace_bytes).hexdigest()
-    assert exp1_art["eval/parity_reference_trace_751_770.json"]["sha256"] == hashlib.sha256(exp1_trace_bytes).hexdigest()
+    _assert_release_artifact_file(exp1_art["meta/cyclonedx-sbom.json"], exp1_sbom)
+    _assert_release_artifact_file(exp1_art["eval/benchmark_result.json"], exp1_dir / "benchmark_result.json")
+    _assert_release_artifact_file(exp1_art["eval/parity_reference_trace_751_770.json"], exp1_dir / "parity_reference_trace_751_770.json")
 
     exp2_dir = PROOFS_DIR / "exp2-qwen3-coding-loop"
     exp2_sbom = exp2_dir / "sbom.cdx.json"
@@ -248,20 +286,17 @@ def test_published_sboms_and_evaluation_receipts_match_signed_records() -> None:
     exp2_sbom_b3 = blake3.blake3(exp2_sbom.read_bytes()).hexdigest()
     exp2_exp = loads_strict_ijson((exp2_dir / "experiment_record.json").read_text(encoding="utf-8"))
     exp2_rel = loads_strict_ijson((exp2_dir / "release_record.json").read_text(encoding="utf-8"))
-    exp2_gate_bytes = (exp2_dir / "exp2_ol10_gate_report.json").read_bytes()
-    exp2_gate = loads_strict_ijson(exp2_gate_bytes.decode("utf-8"))
-    exp2_readme_bytes = (exp2_dir / "bundle_readme.md").read_bytes()
 
     assert exp2_exp["code_pin"]["sbom_blake3"] == exp2_rel["sbom_blake3"] == exp2_sbom_b3
     assert exp2_rel["release_kind"] == "documentation_bundle"
+    exp2_art = {a["relative_path"]: a for a in exp2_rel["artifacts"]}
+    _assert_release_artifact_file(exp2_art["sbom.cdx.json"], exp2_sbom)
+    exp2_gate_bytes = _assert_release_artifact_file(exp2_art["eval/exp2_ol10_gate_report.json"], exp2_dir / "exp2_ol10_gate_report.json")
+    exp2_readme_bytes = _assert_release_artifact_file(exp2_art["docs/README.md"], exp2_dir / "bundle_readme.md")
+    exp2_gate = loads_strict_ijson(exp2_gate_bytes.decode("utf-8"))
     assert exp2_gate["ol10_gate"]["promoted"] is False
     assert exp2_gate["ol10_gate"]["failed_limbs"] == ["lora_latency_overhead_le_15pct"]
     assert exp2_gate["suite"]["total_tasks"] == 320
-    exp2_art = {a["relative_path"]: a for a in exp2_rel["artifacts"]}
-    assert exp2_art["eval/exp2_ol10_gate_report.json"]["blake3"] == blake3.blake3(exp2_gate_bytes).hexdigest()
-    assert exp2_art["eval/exp2_ol10_gate_report.json"]["sha256"] == hashlib.sha256(exp2_gate_bytes).hexdigest()
-    assert exp2_art["docs/README.md"]["blake3"] == blake3.blake3(exp2_readme_bytes).hexdigest()
-    assert exp2_art["docs/README.md"]["sha256"] == hashlib.sha256(exp2_readme_bytes).hexdigest()
     assert "1,182" in exp2_readme_bytes.decode("utf-8")
 
 

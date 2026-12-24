@@ -31,7 +31,7 @@ PYTHONPATH=python python3 -m pytest tests/test_published_proof_manifests.py -vv
 This verifies:
 - All `10` published v1 public records (`common-knowledge-record-v1`) against [`schemas/v1/`](../../schemas/v1/) using ECMA-262 regex validation and strict RFC 8032 Ed25519 verification (`verify_public_record_signature` and `verify_fetched_public_record`).
 - Every published cross-record JCS `BLAKE3`, `SHA-256`, and byte-length pin across Experiment 1 and Experiment 2 (`project_record_blake3`, `experiment_record_blake3`, `dataset_manifest_ref`, `source_checkpoint_blake3`, `source_bundle_merkle_blake3`, `target_record_blake3`, `target_bundle_merkle_blake3`, `supporting_attestations`, `code_pin.sbom_blake3`, and `sbom_blake3`).
-- `OL9` CycloneDX 1.6 SBOM validity for `proofs/exp1-150m-wan/cyclonedx-sbom.json` and `proofs/exp2-qwen3-coding-loop/sbom.cdx.json`, plus exact raw `BLAKE3` and `SHA-256` artifact hashes linking `benchmark_result.json`, `parity_reference_trace_751_770.json`, `exp2_ol10_gate_report.json`, and `bundle_readme.md` (`1,182` BM25 chunks) to their signed `ReleaseRecord` manifests.
+- `OL9` CycloneDX 1.6 SBOM validity for `proofs/exp1-150m-wan/cyclonedx-sbom.json` and `proofs/exp2-qwen3-coding-loop/sbom.cdx.json`, plus exact raw `BLAKE3`, `SHA-256`, and `byte_length` artifact checks linking `cyclonedx-sbom.json`, `sbom.cdx.json`, `benchmark_result.json`, `parity_reference_trace_751_770.json`, `exp2_ol10_gate_report.json`, and `bundle_readme.md` (`1,182` BM25 chunks) to their signed `ReleaseRecord` manifests.
 - All `3` committed Track C zero-IP gate receipts (`C-03`, `C-04`, `C-07`), the `C-06` `OperatorForkApproval`, all `24/24` `C-07` `SandboxReceipt` records, and Track C manifest/multi-context cross-checks, plus real Ed25519 tampered-signature negative assertions across all four signature domains.
 
 ### 2. Inspect and Verify Every 6-Key v1 Public Record via Python
@@ -44,6 +44,8 @@ from ck_core.jcs import loads_strict_ijson
 
 for path in sorted(pathlib.Path("proofs").glob("exp*/*.json")):
     rec = loads_strict_ijson(path.read_text(encoding="utf-8"))
+    if not isinstance(rec, dict):
+        continue
     sig = rec.get("signature")
     if not (isinstance(sig, dict) and "canonical_storage_path" in sig):
         continue
