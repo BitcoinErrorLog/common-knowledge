@@ -1847,6 +1847,10 @@ fn auto_follow_quorum_binds_new_checkpoint_and_honors_case_c() {
         ("target_bundle_merkle_blake3", nc_bmk),
     ];
     let ok_recs = mk_cand(&tp_ok);
+    // Bare 52-char lowercase z-base-32 Pubky homeserver keys verify cleanly alongside dotted DNS names.
+    let hs_z32 = z32_seed(0xA1);
+    let _z32_end = verify_end(&ok_recs[0], 0x71, &hs_z32, &wot, &glr, &glp);
+
     // Forged PKARR proof and unfollowed attester fail closed!
     let mut bad_pkarr = mk_pkarr_proof(0x71, "h1.org");
     bad_pkarr.sig[0] ^= 0xFF;
@@ -2023,6 +2027,42 @@ fn grant_revocation_fail_closed_and_replay_cache_expiry_pruning() {
     assert!(rt2
         .exchange_session(&vga2.grant_jws, &pop2, aud, t0 + 1_010)
         .is_ok());
+
+    // 3. Legacy array JSON state file loads cleanly through with_state_file, preserves replay defense,
+    // and upgrades to the map format on disk.
+    let legacy_path = td.join("legacy_grants.json");
+    let w3 = seal_grant_approval_v1(&usk, &cz, &rx_pk, (g5, cid), (t0 + 2_000, 600, true)).unwrap();
+    let vga3 = GrantAuthRuntime::default()
+        .open_approval(&w3, &rx_sk, (&uz, cid, &cz), (t0 + 2_010, true))
+        .unwrap();
+    let legacy_json = serde_json::json!({
+        "seen_approvals": [vga3.jti],
+        "revoked": [],
+        "pop_jtis": ["legacy-pop-jti-sticky"],
+        "sessions": {}
+    });
+    fs::write(&legacy_path, legacy_json.to_string()).unwrap();
+    // Replaying the legacy-tracked approval fails even after its original expiry window (sticky retention).
+    assert!(
+        GrantAuthRuntime::with_state_file(&legacy_path, false, |rt| {
+            rt.open_approval(&w3, &rx_sk, (&uz, cid, &cz), (t0 + 2_020, true))
+        })
+        .is_err()
+    );
+    // Accepting a fresh approval succeeds and persists upgraded JSON maps on disk.
+    let w4 = seal_grant_approval_v1(&usk, &cz, &rx_pk, (g5, cid), (t0 + 2_000, 600, true)).unwrap();
+    GrantAuthRuntime::with_state_file(&legacy_path, false, |rt| {
+        rt.open_approval(&w4, &rx_sk, (&uz, cid, &cz), (t0 + 2_020, true))
+    })
+    .unwrap();
+    let upgraded: serde_json::Value =
+        serde_json::from_slice(&fs::read(&legacy_path).unwrap()).unwrap();
+    assert!(upgraded["seen_approvals"].is_object());
+    assert!(upgraded["pop_jtis"].is_object());
+    assert_eq!(
+        upgraded["pop_jtis"]["legacy-pop-jti-sticky"].as_u64(),
+        Some(u64::MAX)
+    );
 
     let _ = fs::remove_dir_all(&td);
 }

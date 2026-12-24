@@ -674,11 +674,59 @@ pub fn sign_grant_pop(csk: &SigningKey, gjws: &str, aud: &str, now: u64) -> Res<
     Ok(sign_jws(csk, "pubky-pop", pop.to_string().as_bytes()))
 }
 
+fn deserialize_tracked_id_map<'de, D>(de: D) -> Result<HashMap<String, u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct TrackedIdMapVisitor;
+    impl<'de> serde::de::Visitor<'de> for TrackedIdMapVisitor {
+        type Value = HashMap<String, u64>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map of id to unix timestamp or a legacy array of id strings")
+        }
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut out =
+                HashMap::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_GRANT_TRACKED));
+            let mut count = 0usize;
+            while let Some(id) = seq.next_element::<String>()? {
+                count += 1;
+                if count > MAX_GRANT_TRACKED {
+                    return Err(serde::de::Error::custom("tracked grant cap exceeded"));
+                }
+                out.insert(id, u64::MAX);
+            }
+            Ok(out)
+        }
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out =
+                HashMap::with_capacity(map.size_hint().unwrap_or(0).min(MAX_GRANT_TRACKED));
+            let mut count = 0usize;
+            while let Some((id, ts)) = map.next_entry::<String, u64>()? {
+                count += 1;
+                if count > MAX_GRANT_TRACKED {
+                    return Err(serde::de::Error::custom("tracked grant cap exceeded"));
+                }
+                out.insert(id, ts);
+            }
+            Ok(out)
+        }
+    }
+    de.deserialize_any(TrackedIdMapVisitor)
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantAuthRuntime {
+    #[serde(deserialize_with = "deserialize_tracked_id_map")]
     seen_approvals: HashMap<String, u64>,
     revoked: HashSet<String>,
+    #[serde(deserialize_with = "deserialize_tracked_id_map")]
     pop_jtis: HashMap<String, u64>,
     sessions: HashMap<String, GrantSession>,
 }
@@ -895,4 +943,63 @@ pub fn validate_rwe_grant_profile(csv: &str, cid: &str, s5: bool) -> Res<GrantPr
         hpke_wire_bytes,
         headroom_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_array_and_map_deserialization_for_grant_runtime() {
+        // Legacy JSON arrays deserialize cleanly with sticky u64::MAX retention.
+        let legacy_json = serde_json::json!({
+            "seen_approvals": ["legacy-approval-1", "legacy-approval-2"],
+            "revoked": ["rev-1"],
+            "pop_jtis": ["legacy-pop-1"],
+            "sessions": {}
+        });
+        let rt: GrantAuthRuntime = serde_json::from_value(legacy_json).unwrap();
+        rt.validate_state().unwrap();
+        assert_eq!(rt.seen_approvals.get("legacy-approval-1"), Some(&u64::MAX));
+        assert_eq!(rt.seen_approvals.get("legacy-approval-2"), Some(&u64::MAX));
+        assert_eq!(rt.pop_jtis.get("legacy-pop-1"), Some(&u64::MAX));
+
+        // Re-serialization emits the modern map format and round-trips identically.
+        let roundtrip_json = serde_json::to_value(&rt).unwrap();
+        assert!(roundtrip_json["seen_approvals"].is_object());
+        assert!(roundtrip_json["pop_jtis"].is_object());
+        let rt2: GrantAuthRuntime = serde_json::from_value(roundtrip_json).unwrap();
+        assert_eq!(rt2.seen_approvals, rt.seen_approvals);
+        assert_eq!(rt2.pop_jtis, rt.pop_jtis);
+
+        // Modern map format alongside empty legacy array also works.
+        let mixed_json = serde_json::json!({
+            "seen_approvals": {"app-a": 1_800_000_000u64},
+            "revoked": [],
+            "pop_jtis": [],
+            "sessions": {}
+        });
+        let rt3: GrantAuthRuntime = serde_json::from_value(mixed_json).unwrap();
+        assert_eq!(rt3.seen_approvals.get("app-a"), Some(&1_800_000_000u64));
+        assert!(rt3.pop_jtis.is_empty());
+
+        // Legacy array or map exceeding MAX_GRANT_TRACKED fails closed during deserialization.
+        let over_arr: Vec<String> = (0..=MAX_GRANT_TRACKED).map(|i| format!("id-{i}")).collect();
+        let over_json = serde_json::json!({
+            "seen_approvals": over_arr,
+            "revoked": [],
+            "pop_jtis": {},
+            "sessions": {}
+        });
+        assert!(serde_json::from_value::<GrantAuthRuntime>(over_json).is_err());
+
+        // Non-array / non-map value fails closed.
+        let bad_type = serde_json::json!({
+            "seen_approvals": "not-an-array-or-map",
+            "revoked": [],
+            "pop_jtis": {},
+            "sessions": {}
+        });
+        assert!(serde_json::from_value::<GrantAuthRuntime>(bad_type).is_err());
+    }
 }

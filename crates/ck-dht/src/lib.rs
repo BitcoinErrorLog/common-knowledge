@@ -1094,13 +1094,27 @@ fn parse_krpc_response(resp: BVal) -> Result<BVal, DhtError> {
     }
 }
 
+fn lock_mutex<'a, T>(
+    m: &'a Mutex<T>,
+    label: &'static str,
+) -> Result<std::sync::MutexGuard<'a, T>, DhtError> {
+    m.lock()
+        .map_err(|_| ioe(std::io::Error::other(format!("{label} mutex poisoned"))))
+}
+
+fn lock_mutex_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn schedule_or_insert_node(
     sock: &UdpSocket,
     state: &Arc<Mutex<ActorState>>,
     candidate: CompactNodeInfo,
 ) {
     let ping_req = {
-        let mut g = state.lock().unwrap();
+        let Ok(mut g) = state.lock() else {
+            return;
+        };
         match g.routing_for_mut(candidate.addr).insert_checked(candidate) {
             InsertOutcome::BucketFull { incumbent } => {
                 g.prepare_eviction_ping(incumbent, candidate)
@@ -1120,11 +1134,16 @@ fn map_dirfd_err(e: std::io::Error) -> DhtError {
     DhtError::Io(e.to_string())
 }
 
-fn atomic_write_state_file(path: &Path, bytes: &[u8]) -> Result<(), DhtError> {
+fn atomic_write_state_file(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<((u64, u64), std::ffi::CString), DhtError> {
     let (dir, name) = VerifiedDir::open_parent_and_name(path, true).map_err(map_dirfd_err)?;
     let tag = hex::encode(csprng_bytes::<16>()?);
     let tmp = append_cstr_suffix(&name, &format!(".{tag}.tmp")).map_err(map_dirfd_err)?;
-    dir.atomic_write_synced(&name, &tmp, bytes).map_err(ioe)
+    dir.atomic_write_synced(&name, &tmp, bytes).map_err(ioe)?;
+    let dev_ino = dir.dev_ino().map_err(map_dirfd_err)?;
+    Ok((dev_ino, name))
 }
 
 struct LookupSlotGuard(Arc<AtomicUsize>);
@@ -1262,7 +1281,7 @@ impl CkDhtNode {
         )?;
         if let Some(ps) = loaded {
             node.import_persisted_state(&ps)?;
-            let mut g = node.state.lock().unwrap();
+            let mut g = lock_mutex(&node.state, "dht state")?;
             g.hw_persisted_gen = g.hw_gen;
         }
         Ok(node)
@@ -1340,34 +1359,32 @@ impl CkDhtNode {
         self.local_addr
     }
     pub fn node_id(&self) -> [u8; 20] {
-        self.state.lock().unwrap().node_id
+        lock_mutex_or_recover(&self.state).node_id
     }
     pub fn privacy_config(&self) -> DhtPrivacyConfig {
-        self.state.lock().unwrap().privacy
+        lock_mutex_or_recover(&self.state).privacy
     }
     pub fn set_rate_limits(&self, limits: DhtRateLimits) {
-        self.state.lock().unwrap().rate_limiter = InboundRateLimiter::new(limits);
+        lock_mutex_or_recover(&self.state).rate_limiter = InboundRateLimiter::new(limits);
     }
     pub fn routing_table_len(&self) -> usize {
-        let g = self.state.lock().unwrap();
+        let g = lock_mutex_or_recover(&self.state);
         g.routing_v4.len() + g.routing_v6.len()
     }
     pub fn routing_nodes(&self) -> Vec<CompactNodeInfo> {
-        let g = self.state.lock().unwrap();
+        let g = lock_mutex_or_recover(&self.state);
         let mut all = g.routing_v4.all_nodes();
         all.extend(g.routing_v6.all_nodes());
         all
     }
     pub fn insert_routing_node(&self, node: CompactNodeInfo) -> bool {
-        self.state
-            .lock()
-            .unwrap()
+        lock_mutex_or_recover(&self.state)
             .routing_for_mut(node.addr)
             .insert(node)
     }
     pub fn observe_or_insert_node(&self, candidate: CompactNodeInfo) -> bool {
         let incumbent = {
-            let mut g = self.state.lock().unwrap();
+            let mut g = lock_mutex_or_recover(&self.state);
             match g.routing_for_mut(candidate.addr).insert_checked(candidate) {
                 InsertOutcome::Inserted | InsertOutcome::Refreshed => return true,
                 InsertOutcome::Rejected => return false,
@@ -1384,7 +1401,7 @@ impl CkDhtNode {
         };
         let inc_addr = normalize_socket_addr(incumbent.addr);
         let alive = matches!(self.ping(inc_addr), Ok(id) if id == incumbent.id);
-        let mut g = self.state.lock().unwrap();
+        let mut g = lock_mutex_or_recover(&self.state);
         g.probing_incumbents.remove(&inc_addr);
         if alive {
             g.routing_for_mut(incumbent.addr).keep_incumbent(incumbent);
@@ -1413,37 +1430,39 @@ impl CkDhtNode {
         Ok(id)
     }
     pub fn rotate_token_secret_now(&self) {
-        self.state.lock().unwrap().rotate_token_secret_now();
+        lock_mutex_or_recover(&self.state).rotate_token_secret_now();
     }
     pub fn ro_queries_seen(&self) -> u64 {
-        self.state.lock().unwrap().ro_seen
+        lock_mutex_or_recover(&self.state).ro_seen
     }
     pub fn inbound_queries_dropped(&self) -> u64 {
-        self.state.lock().unwrap().dropped
+        lock_mutex_or_recover(&self.state).dropped
     }
     pub fn spoofed_responses_dropped(&self) -> u64 {
-        self.state.lock().unwrap().spoofed_responses_dropped
+        lock_mutex_or_recover(&self.state).spoofed_responses_dropped
     }
     pub fn rate_limited_queries_dropped(&self) -> u64 {
-        self.state.lock().unwrap().rate_limited_dropped
+        lock_mutex_or_recover(&self.state).rate_limited_dropped
     }
     pub fn sig_budget_dropped(&self) -> u64 {
-        self.state.lock().unwrap().sig_budget_dropped
+        lock_mutex_or_recover(&self.state).sig_budget_dropped
     }
     pub fn stored_peer_hashes(&self) -> usize {
-        let g = self.state.lock().unwrap();
+        let g = lock_mutex_or_recover(&self.state);
         let unique: HashSet<&[u8; 20]> = g.peers_v4.keys().chain(g.peers_v6.keys()).collect();
         unique.len()
     }
     pub fn stored_mutable_items(&self) -> usize {
-        self.state.lock().unwrap().mutable_store.len()
+        lock_mutex_or_recover(&self.state).mutable_store.len()
     }
     pub fn has_stored_mutable_item(&self, tgt: &[u8; 20]) -> bool {
-        self.state.lock().unwrap().mutable_store.contains_key(tgt)
+        lock_mutex_or_recover(&self.state)
+            .mutable_store
+            .contains_key(tgt)
     }
     pub fn cached_pkarr_lkg(&self, z32: &str) -> Result<Option<SignedPacket>, DhtError> {
         let pk = decode_z32_pubkey(z32)?;
-        let g = self.state.lock().unwrap();
+        let g = lock_mutex(&self.state, "dht state")?;
         Ok(g.pkarr_cache.peek_last_known_good(&pk).cloned())
     }
 
@@ -1488,19 +1507,36 @@ impl CkDhtNode {
         )
     }
     pub fn export_persisted_state(&self) -> PersistedDhtState {
-        let g = self.state.lock().unwrap();
+        let g = lock_mutex_or_recover(&self.state);
         Self::snapshot_persisted_state(&g).0
     }
+    fn is_configured_state_target(
+        &self,
+        written_dev_ino: (u64, u64),
+        written_name: &std::ffi::CStr,
+    ) -> bool {
+        let Some(cfg_path) = self.state_path.as_deref() else {
+            return false;
+        };
+        match VerifiedDir::open_parent_and_name(cfg_path, false) {
+            Ok((cfg_dir, cfg_name)) => cfg_dir.dev_ino().is_ok_and(|cfg_di| {
+                cfg_di == written_dev_ino && cfg_name.as_c_str() == written_name
+            }),
+            Err(_) => false,
+        }
+    }
     pub fn save_state(&self, path: &Path) -> Result<(), DhtError> {
-        let _plk = self.persist_lock.lock().unwrap();
+        let _plk = lock_mutex(&self.persist_lock, "dht persist")?;
         let (snap, snap_gen) = {
-            let g = self.state.lock().unwrap();
+            let g = lock_mutex(&self.state, "dht state")?;
             Self::snapshot_persisted_state(&g)
         };
         let bytes = serde_json::to_vec(&snap).map_err(ioe)?;
-        atomic_write_state_file(path, &bytes)?;
-        let mut g = self.state.lock().unwrap();
-        g.hw_persisted_gen = g.hw_persisted_gen.max(snap_gen);
+        let (written_dev_ino, written_name) = atomic_write_state_file(path, &bytes)?;
+        if self.is_configured_state_target(written_dev_ino, &written_name) {
+            let mut g = lock_mutex(&self.state, "dht state")?;
+            g.hw_persisted_gen = g.hw_persisted_gen.max(snap_gen);
+        }
         Ok(())
     }
     fn validate_persisted_state(ps: &PersistedDhtState) -> Result<(), DhtError> {
@@ -1559,7 +1595,7 @@ impl CkDhtNode {
     }
     pub fn import_persisted_state(&self, ps: &PersistedDhtState) -> Result<usize, DhtError> {
         Self::validate_persisted_state(ps)?;
-        let mut g = self.state.lock().unwrap();
+        let mut g = lock_mutex(&self.state, "dht state")?;
         let mut loaded = 0usize;
         for entry in &ps.routing_nodes {
             let id = decode_hex_fixed::<20>(&entry.id_hex)?;
@@ -1600,7 +1636,7 @@ impl CkDhtNode {
                     inflight.insert(target, tx);
                 }
                 Err(DhtError::PolicyDenied(m)) => {
-                    let mut g = self.state.lock().unwrap();
+                    let mut g = lock_mutex(&self.state, "dht state")?;
                     for (t, tx) in inflight {
                         g.pending.remove(&(tx, t));
                     }
@@ -1624,7 +1660,7 @@ impl CkDhtNode {
             out.insert(src, parse_krpc_response(resp));
         }
         if !inflight.is_empty() {
-            let mut g = self.state.lock().unwrap();
+            let mut g = lock_mutex(&self.state, "dht state")?;
             for (t, tx) in inflight {
                 g.pending.remove(&(tx, t));
                 out.entry(t).or_insert(Err(DhtError::Timeout));
@@ -1646,7 +1682,7 @@ impl CkDhtNode {
         let target = normalize_socket_addr(target);
         let tx = csprng_bytes::<8>()?.to_vec();
         let (nid, ro) = {
-            let mut s = self.state.lock().unwrap();
+            let mut s = lock_mutex(&self.state, "dht state")?;
             if s.pending.len().saturating_add(1) > MAX_PENDING_QUERIES {
                 return Err(DhtError::PolicyDenied("pending query cap exceeded".into()));
             }
@@ -1655,7 +1691,9 @@ impl CkDhtNode {
         };
         let wire = build_krpc_query(&tx, nid, ro, q, args);
         if let Err(e) = self.socket.send_to(&wire, target) {
-            self.state.lock().unwrap().pending.remove(&(tx, target));
+            if let Ok(mut g) = self.state.lock() {
+                g.pending.remove(&(tx, target));
+            }
             return Err(ioe(e));
         }
         Ok(tx)
@@ -1685,7 +1723,7 @@ impl CkDhtNode {
             }
         } else {
             let closest = {
-                let g = self.state.lock().unwrap();
+                let g = lock_mutex(&self.state, "dht state")?;
                 g.routing_for(self.local_addr).closest(&target, KADEMLIA_K)
             };
             for n in closest {
@@ -1725,7 +1763,7 @@ impl CkDhtNode {
                 .map(|(&a, (tx, _, _))| (a, tx.clone()))
                 .collect();
             if !expired.is_empty() {
-                let mut g = self.state.lock().unwrap();
+                let mut g = lock_mutex(&self.state, "dht state")?;
                 for (a, tx) in expired {
                     inflight.remove(&a);
                     g.pending.remove(&(tx, a));
@@ -1887,7 +1925,7 @@ impl CkDhtNode {
         }
 
         if !inflight.is_empty() {
-            let mut g = self.state.lock().unwrap();
+            let mut g = lock_mutex(&self.state, "dht state")?;
             for (addr, (tx, _, _)) in inflight {
                 g.pending.remove(&(tx, addr));
             }
@@ -2243,7 +2281,7 @@ impl CkDhtNode {
         let pk = decode_z32_pubkey(z32)?;
         if !network_only {
             let (cached_hit, dirty) = {
-                let mut g = self.state.lock().unwrap();
+                let mut g = lock_mutex(&self.state, "dht state")?;
                 let hw = effective_hw(
                     g.highest_seen.get(&pk),
                     g.pkarr_cache.peek_last_known_good(&pk),
@@ -2273,7 +2311,7 @@ impl CkDhtNode {
             Ok(v) => v,
             Err(DhtError::InvalidSignedPacket { seq }) => {
                 let need_save = {
-                    let mut g = self.state.lock().unwrap();
+                    let mut g = lock_mutex(&self.state, "dht state")?;
                     let adv = g.record_highest_invalid(pk, seq);
                     adv || g.hw_persisted_gen < g.hw_gen
                 };
@@ -2287,7 +2325,7 @@ impl CkDhtNode {
             Err(e) => return Err(e),
         };
         let (pkt, need_save) = {
-            let mut g = self.state.lock().unwrap();
+            let mut g = lock_mutex(&self.state, "dht state")?;
             let lkg = g.pkarr_cache.peek_last_known_good(&pk).cloned();
             let hw = effective_hw(g.highest_seen.get(&pk), lkg.as_ref());
             let Some(pkt) = res else { return Ok(None) };
@@ -2334,13 +2372,15 @@ impl CkDhtNode {
     pub fn shutdown(&mut self) -> Result<(), DhtError> {
         self.running.store(false, Ordering::SeqCst);
         let panicked = self.actor.take().is_some_and(|h| h.join().is_err());
-        if let Some(ref p) = self.state_path {
-            self.save_state(p)?;
-        }
+        let save_res = if let Some(ref p) = self.state_path {
+            self.save_state(p)
+        } else {
+            Ok(())
+        };
         if panicked {
             return Err(DhtError::Io("DHT actor thread panicked".into()));
         }
-        Ok(())
+        save_res
     }
 }
 impl Drop for CkDhtNode {
@@ -2482,7 +2522,8 @@ fn run_actor(sock: UdpSocket, st: Arc<Mutex<ActorState>>, run: Arc<AtomicBool>) 
     let mut buf = [0u8; MAX_UDP_MUTABLE_VALUE_BYTES + 1_024];
     while run.load(Ordering::Relaxed) {
         {
-            st.lock().unwrap().reap_expired_eviction_probes();
+            let Ok(mut g) = st.lock() else { break };
+            g.reap_expired_eviction_probes();
         }
         let Ok((n, raw_src)) = sock.recv_from(&mut buf) else {
             continue;
@@ -2496,7 +2537,7 @@ fn run_actor(sock: UdpSocket, st: Arc<Mutex<ActorState>>, run: Arc<AtomicBool>) 
             continue;
         };
         if matches!(y, "r" | "e") {
-            let mut g = st.lock().unwrap();
+            let Ok(mut g) = st.lock() else { break };
             if let Some(ch) = g.pending.remove(&(tx.clone(), src)) {
                 let _ = ch.send((src, msg));
             } else if let Some((incumbent, candidate, _)) = g.eviction_probes.remove(&(tx, src)) {
@@ -2537,7 +2578,9 @@ fn handle_query(
     src: SocketAddr,
     msg: &BVal,
 ) -> (Option<Vec<u8>>, Option<EvictionPing>) {
-    let mut st = state.lock().unwrap();
+    let Ok(mut st) = state.lock() else {
+        return (None, None);
+    };
     if tx.is_empty() || tx.len() > MAX_KRPC_TX_BYTES {
         st.dropped += 1;
         return (None, None);
@@ -2743,5 +2786,58 @@ mod tests {
         assert_eq!(att_s_ok, 2);
         assert!(rl.allow_sig_verify(victim));
         assert!(rl.allow_sig_verify(victim));
+    }
+
+    #[test]
+    fn shutdown_and_save_state_handle_poisoned_mutex_without_double_panic() {
+        let td = std::env::temp_dir().join(format!("ck-dht-poison-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+        let state_path = td.join("poison_state.json");
+        let lo: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let privacy = DhtPrivacyConfig {
+            serve_dht: false,
+            allow_private_addrs: true,
+            strict_bep42_on_private: false,
+            ..DhtPrivacyConfig::default()
+        };
+        let mut node = CkDhtNode::bind_with_persisted_state(
+            lo,
+            privacy,
+            &state_path,
+            Duration::from_millis(100),
+        )
+        .unwrap();
+
+        // Replace actor with a panicking thread that poisons `node.state`.
+        node.running.store(false, Ordering::SeqCst);
+        if let Some(h) = node.actor.take() {
+            let _ = h.join();
+        }
+        let st_clone = Arc::clone(&node.state);
+        node.actor = Some(thread::spawn(move || {
+            let _guard = st_clone.lock().unwrap();
+            panic!("simulated actor panic while holding state lock");
+        }));
+        // Wait for the simulated actor panic to poison `state`.
+        while !node.state.is_poisoned() {
+            thread::yield_now();
+        }
+
+        // `save_state` must fail closed with an Io error instead of panicking.
+        let save_err = node.save_state(&state_path).unwrap_err();
+        assert!(
+            matches!(&save_err, DhtError::Io(m) if m.contains("poisoned")),
+            "expected poisoned Io error, got {save_err:?}"
+        );
+
+        // `shutdown` must not double-panic and must propagate the actor join panic.
+        let shut_err = node.shutdown().unwrap_err();
+        assert!(
+            matches!(&shut_err, DhtError::Io(m) if m.contains("panicked")),
+            "expected actor panic error, got {shut_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

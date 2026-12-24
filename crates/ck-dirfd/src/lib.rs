@@ -11,10 +11,40 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+fn invalid_component_err() -> io::Error {
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(libc::EINVAL)
+    }
+    #[cfg(not(unix))]
+    {
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid single path component")
+    }
+}
+
+fn validate_single_component_bytes(bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty()
+        || bytes == b"."
+        || bytes == b".."
+        || bytes.contains(&b'/')
+        || bytes.contains(&0)
+    {
+        return Err(invalid_component_err());
+    }
+    Ok(())
+}
+
 pub fn append_cstr_suffix(base: &CStr, suffix: &str) -> io::Result<CString> {
-    let mut bytes = base.to_bytes().to_vec();
-    bytes.extend_from_slice(suffix.as_bytes());
-    CString::new(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in name"))
+    validate_single_component_bytes(base.to_bytes())?;
+    let sbytes = suffix.as_bytes();
+    if sbytes.is_empty() || sbytes.contains(&b'/') || sbytes.contains(&0) {
+        return Err(invalid_component_err());
+    }
+    let mut bytes = Vec::with_capacity(base.to_bytes().len() + sbytes.len());
+    bytes.extend_from_slice(base.to_bytes());
+    bytes.extend_from_slice(sbytes);
+    validate_single_component_bytes(&bytes)?;
+    CString::new(bytes).map_err(|_| invalid_component_err())
 }
 
 #[cfg(unix)]
@@ -29,20 +59,16 @@ mod unix_impl {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Component, Path};
 
+    use super::{invalid_component_err, validate_single_component_bytes};
+
     pub struct VerifiedDir {
         fd: OwnedFd,
     }
 
     fn cstr_from_os(os: &OsStr) -> io::Result<CString> {
         let bytes = os.as_bytes();
-        if bytes.is_empty() || bytes.contains(&b'/') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid single path component",
-            ));
-        }
-        CString::new(bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))
+        validate_single_component_bytes(bytes)?;
+        CString::new(bytes).map_err(|_| invalid_component_err())
     }
 
     fn open_dir_path(path: &CStr) -> io::Result<OwnedFd> {
@@ -231,7 +257,8 @@ mod unix_impl {
         }
 
         pub fn open_read_nofollow(&self, name: &CStr) -> io::Result<File> {
-            // SAFETY: `self.fd` is an open directory fd and `name` is NUL-terminated.
+            validate_single_component_bytes(name.to_bytes())?;
+            // SAFETY: `self.fd` is an open directory fd and `name` is a validated single segment.
             let fd = unsafe {
                 libc::openat(
                     self.fd.as_raw_fd(),
@@ -254,6 +281,7 @@ mod unix_impl {
             name: &CStr,
             max_bytes: u64,
         ) -> io::Result<Vec<u8>> {
+            validate_single_component_bytes(name.to_bytes())?;
             let file = self.open_read_nofollow(name)?;
             let md = file.metadata()?;
             if md.len() > max_bytes {
@@ -279,6 +307,7 @@ mod unix_impl {
             name: &CStr,
             max_bytes: u64,
         ) -> io::Result<Option<Vec<u8>>> {
+            validate_single_component_bytes(name.to_bytes())?;
             match self.read_file_bounded_nofollow(name, max_bytes) {
                 Ok(b) => Ok(Some(b)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -325,7 +354,8 @@ mod unix_impl {
         }
 
         pub fn open_lock_nofollow(&self, name: &CStr) -> io::Result<File> {
-            // SAFETY: `self.fd` is open, `name` is NUL-terminated, mode promoted to `c_uint`.
+            validate_single_component_bytes(name.to_bytes())?;
+            // SAFETY: `self.fd` is open, `name` is a validated single segment, mode promoted to `c_uint`.
             let fd = unsafe {
                 libc::openat(
                     self.fd.as_raw_fd(),
@@ -360,6 +390,11 @@ mod unix_impl {
             tmp_name: &CStr,
             bytes: &[u8],
         ) -> io::Result<()> {
+            validate_single_component_bytes(target_name.to_bytes())?;
+            validate_single_component_bytes(tmp_name.to_bytes())?;
+            if target_name == tmp_name {
+                return Err(invalid_component_err());
+            }
             if let Some(st) = fstatat_nofollow(&self.fd, target_name)? {
                 check_regular_mode(st.st_mode)?;
             }
@@ -507,7 +542,10 @@ pub fn is_policy_error(err: &io::Error) -> bool {
         return true;
     }
     #[cfg(unix)]
-    if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ELOOP | libc::ENOTDIR | libc::EINVAL)
+    ) {
         return true;
     }
     false

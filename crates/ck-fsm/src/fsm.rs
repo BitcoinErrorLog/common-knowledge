@@ -4,7 +4,7 @@
 //! 3-axis mirrors, authenticated WoT quorum & fork verification, locked WAL, and CRDT merge.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::{cmp::Reverse, net::IpAddr, path::Path, path::PathBuf};
 
 use ck_core::crypto::{
@@ -666,6 +666,9 @@ pub fn evaluate_attestation_quorum(
 
 fn is_valid_homeserver_domain(dom: &str) -> bool {
     let d = dom.trim();
+    if is_pk(d) {
+        return true;
+    }
     !d.is_empty()
         && d.len() <= 253
         && d.contains('.')
@@ -1592,30 +1595,33 @@ impl CredibleExitFsm {
             wal_id: None,
         })
     }
-    fn check_wal_binding(&self, wal: &LocalStateWal) -> Res<WalIdentity> {
-        let id = wal.identity()?;
-        if let Some(ref bound) = self.wal_id {
-            chk!(
-                *bound == id,
-                RollbackDetected("FSM bound to a different WAL".into())
-            );
+    fn open_and_check_wal_binding(
+        &self,
+        wal: &LocalStateWal,
+    ) -> Res<(VerifiedDir, CString, WalIdentity)> {
+        match self.wal_id {
+            None => wal.open_verified(true),
+            Some(ref bound) => match wal.open_verified_existing()? {
+                Some((dir, name, id)) => {
+                    chk!(
+                        *bound == id,
+                        RollbackDetected("FSM bound to a different WAL".into())
+                    );
+                    Ok((dir, name, id))
+                }
+                None => Err(RollbackDetected("FSM bound to a different WAL".into())),
+            },
         }
-        Ok(id)
     }
     pub fn from_anchor(anchor: WalAnchor, wal: &LocalStateWal, cfg: FsmConfig) -> Res<Self> {
         LocalStateWal::verify_anchor(&anchor)?;
-        let (dir, name) =
-            VerifiedDir::open_parent_and_name(&wal.0, false).map_err(|e| Io(e.to_string()))?;
+        let (dir, name, wid) = wal.open_verified(false)?;
         let _lk = acquire_dir_lock(&dir, &name)?;
         let tip = LocalStateWal::load_in_dir(&dir, &name)?;
         chk!(
             tip.as_ref() == Some(&anchor),
             RollbackDetected("anchor does not match live WAL tip".into())
         );
-        let wid = WalIdentity {
-            dir_dev_ino: dir.dev_ino().map_err(|e| Io(e.to_string()))?,
-            file_name: name.as_bytes().to_vec(),
-        };
         let allowance_ended =
             anchor.allowance_ended || state_implies_allowance_ended(&anchor.state);
         Ok(Self {
@@ -1626,18 +1632,12 @@ impl CredibleExitFsm {
         })
     }
     pub fn from_wal(wal: &LocalStateWal, cfg: FsmConfig) -> Res<Option<Self>> {
-        let (dir, name) = match VerifiedDir::open_parent_and_name(&wal.0, false) {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Io(e.to_string())),
+        let Some((dir, name, wid)) = wal.open_verified_existing()? else {
+            return Ok(None);
         };
         let _lk = acquire_dir_lock(&dir, &name)?;
         let Some(anchor) = LocalStateWal::load_in_dir(&dir, &name)? else {
             return Ok(None);
-        };
-        let wid = WalIdentity {
-            dir_dev_ino: dir.dev_ino().map_err(|e| Io(e.to_string()))?,
-            file_name: name.as_bytes().to_vec(),
         };
         let allowance_ended =
             anchor.allowance_ended || state_implies_allowance_ended(&anchor.state);
@@ -1655,8 +1655,13 @@ impl CredibleExitFsm {
         self.wal_id.is_some()
     }
     pub fn commit_to_wal(&mut self, wal: &LocalStateWal) -> Res<WalAnchor> {
-        let wid = self.check_wal_binding(wal)?;
-        let anc = wal.commit_with_allowance(&self.state, self.allowance_ended)?;
+        let (dir, name, wid) = self.open_and_check_wal_binding(wal)?;
+        let anc = LocalStateWal::commit_with_allowance_in_dir(
+            &dir,
+            &name,
+            &self.state,
+            self.allowance_ended,
+        )?;
         self.state = anc.state.clone();
         self.allowance_ended = anc.allowance_ended || state_implies_allowance_ended(&anc.state);
         self.wal_id = Some(wid);
@@ -1667,10 +1672,15 @@ impl CredibleExitFsm {
         inp: &TickInputs,
         wal: &LocalStateWal,
     ) -> Res<(FsmActions, WalAnchor)> {
-        let wid = self.check_wal_binding(wal)?;
+        let (dir, name, wid) = self.open_and_check_wal_binding(wal)?;
         let mut next = self.clone();
         let act = next.tick(inp)?;
-        let anc = wal.commit_with_allowance(&next.state, next.allowance_ended)?;
+        let anc = LocalStateWal::commit_with_allowance_in_dir(
+            &dir,
+            &name,
+            &next.state,
+            next.allowance_ended,
+        )?;
         let eff_ae = anc.allowance_ended || state_implies_allowance_ended(&anc.state);
         let safe_act = sanitize_actions_for_state(act, &anc.state, eff_ae);
         self.state = anc.state.clone();
@@ -1688,8 +1698,8 @@ impl CredibleExitFsm {
             self.wal_id.is_none() || wal.is_some(),
             RollbackDetected("wal-backed FSM requires WAL for reauthorization".into())
         );
-        let checked_wid = match wal {
-            Some(w) => Some(self.check_wal_binding(w)?),
+        let opened_wal = match wal {
+            Some(w) => Some(self.open_and_check_wal_binding(w)?),
             None => None,
         };
         chk!(
@@ -1703,10 +1713,10 @@ impl CredibleExitFsm {
         next.prev_state_blake3 = Some(prev);
         next.updated_at = now_ms.saturating_mul(1_000);
         next.validate()?;
-        let anc = match wal {
-            Some(w) => {
-                let a = w.reauthorize_allowance(&next)?;
-                self.wal_id = checked_wid;
+        let anc = match opened_wal {
+            Some((dir, name, wid)) => {
+                let a = LocalStateWal::reauthorize_allowance_in_dir(&dir, &name, &next)?;
+                self.wal_id = Some(wid);
                 Some(a)
             }
             None => None,
@@ -1896,13 +1906,27 @@ impl WalAnchor {
 }
 pub struct LocalStateWal(pub PathBuf);
 impl LocalStateWal {
-    fn identity(&self) -> Res<WalIdentity> {
-        let (dir, name) =
-            VerifiedDir::open_parent_and_name(&self.0, true).map_err(|e| Io(e.to_string()))?;
-        Ok(WalIdentity {
+    fn open_verified(&self, create_missing: bool) -> Res<(VerifiedDir, CString, WalIdentity)> {
+        let (dir, name) = VerifiedDir::open_parent_and_name(&self.0, create_missing)
+            .map_err(|e| Io(e.to_string()))?;
+        let wid = WalIdentity {
             dir_dev_ino: dir.dev_ino().map_err(|e| Io(e.to_string()))?,
             file_name: name.as_bytes().to_vec(),
-        })
+        };
+        Ok((dir, name, wid))
+    }
+    fn open_verified_existing(&self) -> Res<Option<(VerifiedDir, CString, WalIdentity)>> {
+        match VerifiedDir::open_parent_and_name(&self.0, false) {
+            Ok((dir, name)) => {
+                let wid = WalIdentity {
+                    dir_dev_ino: dir.dev_ino().map_err(|e| Io(e.to_string()))?,
+                    file_name: name.as_bytes().to_vec(),
+                };
+                Ok(Some((dir, name, wid)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Io(e.to_string())),
+        }
     }
     fn state_hash(c: &PrivateFsmState) -> Res<String> {
         let jv = parse_strict_ijson(&serde_json::to_vec(c).unwrap()).map_err(|e| Schema(e.0))?;
@@ -1976,11 +2000,18 @@ impl LocalStateWal {
         st: &PrivateFsmState,
         allowance_ended: bool,
     ) -> Res<WalAnchor> {
-        let (dir, name) =
-            VerifiedDir::open_parent_and_name(&self.0, true).map_err(|e| Io(e.to_string()))?;
-        let _lk = acquire_dir_lock(&dir, &name)?;
+        let (dir, name, _) = self.open_verified(true)?;
+        Self::commit_with_allowance_in_dir(&dir, &name, st, allowance_ended)
+    }
+    fn commit_with_allowance_in_dir(
+        dir: &VerifiedDir,
+        name: &CStr,
+        st: &PrivateFsmState,
+        allowance_ended: bool,
+    ) -> Res<WalAnchor> {
+        let _lk = acquire_dir_lock(dir, name)?;
         st.validate()?;
-        let (st_b3, cur) = (Self::state_hash(st)?, Self::load_in_dir(&dir, &name)?);
+        let (st_b3, cur) = (Self::state_hash(st)?, Self::load_in_dir(dir, name)?);
         let prev_ae = cur.as_ref().is_some_and(|a| a.allowance_ended);
         let mut eff = st.clone();
         if let Some(ref an) = cur {
@@ -2003,7 +2034,7 @@ impl LocalStateWal {
                     anchor_blake3: Self::anchor_hash(&an.state_blake3, merged_ae),
                 };
                 let bytes = serde_json::to_vec(&anc).map_err(|e| Io(e.to_string()))?;
-                atomic_write_in_dir(&dir, &name, &bytes)?;
+                atomic_write_in_dir(dir, name, &bytes)?;
                 return Ok(anc);
             }
             let same = st.state_seq == a.state_seq && st.prev_state_blake3 == a.prev_state_blake3;
@@ -2041,13 +2072,19 @@ impl LocalStateWal {
             anchor_blake3,
         };
         let bytes = serde_json::to_vec(&anc).map_err(|e| Io(e.to_string()))?;
-        atomic_write_in_dir(&dir, &name, &bytes)?;
+        atomic_write_in_dir(dir, name, &bytes)?;
         Ok(anc)
     }
     pub fn reauthorize_allowance(&self, st: &PrivateFsmState) -> Res<WalAnchor> {
-        let (dir, name) =
-            VerifiedDir::open_parent_and_name(&self.0, true).map_err(|e| Io(e.to_string()))?;
-        let _lk = acquire_dir_lock(&dir, &name)?;
+        let (dir, name, _) = self.open_verified(true)?;
+        Self::reauthorize_allowance_in_dir(&dir, &name, st)
+    }
+    fn reauthorize_allowance_in_dir(
+        dir: &VerifiedDir,
+        name: &CStr,
+        st: &PrivateFsmState,
+    ) -> Res<WalAnchor> {
+        let _lk = acquire_dir_lock(dir, name)?;
         st.validate()?;
         chk!(
             st.fsm_state == "HEALTHY"
@@ -2055,7 +2092,7 @@ impl LocalStateWal {
                 && st.allowance_end_deadline_unix_ms.is_none(),
             RollbackDetected("cannot reauthorize allowance".into())
         );
-        let (state_blake3, cur) = (Self::state_hash(st)?, Self::load_in_dir(&dir, &name)?);
+        let (state_blake3, cur) = (Self::state_hash(st)?, Self::load_in_dir(dir, name)?);
         if let Some(ref an) = cur {
             Self::check_tip(an, st, &state_blake3)?;
         }
@@ -2067,7 +2104,7 @@ impl LocalStateWal {
             anchor_blake3,
         };
         let bytes = serde_json::to_vec(&anc).map_err(|e| Io(e.to_string()))?;
-        atomic_write_in_dir(&dir, &name, &bytes)?;
+        atomic_write_in_dir(dir, name, &bytes)?;
         Ok(anc)
     }
 }
@@ -2138,4 +2175,162 @@ pub fn merge_peer_states(a: &PrivateFsmState, b: &PrivateFsmState) -> Res<Privat
     }
     out.validate()?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ck_core::crypto::z32_encode;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    fn build_test_pkarr_proof(
+        sk: &SigningKey,
+        target: &str,
+        rtype: u16,
+    ) -> SignedPkarrHomeserverProof {
+        let author = z32_encode(&sk.verifying_key().to_bytes());
+        let mut pkt = vec![0u8, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let push_name = |name: &str, out: &mut Vec<u8>| {
+            for lbl in name.trim_end_matches('.').split('.') {
+                out.push(lbl.len() as u8);
+                out.extend_from_slice(lbl.as_bytes());
+            }
+            out.push(0);
+        };
+        push_name(&format!("_pubky.{author}"), &mut pkt);
+        pkt.extend_from_slice(&rtype.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&3600u32.to_be_bytes());
+        let mut rdata = vec![0u8, 0];
+        push_name(target, &mut rdata);
+        pkt.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(&rdata);
+        let seq_us = 1_797_773_400_000_000u64;
+        let pre = [
+            format!("3:seqi{seq_us}e1:v{}:", pkt.len()).as_bytes(),
+            pkt.as_slice(),
+        ]
+        .concat();
+        let sig = sk.sign(&pre).to_bytes();
+        SignedPkarrHomeserverProof {
+            seq_us,
+            dns_packet: pkt,
+            sig,
+        }
+    }
+
+    #[test]
+    fn homeserver_domain_accepts_dotted_dns_and_z32_pubky_keys() {
+        let hs_sk = SigningKey::from_bytes(&[0x42; 32]);
+        let hs_z32 = z32_encode(&hs_sk.verifying_key().to_bytes());
+        let author_sk = SigningKey::from_bytes(&[0x43; 32]);
+        let author_z32 = z32_encode(&author_sk.verifying_key().to_bytes());
+
+        assert!(is_valid_homeserver_domain("hs1.example.org"));
+        assert!(is_valid_homeserver_domain("a-1.b-2.pubky.app"));
+        assert!(is_valid_homeserver_domain(&hs_z32));
+
+        assert!(!is_valid_homeserver_domain(""));
+        assert!(!is_valid_homeserver_domain("localhost"));
+        assert!(!is_valid_homeserver_domain(".leading.org"));
+        assert!(!is_valid_homeserver_domain("trailing.org."));
+        assert!(!is_valid_homeserver_domain(&hs_z32.to_ascii_uppercase()));
+        assert!(!is_valid_homeserver_domain(&format!("{}a", &hs_z32[..51])));
+        assert!(!is_valid_homeserver_domain(&format!("0{}", &hs_z32[1..])));
+
+        // Signed PKARR packets with dotted DNS and bare 52-char z-base-32 (HTTPS & SVCB) both verify.
+        let dns_proof = build_test_pkarr_proof(&author_sk, "hs1.example.org", 65);
+        assert_eq!(
+            verify_pkarr_homeserver_domain(&author_z32, &dns_proof).unwrap(),
+            "hs1.example.org"
+        );
+        let z32_https = build_test_pkarr_proof(&author_sk, &hs_z32, 65);
+        assert_eq!(
+            verify_pkarr_homeserver_domain(&author_z32, &z32_https).unwrap(),
+            hs_z32
+        );
+        let z32_svcb = build_test_pkarr_proof(&author_sk, &hs_z32, 64);
+        assert_eq!(
+            verify_pkarr_homeserver_domain(&author_z32, &z32_svcb).unwrap(),
+            hs_z32
+        );
+
+        // Single-label non-z32 target fails closed.
+        let bad_single = build_test_pkarr_proof(&author_sk, "localhost", 65);
+        assert!(verify_pkarr_homeserver_domain(&author_z32, &bad_single).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wal_binding_and_commit_use_single_verified_dir_descriptor() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let gpath = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vectors/v1/golden-vectors.v1.json");
+        let g = parse_strict_ijson(&fs::read(gpath).unwrap()).unwrap();
+        let st_jv = &g.get("private_records").unwrap().as_array().unwrap()[2];
+        let st0: PrivateFsmState =
+            serde_json::from_slice(&ck_core::jcs::canonicalize_jcs(st_jv).unwrap()).unwrap();
+
+        let base = std::env::temp_dir().join(format!("ck-fsm-wal-sfd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let wal_dir = base.join("active");
+        let moved_dir = base.join("moved_orig");
+        let attacker_dir = base.join("attacker");
+        fs::create_dir_all(&wal_dir).unwrap();
+        fs::create_dir_all(&attacker_dir).unwrap();
+
+        let wal = LocalStateWal(wal_dir.join("state.wal"));
+        let mut fsm = CredibleExitFsm::new(st0.clone(), FsmConfig::default()).unwrap();
+        let a0 = fsm.commit_to_wal(&wal).unwrap();
+
+        // Open verified (dir, name, wid) ONCE, then swap parent pathname to an attacker symlink.
+        let (dir, name, wid) = fsm.open_and_check_wal_binding(&wal).unwrap();
+        assert_eq!(fsm.wal_id.as_ref(), Some(&wid));
+        fs::rename(&wal_dir, &moved_dir).unwrap();
+        symlink(&attacker_dir, &wal_dir).unwrap();
+
+        // Commit and reauthorize through the single open VerifiedDir land strictly in moved_dir!
+        let mut st1 = a0.state().clone();
+        st1.state_seq += 1;
+        st1.prev_state_blake3 = Some(a0.state_blake3().to_owned());
+        st1.updated_at += 1_000;
+        let a1 = LocalStateWal::commit_with_allowance_in_dir(&dir, &name, &st1, true).unwrap();
+        assert!(a1.allowance_ended());
+
+        let mut st2 = a1.state().clone();
+        st2.state_seq += 1;
+        st2.prev_state_blake3 = Some(a1.state_blake3().to_owned());
+        st2.allowance_end_deadline_unix_ms = None;
+        st2.updated_at += 1_000;
+        let a2 = LocalStateWal::reauthorize_allowance_in_dir(&dir, &name, &st2).unwrap();
+        assert!(!a2.allowance_ended());
+
+        // Attacker directory was never touched; original moved_dir holds the committed WAL tip.
+        assert!(!attacker_dir.join("state.wal").exists());
+        let moved_wal = LocalStateWal(moved_dir.join("state.wal"));
+        assert_eq!(moved_wal.load().unwrap().as_ref(), Some(&a2));
+
+        // Fresh calls through symlinked wal_dir fail closed without touching attacker_dir.
+        assert!(fsm.commit_to_wal(&wal).is_err());
+        assert!(fsm
+            .reauthorize_allowance(st2.updated_at / 1_000 + 10, Some(&wal))
+            .is_err());
+        assert!(!attacker_dir.join("state.wal").exists());
+
+        // Replacing wal_dir with a fresh directory (different inode at same path) is rejected as cross-WAL.
+        fs::remove_file(&wal_dir).unwrap();
+        fs::create_dir_all(&wal_dir).unwrap();
+        assert!(matches!(
+            fsm.commit_to_wal(&wal),
+            Err(FsmError::RollbackDetected(_))
+        ));
+
+        // Calling with the renamed directory path (same verified inode + filename) still binds and commits.
+        fsm.state = st2;
+        assert!(fsm.commit_to_wal(&moved_wal).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

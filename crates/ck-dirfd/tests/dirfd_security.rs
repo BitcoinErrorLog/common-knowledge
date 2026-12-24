@@ -86,3 +86,79 @@ fn dirfd_rejects_leaf_and_parent_symlinks_and_isolates_parent_swap() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[cfg(unix)]
+#[test]
+fn dirfd_rejects_non_single_component_names_and_bad_suffixes() {
+    use std::ffi::CString;
+    use std::fs;
+    use std::io::ErrorKind;
+
+    use ck_dirfd::{append_cstr_suffix, is_policy_error, VerifiedDir};
+
+    let base = std::env::temp_dir().join(format!("ck-dirfd-comp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let inner = base.join("inner");
+    let sub = inner.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(base.join("escape"), b"outside").unwrap();
+    fs::write(sub.join("file"), b"nested").unwrap();
+
+    let vdir = VerifiedDir::open_ancestors_nofollow(&inner, false).unwrap();
+    let valid_tmp = CString::new("valid.tmp").unwrap();
+    let valid_target = CString::new("valid.json").unwrap();
+
+    for bad in [
+        "/etc/passwd",
+        "../escape",
+        "..",
+        ".",
+        "",
+        "sub/file",
+        "a/b",
+        "/abs",
+    ] {
+        let cname = CString::new(bad).unwrap();
+        let e1 = vdir.open_read_nofollow(&cname).unwrap_err();
+        let e2 = vdir.read_file_bounded_nofollow(&cname, 1024).unwrap_err();
+        let e3 = vdir
+            .read_file_bounded_nofollow_optional(&cname, 1024)
+            .unwrap_err();
+        let e4 = vdir.open_lock_nofollow(&cname).unwrap_err();
+        let e5 = vdir
+            .atomic_write_synced(&cname, &valid_tmp, b"x")
+            .unwrap_err();
+        let e6 = vdir
+            .atomic_write_synced(&valid_target, &cname, b"x")
+            .unwrap_err();
+        let e7 = append_cstr_suffix(&cname, ".lock").unwrap_err();
+        for e in [&e1, &e2, &e3, &e4, &e5, &e6, &e7] {
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "bad name {bad:?}: {e:?}");
+            assert!(is_policy_error(e), "expected policy error for {bad:?}");
+        }
+    }
+
+    // Target == tmp is rejected to avoid self-rename / self-unlink hazards.
+    let eq_err = vdir
+        .atomic_write_synced(&valid_target, &valid_target, b"x")
+        .unwrap_err();
+    assert_eq!(eq_err.kind(), ErrorKind::InvalidInput);
+    assert!(is_policy_error(&eq_err));
+
+    // Slash, NUL, or empty suffix in append_cstr_suffix must fail closed.
+    for bad_suffix in ["", "/", "/evil", ".tmp/x", "a/b", "\0.tmp"] {
+        let err = append_cstr_suffix(&valid_target, bad_suffix).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::InvalidInput,
+            "bad suffix {bad_suffix:?}: {err:?}"
+        );
+        assert!(is_policy_error(&err));
+    }
+
+    // Outside file and nested file were never overwritten or opened.
+    assert_eq!(fs::read(base.join("escape")).unwrap(), b"outside");
+    assert_eq!(fs::read(sub.join("file")).unwrap(), b"nested");
+
+    let _ = fs::remove_dir_all(&base);
+}

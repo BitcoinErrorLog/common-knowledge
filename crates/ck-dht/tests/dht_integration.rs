@@ -1900,14 +1900,26 @@ fn bep32_get_peers_source_family_tx_cap_max_pkarr_cap_dirty_cache_and_dual_famil
         node.get_pkarr_cached(&uz, &[srv_p.local_addr()], 10_500, false),
         Err(DhtError::Io(_))
     ));
-    // Once storage recovers, cached read repairs durability and succeeds!
+    // Saving to alternate paths (different filename in same dir, or same filename in another dir)
+    // MUST NOT advance hw_persisted_gen or unblock get_pkarr_cached while state_path is still dirty!
+    let alt_same_dir = td.join("alt_export.json");
+    let alt_other_dir = td.join("other").join("dirty_state.json");
+    node.save_state(&alt_same_dir).unwrap();
+    node.save_state(&alt_other_dir).unwrap();
+    assert!(alt_same_dir.is_file() && alt_other_dir.is_file());
+    assert!(matches!(
+        node.get_pkarr_cached(&uz, &[srv_p.local_addr()], 10_600, false),
+        Err(DhtError::Io(_))
+    ));
+    // Once storage recovers and configured state_path itself is persisted, dirty clears and
+    // cached reads succeed even without hitting the network!
     fs::remove_dir_all(&state_path).unwrap();
+    node.save_state(&state_path).unwrap();
+    assert!(state_path.is_file());
     assert_eq!(
-        node.get_pkarr_cached(&uz, &[srv_p.local_addr()], 11_000, false)
-            .unwrap(),
+        node.get_pkarr_cached(&uz, &[], 11_000, false).unwrap(),
         Some(p100)
     );
-    assert!(state_path.is_file());
 
     // Concurrent save_state while advancing to seq=200 never regresses persisted seq below 200.
     seeder
