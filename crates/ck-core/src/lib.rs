@@ -7,6 +7,7 @@
 
 pub mod crypto;
 pub mod jcs;
+pub mod key_lifecycle;
 pub mod paths;
 pub mod spdx;
 pub mod validators;
@@ -28,6 +29,22 @@ pub const METADATA_TORRENT_SIG_DOMAIN: &[u8] = b"common-knowledge-metadata-torre
 
 /// Domain-separated signing preimage prefix for external `mirror_receipt` challenges.
 pub const MIRROR_CHALLENGE_SIG_DOMAIN: &[u8] = b"common-knowledge-mirror-challenge-v1\0";
+
+/// Additive v1.1 key lifecycle domains, TTL/graph bounds, delegation allowlist, and dataset roles.
+pub const KEY_ROTATION_NEW_KEY_DOMAIN: &[u8] = b"common-knowledge-key-rotation-new-key-v1.1\0";
+pub const KEY_DELEGATION_COUNTERSIG_DOMAIN: &[u8] = b"common-knowledge-key-delegation-v1.1\0";
+pub const MAX_KEY_DELEGATION_TTL_MICROS: u64 = 90 * 86_400 * 1_000_000;
+pub const MAX_AUTHORITY_GRAPH_ROTATIONS: usize = 4096;
+pub const MAX_AUTHORITY_GRAPH_DELEGATIONS: usize = 4096;
+pub const MAX_ROTATION_CHAIN_DEPTH: usize = 64;
+pub const ALLOWED_DELEGATED_RECORD_TYPES: &[&str] =
+    &["ContributionRecord", "ReproductionAttestation"];
+pub const DATASET_ROLES: &[&str] = &[
+    "training_corpus",
+    "eval_oracle_suite",
+    "documentation_bundle",
+    "selection_report",
+];
 
 /// Maximum UTF-8 byte length of a canonical Common Knowledge storage path.
 pub const MAX_STORAGE_PATH_BYTES: usize = 964;

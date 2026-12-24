@@ -11,7 +11,7 @@ from typing import Sequence
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parent.parent
 EXPORTED_DOCS: tuple[str, ...] = (
     "docs/decisions.md", "docs/project-context.md", "docs/spec/common-knowledge-v1.md",
-    "docs/spec/core-wire-profile-v1.md",
+    "docs/spec/common-knowledge-v1.1.md", "docs/spec/core-wire-profile-v1.md",
     "docs/spec/pubky-pkarr-architecture-grounding.md", "docs/spec/common-knowledge-runtime-p2p.md",
     "docs/spec/phase-0-harnesses.md", "docs/spec/ck-nexus-proposal-review.md",
     "plans/common-knowledge-phase-0.plan.md",

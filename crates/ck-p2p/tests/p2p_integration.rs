@@ -970,12 +970,116 @@ fn metadata_descriptor_pinned_third_party_dataset_curator() {
     let bd_good = put_ref(&bob_ds_path, &bob_pk, &bob_ds_raw);
     assert!(matches!(
         run_mtd(vec![
-            pr_ref,
+            pr_ref.clone(),
             put_ref(exp_path, &charlie_pk, &charlie_exp_raw),
             bd_good
         ]),
         Err(P2pError::Descriptor(_))
     ));
+    // P1-2: Descriptor resolves authority for all records (revoked direct/delegated contrib, retired rdel, ForkRecord).
+    let (t0, teff, tc) = (
+        1_797_768_000_000_000u64,
+        1_797_768_000_100_000,
+        1_797_768_000_020_000,
+    );
+    let pj = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+    let tid = |u: u64| -> String {
+        let a = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        (0..13)
+            .map(|i| a[(((u << 1) >> (60 - i * 5)) & 31) as usize] as char)
+            .collect()
+    };
+    let cs = |sk: &SigningKey, d: &[u8], b: &str| -> String {
+        let p = z32_encode(&sk.verifying_key().to_bytes());
+        let s = URL_SAFE_NO_PAD.encode(sk.sign(&[d, &jcs_val(&pj(b))].concat()).to_bytes());
+        format!(
+            r#"{{"alg":"Ed25519","signer":"{p}","canonicalization":"JCS-RFC8785","sig":"{s}"}}"#
+        )
+    };
+    let (pu, pb3) = (
+        format!("pubky://{alice_pk}{proj_path}"),
+        blake3::hash(&proj_raw).to_hex(),
+    );
+    let (did, dt0, dex) = (tid(t0 + 10_000), t0 + 10_000, t0 + 200_000);
+    let dp = format!("/pub/common-knowledge/v1/keys/delegations/{did}.json");
+    let db = format!(
+        r#"{{"schema_version":"common-knowledge.key-delegation.v1.1","delegation_id":"{did}","issuer_pubkey":"{alice_pk}","delegate_pubkey":"{charlie_pk}","allowed_record_types":["ContributionRecord"],"not_before":{dt0},"expires_at":{dex},"project_uri":"{pu}","experiment_uri":null}}"#
+    );
+    let ds = cs(&charlie_sk, ck_core::KEY_DELEGATION_COUNTERSIG_DOMAIN, &db);
+    let dv = pj(&format!(
+        r#"{{"created_at":{dt0},"delegate_signature":{ds},{}"#,
+        &db[1..]
+    ));
+    let dr = put_ref(&dp, &alice_pk, &resign_rec(dv, &alice_sk, &dp).1);
+    let du = format!("pubky://{alice_pk}{dp}");
+    let g4 = |k| recs[4].get(k).unwrap().as_str().unwrap();
+    let mc = |ts, sk: &SigningKey, u: Option<&str>| {
+        let (id, mut v) = (tid(ts), jval(&recs[4]));
+        let (sl, ei, sb) = (g4("project_slug"), g4("experiment_id"), g4("step_bucket"));
+        let cp = format!("/pub/common-knowledge/v1/contributions/{sl}/{ei}/{sb}/{id}.json");
+        (v["timestamp_id"], v["created_at"]) = (serde_json::json!(id), serde_json::json!(ts));
+        if let Some(x) = u {
+            v["ext"] = serde_json::json!({"key_delegation_uri": x});
+        }
+        let (pk, raw) = resign_rec(v, sk, &cp);
+        put_ref(&cp, &pk, &raw)
+    };
+    let (cdir, cdel) = (mc(tc, &alice_sk, None), mc(tc + 1, &charlie_sk, Some(&du)));
+    let cexp = mc(t0 + 300_000, &charlie_sk, Some(&du));
+    let mr = |rid: u64, mode: &str, ex: &str| {
+        let id = tid(rid);
+        let rp = format!("/pub/common-knowledge/v1/keys/rotations/{id}.json");
+        let s = format!(
+            r#"{{"schema_version":"common-knowledge.key-rotation.v1.1","rotation_id":"{id}","seq":1,"prev_rotation_blake3":null,"mode":"{mode}","created_at":{rid},"old_pubkey":"{alice_pk}",{ex}}}"#
+        );
+        put_ref(&rp, &alice_pk, &resign_rec(pj(&s), &alice_sk, &rp).1)
+    };
+    let r1id = tid(t0 + 1_000);
+    let r1b = format!(
+        r#"{{"schema_version":"common-knowledge.key-rotation.v1.1","rotation_id":"{r1id}","seq":1,"old_pubkey":"{alice_pk}","new_pubkey":"{bob_pk}","effective_at":{teff}}}"#
+    );
+    let r1s = cs(&bob_sk, ck_core::KEY_ROTATION_NEW_KEY_DOMAIN, &r1b);
+    let r1x = format!(
+        r#""new_pubkey":"{bob_pk}","effective_at":{teff},"revoked_from":null,"recovery_pubkey":null,"revoked_delegation_id":null,"new_key_signature":{r1s}"#
+    );
+    let (rot1, rf) = (mr(t0 + 1_000, "rotate", &r1x), t0 + 15_000);
+    let rb = r#""new_pubkey":null,"effective_at":null,"recovery_pubkey":null,"new_key_signature":null,"reason":"r""#;
+    let rvx = format!(r#"{rb},"revoked_from":{rf},"revoked_delegation_id":null"#);
+    let rdx = format!(r#"{rb},"revoked_from":{rf},"revoked_delegation_id":"{did}""#);
+    let (rev_a, rd_ret) = (mr(rf, "revoke", &rvx), mr(teff, "revoke_delegation", &rdx));
+    let (mut fv, mut fv_m, fmid) = (jval(&recs[15]), jval(&recs[15]), tid(t0 + 25_000));
+    let (fp, fp2) = (
+        rpath(&recs[15]),
+        format!("/pub/common-knowledge/v1/forks/olmicro-150m-diloco/{fmid}.json"),
+    );
+    (fv["new_project_uri"], fv["new_project_blake3"]) =
+        (pj(&format!(r#""{pu}""#)), pj(&format!(r#""{pb3}""#)));
+    (fv_m["timestamp_id"], fv_m["created_at"]) =
+        (serde_json::json!(fmid), serde_json::json!(t0 + 25_000));
+    (fv_m["parent_project_uri"], fv_m["parent_project_blake3"]) = (
+        fv["new_project_uri"].clone(),
+        fv["new_project_blake3"].clone(),
+    );
+    let fk_bad = put_ref(fp, &charlie_pk, &resign_rec(fv, &charlie_sk, fp).1);
+    let fk_miss_np = put_ref(&fp2, &charlie_pk, &resign_rec(fv_m, &charlie_sk, &fp2).1);
+    assert_eq!(
+        run_mtd(vec![pr_ref.clone(), dr.clone(), cdel.clone()])
+            .unwrap()
+            .1
+            .len(),
+        3
+    );
+    for mut bad in [
+        vec![rev_a, cdir],
+        vec![cdel.clone()],
+        vec![dr.clone(), cexp],
+        vec![rot1, dr, cdel, rd_ret],
+        vec![fk_bad],
+        vec![fk_miss_np],
+    ] {
+        bad.insert(0, pr_ref.clone());
+        assert!(matches!(run_mtd(bad), Err(P2pError::Descriptor(_))));
+    }
     let _ = fs::remove_dir_all(&sdir);
 }
 

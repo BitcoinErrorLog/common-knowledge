@@ -331,12 +331,12 @@ All Common Knowledge v1 public, metadata-torrent, and private records use JSON S
     "CanonicalStoragePath": {
       "type": "string",
       "maxLength": 964,
-      "pattern": "^/pub/common-knowledge/v1/(?:projects/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|experiments/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|datasets/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]|checkpoints/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|contributions/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|attestations/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/d[0-9]{8}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|releases/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|forks/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\\.json$"
+      "pattern": "^/pub/common-knowledge/v1/(?:projects/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|experiments/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|datasets/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]|checkpoints/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|contributions/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|attestations/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/d[0-9]{8}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|releases/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|forks/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|keys/rotations/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|keys/delegations/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\\.json$"
     },
     "CommonKnowledgeUri": {
       "type": "string",
       "maxLength": 1024,
-      "pattern": "^pubky://[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]/pub/common-knowledge/v1/(?:projects/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|experiments/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|datasets/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]|checkpoints/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|contributions/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|attestations/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/d[0-9]{8}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|releases/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|forks/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\\.json$"
+      "pattern": "^pubky://[ybndrfg8ejkmcpqxot1uwisza345h769]{51}[yo]/pub/common-knowledge/v1/(?:projects/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|experiments/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|datasets/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{25}[048CGMRW]|checkpoints/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|contributions/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]/s[0-9]{12}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|attestations/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/d[0-9]{8}/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|releases/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|forks/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|keys/rotations/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY]|keys/delegations/[0-9A-HJKMNP-TV-Z]{12}[02468ACEGJMPRTWY])\\.json$"
     },
     "DatasetUrn": {
       "type": "string",
@@ -2058,6 +2058,20 @@ All Common Knowledge v1 public, metadata-torrent, and private records use JSON S
     "shards_merkle_blake3": {
       "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
     },
+    "dataset_role": { "type": "string", "enum": ["training_corpus", "eval_oracle_suite", "documentation_bundle", "selection_report"] },
+    "eval_oracle_suite": {
+      "type": "object", "additionalProperties": false,
+      "required": ["suite_id", "task_count", "oracle_manifest_sha256", "oracle_manifest_blake3", "sealed_pool_digest_sha256", "allow_network"],
+      "properties": {
+        "suite_id": { "$ref": "common-knowledge.common.v1.schema.json#/$defs/SlugId" },
+        "task_count": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+        "oracle_manifest_sha256": { "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64" },
+        "oracle_manifest_blake3": { "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64" },
+        "sealed_pool_digest_sha256": { "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64" },
+        "allow_network": { "const": false },
+        "retrieval_index_sha256": { "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64" }
+      }
+    },
     "selection_provenance": {
       "type": "object",
       "additionalProperties": false,
@@ -2388,7 +2402,11 @@ All Common Knowledge v1 public, metadata-torrent, and private records use JSON S
     "signature": {
       "$ref": "common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope"
     }
-  }
+  },
+  "allOf": [
+    { "if": { "properties": { "dataset_role": { "const": "eval_oracle_suite" } }, "required": ["dataset_role"] }, "then": { "required": ["eval_oracle_suite"] }, "else": { "not": { "required": ["eval_oracle_suite"] } } },
+    { "if": { "properties": { "dataset_role": { "const": "selection_report" } }, "required": ["dataset_role"] }, "then": { "required": ["selection_report_file"] } }
+  ]
 }
 ```
 

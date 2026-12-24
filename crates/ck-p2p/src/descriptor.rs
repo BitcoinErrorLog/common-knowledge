@@ -11,6 +11,7 @@ use ck_core::crypto::{
     verify_publisher_authorization, ParentAuthContext, MIN_TIMESTAMP_MICROS,
 };
 use ck_core::jcs::{parse_strict_ijson, JsonValue};
+use ck_core::key_lifecycle::{build_key_authority_graph, AuthorityMode};
 use ck_core::paths::{
     compute_bep52_merkle, compute_bundle_merkle_blake3, compute_dataset_id, compute_dataset_urn,
     is_valid_pubky_id, is_valid_slug_id, parse_canonical_storage_path, parse_common_knowledge_uri,
@@ -214,6 +215,23 @@ pub fn verify_records_publisher_auth(
             }
         }
     }
+    let rots: Vec<JsonValue> = records
+        .iter()
+        .filter(|(_, r)| gs(r, "schema_version") == Some("common-knowledge.key-rotation.v1.1"))
+        .map(|(_, r)| r.clone())
+        .collect();
+    let dels: Vec<JsonValue> = records
+        .iter()
+        .filter(|(_, r)| gs(r, "schema_version") == Some("common-knowledge.key-delegation.v1.1"))
+        .map(|(_, r)| r.clone())
+        .collect();
+    let kg = build_key_authority_graph(&rots, &dels, None, None, now).map_err(|e| D(e.0))?;
+    let is_dr = |r: &JsonValue, p: &str| {
+        matches!(
+            kg.resolve_record_authority(r, Some(p)).map(|x| x.mode),
+            Ok(AuthorityMode::Direct | AuthorityMode::Rotated)
+        )
+    };
     // Pre-collect dataset_manifest_ref pins ONLY from verified, authorized ExperimentRecords.
     let mut pinned_datasets: HashSet<(String, String, String)> = HashSet::new();
     for (_, rec) in records {
@@ -232,9 +250,10 @@ pub fn verify_records_publisher_auth(
         let Ok(pb3) = record_canonical_blake3(p) else {
             continue;
         };
-        if gs(rec, "project_record_blake3") != Some(pb3.as_str())
-            || gs(rec, "author_pubkey") != gs(p, "author_pubkey")
-        {
+        let Some(p_auth) = gs(p, "author_pubkey") else {
+            continue;
+        };
+        if gs(rec, "project_record_blake3") != Some(pb3.as_str()) || !is_dr(rec, p_auth) {
             continue;
         }
         if let Some(dref) = rec.get("dataset_manifest_ref") {
@@ -248,11 +267,13 @@ pub fn verify_records_publisher_auth(
         }
     }
     for (path, rec) in records {
+        kg.resolve_record_authority(rec, None).map_err(|e| D(e.0))?;
         let ruri = format!("pubky://{}{path}", gs(rec, "author_pubkey").unwrap_or(""));
         let is_anc = anc.contains(ruri.as_str());
         let sv = gs(rec, "schema_version").unwrap_or("");
         match sv {
             "common-knowledge.project.v1" => ok_e(ruri == du || is_anc, D, "unrelated project")?,
+            "common-knowledge.key-rotation.v1.1" | "common-knowledge.key-delegation.v1.1" => {}
             "common-knowledge.experiment.v1"
             | "common-knowledge.checkpoint.v1"
             | "common-knowledge.release.v1" => {
@@ -262,7 +283,7 @@ pub fn verify_records_publisher_auth(
                 if sv == "common-knowledge.experiment.v1" {
                     let pb3 = record_canonical_blake3(p).map_err(|e| D(e.0))?;
                     let ok = gs(rec, "project_record_blake3") == Some(pb3.as_str())
-                        && gs(rec, "author_pubkey") == gs(p, "author_pubkey");
+                        && gs(p, "author_pubkey").is_some_and(|pa| is_dr(rec, pa));
                     ok_e(ok, D, "unauth exp")?;
                 } else {
                     let pc = gu(rec, "parent_checkpoint_uri");
@@ -275,6 +296,7 @@ pub fn verify_records_publisher_auth(
                         release: pr,
                         release_project: g(pr, "project_uri"),
                         release_experiment: g(pr, "experiment_uri"),
+                        key_graph: Some(&kg),
                         ..Default::default()
                     };
                     let e = gu(rec, "experiment_uri");
@@ -296,8 +318,8 @@ pub fn verify_records_publisher_auth(
                 let sm = compute_bundle_merkle_blake3(&rows).map_err(|e| D(e.0))?;
                 let did = compute_dataset_id(au, sl, &sm).map_err(|e| D(e.0))?;
                 let urn = compute_dataset_urn(au, sl, &did).map_err(|e| D(e.0))?;
-                let first_party = (Some(au) == gs(p, "author_pubkey")
-                    || au == desc.publisher_pubkey)
+                let first_party = (gs(p, "author_pubkey").is_some_and(|pa| is_dr(rec, pa))
+                    || is_dr(rec, &desc.publisher_pubkey))
                     && sl == desc.project_slug;
                 let pinned_third_party =
                     pinned_datasets.contains(&(ruri.clone(), ds_b3, urn.clone()));
@@ -313,7 +335,11 @@ pub fn verify_records_publisher_auth(
             "common-knowledge.fork.v1" => {
                 let p1 = gs(rec, "parent_project_uri") == Some(du);
                 let p2 = gs(rec, "new_project_uri") == Some(du);
-                ok_e(p1 || p2, D, "unrelated fork")?;
+                let np = some_e(gu(rec, "new_project_uri"), D, "missing new project")?;
+                let np_ok = gs(np, "schema_version") == Some("common-knowledge.project.v1")
+                    && record_canonical_blake3(np).ok().as_deref() == gs(rec, "new_project_blake3")
+                    && gs(np, "author_pubkey").is_some_and(|pa| is_dr(rec, pa));
+                ok_e((p1 || p2) && np_ok, D, "unrelated/unauth fork")?;
             }
             _ => return Err(D("unknown schema".into())),
         }

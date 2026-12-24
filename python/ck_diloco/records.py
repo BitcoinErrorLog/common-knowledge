@@ -544,6 +544,8 @@ def verify_dataset_manifest_authority(
                 evaluate_spdx(str(lic or ""), category="dataset_and_base_weights", public_domain_provenance=pd)
         except SpdxError as exc:
             raise CryptoContractError(f"DatasetManifest shard provenance SPDX check failed: {exc}") from exc
+    from ck_core.key_lifecycle import verify_dataset_role_profile
+    verify_dataset_role_profile(manifest)
     if revision_record is not None:
         if parent_dataset is None:
             raise CryptoContractError("parent_dataset required to verify DatasetRevisionRecord")

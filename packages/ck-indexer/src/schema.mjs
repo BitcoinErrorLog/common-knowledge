@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Zero-dependency Draft 2020-12 JSON Schema validator over canonical repository `schemas/v1/*.schema.json`.
 
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { canonicalizeJcs, parseStrictIJson, validateRelativeSafePath } from "./crypto.mjs";
 
 const SCHEMAS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../../schemas/v1");
+const SCHEMAS_V1_1_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../../schemas/v1.1");
 const REGEX_CACHE = new Map();
 let SCHEMA_REGISTRY = null;
 
@@ -41,12 +42,16 @@ function checkType(val, t) {
 export function loadSchemaRegistry(schemasDir = SCHEMAS_DIR) {
   if (schemasDir === SCHEMAS_DIR && SCHEMA_REGISTRY) return SCHEMA_REGISTRY;
   const reg = new Map();
-  for (const fname of readdirSync(schemasDir)) {
-    if (!fname.endsWith(".schema.json")) continue;
-    const doc = parseStrictIJson(readFileSync(resolve(schemasDir, fname)));
-    if (typeof doc.$id === "string") reg.set(doc.$id, doc);
-    reg.set(fname, doc);
-    reg.set(fname.slice(0, -".schema.json".length), doc);
+  const dirs = [schemasDir];
+  if (schemasDir === SCHEMAS_DIR && existsSync(SCHEMAS_V1_1_DIR)) dirs.push(SCHEMAS_V1_1_DIR);
+  for (const dir of dirs) {
+    for (const fname of readdirSync(dir)) {
+      if (!fname.endsWith(".schema.json")) continue;
+      const doc = parseStrictIJson(readFileSync(resolve(dir, fname)));
+      if (typeof doc.$id === "string") reg.set(doc.$id, doc);
+      reg.set(fname, doc);
+      reg.set(fname.slice(0, -".schema.json".length), doc);
+    }
   }
   if (schemasDir === SCHEMAS_DIR) SCHEMA_REGISTRY = reg;
   return reg;

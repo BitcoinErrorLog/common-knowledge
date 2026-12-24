@@ -139,6 +139,14 @@ pub fn build_release_path(s: &str, r: &str) -> Result<String, PathError> {
 pub fn build_fork_path(ps: &str, t: &str) -> Result<String, PathError> {
     vpath(format!("{PUB_NAMESPACE}forks/{ps}/{t}.json"))
 }
+pub fn build_key_rotation_path(rotation_id: &str) -> Result<String, PathError> {
+    vpath(format!("{PUB_NAMESPACE}keys/rotations/{rotation_id}.json"))
+}
+pub fn build_key_delegation_path(delegation_id: &str) -> Result<String, PathError> {
+    vpath(format!(
+        "{PUB_NAMESPACE}keys/delegations/{delegation_id}.json"
+    ))
+}
 pub fn build_common_knowledge_uri(owner: &str, path: &str) -> Result<String, PathError> {
     ensure_p(is_valid_pubky_id(owner), "invalid owner_pubkey")?;
     parse_canonical_storage_path(path)?;
@@ -206,6 +214,13 @@ pub fn parse_canonical_storage_path(path: &str) -> Result<ParsedPath, PathError>
         ["forks", p, t] if sl(p) && ts(t) => ok_p(
             "common-knowledge.fork.v1",
             &[("parent_project_slug", p), (ti, t)],
+        ),
+        ["keys", "rotations", r] if ts(r) => {
+            ok_p("common-knowledge.key-rotation.v1.1", &[("rotation_id", r)])
+        }
+        ["keys", "delegations", d] if ts(d) => ok_p(
+            "common-knowledge.key-delegation.v1.1",
+            &[("delegation_id", d)],
         ),
         _ => Err(perr("unrecognized canonical storage path")),
     }

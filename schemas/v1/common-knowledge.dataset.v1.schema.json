@@ -158,6 +158,52 @@
     "shards_merkle_blake3": {
       "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
     },
+    "dataset_role": {
+      "type": "string",
+      "enum": [
+        "training_corpus",
+        "eval_oracle_suite",
+        "documentation_bundle",
+        "selection_report"
+      ]
+    },
+    "eval_oracle_suite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "suite_id",
+        "task_count",
+        "oracle_manifest_sha256",
+        "oracle_manifest_blake3",
+        "sealed_pool_digest_sha256",
+        "allow_network"
+      ],
+      "properties": {
+        "suite_id": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/SlugId"
+        },
+        "task_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "oracle_manifest_sha256": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "oracle_manifest_blake3": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "sealed_pool_digest_sha256": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        },
+        "allow_network": {
+          "const": false
+        },
+        "retrieval_index_sha256": {
+          "$ref": "common-knowledge.common.v1.schema.json#/$defs/Hex64"
+        }
+      }
+    },
     "selection_provenance": {
       "type": "object",
       "additionalProperties": false,
@@ -488,5 +534,48 @@
     "signature": {
       "$ref": "common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "dataset_role": {
+            "const": "eval_oracle_suite"
+          }
+        },
+        "required": [
+          "dataset_role"
+        ]
+      },
+      "then": {
+        "required": [
+          "eval_oracle_suite"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "eval_oracle_suite"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "dataset_role": {
+            "const": "selection_report"
+          }
+        },
+        "required": [
+          "dataset_role"
+        ]
+      },
+      "then": {
+        "required": [
+          "selection_report_file"
+        ]
+      }
+    }
+  ]
 }

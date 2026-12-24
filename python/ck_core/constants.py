@@ -9,6 +9,12 @@ RECORD_SIG_DOMAIN = b"common-knowledge-record-v1\x00"
 DELEGATION_SIG_DOMAIN = b"common-knowledge-delegation-v1\x00"
 METADATA_TORRENT_SIG_DOMAIN = b"common-knowledge-metadata-torrent-v1\x00"
 MIRROR_CHALLENGE_SIG_DOMAIN = b"common-knowledge-mirror-challenge-v1\x00"
+KEY_ROTATION_NEW_KEY_DOMAIN = b"common-knowledge-key-rotation-new-key-v1.1\x00"
+KEY_DELEGATION_COUNTERSIG_DOMAIN = b"common-knowledge-key-delegation-v1.1\x00"
+MAX_KEY_DELEGATION_TTL_MICROS = 90 * 86_400 * 1_000_000
+MAX_AUTHORITY_GRAPH_ROTATIONS, MAX_AUTHORITY_GRAPH_DELEGATIONS, MAX_ROTATION_CHAIN_DEPTH = 4096, 4096, 64
+ALLOWED_DELEGATED_RECORD_TYPES: tuple[str, ...] = ("ContributionRecord", "ReproductionAttestation")
+DATASET_ROLES: tuple[str, ...] = ("training_corpus", "eval_oracle_suite", "documentation_bundle", "selection_report")
 
 MAX_STORAGE_PATH_BYTES, MAX_URI_CODEPOINTS = 964, 1024
 COMPACT_RECORD_MAX_BYTES, MANIFEST_RECORD_MAX_BYTES = 65_536, 524_288

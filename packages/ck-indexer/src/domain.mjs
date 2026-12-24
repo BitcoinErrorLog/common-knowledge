@@ -5,11 +5,12 @@
 
 import { blake3, blake3Base64 } from "./blake3.mjs";
 import {
-  computeBundleMerkleBlake3, computeSocialTagId, crockfordDecodeTimestampId, crockfordEncodeHashId,
+  ALLOWED_DELEGATED_RECORD_TYPES, buildKeyAuthorityGraphWithCache, computeBundleMerkleBlake3,
+  computeSocialTagId, crockfordDecodeTimestampId, crockfordEncodeHashId, DATASET_ROLES,
   isValidHashId, isValidPubkyId, isValidSlugId, isValidTimestampId, MAX_FUTURE_SKEW_MICROS,
   MAX_URI_CODEPOINTS, MIN_TIMESTAMP_MICROS, parseCanonicalStoragePath, parseStrictIJson,
-  resolveNowUnixUs, validateRecordArtifacts, verifyDatasetIdentity, verifyFetchedPublicRecord,
-  verifyMirrorChallengeProof, verifyPublisherAuthorization,
+  recordCanonicalBlake3, resolveNowUnixUs, SCHEMA_TO_RECORD_TYPE, validateRecordArtifacts, verifyDatasetIdentity,
+  verifyFetchedPublicRecord, verifyMirrorChallengeProof, verifyPublisherAuthorization,
 } from "./crypto.mjs";
 import { validateRecordSchema } from "./schema.mjs";
 import { evaluateCatalogLicense, validateRecordSpdx } from "./spdx.mjs";
@@ -31,6 +32,7 @@ export const COMMON_KNOWLEDGE_PATH_GROUPS = Object.freeze([
   Object.freeze({ id: "ck_contributions", paths: ["/pub/common-knowledge/v1/contributions/"], history: "window", needsBody: "later" }),
   Object.freeze({ id: "ck_attestations", paths: ["/pub/common-knowledge/v1/attestations/"], history: "window", needsBody: "later" }),
   Object.freeze({ id: "ck_releases_forks", paths: ["/pub/common-knowledge/v1/releases/", "/pub/common-knowledge/v1/forks/"], history: "full", needsBody: "render" }),
+  Object.freeze({ id: "ck_keys", paths: ["/pub/common-knowledge/v1/keys/rotations/", "/pub/common-knowledge/v1/keys/delegations/"], history: "full", needsBody: "render" }),
 ]);
 export const PUBLIC_WOT_STREAM_PATHS = Object.freeze(["/pub/common-knowledge/v1/", "/pub/social/v1/follows/", "/pub/social/v1/tags/", "/pub/social/v1/posts/"]);
 export const PRIVATE_OWNER_STREAM_PATHS = Object.freeze(["/priv/social/v1/mutes/", "/priv/common-knowledge/v1/state/"]);
@@ -473,8 +475,8 @@ export function validateSocialMuteRecord(storagePath, rawBytes, fetchedUri, nowU
   return Object.freeze({ owner: author, mutee: pathMutee, path: storagePath, createdAt: mute.created_at, reason: mute.reason ?? null });
 }
 
-const ALLOWED_AST_COLLECTIONS = new Set(["projects", "experiments", "datasets", "checkpoints", "contributions", "attestations", "releases", "forks"]);
-const ALLOWED_AST_FIELDS = new Set(["project_slug", "author_pubkey", "license_spdx", "release_kind", "label", "min_step"]);
+const ALLOWED_AST_COLLECTIONS = new Set(["projects", "experiments", "datasets", "checkpoints", "contributions", "attestations", "releases", "forks", "keys"]);
+const ALLOWED_AST_FIELDS = new Set(["project_slug", "author_pubkey", "license_spdx", "release_kind", "dataset_role", "label", "min_step"]);
 const ALLOWED_AST_OPS = new Set(["eq", "in", "gte"]);
 
 function validateAstScalar(field, v) {
@@ -485,6 +487,7 @@ function validateAstScalar(field, v) {
   if (field === "author_pubkey") assertI(isValidPubkyId(v), "invalid author_pubkey filter");
   if (field === "license_spdx") assertI(SPDX_FILTER_RE.test(v), "invalid license_spdx filter");
   if (field === "release_kind") assertI(RELEASE_KIND_RE.test(v), "invalid release_kind filter");
+  if (field === "dataset_role") assertI(DATASET_ROLES.includes(v), "invalid dataset_role filter");
   if (field === "label") assertI([...v].length <= 20 && !FORBIDDEN_TAG_LABEL_RE.test(v), "invalid label filter");
   return v;
 }
@@ -518,7 +521,8 @@ function recordMatchesAstFilters(entry, filters) {
     const actual = f.field === "min_step" ? (rec.global_step ?? rec.target_step)
       : f.field === "project_slug" ? (rec.project_slug ?? rec.parent_project_slug)
         : f.field === "license_spdx" ? (rec.license_spdx ?? rec.aggregate_license_spdx ?? rec.license_policy?.first_party_code_and_weights_spdx)
-          : rec[f.field];
+          : f.field === "dataset_role" ? (rec.schema_version === "common-knowledge.dataset.v1" ? (rec.dataset_role ?? "training_corpus") : rec.dataset_role)
+            : rec[f.field];
     if (f.op === "eq" && actual !== f.value) return false;
     if (f.op === "in" && !f.value.includes(actual)) return false;
     if (f.op === "gte" && (typeof actual !== "number" || actual < f.value)) return false;
@@ -562,30 +566,25 @@ function unindexPendingUri(state, uri) {
   state._pendingUriParents.delete(uri);
 }
 
-function materializePendingUri(state, uri) {
+function materializePendingUri(state, uri, activeKeyGraph = undefined) {
   unindexPendingUri(state, uri);
   const m = state._pendingSources.get(uri);
-  if (!m || m.size === 0) {
-    state.pending.delete(uri);
-    return;
-  }
-  let winK = null, winE = null;
-  const parentSet = new Set();
+  if (!m || m.size === 0) { state.pending.delete(uri); return; }
+  const kg = activeKeyGraph !== undefined ? activeKeyGraph : (hasKeyLifecycleSources(state) ? buildStateAuthorityGraph(state, null, null, resolveNowUnixUs(state._lastEffectiveNow ?? undefined)) : null);
+  let winK = null, winE = null; const parentSet = new Set();
   for (const [k, rec] of m) {
-    if (!winE || rec.ingestSeq > winE.ingestSeq || (rec.ingestSeq === winE.ingestSeq && srcKeyStr(k) > srcKeyStr(winK))) {
-      winK = k;
-      winE = rec;
+    const r = rec.item.entry.record;
+    if (kg && r.schema_version !== "common-knowledge.key-rotation.v1.1" && !(isObj(r.ext) && typeof r.ext.key_delegation_uri === "string" && !state.records.has(r.ext.key_delegation_uri))) {
+      try { kg.resolveRecordAuthority(r, null); } catch { continue; }
     }
+    if (!winE || rec.ingestSeq > winE.ingestSeq || (rec.ingestSeq === winE.ingestSeq && srcKeyStr(k) > srcKeyStr(winK))) { winK = k; winE = rec; }
     for (const p of rec.item.missingParents) parentSet.add(p);
   }
+  if (!winE) { state.pending.delete(uri); return; }
   state.pending.set(uri, winE.item);
   if (parentSet.size > 0) {
     state._pendingUriParents.set(uri, parentSet);
-    for (const parentUri of parentSet) {
-      let set = state._pendingByParent.get(parentUri);
-      if (!set) { set = new Set(); state._pendingByParent.set(parentUri, set); }
-      set.add(uri);
-    }
+    for (const parentUri of parentSet) { let set = state._pendingByParent.get(parentUri); if (!set) { set = new Set(); state._pendingByParent.set(parentUri, set); } set.add(uri); }
   }
 }
 
@@ -618,11 +617,11 @@ function allPendingEntriesOldestFirst(state) {
   return out;
 }
 
-function rebuildPendingIndex(state) {
+function rebuildPendingIndex(state, activeKeyGraph = undefined) {
   state.pending.clear();
   state._pendingByParent.clear();
   state._pendingUriParents.clear();
-  for (const uri of state._pendingSources.keys()) materializePendingUri(state, uri);
+  for (const uri of state._pendingSources.keys()) materializePendingUri(state, uri, activeKeyGraph);
 }
 
 const snapshotState = (s) => ({
@@ -631,34 +630,31 @@ const snapshotState = (s) => ({
   pending: new Map([...s.pending].map(([k, v]) => [k, clonePendingItem(v)])),
   pendingStats: { ...s.pendingStats }, reseedRequired: new Map(s.reseedRequired),
   revokedDelegationIds: new Set(s.revokedDelegationIds ?? []),
+  recoveryKeys: new Map(s.recoveryKeys ?? []),
+  preCompromiseAnchors: new Set(s.preCompromiseAnchors ?? []),
   rejected: [...s.rejected], _sources: cloneSources(s._sources),
   _pendingSources: clonePendingSources(s._pendingSources),
   _history: new Map([...s._history].map(([k, v]) => [k, cloneHistRec(v)])),
-  _ingestSeq: s._ingestSeq,
+  _ingestSeq: s._ingestSeq, _lastEffectiveNow: s._lastEffectiveNow ?? null, _graphRotations: [...(s._graphRotations ?? [])],
 });
 
 function restoreState(s, snap) {
-  for (const key of [...BUCKETS, "cursors", "reseedRequired"]) {
-    s[key].clear();
-    if (snap[key]) for (const [k, v] of snap[key]) s[key].set(k, v);
-  }
-  s._pendingSources.clear();
-  if (snap._pendingSources) {
-    for (const [u, m] of snap._pendingSources) {
-      s._pendingSources.set(u, new Map([...m].map(([k, r]) => [k, clonePendingRec(r)])));
-    }
-  }
-  rebuildPendingIndex(s);
+  for (const key of [...BUCKETS, "cursors", "reseedRequired", "recoveryKeys"]) { s[key]?.clear(); if (snap[key]) for (const [k, v] of snap[key]) s[key].set(k, v); }
+  for (const key of ["revokedDelegationIds", "preCompromiseAnchors"]) { s[key]?.clear(); if (snap[key]) for (const v of snap[key]) s[key].add(v); }
   if (snap.pendingStats) Object.assign(s.pendingStats, snap.pendingStats);
-  if (s.revokedDelegationIds) {
-    s.revokedDelegationIds.clear();
-    if (snap.revokedDelegationIds) for (const id of snap.revokedDelegationIds) s.revokedDelegationIds.add(id);
-  }
   if (snap._sources) for (const b of BUCKETS) { s._sources[b].clear(); for (const [u, m] of snap._sources[b]) s._sources[b].set(u, new Map(m)); }
   if (snap._history) { s._history.clear(); for (const [k, v] of snap._history) s._history.set(k, cloneHistRec(v)); }
   if (typeof snap._ingestSeq === "number") s._ingestSeq = snap._ingestSeq;
+  if ("_lastEffectiveNow" in snap) s._lastEffectiveNow = snap._lastEffectiveNow;
+  s._graphRotations = [...(snap._graphRotations ?? [])]; s._keyGraphCache = null; s._pendingSources.clear();
+  if (snap._pendingSources) for (const [u, m] of snap._pendingSources) s._pendingSources.set(u, new Map([...m].map(([k, r]) => [k, clonePendingRec(r)])));
+  rebuildPendingIndex(s);
   s.rejected.length = 0; s.rejected.push(...snap.rejected);
 }
+const withTx = (state, active, fn) => { const snap = active ? snapshotState(state) : null; try { return fn(); } catch (err) { if (snap) restoreState(state, snap); throw err; } };
+
+const isKeyLifecycleUri = (u) => typeof u === "string" && (u.includes("/keys/rotations/") || u.includes("/keys/delegations/"));
+const hasKeyLifecycleSources = (s) => { for (const u of s._sources.records.keys()) if (isKeyLifecycleUri(u)) return true; return false; };
 
 function setSourceEntry(state, bucket, uri, srcKey, rec) {
   let m = state._sources[bucket].get(uri);
@@ -677,6 +673,7 @@ function setSourceEntry(state, bucket, uri, srcKey, rec) {
     }
     state[bucket].set(uri, winE.value);
   }
+  if (bucket === "records" && isKeyLifecycleUri(uri)) state._keyGraphCache = null;
 }
 
 const undoOpKey = (op) => (op.kind === "bucket"
@@ -759,20 +756,20 @@ function rollbackHsDeltaHistory(state, hsKey, incomingCursor, prevCursor) {
     return 0n;
   }
   if (!target) target = targets[0];
+  let keyTouched = false;
+  const hadKeyBefore = hasKeyLifecycleSources(state);
+  const applyAndTrack = (undoList) => {
+    for (const o of undoList) if (o.kind === "bucket" && o.bucket === "records" && isKeyLifecycleUri(o.uri)) keyTouched = true;
+    applyUndoOps(state, hsKey, undoList);
+  };
   if (target.kind === "delta") {
-    while (rec.deltas.length > target.index) {
-      const d = rec.deltas.pop();
-      applyUndoOps(state, hsKey, d.ops);
-    }
+    while (rec.deltas.length > target.index) applyAndTrack(rec.deltas.pop().ops);
   } else {
-    while (rec.deltas.length > 0) {
-      const d = rec.deltas.pop();
-      applyUndoOps(state, hsKey, d.ops);
-    }
-    while (rec.checkpoints.length > target.index) {
-      const cp = rec.checkpoints.pop();
-      applyUndoOps(state, hsKey, [...cp.ops.values()]);
-    }
+    while (rec.deltas.length > 0) applyAndTrack(rec.deltas.pop().ops);
+    while (rec.checkpoints.length > target.index) applyAndTrack([...rec.checkpoints.pop().ops.values()]);
+  }
+  if (keyTouched || hadKeyBefore || hasKeyLifecycleSources(state)) {
+    syncAuthorizedProjection(state, resolveNowUnixUs(state._lastEffectiveNow ?? undefined));
   }
   if (target.mark) state.cursors.set(hsKey, target.mark);
   else state.cursors.delete(hsKey);
@@ -963,6 +960,11 @@ function getMissingParents(state, record, authContext) {
   const hasRec = (uri, override) => Boolean(override) || (typeof uri === "string" && state.records.has(uri));
   const missing = [];
   const need = (uri, override) => { if (typeof uri === "string" && !hasRec(uri, override)) missing.push(uri); };
+  const rtype = SCHEMA_TO_RECORD_TYPE[record.schema_version];
+  if (ALLOWED_DELEGATED_RECORD_TYPES.includes(rtype) && isObj(record.ext) && typeof record.ext.key_delegation_uri === "string") {
+    const ctxDel = (authContext?.keyDelegations ?? []).find((d) => `pubky://${d.author_pubkey}${d.signature?.canonical_storage_path}` === record.ext.key_delegation_uri);
+    need(record.ext.key_delegation_uri, ctxDel ?? null);
+  }
   switch (record.schema_version) {
     case "common-knowledge.experiment.v1":
       need(record.project_uri, authContext?.project);
@@ -1023,7 +1025,56 @@ function mergeRevokedIds(...sets) {
   return out;
 }
 
-function verifyStage2ParentAuthorization(state, record, authContext, effectiveNow) {
+const keyGraphStamp = (s) => `${[...(s.recoveryKeys ?? []).entries()].map(([k, v]) => `${k}=${v}`).sort().join(",")}|${[...(s.preCompromiseAnchors ?? [])].sort().join(",")}`;
+function buildStateAuthorityGraph(state, authContext, candidateKeyRecord, effectiveNow) {
+  const hasExt = Boolean(authContext?.keyRotations || authContext?.keyDelegations || authContext?.recoveryKeys || authContext?.preCompromiseAnchors || candidateKeyRecord), stamp = hasExt ? null : keyGraphStamp(state);
+  if (!hasExt && state._keyGraphCache?.stamp === stamp) return state._keyGraphCache.graph;
+  const rotMap = new Map(), rotations = [], delegations = [], preverified = new Map(), recoveryKeys = new Map(state.recoveryKeys ?? []), preCompromiseAnchors = new Set(state.preCompromiseAnchors ?? []);
+  for (const e of state._graphRotations ?? []) rotMap.set(e.uri, e);
+  for (const e of state.records.values()) { if (e.schemaVersion === "common-knowledge.key-rotation.v1.1") rotMap.set(e.uri, e); else if (e.schemaVersion === "common-knowledge.key-delegation.v1.1") { delegations.push(e.record); preverified.set(e.record, e.recordBlake3); } }
+  for (const e of rotMap.values()) { rotations.push(e.record); preverified.set(e.record, e.recordBlake3); }
+  if (authContext?.keyRotations) rotations.push(...authContext.keyRotations); if (authContext?.keyDelegations) delegations.push(...authContext.keyDelegations);
+  if (candidateKeyRecord?.schema_version === "common-knowledge.key-rotation.v1.1") rotations.push(candidateKeyRecord); else if (candidateKeyRecord?.schema_version === "common-knowledge.key-delegation.v1.1") delegations.push(candidateKeyRecord);
+  if (authContext?.recoveryKeys) for (const [k, v] of (authContext.recoveryKeys instanceof Map ? authContext.recoveryKeys.entries() : Object.entries(authContext.recoveryKeys))) recoveryKeys.set(k, v);
+  if (authContext?.preCompromiseAnchors) for (const b3 of authContext.preCompromiseAnchors) preCompromiseAnchors.add(b3);
+  const graph = buildKeyAuthorityGraphWithCache({ rotations, delegations, recoveryKeys, preCompromiseAnchors, nowUnixUs: effectiveNow, preverified });
+  if (!hasExt) state._keyGraphCache = { stamp, graph }; return graph;
+}
+const sourceWinner = (m) => { let wk = null, we = null; for (const [k, e] of m) if (!we || e.ingestSeq > we.ingestSeq || (e.ingestSeq === we.ingestSeq && srcKeyStr(k) > srcKeyStr(wk))) { wk = k; we = e; } return we?.value ?? null; };
+const rotSortCmp = (a, b) => ((a.record.mode !== "rotate") - (b.record.mode !== "rotate")) || (a.record.seq - b.record.seq) || (a.record.created_at - b.record.created_at) || (a.recordBlake3 < b.recordBlake3 ? -1 : a.recordBlake3 > b.recordBlake3 ? 1 : 0);
+function syncAuthorizedProjection(state, effectiveNow, excludeUri = null) {
+  const beforeUris = new Set(state.records.keys()), keyRots = [], keyDels = [], contentEntries = [];
+  for (const m of state._sources.records.values()) { const e = sourceWinner(m); if (!e) continue; (e.schemaVersion === "common-knowledge.key-rotation.v1.1" ? keyRots : e.schemaVersion === "common-knowledge.key-delegation.v1.1" ? keyDels : contentEntries).push(e); }
+  const prunePrev = (list) => { for (let cur = list;;) { const bs = new Set(cur.map((e) => e.recordBlake3)), nxt = cur.filter((e) => e.record.seq === 1 || bs.has(e.record.prev_rotation_blake3)); if (nxt.length === cur.length) return cur; cur = nxt; } };
+  const buildTry = (rots, dels) => { const pre = new Map(); for (const e of rots) pre.set(e.record, e.recordBlake3); for (const e of dels) pre.set(e.record, e.recordBlake3); return buildKeyAuthorityGraphWithCache({ rotations: rots.map((e) => e.record), delegations: dels.map((e) => e.record), recoveryKeys: state.recoveryKeys, preCompromiseAnchors: state.preCompromiseAnchors, nowUnixUs: effectiveNow, preverified: pre }); };
+  const checkGraphRotOk = (kg, r) => { if (r.mode !== "rotate") kg.resolveRecordAuthority(r, null); };
+  const checkRotOk = (kg, r) => { kg.resolveRecordAuthority(r, null); if (r.mode === "rotate") { const rt = kg.revokedFromKey.get(r.old_pubkey); if (rt !== undefined) assertI(r.created_at < rt && r.effective_at < rt && kg.preCompromiseAnchors.has(recordCanonicalBlake3(r)), "rotation signer revoked"); } };
+  const candRots = prunePrev(keyRots.sort(rotSortCmp)); let graphRots = [];
+  try { const kg0 = buildTry(candRots, []); for (const e of candRots) checkGraphRotOk(kg0, e.record); graphRots = candRots; } catch {
+    const admB3 = new Set();
+    for (const e of candRots) { if (e.record.seq > 1 && !admB3.has(e.record.prev_rotation_blake3)) continue; try { const kt = buildTry([...graphRots, e], []); checkGraphRotOk(kt, e.record); graphRots.push(e); admB3.add(e.recordBlake3); } catch {} }
+    for (;;) { const ck = buildTry(graphRots, []), kept = prunePrev(graphRots.filter((e) => { try { checkGraphRotOk(ck, e.record); return true; } catch { return false; } })); if (kept.length === graphRots.length) break; graphRots = kept; }
+  }
+  keyDels.sort((a, b) => (a.record.created_at - b.record.created_at) || (a.recordBlake3 < b.recordBlake3 ? -1 : a.recordBlake3 > b.recordBlake3 ? 1 : 0));
+  let acceptedDels = [], finalKg = null;
+  try { const kg1 = buildTry(graphRots, keyDels); for (const e of keyDels) kg1.resolveRecordAuthority(e.record, null); acceptedDels = keyDels; finalKg = kg1; } catch {
+    for (const e of keyDels) { try { const kt = buildTry(graphRots, [...acceptedDels, e]); kt.resolveRecordAuthority(e.record, null); acceptedDels.push(e); finalKg = kt; } catch {} }
+    if (!finalKg) finalKg = buildTry(graphRots, acceptedDels);
+  }
+  const visibleRots = graphRots.filter((e) => { try { checkRotOk(finalKg, e.record); return true; } catch { return false; } });
+  state._graphRotations = graphRots; state.records.clear(); for (const e of visibleRots) state.records.set(e.uri, e); for (const e of acceptedDels) state.records.set(e.uri, e);
+  state._keyGraphCache = { stamp: keyGraphStamp(state), graph: finalKg };
+  const rem = new Map(contentEntries.map((e) => [e.uri, e]));
+  for (let prog = true; prog;) { prog = false; for (const [u, e] of [...rem.entries()]) { if (getMissingParents(state, e.record, null).length > 0) continue; try { verifyStage2ParentAuthorization(state, e.record, null, effectiveNow, finalKg); state.records.set(u, e); rem.delete(u); prog = true; } catch {} } }
+  rebuildPendingIndex(state, finalKg);
+  return [...beforeUris].filter((u) => !state.records.has(u) && u !== excludeUri);
+}
+function verifyStage2ParentAuthorization(state, record, authContext, effectiveNow, cachedGraph = null) {
+  const isKey = record.schema_version === "common-knowledge.key-rotation.v1.1" || record.schema_version === "common-knowledge.key-delegation.v1.1", keyGraph = cachedGraph ?? buildStateAuthorityGraph(state, authContext, isKey ? record : null, effectiveNow);
+  if (record.schema_version === "common-knowledge.key-rotation.v1.1") { keyGraph.resolveRecordAuthority(record, null); const rt = record.mode === "rotate" ? keyGraph.revokedFromKey.get(record.old_pubkey) : undefined; if (rt !== undefined) assertI(record.created_at < rt && record.effective_at < rt && keyGraph.preCompromiseAnchors.has(recordCanonicalBlake3(record)), `rotation signer revoked`); return; }
+  keyGraph.resolveRecordAuthority(record, null); if (record.schema_version === "common-knowledge.key-delegation.v1.1") return;
+  const assertDirectOrRotated = (c, p, lbl) => { if (c.author_pubkey === p) return; let res = null; try { res = keyGraph.resolveRecordAuthority(c, p); } catch (e) { throw new IndexerError(`unauthorized ${lbl}: author_pubkey must match project.author_pubkey (${e.message})`); } assertI(res.mode === "rotated", `unauthorized ${lbl}: author_pubkey must match project.author_pubkey`); };
+
   const lookupEntry = (u) => (typeof u === "string" ? state.records.get(u) ?? null : null);
   const lookup = (u) => lookupEntry(u)?.record ?? null;
   const effectiveRevoked = mergeRevokedIds(state.revokedDelegationIds, authContext?.revokedDelegationIds);
@@ -1049,7 +1100,7 @@ function verifyStage2ParentAuthorization(state, record, authContext, effectiveNo
   const resolveAuthorizedExperiment = (u, ctxRec, pe, label) => {
     const ee = entryOrCtx(u, ctxRec);
     assertI(ee && ee.record.schema_version === "common-knowledge.experiment.v1", `verified parent ExperimentRecord required for ${label}`);
-    assertI(ee.record.author_pubkey === pe.record.author_pubkey, `unauthorized ExperimentRecord for ${label}: author_pubkey must match project.author_pubkey`);
+    assertDirectOrRotated(ee.record, pe.record.author_pubkey, `ExperimentRecord for ${label}`);
     assertI(ee.record.project_uri === pe.uri, `ExperimentRecord project_uri disagrees with parent ProjectRecord for ${label}`);
     assertI(ee.record.project_slug === pe.record.project_slug, `ExperimentRecord project_slug disagrees with parent ProjectRecord for ${label}`);
     assertI(ee.record.project_record_blake3 === pe.recordBlake3, `ExperimentRecord project_record_blake3 mismatch for ${label}`);
@@ -1120,6 +1171,7 @@ function verifyStage2ParentAuthorization(state, record, authContext, effectiveNo
       nowUnixUs: effectiveNow,
       revokedDelegationIds: effectiveRevoked,
       resolveRecord: resolveRec,
+      keyGraph,
     });
   };
 
@@ -1138,7 +1190,7 @@ function verifyStage2ParentAuthorization(state, record, authContext, effectiveNo
 
   if (record.schema_version === "common-knowledge.experiment.v1") {
     const pe = resolveAuthorizedProject(record.project_uri, authContext?.project, "ExperimentRecord");
-    assertI(record.author_pubkey === pe.record.author_pubkey, "unauthorized ExperimentRecord: author_pubkey must match project.author_pubkey");
+    assertDirectOrRotated(record, pe.record.author_pubkey, "ExperimentRecord");
     assertI(record.project_slug === pe.record.project_slug, "ExperimentRecord project_slug disagrees with parent ProjectRecord");
     assertI(record.project_record_blake3 === pe.recordBlake3, "ExperimentRecord project_record_blake3 mismatch");
     return;
@@ -1205,6 +1257,7 @@ function verifyStage2ParentAuthorization(state, record, authContext, effectiveNo
       nowUnixUs: effectiveNow,
       revokedDelegationIds: effectiveRevoked,
       resolveRecord: resolveRec,
+      keyGraph,
     });
     return;
   }
@@ -1245,7 +1298,7 @@ function verifyStage2ParentAuthorization(state, record, authContext, effectiveNo
     const nc = resolveAuthorizedTarget(record.new_checkpoint_uri, authContext?.newCheckpoint, np, ne, "checkpoint", "ForkRecord new_checkpoint");
     assertI(record.parent_project_uri !== record.new_project_uri, "ForkRecord new_project_uri must differ from parent_project_uri");
     assertI(record.parent_project_slug === pp.record.project_slug, "ForkRecord parent_project_slug mismatch");
-    assertI(record.author_pubkey === np.record.author_pubkey, "ForkRecord author_pubkey must match new_project author_pubkey");
+    assertDirectOrRotated(record, np.record.author_pubkey, "ForkRecord");
     assertI(
       pc.record.project_uri === record.parent_project_uri && pc.record.experiment_uri === record.parent_experiment_uri && pc.record.experiment_record_blake3 === pe.recordBlake3,
       "ForkRecord parent_checkpoint lineage mismatch",
@@ -1374,8 +1427,10 @@ export function createCommonKnowledgeDomain(opts = {}) {
       records: new Map(), tags: new Map(), collections: new Map(), mutes: new Map(), follows: new Map(),
       pending: new Map(), pendingStats: { evictedCapacity: 0, evictedExpired: 0, replayedAccepted: 0, replayedRejected: 0 },
       reseedRequired: new Map(), revokedDelegationIds: new Set(),
+      recoveryKeys: new Map(), preCompromiseAnchors: new Set(),
       rejected: [], cursors: new Map(), _history: new Map(), _sources: emptyOwn(),
       _pendingSources: new Map(), _pendingByParent: new Map(), _pendingUriParents: new Map(), _ingestSeq: 0,
+      _keyGraphCache: null, _lastEffectiveNow: null, _graphRotations: [],
     }),
     snapshotState, restoreState, queryState: queryDiscoveryState, paginateHomeserverList, crawlShardedListing, matchesHash: matchesBlake3Hash,
 
@@ -1384,13 +1439,21 @@ export function createCommonKnowledgeDomain(opts = {}) {
       state.reseedRequired.delete(homeserverKey);
       state.cursors.delete(homeserverKey);
       state._history.delete(homeserverKey);
+      let keyChanged = false;
+      const hadKeyBefore = hasKeyLifecycleSources(state);
       for (const b of BUCKETS) {
         for (const uri of [...state._sources[b].keys()]) {
-          if (state._sources[b].get(uri)?.has(homeserverKey)) setSourceEntry(state, b, uri, homeserverKey, ABSENT);
+          if (state._sources[b].get(uri)?.has(homeserverKey)) {
+            if (b === "records" && isKeyLifecycleUri(uri)) keyChanged = true;
+            setSourceEntry(state, b, uri, homeserverKey, ABSENT);
+          }
         }
       }
       for (const uri of [...state._pendingSources.keys()]) {
         if (state._pendingSources.get(uri)?.has(homeserverKey)) setPendingSourceEntry(state, uri, homeserverKey, ABSENT);
+      }
+      if (keyChanged || hadKeyBefore || hasKeyLifecycleSources(state)) {
+        syncAuthorizedProjection(state, resolveNowUnixUs(state._lastEffectiveNow ?? undefined));
       }
     },
 
@@ -1401,7 +1464,7 @@ export function createCommonKnowledgeDomain(opts = {}) {
     needsBody(path) { return COMMON_KNOWLEDGE_PATH_GROUPS.find((g) => g.id === this.scopeGroup(path)).needsBody; },
     timeOfPath(path) {
       const { params } = parseCanonicalStoragePath(path);
-      const tid = params.checkpoint_id ?? params.timestamp_id ?? params.experiment_id;
+      const tid = params.checkpoint_id ?? params.timestamp_id ?? params.experiment_id ?? params.rotation_id ?? params.delegation_id;
       if (tid) return crockfordDecodeTimestampId(tid);
       if (params.day_bucket) return Date.UTC(Number(params.day_bucket.slice(1, 5)), Number(params.day_bucket.slice(5, 7)) - 1, Number(params.day_bucket.slice(7, 9))) * 1000;
       return null;
@@ -1416,6 +1479,7 @@ export function createCommonKnowledgeDomain(opts = {}) {
         "parent_experiment_uri", "new_project_uri", "new_experiment_uri", "new_checkpoint_uri",
         "delegation_uri", "target_uri", "challenge_uri", "uri",
       ]) add(record[k]);
+      add(record.ext?.key_delegation_uri);
       add(record.model_architecture?.base_model_uri);
       add(record.dataset_manifest_ref?.manifest_uri);
       add(record.publisher_delegation?.project_uri);
@@ -1454,25 +1518,21 @@ export function createCommonKnowledgeDomain(opts = {}) {
           commitCursorSnapshot(state, guard, [], rollbackCfg);
           return { accepted: true, action: "skipped_unrelated_social", uri: fetchedUri };
         }
-        const ops = [];
-        if (bucket === "records") {
-          const srcKey = guard ? guard.hsKey : DIRECT_SRC;
-          const pm = state._pendingSources.get(fetchedUri);
-          const preOwn = pm && pm.has(srcKey) ? pm.get(srcKey) : ABSENT;
-          const preDirect = srcKey !== DIRECT_SRC && pm && pm.has(DIRECT_SRC) ? pm.get(DIRECT_SRC) : ABSENT;
-          if (preOwn !== ABSENT) {
-            setPendingSourceEntry(state, fetchedUri, srcKey, ABSENT);
-            if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey, prevRec: preOwn });
+        const needsSync = bucket === "records" && (isKeyLifecycleUri(fetchedUri) || hasKeyLifecycleSources(state));
+        return withTx(state, needsSync, () => {
+          const ops = [];
+          if (bucket === "records") {
+            const srcKey = guard ? guard.hsKey : DIRECT_SRC, pm = state._pendingSources.get(fetchedUri);
+            for (const sk of srcKey !== DIRECT_SRC ? [srcKey, DIRECT_SRC] : [srcKey]) {
+              const pre = pm && pm.has(sk) ? pm.get(sk) : ABSENT;
+              if (pre !== ABSENT) { setPendingSourceEntry(state, fetchedUri, sk, ABSENT); if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey: sk, prevRec: pre }); }
+            }
           }
-          if (preDirect !== ABSENT) {
-            setPendingSourceEntry(state, fetchedUri, DIRECT_SRC, ABSENT);
-            if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey: DIRECT_SRC, prevRec: preDirect });
-          }
-        }
-        const bucketOps = recordBucketMutation(state, guard, bucket, fetchedUri, ABSENT, true);
-        for (const op of bucketOps) ops.push(op);
-        commitCursorSnapshot(state, guard, ops, rollbackCfg);
-        return { accepted: true, action: "deleted", uri: fetchedUri };
+          for (const op of recordBucketMutation(state, guard, bucket, fetchedUri, ABSENT, true)) ops.push(op);
+          const evictedRecords = needsSync ? syncAuthorizedProjection(state, resolveNowUnixUs(nowUnixUs ?? state._lastEffectiveNow ?? undefined), fetchedUri) : [];
+          commitCursorSnapshot(state, guard, ops, rollbackCfg);
+          return evictedRecords.length ? { accepted: true, action: "deleted", uri: fetchedUri, evictedRecords } : { accepted: true, action: "deleted", uri: fetchedUri };
+        });
       }
       assertI(type === "PUT" && Boolean(rawBytes), "PUT event requires rawBytes");
 
@@ -1533,10 +1593,15 @@ export function createCommonKnowledgeDomain(opts = {}) {
       const maxBytes = MANIFEST_SCHEMAS.has(parsedPath.schemaVersion) ? MANIFEST_RECORD_MAX_BYTES : COMPACT_RECORD_MAX_BYTES;
       assertI(bytes.byteLength <= maxBytes, `record exceeds ${maxBytes}-byte client ceiling`);
       const effectiveNow = resolveNowUnixUs(nowUnixUs ?? authContext?.nowUnixUs);
+      state._lastEffectiveNow = effectiveNow;
       const effectiveRevoked = mergeRevokedIds(state.revokedDelegationIds, authContext?.revokedDelegationIds);
       if (allowPending) pruneExpiredPending(state, effectiveNow, pendingTtlUs);
       const { record, recordBlake3 } = verifyFetchedPublicRecord(bytes, fetchedUri, effectiveNow);
       assertI(record.signature.canonical_storage_path === effectivePath, "event.path disagrees with signed canonical_storage_path");
+      if (record.ext?.key_delegation_uri != null) {
+        const rtype = SCHEMA_TO_RECORD_TYPE[record.schema_version];
+        assertI(ALLOWED_DELEGATED_RECORD_TYPES.includes(rtype), `KeyDelegationRecord cannot authorize ${rtype}`);
+      }
 
       const entry = { uri: fetchedUri, path: effectivePath, group: this.scopeGroup(effectivePath), schemaVersion: parsedPath.schemaVersion, recordBlake3, etag: computeBlake3Etag(bytes), links: this.linksOf(record), record };
       const missingParents = getMissingParents(state, record, authContext);
@@ -1565,81 +1630,58 @@ export function createCommonKnowledgeDomain(opts = {}) {
       // Stage 3: Draft 2020-12 schema + OL9 SPDX + artifact/locator safety + dataset ID/URN + Merkle + mirror challenge
       runStage3Validation(record);
 
-      const ops = [];
-      if (allowPending) {
-        const ownSrcKey = guard ? guard.hsKey : DIRECT_SRC;
-        const ownPend = state._pendingSources.get(fetchedUri)?.get(ownSrcKey) ?? ABSENT;
-        if (ownPend !== ABSENT) {
-          setPendingSourceEntry(state, fetchedUri, ownSrcKey, ABSENT);
-          if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey: ownSrcKey, prevRec: ownPend });
+      return withTx(state, isKeyLifecycleUri(fetchedUri) || hasKeyLifecycleSources(state), () => {
+        const ops = [];
+        if (allowPending) {
+          const ownSrcKey = guard ? guard.hsKey : DIRECT_SRC, ownPend = state._pendingSources.get(fetchedUri)?.get(ownSrcKey) ?? ABSENT;
+          if (ownPend !== ABSENT) { setPendingSourceEntry(state, fetchedUri, ownSrcKey, ABSENT); if (guard) ops.push({ kind: "pending", uri: fetchedUri, srcKey: ownSrcKey, prevRec: ownPend }); }
         }
-      }
-      for (const op of recordBucketMutation(state, guard, "records", fetchedUri, entry)) ops.push(op);
+        for (const op of recordBucketMutation(state, guard, "records", fetchedUri, entry)) ops.push(op);
+        const evictedRecords = isKeyLifecycleUri(fetchedUri) ? syncAuthorizedProjection(state, effectiveNow, fetchedUri) : [];
 
-      const replayedAccepted = [], replayedRejected = [];
-      if (allowPending) {
-        const replayedAcceptedSet = new Set();
-        const worklist = [fetchedUri];
-        const maxCascadeSteps = Math.max(maxPendingRecords + 1, 64);
-        let steps = 0;
-        while (worklist.length > 0 && steps < maxCascadeSteps) {
-          const arrivedUri = worklist.shift();
-          steps += 1;
-          const dependents = state._pendingByParent.get(arrivedUri);
-          if (!dependents || dependents.size === 0) continue;
-          for (const childUri of [...dependents]) {
-            const ownerMap = state._pendingSources.get(childUri);
-            if (!ownerMap || ownerMap.size === 0) continue;
-            for (const [childSrcKey, childRec] of [...ownerMap.entries()]) {
-              const item = childRec.item;
-              const stillMissing = getMissingParents(state, item.entry.record, null);
-              if (stillMissing.length > 0) {
-                item.missingParents = stillMissing;
-                materializePendingUri(state, childUri);
-                continue;
-              }
-              setPendingSourceEntry(state, childUri, childSrcKey, ABSENT);
-              const childRevoked = mergeRevokedIds(effectiveRevoked, item.revokedDelegationIds);
-              const childHsKey = childSrcKey === DIRECT_SRC ? null : childSrcKey;
-              if (childHsKey !== null) {
-                const childPendingUndo = { kind: "pending", uri: childUri, srcKey: childSrcKey, prevRec: childRec };
-                if (guard && childHsKey === guard.hsKey) ops.push(childPendingUndo);
-                else appendUndoOpToHsLatest(state, childHsKey, childPendingUndo);
-              }
-              try {
-                verifyStage2ParentAuthorization(
-                  state,
-                  item.entry.record,
-                  childRevoked ? { revokedDelegationIds: childRevoked } : null,
-                  effectiveNow,
-                );
-                const childGuard = childHsKey !== null ? { hsKey: childHsKey } : null;
-                const childOps = recordBucketMutation(state, childGuard, "records", childUri, item.entry);
-                for (const op of childOps) {
-                  if (guard && childHsKey === guard.hsKey) ops.push(op);
-                  else if (childHsKey !== null) appendUndoOpToHsLatest(state, childHsKey, op);
+        const replayedAccepted = [], replayedRejected = [];
+        if (allowPending) {
+          const replayedAcceptedSet = new Set(), worklist = [fetchedUri], maxCascadeSteps = Math.max(maxPendingRecords + 1, 64);
+          let steps = 0;
+          while (worklist.length > 0 && steps < maxCascadeSteps) {
+            const arrivedUri = worklist.shift(); steps += 1;
+            const dependents = state._pendingByParent.get(arrivedUri);
+            if (!dependents || dependents.size === 0) continue;
+            for (const childUri of [...dependents]) {
+              const ownerMap = state._pendingSources.get(childUri);
+              if (!ownerMap || ownerMap.size === 0) continue;
+              for (const [childSrcKey, childRec] of [...ownerMap.entries()]) {
+                const item = childRec.item, stillMissing = getMissingParents(state, item.entry.record, null);
+                if (stillMissing.length > 0) { item.missingParents = stillMissing; materializePendingUri(state, childUri); continue; }
+                setPendingSourceEntry(state, childUri, childSrcKey, ABSENT);
+                const childRevoked = mergeRevokedIds(effectiveRevoked, item.revokedDelegationIds), childHsKey = childSrcKey === DIRECT_SRC ? null : childSrcKey;
+                if (childHsKey !== null) {
+                  const childPendingUndo = { kind: "pending", uri: childUri, srcKey: childSrcKey, prevRec: childRec };
+                  if (guard && childHsKey === guard.hsKey) ops.push(childPendingUndo);
+                  else appendUndoOpToHsLatest(state, childHsKey, childPendingUndo);
                 }
-                state.pendingStats.replayedAccepted += 1;
-                if (!replayedAcceptedSet.has(childUri)) {
-                  replayedAcceptedSet.add(childUri);
-                  replayedAccepted.push(childUri);
-                  worklist.push(childUri);
+                try {
+                  verifyStage2ParentAuthorization(state, item.entry.record, childRevoked ? { revokedDelegationIds: childRevoked } : null, effectiveNow);
+                  const childOps = recordBucketMutation(state, childHsKey !== null ? { hsKey: childHsKey } : null, "records", childUri, item.entry);
+                  for (const op of childOps) {
+                    if (guard && childHsKey === guard.hsKey) ops.push(op);
+                    else if (childHsKey !== null) appendUndoOpToHsLatest(state, childHsKey, op);
+                  }
+                  state.pendingStats.replayedAccepted += 1;
+                  if (!replayedAcceptedSet.has(childUri)) { replayedAcceptedSet.add(childUri); replayedAccepted.push(childUri); worklist.push(childUri); }
+                } catch (replayErr) {
+                  state.pendingStats.replayedRejected += 1; replayedRejected.push({ uri: childUri, reason: replayErr.message });
                 }
-              } catch (replayErr) {
-                state.pendingStats.replayedRejected += 1;
-                replayedRejected.push({ uri: childUri, reason: replayErr.message });
               }
             }
           }
         }
-      }
-      commitCursorSnapshot(state, guard, ops, rollbackCfg);
-      const res = { accepted: true, action: "indexed_record", uri: fetchedUri, entry };
-      if (replayedAccepted.length || replayedRejected.length) {
-        res.replayedAccepted = replayedAccepted;
-        res.replayedRejected = replayedRejected;
-      }
-      return res;
+        commitCursorSnapshot(state, guard, ops, rollbackCfg);
+        const res = { accepted: true, action: "indexed_record", uri: fetchedUri, entry };
+        if (evictedRecords.length) res.evictedRecords = evictedRecords;
+        if (replayedAccepted.length || replayedRejected.length) { res.replayedAccepted = replayedAccepted; res.replayedRejected = replayedRejected; }
+        return res;
+      });
     },
 
     reduceBatch(state, events) {
