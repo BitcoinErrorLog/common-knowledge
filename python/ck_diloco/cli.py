@@ -11,7 +11,7 @@ from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_diloco.checkpoint import CheckpointError, load_and_verify_checkpoint
 from ck_diloco.codec import CANONICAL_150M_ARCH, CANONICAL_HEADER_BYTES, DENSE_BF16_WIRE_BYTES, SPARSELOCO_WIRE_BYTES
 from ck_diloco.daemon import add_coordinator_args, add_worker_args, run_coordinator_ns, run_worker_ns
-from ck_diloco.parity import PARITY_PROFILES, ParityError, verify_checkpoint_parity
+from ck_diloco.parity import DEFAULT_MIN_TRANSFER_MBPS, PARITY_PROFILES, ParityError, verify_checkpoint_parity
 from ck_diloco.records import read_file_bounded_nofollow, read_seed_file_or_env, write_file_nofollow
 from ck_diloco.runner import EF_WARMUP_STEPS, GLOBAL_BATCH_TOKENS, TOTAL_MICROBATCHES_PER_STEP, ChurnSchedule, DeterministicTokenStream, DiLoCoConfig, DiLoCoRunner
 from ck_diloco.spdx_gate import SpdxGateError, build_permissive_dataset, evaluate_common_pile_document
@@ -39,7 +39,7 @@ def _cmd_spdx_gate_check_doc(args: argparse.Namespace) -> int:
 def _cmd_spdx_gate_build(args: argparse.Namespace) -> int:
     try:
         docs = [loads_strict_ijson(ln) for ln in read_file_bounded_nofollow(Path(args.input), max_bytes=args.max_input_bytes).decode("utf-8").splitlines() if ln.strip()]
-        res = build_permissive_dataset(docs, output_dir=Path(args.output_dir), project_slug=args.project_slug, seed_32b=read_seed_file_or_env(args.curator_seed_file, env_var="CK_CURATOR_SEED_HEX"), created_at_micros=args.created_at or (time.time_ns() // 1_000), dataset_name=args.name, aggregate_license_spdx=args.aggregate_license, include_selection_report=not args.no_selection_report, allow_custom_source=args.allow_custom_source)
+        res = build_permissive_dataset(docs, output_dir=Path(args.output_dir), project_slug=args.project_slug, seed_32b=read_seed_file_or_env(args.curator_seed_file, env_var="CK_CURATOR_SEED_HEX"), created_at_micros=args.created_at or (time.time_ns() // 1_000), dataset_name=args.name, aggregate_license_spdx=args.aggregate_license, mirror_base_url=args.mirror_base_url, allow_placeholder_locators=bool(args.allow_placeholder_locators), include_selection_report=not args.no_selection_report, allow_custom_source=args.allow_custom_source)
     except (SpdxGateError, ValueError, FileNotFoundError) as exc:
         print(f"SPDX-GATE FAILED: {exc}", file=sys.stderr); return 2
     print(json.dumps({"dataset_id": res["manifest"]["dataset_id"], "dataset_urn": res["manifest"]["dataset_urn"], "manifest_blake3": res["manifest_blake3"], "bundle_infohash_v2": res["bundle_infohash_v2"], "accepted_docs": res["accepted_docs"], "rejected_docs": res["rejected_docs"], "pool_counts": res["pool_counts"], "total_tokens": res["total_tokens"]}, indent=2))
@@ -127,6 +127,8 @@ def _cmd_parity_verify(args: argparse.Namespace) -> int:
             bt_peer_addr=args.bt_peer, bt_staging_dir=Path(args.bt_staged_dir) if args.bt_staged_dir else None,
             https_mirror_url=args.https_mirror_url, https_staging_dir=Path(args.https_staged_dir) if args.https_staged_dir else None,
             allow_loopback_http=args.allow_loopback_http_mirror,
+            transfer_timeout_sec=args.transfer_timeout_sec,
+            min_transfer_mbps=args.min_transfer_mbps,
             locator_verifications=jread(args.locator_report, 1_048_576) if args.locator_report else None, signer_seed_32b=seed,
         )
     except (ParityError, ValueError) as exc:
@@ -147,7 +149,7 @@ def register_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]
     sg = sub.add_parser("spdx-gate", help="Common Pile v0.1 OL9 SPDX gate, ck-bpe-32k-cp01, and .tok16 builder").add_subparsers(dest="spdx_gate_cmd", required=True)
     _add_flags(sg.add_parser("check-doc", help="Evaluate one Common Pile document under affirmative OL9 rules"), (
         ("--source", {"required": True}), ("--doc-id", {"default": "doc-0"}), ("--license", {"required": True}),
-        ("--provenance", {"default": None}), ("--commit-sha", {"default": "a" * 40}), ("--source-url", {"default": "https://data.example.org/common-pile-v0.1"}),
+        ("--provenance", {"default": None}), ("--commit-sha", {"default": "a" * 40}), ("--source-url", {"default": "https://huggingface.co/datasets/common-pile/comma_v0.1_training_dataset"}),
         ("--snapshot-id", {"default": "snap-v1"}), ("--copyright-notice", {"default": None}), ("--license-type", {"default": None}),
         ("--repo-name", {"default": None}), ("--detected-license", {"action": "append", "default": []}), ("--video-id", {"default": None}),
         ("--per-video-verified", {"action": "store_true"}), ("--video-snapshot-sha256", {"default": None}), ("--gov-agency", {"default": None}),
@@ -155,6 +157,8 @@ def register_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]
     ), _cmd_spdx_gate_check_doc)
     _add_flags(sg.add_parser("build", help="Filter JSONL corpus into 3-pool .tok16 shards and signed DatasetManifest"), (
         ("--input", {"required": True}), ("--output-dir", {"required": True}), ("--project-slug", {"required": True}),
+        ("--mirror-base-url", {"required": True, "help": "HTTPS BEP 19 mirror base URL for dataset shards (RFC 2606 placeholders rejected by default)"}),
+        ("--allow-placeholder-locators", {"action": "store_true", "help": "Allow RFC 2606 placeholder mirror hosts in synthetic unit tests only"}),
         ("--curator-seed-file", {"default": None}), ("--max-input-bytes", {"type": int, "default": 67_108_864}),
         ("--name", {"default": "common-pile-v0.1-permissive"}), ("--aggregate-license", {"default": "ODC-By-1.0"}),
         ("--created-at", {"type": int, "default": None}), ("--no-selection-report", {"action": "store_true"}), ("--allow-custom-source", {"action": "store_true"}),
@@ -186,8 +190,11 @@ def register_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]
     worker_p.set_defaults(func=run_worker_ns)
 
     pr = sub.add_parser("parity", help="4-slot sequential 1-GPU continuation parity verifier (A-V1..A-V6)").add_subparsers(dest="parity_cmd", required=True)
-    _add_flags(pr.add_parser("verify", help="Verify 4-slot checkpoint continuation against external trust anchor and live network locators"), (
-        ("--checkpoint-dir", {"required": True}), ("--manifest", {"required": True}), ("--reference-trace", {"required": True}),
+    pv = pr.add_parser("verify", help="Verify 4-slot checkpoint continuation against external trust anchor and live network locators")
+    pv.add_argument("--checkpoint-dir", "--bundle-dir", dest="checkpoint_dir", required=True)
+    pv.add_argument("--https-mirror-url", "--https-url", dest="https_mirror_url", default=None)
+    _add_flags(pv, (
+        ("--manifest", {"required": True}), ("--reference-trace", {"required": True}),
         ("--shard", {"action": "append", "required": True}), ("--probe-shard", {"action": "append", "required": True}),
         ("--project-record", {"default": None}), ("--experiment-record", {"default": None}),
         ("--parent-checkpoint-record", {"default": None}), ("--parent-project-record", {"default": None}),
@@ -196,8 +203,10 @@ def register_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]
         ("--expected-coordinator-pubkey", {"default": None}), ("--expected-dataset-manifest-blake3", {"default": None}),
         ("--expected-parent-project-uri", {"default": None}),
         ("--expected-parent-checkpoint-blake3", {"default": None}), ("--expected-parent-coordinator-pubkey", {"default": None}),
-        ("--bt-peer", {"default": None}), ("--bt-staged-dir", {"default": None}), ("--https-mirror-url", {"default": None}),
+        ("--bt-peer", {"default": None}), ("--bt-staged-dir", {"default": None}),
         ("--https-staged-dir", {"default": None}), ("--allow-loopback-http-mirror", {"action": "store_true"}), ("--locator-report", {"default": None}),
+        ("--transfer-timeout-sec", {"type": float, "default": None, "help": "Explicit per-source transfer timeout cap in seconds (overrides size-aware deadline)"}),
+        ("--min-transfer-mbps", {"type": float, "default": DEFAULT_MIN_TRANSFER_MBPS, "help": "Bandwidth floor in Mbps for computing the size-aware per-source transfer deadline (default: 10.0)"}),
         ("--steps", {"type": int, "default": 20}), ("--profile", {"choices": tuple(PARITY_PROFILES.keys()), "default": "same_arch_deterministic"}),
         ("--test-profile", {"choices": ("launch_gate", "smoke"), "default": "launch_gate"}),
         ("--signer-seed-file", {"default": None}), ("--attestation-out", {"default": None}),

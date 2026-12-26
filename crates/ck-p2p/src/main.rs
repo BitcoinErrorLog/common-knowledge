@@ -26,6 +26,45 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn is_rfc2606_placeholder_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    matches!(
+        h.as_str(),
+        "example.com"
+            | "example.net"
+            | "example.org"
+            | "example.edu"
+            | "example"
+            | "invalid"
+            | "localhost"
+            | "test"
+    ) || h.ends_with(".example.com")
+        || h.ends_with(".example.net")
+        || h.ends_with(".example.org")
+        || h.ends_with(".example.edu")
+        || h.ends_with(".example")
+        || h.ends_with(".invalid")
+        || h.ends_with(".localhost")
+        || h.ends_with(".test")
+}
+
+fn validate_locator_url(raw: &str, allow_placeholder: bool) -> Result<(), (u8, String)> {
+    let parsed = parse_and_validate_url(raw, true).map_err(|e| (e.exit_code(), e.to_string()))?;
+    if !allow_placeholder && is_rfc2606_placeholder_host(&parsed.host) {
+        return Err((
+            2,
+            format!(
+                "refusing RFC 2606 placeholder locator host '{}' in '{raw}'; pass a real mirror URL or --allow-placeholder-locators for synthetic tests",
+                parsed.host
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn parse_csv_addrs<T: std::str::FromStr>(raw: Option<&str>) -> Result<Vec<T>, (u8, String)>
 where
     T::Err: std::fmt::Display,
@@ -70,16 +109,28 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
             let pl = fv("--piece-length")
                 .map(|s| s.parse().map_err(|e| e2(&e)))
                 .transpose()?;
+            let allow_placeholder = has("--allow-placeholder-locators");
             let mut ms = Vec::new();
-            if let Some(u) = fv("--mirror") {
+            let mirror = fv("--mirror");
+            if let Some(u) = mirror {
+                validate_locator_url(u, allow_placeholder)?;
                 ms.push(HttpsMirrorDescriptor {
                     base_url: u.into(),
                     bep19_webseed: true,
                     supports_range: true,
                 });
             }
-            let u = "https://mirror.example.org/ck/b.torrent";
-            let p = pack_directory(&PathBuf::from(arg()?), pl, u, ms).map_err(ep)?;
+            let uri_owned = match fv("--torrent-manifest-uri") {
+                Some(u) => {
+                    validate_locator_url(u, allow_placeholder)?;
+                    u.to_string()
+                }
+                None => match mirror {
+                    Some(u) => format!("{}/bundle.torrent", u.trim_end_matches('/')),
+                    None => String::new(),
+                },
+            };
+            let p = pack_directory(&PathBuf::from(arg()?), pl, &uri_owned, ms).map_err(ep)?;
             fs::write(
                 rf("--out")?,
                 serde_json::to_string_pretty(&p.descriptor).unwrap(),
@@ -236,4 +287,45 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
         _ => return Err((2, "unrecognized subcommand".into())),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placeholder_locator_rejects_rfc2606_and_rfc6761_hosts() {
+        for bad in [
+            "example.com",
+            "example.net",
+            "example.org",
+            "example.edu",
+            "example",
+            "invalid",
+            "localhost",
+            "test",
+            "mirror.example.org",
+            "cdn.example.edu",
+            "mirror.example",
+            "node.invalid",
+            "sub.localhost",
+            "unit.test",
+        ] {
+            assert!(
+                is_rfc2606_placeholder_host(bad),
+                "expected placeholder rejection for {bad}"
+            );
+            let url = format!("https://{bad}/ck/");
+            assert!(
+                validate_locator_url(&url, false).is_err(),
+                "expected validate_locator_url to reject {url}"
+            );
+            assert!(
+                validate_locator_url(&url, true).is_ok(),
+                "expected allow_placeholder=true to accept {url}"
+            );
+        }
+        assert!(!is_rfc2606_placeholder_host("mirror-a.interop-nodes.org"));
+        assert!(validate_locator_url("https://mirror-a.interop-nodes.org/ck/", false).is_ok());
+    }
 }

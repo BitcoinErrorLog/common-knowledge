@@ -234,7 +234,8 @@ def test_llama3_pretok_6tuple_shards_license_pkg_revisions_and_symlink_hardlink(
         _doc("peS2o", "conflict-1", "Apache-2.0", extra={"conflict_quarantine": True}),
     ]
     out_dir = tmp_path / "dataset_out"
-    res = build_permissive_dataset(docs, output_dir=out_dir, project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_300_000_000, tokenizer_max_merges=24)
+    test_mirror = "https://mirror-a.common-knowledge.pubky.org/ck/datasets/"
+    res = build_permissive_dataset(docs, output_dir=out_dir, project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_300_000_000, mirror_base_url=test_mirror, tokenizer_max_merges=24)
     manifest = res["manifest"]
     coord_pk, other_pk = pubkey_z32_from_seed(COORD_SEED), pubkey_z32_from_seed(OTHER_SEED)
     # 6-tuple grouping splits Pool 1 into peS2o shard (multi-notice summary!) + foodista shard (verbatim single notice)!
@@ -274,7 +275,7 @@ def test_llama3_pretok_6tuple_shards_license_pkg_revisions_and_symlink_hardlink(
     with pytest.raises(CryptoContractError, match="v1 schema"):
         validate_records_bundle_acyclic(canonicalize_jcs(bad_schema_ds) + b"\n")
 
-    res_other_proj = build_permissive_dataset(docs, output_dir=tmp_path / "ds_other_proj", project_slug="other-project", seed_32b=COORD_SEED, created_at_micros=1_797_769_300_000_000, tokenizer_max_merges=16)
+    res_other_proj = build_permissive_dataset(docs, output_dir=tmp_path / "ds_other_proj", project_slug="other-project", seed_32b=COORD_SEED, created_at_micros=1_797_769_300_000_000, mirror_base_url=test_mirror, tokenizer_max_merges=16)
     with pytest.raises(CryptoContractError, match="cross project_slug"):
         create_dataset_revision_record(parent_dataset=manifest, new_dataset=res_other_proj["manifest"], revision_seq=1, curator_seed_32b=COORD_SEED, created_at_micros=1_797_769_400_000_000, rationale="bad")
     # Manually forged cross-project DatasetRevisionRecord MUST fail verify_dataset_revision_record!
@@ -290,13 +291,13 @@ def test_llama3_pretok_6tuple_shards_license_pkg_revisions_and_symlink_hardlink(
     with pytest.raises(CryptoContractError, match="cross-project"):
         verify_dataset_revision_record(forged_rev, parent_dataset=manifest, new_dataset=res_other_proj["manifest"], expected_curator_pubkey=coord_pk)
 
-    res_back = build_permissive_dataset(docs[:-2] + [_doc("peS2o", p1_p[0] + "-b", "Apache-2.0", text="Backwards ts " * 5)], output_dir=tmp_path / "ds_back", project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_760_000_000_000, tokenizer_max_merges=16)
+    res_back = build_permissive_dataset(docs[:-2] + [_doc("peS2o", p1_p[0] + "-b", "Apache-2.0", text="Backwards ts " * 5)], output_dir=tmp_path / "ds_back", project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_760_000_000_000, mirror_base_url=test_mirror, tokenizer_max_merges=16)
     with pytest.raises(CryptoContractError, match="monotonic"):
         create_dataset_revision_record(parent_dataset=manifest, new_dataset=res_back["manifest"], revision_seq=1, curator_seed_32b=COORD_SEED, created_at_micros=1_797_769_400_000_000, rationale="backwards")
 
     # Pool 1 empty fails closed.
     with pytest.raises(SpdxGateError, match="Pool 1 is empty"):
-        build_permissive_dataset([d for d in docs if d["source"] in {"usgpo", "peS2o"} and assign_pool(d["source"], d["doc_id"]) != "pool1"], output_dir=tmp_path / "no_p1", project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_300_000_000)
+        build_permissive_dataset([d for d in docs if d["source"] in {"usgpo", "peS2o"} and assign_pool(d["source"], d["doc_id"]) != "pool1"], output_dir=tmp_path / "no_p1", project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_300_000_000, mirror_base_url=test_mirror)
 
     # Ancestor symlink rejected BEFORE mkdir + hardlinked target rejected BEFORE truncate!
     real_out = tmp_path / "outside"
@@ -304,7 +305,7 @@ def test_llama3_pretok_6tuple_shards_license_pkg_revisions_and_symlink_hardlink(
     sym_parent = tmp_path / "sym_parent"
     sym_parent.symlink_to(real_out)
     with pytest.raises(ValueError, match="symlink"):
-        build_permissive_dataset(docs, output_dir=sym_parent / "new_child", project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_300_000_000)
+        build_permissive_dataset(docs, output_dir=sym_parent / "new_child", project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_300_000_000, mirror_base_url=test_mirror)
     assert not (real_out / "new_child").exists()
 
     hl_dir, victim = tmp_path / "hl_out", tmp_path / "victim.txt"
@@ -312,12 +313,12 @@ def test_llama3_pretok_6tuple_shards_license_pkg_revisions_and_symlink_hardlink(
     victim.write_bytes(b"precious-untouched-bytes")
     os.link(victim, hl_dir / "LICENSE")
     with pytest.raises(ValueError, match="hardlink"):
-        build_permissive_dataset(docs, output_dir=hl_dir, project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_300_000_000)
+        build_permissive_dataset(docs, output_dir=hl_dir, project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_300_000_000, mirror_base_url=test_mirror)
     assert victim.read_bytes() == b"precious-untouched-bytes"
 
     # Verify end-to-end conjunctive AND provenance preservation (CC0-1.0 AND CC-BY-4.0) through DatasetManifest + ATTRIBUTIONS.jsonl + NOTICE + tamper fail-closed!
     and_doc = _doc("peS2o", p1_p[0], "CC0-1.0 AND CC-BY-4.0", pd_prov="cc0_dedication", copyright_notice="Copyright (c) Dual Lic", text="Dual conjunct sample " * 5)
-    res_and = build_permissive_dataset([and_doc], output_dir=tmp_path / "ds_and", project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_400_000_000, tokenizer_max_merges=16)
+    res_and = build_permissive_dataset([and_doc], output_dir=tmp_path / "ds_and", project_slug="olmicro-150m-diloco", seed_32b=COORD_SEED, created_at_micros=1_797_768_400_000_000, mirror_base_url=test_mirror, tokenizer_max_merges=16)
     sh_and = res_and["manifest"]["shards"][0]["provenance"]
     assert sh_and["public_domain_provenance"] == "cc0_dedication" and sh_and["attribution_file_path"] == "meta/ATTRIBUTIONS.jsonl"
     assert sh_and["license_spdx_leaves"] == ["CC-BY-4.0", "CC0-1.0"] and sh_and["license_expression"] == "CC-BY-4.0 AND CC0-1.0"

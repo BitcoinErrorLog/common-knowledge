@@ -34,10 +34,44 @@ _DNS_INFLIGHT_SEM = threading.BoundedSemaphore(_MAX_DNS_INFLIGHT)
 _DNS_HELPER_CODE = "import json,socket,sys; print(json.dumps([a[4][0] for a in socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), 0, socket.SOCK_STREAM)]))"
 _HEX64_LOWER_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 DEFAULT_BEP19_RANGE_CHUNK_BYTES = 256 * 1024
+DEFAULT_MIN_TRANSFER_MBPS: float = 10.0
+DEFAULT_TRANSFER_STARTUP_GRACE_SEC: float = 15.0
+DEFAULT_MIN_TRANSFER_DEADLINE_SEC: float = 30.0
 
 
 class ParityError(ValueError):
     """Raised when ck parity configuration or mandatory preconditions fail closed."""
+
+
+def compute_transfer_deadline_sec(
+    manifest: Mapping[str, Any],
+    *,
+    transfer_timeout_sec: float | None = None,
+    min_transfer_mbps: float = DEFAULT_MIN_TRANSFER_MBPS,
+    startup_grace_sec: float = DEFAULT_TRANSFER_STARTUP_GRACE_SEC,
+    min_deadline_sec: float = DEFAULT_MIN_TRANSFER_DEADLINE_SEC,
+) -> float:
+    """Compute a size-aware per-source transfer deadline from manifest bytes or an explicit caller cap."""
+    if transfer_timeout_sec is not None:
+        if isinstance(transfer_timeout_sec, bool) or not isinstance(transfer_timeout_sec, (int, float)) or not math.isfinite(float(transfer_timeout_sec)) or float(transfer_timeout_sec) <= 0.0:
+            raise ParityError(f"transfer_timeout_sec must be a positive finite number, got {transfer_timeout_sec!r}")
+        return float(transfer_timeout_sec)
+    if isinstance(min_transfer_mbps, bool) or not isinstance(min_transfer_mbps, (int, float)) or not math.isfinite(float(min_transfer_mbps)) or float(min_transfer_mbps) <= 0.0:
+        raise ParityError(f"min_transfer_mbps must be a positive finite number, got {min_transfer_mbps!r}")
+    if isinstance(startup_grace_sec, bool) or not isinstance(startup_grace_sec, (int, float)) or not math.isfinite(float(startup_grace_sec)) or float(startup_grace_sec) < 0.0:
+        raise ParityError(f"startup_grace_sec must be a non-negative finite number, got {startup_grace_sec!r}")
+    if isinstance(min_deadline_sec, bool) or not isinstance(min_deadline_sec, (int, float)) or not math.isfinite(float(min_deadline_sec)) or float(min_deadline_sec) <= 0.0:
+        raise ParityError(f"min_deadline_sec must be a positive finite number, got {min_deadline_sec!r}")
+    files = manifest.get("files")
+    expected_total_bytes = 0
+    if isinstance(files, Sequence) and not isinstance(files, (str, bytes)):
+        for entry in files:
+            if isinstance(entry, Mapping):
+                blen = entry.get("byte_length")
+                if isinstance(blen, int) and not isinstance(blen, bool) and blen > 0:
+                    expected_total_bytes += blen
+    min_bytes_per_sec = (float(min_transfer_mbps) * 1_000_000.0) / 8.0
+    return max(float(min_deadline_sec), float(startup_grace_sec) + (expected_total_bytes / min_bytes_per_sec))
 
 
 @dataclass(frozen=True)
@@ -556,11 +590,15 @@ def _verify_staged_bundle_dir(root_dir: Path, manifest: Mapping[str, Any]) -> bo
 def _verify_bundle_locators(
     manifest: Mapping[str, Any], *, bt_peer_addr: str | None = None, bt_staging_dir: Path | None = None,
     https_mirror_url: str | None = None, https_staging_dir: Path | None = None,
-    allow_loopback_http: bool = False, timeout_sec: float = 15.0,
+    allow_loopback_http: bool = False, timeout_sec: float | None = None,
+    min_transfer_mbps: float = DEFAULT_MIN_TRANSFER_MBPS,
     range_chunk_bytes: int = DEFAULT_BEP19_RANGE_CHUNK_BYTES,
     locator_verifications: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Verify live network BEP 52 peer transfer and BEP 19 Range/206/ETag mirror; local staging dirs never forge reachable=True."""
+    effective_timeout = compute_transfer_deadline_sec(
+        manifest, transfer_timeout_sec=timeout_sec, min_transfer_mbps=min_transfer_mbps,
+    )
     peer_addr, h_url = bt_peer_addr, https_mirror_url
     for obs in (locator_verifications or ()):
         if isinstance(obs, Mapping):
@@ -569,8 +607,8 @@ def _verify_bundle_locators(
             elif sch == "https" and h_url is None and isinstance(obs.get("url"), str) and obs["url"].strip(): h_url = str(obs["url"]).strip()
     if bt_staging_dir is not None: _verify_staged_bundle_dir(bt_staging_dir, manifest)
     if https_staging_dir is not None: _verify_staged_bundle_dir(https_staging_dir, manifest)
-    bt_ok, bt_bytes = _verify_bep52_peer(peer_addr, manifest, allow_loopback=allow_loopback_http, timeout_sec=timeout_sec) if peer_addr else (False, 0)
-    h_ok, h_bytes = _verify_https_mirror(h_url, manifest, allow_loopback_http=allow_loopback_http, timeout_sec=timeout_sec, range_chunk_bytes=range_chunk_bytes) if h_url else (False, 0)
+    bt_ok, bt_bytes = _verify_bep52_peer(peer_addr, manifest, allow_loopback=allow_loopback_http, timeout_sec=effective_timeout) if peer_addr else (False, 0)
+    h_ok, h_bytes = _verify_https_mirror(h_url, manifest, allow_loopback_http=allow_loopback_http, timeout_sec=effective_timeout, range_chunk_bytes=range_chunk_bytes) if h_url else (False, 0)
     return [{"scheme": "btih-v2", "reachable": bt_ok, "observed_peer_count": 1 if bt_ok else 0, "bytes_verified": bt_bytes if bt_ok else 0}, {"scheme": "https", "reachable": h_ok, "observed_mirror_count": 1 if h_ok else 0, "bytes_verified": h_bytes if h_ok else 0}], (bt_ok and h_ok)
 
 
@@ -588,7 +626,9 @@ def verify_checkpoint_parity(
     expected_parent_coordinator_pubkey: str | None = None,
     dataset_manifests: Sequence[Mapping[str, Any]] = (),
     bt_peer_addr: str | None = None, bt_staging_dir: Path | None = None, https_mirror_url: str | None = None,
-    https_staging_dir: Path | None = None, allow_loopback_http: bool = False, locator_timeout_sec: float = 15.0,
+    https_staging_dir: Path | None = None, allow_loopback_http: bool = False,
+    locator_timeout_sec: float | None = None, transfer_timeout_sec: float | None = None,
+    min_transfer_mbps: float = DEFAULT_MIN_TRANSFER_MBPS,
     range_chunk_bytes: int = DEFAULT_BEP19_RANGE_CHUNK_BYTES,
     locator_verifications: Sequence[Mapping[str, Any]] | None = None, permutation_seed_override: int | None = None,
     cursor_step_offset: int = 0, signer_seed_32b: bytes | None = None, created_at_micros: int | None = None,
@@ -599,9 +639,15 @@ def verify_checkpoint_parity(
     min_steps = 20 if test_profile == "launch_gate" else 5
     if resumed_steps < min_steps or len(reference_trace) < resumed_steps or not probe_shard_paths:
         raise ParityError(f"{test_profile} requires resumed_steps >= {min_steps}, sufficient reference_trace, and Pool-2 probe_shard_paths")
+    if transfer_timeout_sec is not None and locator_timeout_sec is not None and float(transfer_timeout_sec) != float(locator_timeout_sec):
+        raise ParityError("conflicting transfer_timeout_sec and locator_timeout_sec values supplied")
+    explicit_timeout = transfer_timeout_sec if transfer_timeout_sec is not None else locator_timeout_sec
+    effective_transfer_deadline = compute_transfer_deadline_sec(
+        checkpoint_manifest, transfer_timeout_sec=explicit_timeout, min_transfer_mbps=min_transfer_mbps,
+    )
 
     bounds, failure_reasons = PARITY_PROFILES[hardware_parity_profile], []
-    loc_list, loc_ok = _verify_bundle_locators(checkpoint_manifest, bt_peer_addr=bt_peer_addr, bt_staging_dir=bt_staging_dir, https_mirror_url=https_mirror_url, https_staging_dir=https_staging_dir, allow_loopback_http=allow_loopback_http, timeout_sec=locator_timeout_sec, range_chunk_bytes=range_chunk_bytes, locator_verifications=locator_verifications)
+    loc_list, loc_ok = _verify_bundle_locators(checkpoint_manifest, bt_peer_addr=bt_peer_addr, bt_staging_dir=bt_staging_dir, https_mirror_url=https_mirror_url, https_staging_dir=https_staging_dir, allow_loopback_http=allow_loopback_http, timeout_sec=effective_transfer_deadline, min_transfer_mbps=min_transfer_mbps, range_chunk_bytes=range_chunk_bytes, locator_verifications=locator_verifications)
     try:
         loaded = load_and_verify_checkpoint(
             checkpoint_dir, checkpoint_manifest,

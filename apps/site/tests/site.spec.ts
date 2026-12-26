@@ -110,13 +110,22 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   await expect(page.locator("#proofs")).toContainText("Measured runs and open manifests.");
   await expect(page.locator("#proofs .proof-card")).toHaveCount(4);
   await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("27.46x");
+  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("Per sparse round");
+  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("32.1%");
+  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("four 24 GB");
   await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("32.0 vs 22.6");
-  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("traffic-shaped cloud GPUs");
+  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("Stage 2 separate: 5.58 GiB");
   await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("0.0");
   await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("10/11");
   await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("hard_fail");
+  await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("Stage 2 separate: step-560 kill & rejoin");
   await expect(page.getByTestId("proof-card-fail-closed-eval")).toContainText("320");
+  await expect(page.getByTestId("proof-card-fail-closed-eval")).toContainText("21.64%");
+  await expect(page.getByTestId("proof-card-fail-closed-eval")).toContainText("+27.62%");
   await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7/7");
+  await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7.75 GB 150M");
+  await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("834 KB drill checkpoint");
+  await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("separate GPU harness");
   await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7/7 gate receipts offline in git");
   await expect(page.locator('a[href="https://pubky.org"]')).toBeVisible();
   await assertCleanCopyAndLayout(page);
@@ -136,32 +145,37 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   });
   expect(focusIndicator.outlineStyle !== "none" || focusIndicator.filter !== "none").toBe(true);
 
-  // Verify interactive ck CLI quickstart tabs, keyboard nav, and copy button.
+  // Verify interactive runnable fresh-clone Quickstart tabs, keyboard nav, copy button, and Tier 2 workflow block.
   const commandCode = page.getByTestId("cli-command-code");
-  await expect(commandCode).toContainText("ck fit");
+  await expect(commandCode).toContainText("git clone https://github.com/BitcoinErrorLog/common-knowledge.git");
   for (const [tabLabel, expectedSnippet] of [
-    ["ck-p2p", "ck-p2p p2p fetch bundle.json --store ./models"],
-    ["ck lora", "ck lora train --engine gguf-native --base qwen3-4b-q4_0.gguf --ctx 4096 --rank 16 --plan-only"],
-    ["ck merge", "ck merge --adapters skills-a.safetensors,skills-b.safetensors --method dare_ties --output-kind adapter --min-energy 0.95 --out merged.safetensors"],
-    ["ck serve", "ck serve --model"],
-    ["ck fit", "ck fit qwen3-4b"],
+    ["ck verify", "python3 -m ck_core.cli verify proofs/exp1-150m-wan/checkpoint_manifest.json"],
+    ["Proof suite", "pytest -q tests/test_published_proof_manifests.py"],
+    ["License gate", "ci/check_purity.py --repo-root . --static-only"],
+    ["ck fit", "python3 -m ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --ctx 4096"],
+    ["Clone & setup", "git clone https://github.com/BitcoinErrorLog/common-knowledge.git"],
   ] as const) {
     await page.getByRole("tab", { name: tabLabel }).click();
     await expect(commandCode).toContainText(expectedSnippet);
     await assertCleanCopyAndLayout(page);
   }
 
-  const fitTab = page.getByRole("tab", { name: "ck fit" });
-  await fitTab.focus();
+  const cloneTab = page.getByRole("tab", { name: "Clone & setup" });
+  await cloneTab.focus();
   await page.keyboard.press("ArrowRight");
-  await expect(page.getByRole("tab", { name: "ck-p2p" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "ck verify" })).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("End");
-  await expect(page.getByRole("tab", { name: "ck serve" })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "ck fit" })).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("Home");
-  await expect(fitTab).toHaveAttribute("aria-selected", "true");
+  await expect(cloneTab).toHaveAttribute("aria-selected", "true");
 
   await page.getByRole("button", { name: "Copy command" }).click();
   await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();
+
+  const advancedBlock = page.getByTestId("quickstart-advanced");
+  await expect(advancedBlock).toContainText("Multi-GPU training, parity replay, and Pubky publishing");
+  await expect(advancedBlock).toContainText("--min-transfer-mbps 10.0");
+  await expect(advancedBlock.locator('a[href="https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/VERIFY.md"]')).toBeVisible();
 
   // Verify interactive Credible Exit mode toggle updates diagram and status copy.
   const exitDiagram = page.getByTestId("credible-exit-diagram");
@@ -221,9 +235,9 @@ test("mobile 390x844 renders with zero horizontal overflow, zero external reques
   await page.getByRole("button", { name: "Close navigation menu" }).click();
   await expect(page.locator("#mobile-nav-drawer")).toBeHidden();
 
-  await page.getByRole("tab", { name: "ck serve" }).click();
-  await expect(page.getByTestId("cli-command-code")).toContainText("ck serve --model");
-  await expect(page.getByTestId("cli-terminal-output")).toContainText("http://localhost:8787/v1/chat/completions");
+  await page.getByRole("tab", { name: "ck fit" }).click();
+  await expect(page.getByTestId("cli-command-code")).toContainText("ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --ctx 4096");
+  await expect(page.getByTestId("cli-terminal-output")).toContainText("FIT verdict returned offline");
   await page.getByRole("button", { name: "Copy command" }).click();
   await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();
 
@@ -628,6 +642,14 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
 
   await page.getByTestId("faq-copy-how-do-i-discover-peers").click();
   await expect(page.getByTestId("faq-copy-how-do-i-discover-peers")).toContainText("Link copied");
+
+  await expect(page.getByTestId("faq-item-consumer-gpus-over-residential-internet")).toContainText("32.1%");
+  await expect(page.getByTestId("faq-item-consumer-gpus-over-residential-internet")).toContainText("four 24 GB");
+  await expect(page.getByTestId("faq-item-can-i-train-adapters-rag-post-training")).toContainText("21.64%");
+  await expect(page.getByTestId("faq-item-can-i-train-adapters-rag-post-training")).toContainText("+27.62%");
+  await expect(page.getByTestId("faq-item-what-happens-if-coordinator-disappears")).toContainText("834 KB");
+  await expect(page.getByTestId("faq-item-what-happens-if-coordinator-disappears")).toContainText("separate GPU harness");
+  await expect(page.getByTestId("faq-item-how-do-i-discover-peers")).toContainText("mirror.example.org");
 
   const capturedViolations = await page.evaluate(
     () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? []

@@ -35,9 +35,9 @@ Every artifact in the repository and every published dataset or model release mu
 
 | Benchmark | What was measured | Headline result | Honest caveat / current status |
 | --- | --- | --- | --- |
-| **1. Distributed 150M pretraining** ([report](docs/proofs/experiment-1-150m-wan.md)) | 750-step (`H=125`, `393.2M` tokens) 4-GPU SparseLoCo run on **traffic-shaped cloud GPUs (2 unthrottled + 2 shaped)** simulating asymmetrical home uplinks, mid-round node kill/rejoin (Stage 2) and 20-step continuation replay | `27.46x` wire compression (298.1 MB down to 10.9 MB per slot); sealed Pool 3 perplexity improved from pre-fix `55.3` to **`32.0` vs `22.6`** single-GPU AdamW control (`+144.7%` down to `+41.6%`); `0.0` step-1 replay delta, `5.40e-6` 20-step mean delta, `8.35 GB` BEP 52 & BEP 19 verified, `3/3` tampered controls failed closed | At `750` inner steps (`H=125`), four `131k`-token replicas complete only `6` outer rounds (`4` dense Nesterov + `2` cold-EF SparseLoCo) and still trail `750` synchronous `524k`-token AdamW steps (`32.0` vs `22.6`). `10/11` parity gates passed; the verbatim signed attestation records `hard_fail` solely on a real-corpus batch-variance EMA dip at step `765` (`+0.0727` vs `0.05`). |
-| **2. Fail-closed Qwen3 4B coding benchmark** ([report](docs/proofs/experiment-2-qwen3-coding-loop.md)) | 320 paired coding tasks (60 dev, 260 sealed holdouts) in isolated rootless two-container sandboxes with eight-rule secret/benchmark scrubbing and conflicting-example quarantine | Adapter gained `+20.5 pp` accuracy and passed non-regression checks, but added `+21.64%` decode latency (above the `15%` cap), so the gate refused promotion and shipped a signed 1,182-chunk offline BM25 docs bundle | Demonstrates fail-closed release gating and safe fallback delivery; adapter promotion requires clearing the latency ceiling in a follow-up run. |
-| **3. Seven-step offline disconnect drill** ([report](docs/proofs/track-c-credible-exit.md)) | Full kernel `nftables` severance and DNS sinkholing across four independent hosts, BEP 52 + HTTPS mirror recovery (10.05 GB), 20-step checkpoint parity, explicit-approval fork crawl and air-gapped Qwen3 4B evaluation | `7/7` disconnect checks passed; **all `7/7` verbatim signed gate receipts**, the signed bundle, the operator fork approval and all `24/24` signed verifier task receipts (`10/20` vs `9/20` published, `19/20` exact task match) are committed in git | Ephemeral cloud drill VMs were permanently destroyed after receipt capture; every signature and hash verifies completely offline via `ck drill verify-receipts`. |
+| **1. Distributed 150M pretraining** ([report](docs/proofs/experiment-1-150m-wan.md)) | Post-fix rerun: 750-step (`H=125`, `393.2M` tokens) 4-GPU SparseLoCo run on four `24 GB` traffic-shaped cloud GPUs (2 unthrottled + 2 Linux `tc`-shaped at `19.07`/`17.82 Mbps`, no forced mid-run departure) + 20-step GPU replay; separate Stage 2 run tested `12 GiB` consumer VRAM (`5.58 GiB` CUDA peak) and live step-`560` `SIGKILL` + step-`625` rejoin | `27.46x` wire compression **per sparse round (rounds 5 and 6 after 4 dense warmup rounds)** (`298.1 MB` down to `10.86 MB` per slot; **`1.21 GB` vs `1.79 GB` across all 6 rounds, `32.1%` less total update payload**); post-fix sealed Pool 3 perplexity **`32.0` vs `22.6`** single-GPU AdamW control (down from Stage 2's `55.3`); `0.0` step-1 replay delta, `5.40e-6` 20-step mean delta, `8.35 GB` BEP 52 & BEP 19 verified, `3/3` tampered controls failed closed | At `750` inner steps (`H=125`), four `131k`-token replicas complete only `6` outer rounds (`4` dense Nesterov + `2` cold-EF SparseLoCo) and still trail `750` synchronous `524k`-token AdamW steps (`32.0` vs `22.6`). `10/11` parity gates passed; the verbatim signed attestation records `hard_fail` solely on a real-corpus batch-variance EMA dip at step `765` (`+0.0727` vs `0.05`). Consumer `5.58 GiB` VRAM and live mid-round departure/rejoin were measured in Stage 2 (`7.75 GB` checkpoint), not re-run inside the `24 GB` cloud rerun. |
+| **2. Fail-closed Qwen3 4B coding benchmark** ([report](docs/proofs/experiment-2-qwen3-coding-loop.md)) | 320 paired coding tasks (60 dev, 260 sealed holdouts) in isolated rootless two-container sandboxes with eight-rule secret/benchmark scrubbing and conflicting-example quarantine | Adapter gained `+20.5 pp` accuracy (`p = 1.673e-7`) and passed non-regression checks, but dropped unmerged `--lora` decode throughput by **`21.64%`** (`125.29` down to `98.18 tok/s`, a **`+27.62%` increase in time per token**, above the `15%` cap), so the gate refused promotion and shipped a signed `1,182`-chunk offline BM25 docs bundle | Demonstrates fail-closed release gating and safe fallback delivery (unchanged because both `21.64%` throughput drop and `+27.62%` latency increase exceed `15%`); adapter promotion requires clearing the latency ceiling in a follow-up run. |
+| **3. Seven-step offline disconnect drill** ([report](docs/proofs/track-c-credible-exit.md)) | Full kernel `nftables` severance and DNS sinkholing across four independent hosts, BEP 52 + HTTPS mirror recovery (`10.05 GB` total across 5 bundles), offline forward pass + 20-step checkpoint parity, explicit-approval fork crawl and air-gapped Qwen3 4B evaluation | `7/7` disconnect checks passed; **all `7/7` verbatim signed gate receipts**, the signed bundle, the operator fork approval and all `24/24` signed verifier task receipts (`10/20` vs `9/20` published, `19/20` exact task match) are committed in git | Full `7.75 GB` (`150M`) checkpoint was recovered over P2P and ran an offline CPU forward pass (`C-05`); automated 20-step offline CPU parity (`C-05`) and offline CPU training fork (`C-06`) used a separate `834 KB` drill checkpoint, while full `150M` 20-step continuation ran in a separate GPU harness (Experiment 1). Ephemeral drill VMs were destroyed after receipt capture; every signature verifies offline via `ck drill verify-receipts`. |
 
 Verify all committed manifests, CycloneDX 1.6 SBOMs and all 7/7 disconnect-drill receipts offline in one command:
 
@@ -71,29 +71,43 @@ See [`docs/VERIFY.md`](docs/VERIFY.md) for the standalone CLI verification comma
 | `apps/site/` | Static editorial website source for [ck.tools](https://ck.tools) (zero trackers, zero external CDNs) |
 | `ci/` | Permissive license, zero-pickle, binary audit and CycloneDX 1.6 SBOM gate (`check_purity.py`) |
 
-## Quick Verification (Build and Test Locally)
+## Fresh-Clone Quickstart (Runs Immediately, Zero GPU Required)
+
+Every command below runs out of the box on a fresh clone with zero pre-existing weights, datasets, or cloud accounts:
 
 ```bash
-# 0. Set up a lightweight Python environment for offline verification (no GPU or PyTorch required)
+# 1. Clone and install lightweight Python verification dependencies
+git clone https://github.com/BitcoinErrorLog/common-knowledge.git && cd common-knowledge
 python3 -m venv .venv && . .venv/bin/activate
 pip install pytest blake3 cryptography jsonschema numpy ijson
 
-# 1. Verify all signed proof packs and 7/7 disconnect-drill receipts offline
+# 2. Verify signed Experiment 1 & Experiment 2 manifests via the CLI
+PYTHONPATH=python python3 -m ck_core.cli verify proofs/exp1-150m-wan/checkpoint_manifest.json
+PYTHONPATH=python python3 -m ck_core.cli verify proofs/exp2-qwen3-coding-loop/release_record.json
+
+# 3. Verify all signed proof packs, SBOMs, and 7/7 disconnect-drill receipts offline
 PYTHONPATH=python pytest -q tests/test_published_proof_manifests.py
 
-# 2. Run the permissive license, zero-pickle and CycloneDX 1.6 SBOM gate
+# 4. Run the permissive license, zero-pickle, placeholder-locator, and SBOM gate
 PYTHONPATH=python python3 ci/check_purity.py --repo-root . --static-only
 
-# 3. Run the Python unit and schema contract test suite
+# 5. Inspect the 150M SparseLoCo wire architecture and local hardware fit
+PYTHONPATH=python python3 -m ck_core.cli diloco arch-info
+PYTHONPATH=python python3 -m ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --ctx 4096
+```
+
+### Full Multi-Runtime Test Suite (Python, Rust, Node 22, Site)
+
+```bash
 PYTHONPATH=python pytest -q tests/
-
-# 4. Run Rust workspace tests
 cargo test --workspace --locked
-
-# 5. Run Node 22 / TypeScript indexer tests and build the website
 npm --prefix packages/ck-indexer test
 pnpm install --frozen-lockfile && npm --prefix apps/site run build
 ```
+
+### Multi-GPU Training, P2P Parity Replay, and Pubky Publishing
+
+When you have a GPU, downloaded checkpoint bundles and `.tok16` dataset shards, or a Pubky homeserver account, see [`docs/VERIFY.md`](docs/VERIFY.md) (Tier 2) for complete non-omitted commands including live `--bt-peer` / `--https-mirror-url` (`--https-url`) parity verification, size-aware transfer deadlines (`--min-transfer-mbps` / `--transfer-timeout-sec`), joining a `ck diloco worker` slot, and publishing your signed `ReproductionAttestation`.
 
 ## Specification Cross-Reference
 

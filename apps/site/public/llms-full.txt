@@ -8,37 +8,57 @@ Source: https://github.com/BitcoinErrorLog/common-knowledge
 
 Common Knowledge is a distributed network for collaborating on open-source AI. First-party code and trained weights use Apache-2.0.
 
-## Command examples
+## Fresh-clone quickstart
 
-### Check your hardware
+### Clone and install lightweight verification tools
 
-`ck fit qwen3-4b-q4_0 --mode infer-gguf --ctx 4096`
+`git clone https://github.com/BitcoinErrorLog/common-knowledge.git && cd common-knowledge && python3 -m venv .venv && . .venv/bin/activate && pip install pytest blake3 cryptography jsonschema numpy ijson`
 
-Start with a model profile. Check memory and disk requirements before downloading weights. A calibrated device profile gives the most reliable estimate.
+Start on a fresh checkout with Python 3.12+. No GPU, PyTorch install, pre-existing weights, or cloud account is required for offline verification.
 
-### Fetch a verified bundle
+### Verify a signed proof manifest offline
 
-`ck-p2p p2p fetch bundle.json --store ./models`
+`PYTHONPATH=python python3 -m ck_core.cli verify proofs/exp1-150m-wan/checkpoint_manifest.json`
 
-Use the Rust binary with a trusted local bundle descriptor. The fetcher checks the downloaded files against the descriptor. Seeding is a separate opt-in.
+Check any committed signed manifest directly against its strict RFC 8032 Ed25519 signature, canonical storage path, and BLAKE3 digest with zero network access.
 
-### Plan an adapter
+### Run the offline proof and disconnect-receipt test suite
 
-`ck lora train --engine gguf-native --base qwen3-4b-q4_0.gguf --ctx 4096 --rank 16 --plan-only`
+`PYTHONPATH=python pytest -q tests/test_published_proof_manifests.py`
 
-LoRA tunes a small set of parameters instead of retraining the entire model. Check the proposed configuration against your local GGUF base before allocating compute.
+Verify all 10 signed v1 records across Experiment 1 and Experiment 2, both CycloneDX 1.6 SBOMs, all 7/7 disconnect-drill receipts, all 24/24 verifier task receipts, and tamper checks.
 
-### Combine two adapters
+### Audit permissive licenses, zero-pickle, and locator rules
 
-`ck merge --adapters skills-a.safetensors,skills-b.safetensors --method dare_ties --output-kind adapter --min-energy 0.95 --out merged.safetensors`
+`PYTHONPATH=python python3 ci/check_purity.py --repo-root . --static-only`
 
-Merge adapters trained against the same base on CPU. The energy threshold rejects a result if compression discards too much of a layer’s update.
+Enforce the three-ring permissive SPDX allowlist, block executable pickle checkpoints, and reject RFC 2606 placeholder domains on newly created manifests.
 
-### Run the model offline
+### Inspect hardware fit and 150M SparseLoCo wire geometry
 
-`ck serve --model qwen3-4b-q4_0.gguf --ctx 8192`
+`PYTHONPATH=python python3 -m ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --ctx 4096`
 
-Use a verified local model and llama.cpp’s llama-server. Point a compatible client such as OpenCode at the loopback endpoint. You can work without a cloud account.
+Probe local memory, disk headroom, and device backend before downloading any weights. Pair with python3 -m ck_core.cli diloco arch-info to inspect the 150M SparseLoCo wire layout.
+
+## Multi-GPU training, P2P parity, and Pubky publishing
+
+### Verify a checkpoint bundle and sign a ReproductionAttestation
+
+`PYTHONPATH=python python3 -m ck_core.cli parity verify --checkpoint-dir ./step-750-checkpoint --manifest proofs/exp1-150m-wan/checkpoint_manifest.json --reference-trace proofs/exp1-150m-wan/parity_reference_trace_751_770.json --shard ./pool1.tok16 --probe-shard ./pool2.tok16 --bt-peer <BT_SEEDER_HOST:51413> --https-mirror-url <HTTPS_MIRROR_URL> --min-transfer-mbps 10.0 --steps 20`
+
+Requires downloaded checkpoint weights, .tok16 shards, and live BEP 52 + HTTPS Range locators. Uses a size-aware residential transfer deadline (~6,694 s at 10 Mbps for 8.35 GB, configurable via --min-transfer-mbps or --transfer-timeout-sec).
+
+### Join an open ck diloco worker slot
+
+`PYTHONPATH=python python3 -m ck_core.cli diloco worker --slot-index 0 --worker-seed-file ./worker.seed --coordinator-url <COORDINATOR_HTTPS_URL> --coordinator-pubkey <COORDINATOR_Z32_PUBKEY> --pinned-cert-sha256 <TLS_CERT_SHA256> --shard ./pool1.tok16 --use-torch --rounds 6`
+
+Requires PyTorch with CUDA or Apple Silicon, .tok16 shards, and a coordinator endpoint with pinned TLS certificate hash. Workers verify every outer model and canary reveal before applying updates.
+
+### Pack verified bundles and publish signed records on a Pubky homeserver
+
+`ck-p2p p2p pack ./bundle-dir --mirror https://<YOUR_HTTPS_MIRROR>/bundles/ --out ./bundle.desc.json --torrent-out ./bundle.torrent`
+
+Build the Rust ck-p2p binary to pack BEP 52 torrents with your real HTTPS mirror (RFC 2606 placeholders rejected by default), then publish signed manifests and attestations to your Pubky homeserver.
 
 ## Network architecture
 
@@ -84,35 +104,35 @@ Hardware-specific vendor bridges stay outside the core. Default builds and recov
 
 Ed25519 signatures and BLAKE3 digests prove tamper-evident authorship and artifact integrity, not independent third-party validation. Independent verification comes from re-checking manifests offline or reproducing a run on your own hardware using docs/VERIFY.md. Phase 0 runs validate protocol and fault-tolerance engineering at 150M and 4B scale rather than frontier-scale pretraining.
 
-### Cross-continent run on traffic-shaped cloud GPUs (Distributed pretraining: 27.46x SparseLoCo wire compression)
+### Cross-continent run on four 24 GB cloud GPUs (Distributed pretraining: 27.46x Per sparse round (32.1% total over 6 rounds))
 
-A 750-step 150M-parameter protocol run across traffic-shaped cloud GPUs (2 unthrottled + 2 shaped with Linux tc simulating asymmetrical home uplinks) compressed updates from 298.1 MB to 10.9 MB per slot. After restoring dense-warmup outer Nesterov momentum and coordinate-wise non-zero sparse averaging, sealed perplexity dropped from 55.3 to 32.0 vs 22.6 single-GPU AdamW control (+144.7% down to +41.6%); six outer rounds across four 131k-token replicas still trail 750 synchronous 524k-token AdamW steps.
+In the post-fix 750-step 150M-parameter rerun across four 24 GB traffic-shaped cloud GPUs (2 unthrottled + 2 Linux tc-shaped at 17.8 to 19.1 Mbps, no forced mid-run worker departure), SparseLoCo compressed updates from 298.1 MB to 10.86 MB per slot per sparse round (rounds 5 and 6 after 4 dense warmup rounds), cutting cumulative 6-round update payload from 1.79 GB to 1.21 GB (32.1% less total update payload). Restoring dense-warmup outer Nesterov momentum and coordinate-wise non-zero sparse averaging lowered sealed perplexity to 32.0 vs 22.6 single-GPU AdamW control (down from 55.3 in the earlier Stage 2 run, which separately verified 5.58 GiB peak VRAM on a 12 GiB consumer GPU).
 
-Key figures: 32.0 vs 22.6 ppl (down from 55.3), 2 unthrottled + 2 shaped GPUs, 5.58 GiB consumer VRAM.
+Key figures: 32.0 vs 22.6 ppl (post-fix 24 GB rerun), 1.21 GB vs 1.79 GB (32.1% less over 6 rounds), Stage 2 separate: 5.58 GiB on 12 GiB GPU.
 
 [Read Experiment 1 report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/experiment-1-150m-wan.md)
 
-### Mid-round node-kill survival and replay parity (Fault tolerance & parity: 0.0 Step-1 replay delta)
+### Stage 2 mid-round churn and post-fix replay parity (Fault tolerance & parity: 0.0 Step-1 replay delta (8.35 GB post-fix rerun))
 
-When a traffic-shaped worker was killed mid-round at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step and welcomed a cold-cache rejoin at step 625. In the post-fix 20-step 4-slot replay, 10/11 automated parity checks passed (0.0 step-1 replay delta, 8.35 GB BitTorrent v2 and HTTPS Range mirror verification, and 3/3 tampered negative controls rejected), while reproduction_attestation.json records hard_fail solely on the 0.05 running-EMA spike cap (+0.0727 at step 765 on real Common Pile shards while overall loss fell from 3.4585 to 3.4379).
+Live mid-round worker departure was verified in the earlier Stage 2 run (7.75 GB checkpoint): when a shaped worker was killed at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step and accepted a cold-cache rejoin at step 625. In the separate post-fix 24 GB cloud rerun (no forced mid-run worker departure, 8.35 GB checkpoint), 10/11 automated 20-step parity checks passed (0.0 step-1 replay delta, 8.35 GB BitTorrent v2 and HTTPS Range mirror verification, and 3/3 tampered negative controls rejected), while reproduction_attestation.json records hard_fail solely on the 0.05 running-EMA spike cap (+0.0727 at step 765 on real Common Pile shards while overall loss fell from 3.4585 to 3.4379).
 
-Key figures: 10/11 parity gates (EMA cap at 765), 5.40e-6 20-step mean delta, 8.35 GB BEP 52 & BEP 19 checked.
+Key figures: 10/11 parity gates (EMA cap at 765), 5.40e-6 20-step mean delta, Stage 2 separate: step-560 kill & rejoin.
 
 [Inspect signed manifests](https://github.com/BitcoinErrorLog/common-knowledge/tree/main/proofs/exp1-150m-wan)
 
 ### Release gate that ships retrieval when adapters miss latency (Fail-closed benchmarks: 320 Evaluation tasks (260 sealed))
 
-Across 320 paired coding tasks (60 dev, 260 sealed holdouts) in a two-container isolated verifier suite, the Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but incurred +21.64% decode overhead, so the gate shipped a signed offline BM25 docs bundle instead.
+Across 320 paired coding tasks (60 dev, 260 sealed holdouts) in a two-container isolated verifier suite, the Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but reduced unmerged decode throughput by 21.64% (125.29 down to 98.18 tok/s), a +27.62% increase in time per token (above the 15% cap), so the fail-closed gate shipped a signed offline BM25 docs bundle instead.
 
-Key figures: +20.5 pp accuracy lift, 15% latency cap enforced, 1,182-chunk BM25 pack.
+Key figures: +20.5 pp accuracy lift, 21.64% throughput drop (+27.62% time/tok), 1,182-chunk BM25 pack.
 
 [Read Experiment 2 report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md)
 
 ### Offline fork and recovery across four severed hosts (Credible Exit drill: 7/7 Disconnect checks passed)
 
-Under kernel nftables severance with zero upstream bytes, independent hosts recovered 10.05 GB over BitTorrent v2 and HTTPS mirrors, checked 20-step checkpoint parity, crawled a fork and reproduced air-gapped Qwen3 4B evaluation (10/20 vs 9/20 published).
+Under kernel nftables severance with zero upstream bytes, independent hosts recovered 10.05 GB over BitTorrent v2 and HTTPS mirrors (including the full 7.75 GB 150M checkpoint, which ran an offline CPU forward pass), ran automated 20-step offline CPU parity and training fork on a separate 834 KB drill checkpoint (the full 150M 20-step continuation ran in a separate GPU harness), crawled the fork and reproduced air-gapped Qwen3 4B evaluation (10/20 vs 9/20 published).
 
-Key figures: 7/7 gate receipts offline in git, 19/20 task-level match, 24/24 signed verifier receipts.
+Key figures: 7.75 GB 150M P2P recovery + forward pass, 834 KB drill checkpoint for CPU fork, 7/7 gate receipts offline in git.
 
 [Read Track C report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/track-c-credible-exit.md)
 
@@ -125,6 +145,8 @@ Start with a signed manifest. It identifies the files you need by content, so yo
 The `ck-dht` client joins the Mainline distributed hash table through public BitTorrent routers or community bootstrap nodes you configure. No single operator has to maintain a list of peers.
 
 For a BitTorrent v2 bundle, the lookup uses the first 20 bytes of its `BEP 52` infohash. That finds potential sources. The full hash and Merkle proofs establish whether the bytes match.
+
+Note on historical Phase 0 manifests: `proofs/exp1-150m-wan/checkpoint_manifest.json` retains its run-time `mirror.example.org` placeholder web-seed entry solely to preserve its original Ed25519 signature for offline verification (`ck_core.cli verify`), not as a live HTTPS mirror. Newly created manifests reject RFC 2606 placeholder domains by default, and live verification supplies real peer and mirror locations via `--bt-peer`, `--https-url` (`--https-mirror-url`), and `--bundle-dir` (`--checkpoint-dir`).
 
 ### [How do peers discover projects, experiments, and forks without a central registry?](https://ck.tools/faq#how-do-peers-discover-projects)
 
@@ -158,7 +180,7 @@ A contributor can publish a signed `ForkRecord` referencing the last clean check
 
 The multi-device rule is sticky: once an operator or verified quorum approves a valid fork, `FORKED` is terminal for the original run. A later sync from a device still reporting a healthy origin must not switch you back.
 
-In the seven-step offline disconnect drill across four severed hosts with kernel `nftables` blocking all upstream bytes, all 7/7 verbatim signed gate receipts and 24/24 verifier task receipts are committed in git for offline checking.
+In the seven-step offline disconnect drill across four severed hosts with kernel `nftables` blocking all upstream bytes, all 7/7 verbatim signed gate receipts and 24/24 verifier task receipts are committed in git for offline checking. Specifically, the full 7.75 GB (150M) checkpoint was recovered over P2P (10.05 GB total across 5 bundles) and executed an offline CPU forward pass, the automated 20-step offline CPU parity check and offline CPU training fork used a separate 834 KB drill checkpoint, and the full 150M model's 20-step continuation ran in a separate GPU harness.
 
 [Read Track C disconnect drill report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/track-c-credible-exit.md)
 
@@ -172,9 +194,9 @@ To move later, copy your records and publish an updated, signed PKARR packet poi
 
 With `DiLoCo`, a worker takes many local training steps before sending an update. For example, a run can use 125 or 500 local steps per round rather than synchronizing at every step.
 
-`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. In Experiment 1 across four cross-continent traffic-shaped cloud GPUs (2 unthrottled + 2 shaped with Linux `tc` simulating asymmetrical home uplinks), `SparseLoCo k=128` delivered 27.46x wire compression (298.1 MB down to 10.9 MB per slot), while the initial Stage 2 run verified the 5.58 GiB consumer VRAM envelope with gradient checkpointing enabled.
+`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. In Experiment 1, `SparseLoCo k=128` delivered 27.46x wire compression per sparse round (rounds 5 and 6 after 4 dense warmup rounds, compressing 298.1 MB down to 10.86 MB per slot). Across all 6 rounds of that short 750-step run (4 dense + 2 sparse), cumulative update payload dropped from 1.79 GB to 1.21 GB per slot (32.1% less total update payload).
 
-In the apples-to-apples 750-step post-fix 4-GPU rerun (after restoring dense-warmup outer Nesterov momentum and coordinate-wise non-zero sparse averaging), sealed validation perplexity dropped from pre-fix 55.3 to 32.0 versus 22.6 for the single-GPU AdamW control, cutting the relative gap from +144.7% to +41.6%. In the 20-step 4-slot continuation replay, 10/11 automated parity checks passed (0.0 step-1 replay delta, 8.35 GB BitTorrent v2 and HTTPS Range mirror verification, and 3/3 tampered negative controls rejected), while `reproduction_attestation.json` records `hard_fail` solely on the 0.05 running-EMA spike cap (+0.0727 at step 765 on real Common Pile shards while overall loss fell from 3.4585 to 3.4379). At 750 inner steps with 125 steps per round, four 131k-token replicas execute only six outer rounds (four dense Nesterov plus two cold error-feedback sparse rounds) and still trail 750 synchronous 524k-token AdamW steps; Phase 0 runs validate protocol and fault-tolerance engineering at 150M scale rather than frontier-scale pretraining.
+The two Experiment 1 runs are distinct: the post-fix rerun ran across four 24 GB traffic-shaped cloud GPUs (2 unthrottled + 2 Linux `tc`-shaped at 17.8 to 19.1 Mbps) with no forced mid-run worker departure, lowering sealed validation perplexity to 32.0 versus 22.6 for the single-GPU AdamW control (+41.6%, 8.35 GB checkpoint, 10/11 parity checks passing with 0.0 step-1 replay delta and `reproduction_attestation.json` recording `hard_fail` solely on the 0.05 running-EMA spike cap at step 765, +0.0727 while overall loss fell from 3.4585 to 3.4379). The earlier Stage 2 run (55.3 vs 22.6 perplexity, 7.75 GB checkpoint) separately verified the 5.58 GiB peak VRAM envelope on a 12 GiB consumer GPU and live mid-run worker departure and rejoin at steps 560 and 625.
 
 [Read Experiment 1 report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/experiment-1-150m-wan.md)
 
@@ -188,7 +210,7 @@ Outer synchronization uses two-phase staging (`stage_round`, `commit_round`, and
 
 Yes. Common Knowledge runs base pretraining (`ck diloco`), distributed or single-GPU SFT and preference post-training (`ck lora`), deterministic float64 CPU adapter merging (`ck merge` using `dare_ties` with minimum retained energy guardrails), verifiable `.tok16` datasets, bundled offline `BM25` knowledge packs (`ck bm25`), and deterministic `GGUF` packaging inside one signed provenance graph.
 
-Candidate LoRA adapters must prove statistically significant paired accuracy gains, non-regression on general tasks and bounded decode latency over `base + docs` on a 320-task paired holdout benchmark. In Experiment 2 (60 dev tasks and 260 sealed holdouts), the Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but incurred +21.64% unmerged decode latency overhead (above the 15% cap), so the fail-closed release gate refused adapter promotion and shipped a signed `documentation_bundle` `ReleaseRecord` with an offline 1,182-chunk BM25 retrieval pack instead.
+Candidate LoRA adapters must prove statistically significant paired accuracy gains, non-regression on general tasks and bounded decode latency over `base + docs` on a 320-task paired holdout benchmark. In Experiment 2 (60 dev tasks and 260 sealed holdouts), the Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but dropped unmerged decode throughput by 21.64% (125.29 down to 98.18 tok/s), which is a +27.62% increase in time per token (7.981 to 10.186 ms/tok, above the 15% cap), so the fail-closed release gate refused adapter promotion and shipped a signed `documentation_bundle` `ReleaseRecord` with an offline 1,182-chunk BM25 retrieval pack instead.
 
 [Read Experiment 2 report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md)
 
@@ -228,9 +250,9 @@ Private operational records stored under `/priv/common-knowledge/v1/` (node poli
 
 ### [How do I run Common Knowledge models locally offline?](https://ck.tools/faq#how-to-run-models-locally-offline)
 
-Start with `ck fit` to estimate memory and disk needs. Verify the publisher and release before using the bundle descriptor with `ck-p2p p2p fetch bundle.json --store ./models`. A matching download alone does not establish who published it.
+Clone the repository and start offline with `PYTHONPATH=python python3 -m ck_core.cli verify proofs/exp1-150m-wan/checkpoint_manifest.json` and `PYTHONPATH=python python3 -m ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --ctx 4096` to verify signatures and check memory and disk headroom before downloading weights.
 
-With llama.cpp installed and the verified model in your working directory, `ck serve --model qwen3-4b-q4_0.gguf --ctx 8192` starts a loopback endpoint for local clients such as OpenCode. You can disconnect after downloading the files.
+Once you have a verified publisher release and real peer or HTTPS mirror locators, fetch the bundle with `ck-p2p p2p fetch <descriptor.json> --store ./models`. With llama.cpp installed and the verified GGUF weights on disk, `ck serve --model qwen3-4b-q4_0.gguf --ctx 8192` starts a loopback endpoint for local clients such as OpenCode so you can work completely offline.
 
 ### [What hardware do I need to run models, contribute compute, or verify a release?](https://ck.tools/faq#what-hardware-do-i-need)
 

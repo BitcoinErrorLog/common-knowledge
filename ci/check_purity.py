@@ -9,6 +9,7 @@ import importlib.metadata as importlib_metadata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import urlparse
 
 _REPO_ROOT_DEFAULT = Path(__file__).resolve().parent.parent
 for _p in (_REPO_ROOT_DEFAULT / "python", Path(__file__).resolve().parent):
@@ -60,6 +61,78 @@ PURL_RE = re.compile(r"\Apkg:[a-z][a-z0-9.+-]*/(?:[^/@?#]+/)?[^/@?#]+@[^?#\s]+\Z
 MULTILINE_DLOPEN_RE = re.compile(r"\b(?:dlopen|dlsym|dlmopen|LoadLibrary[AW]?|LoadLibraryEx[AW]?|libloading::Library::new)\s*\(([^;]{0,300})\)", re.DOTALL)
 RUST_LINK_RE = re.compile(r"#\s*\[\s*link\s*\(([^]]{0,300})\)\s*\]", re.DOTALL)
 JS_IMPORT_RE = re.compile(r"""\b(?:(?:import|export)\s*(?:[^;"'\n]{0,160}?)\bfrom\s*|import\s*|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']""", re.DOTALL)
+RFC2606_PLACEHOLDER_HOSTS = frozenset({"example.org", "example.com", "example.net"})
+RFC2606_PLACEHOLDER_SUFFIXES = (".example.org", ".example.com", ".example.net", ".example", ".invalid", ".test")
+# Immutable Ed25519-signed historical proof artifacts retained verbatim so offline signature verification stays intact.
+HISTORICAL_SIGNED_PLACEHOLDER_EXEMPTIONS = frozenset({
+    "proofs/exp1-150m-wan/checkpoint_manifest.json",
+    "proofs/exp1-150m-wan/experiment_record.json",
+    "proofs/exp1-150m-wan/release_record.json",
+    "proofs/track-c-credible-exit/bound_c06_receipt.json",
+    "proofs/track-c-credible-exit/track_c_bound_receipts.json",
+})
+LOCATOR_URL_KEYS = frozenset({"url", "torrent_manifest_uri", "endpoint_uri", "base_url", "mirror_base_url"})
+LOCATOR_URL_LIST_KEYS = frozenset({"web_seeds", "https_mirrors"})
+
+
+def _is_rfc2606_placeholder_url(raw: str) -> str | None:
+    if not isinstance(raw, str) or "://" not in raw:
+        return None
+    host = (urlparse(raw.strip()).hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    if host in RFC2606_PLACEHOLDER_HOSTS or any(host.endswith(suf) for suf in RFC2606_PLACEHOLDER_SUFFIXES):
+        return host
+    return None
+
+
+def _scan_manifest_locator_placeholders(obj: Any, rel: str, path_prefix: str, errors: list[str]) -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            cur = f"{path_prefix}.{k}" if path_prefix else str(k)
+            if k in LOCATOR_URL_KEYS and isinstance(v, str):
+                bad = _is_rfc2606_placeholder_url(v)
+                if bad is not None:
+                    errors.append(f"[placeholder-locator] {rel}:{cur}: RFC 2606 placeholder host {bad!r} disallowed in manifest locator {v!r}")
+            elif k in LOCATOR_URL_LIST_KEYS and isinstance(v, list):
+                for idx, item in enumerate(v):
+                    if isinstance(item, str):
+                        bad = _is_rfc2606_placeholder_url(item)
+                        if bad is not None:
+                            errors.append(f"[placeholder-locator] {rel}:{cur}[{idx}]: RFC 2606 placeholder host {bad!r} disallowed in manifest locator {item!r}")
+                    elif isinstance(item, (dict, list)):
+                        _scan_manifest_locator_placeholders(item, rel, f"{cur}[{idx}]", errors)
+            elif isinstance(v, (dict, list)):
+                _scan_manifest_locator_placeholders(v, rel, cur, errors)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            if isinstance(item, (dict, list)):
+                _scan_manifest_locator_placeholders(item, rel, f"{path_prefix}[{idx}]", errors)
+
+
+def check_manifest_placeholder_locators(repo_root: Path, files: Sequence[Path] | None = None) -> list[str]:
+    """Reject RFC 2606 placeholder locator URLs in newly created Common Knowledge JSON manifests."""
+    errors: list[str] = []
+    if files is None:
+        files, sym_errs = _iter_repo_files(repo_root)
+        errors.extend(sym_errs)
+    for path in files:
+        if path.suffix.lower() != ".json":
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        if rel.startswith(("tests/", "vectors/")) or rel in HISTORICAL_SIGNED_PLACEHOLDER_EXEMPTIONS:
+            continue
+        try:
+            raw = _read_bytes_nofollow(path, repo_root)
+            doc = json.loads(raw.decode("utf-8"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        sv = doc.get("schema_version")
+        if isinstance(sv, str) and sv.startswith("common-knowledge."):
+            _scan_manifest_locator_placeholders(doc, rel, "", errors)
+    return errors
 
 
 def is_banned_package_name(name: str) -> bool:
@@ -1313,7 +1386,7 @@ def run_purity_gate(
     lock_c, lock_errs = check_lockfiles_and_node(repo_root, overrides, artifact_dir=artifact_dir, static_only=static_only)
     py_c, py_errs, py_exts = _collect_python_components(repo_root, overrides, static_only=static_only, artifact_dir=artifact_dir)
     cargo_c, cargo_errs = _collect_cargo_components(repo_root, overrides, static_only=static_only, artifact_dir=artifact_dir)
-    errors.extend(ov_errs + check_ring1_headers(repo_root, files) + check_banned_artifact_files(repo_root, files) + check_source_purity(repo_root, files) + check_runtime_loaded_modules() + lock_errs + py_errs + cargo_errs)
+    errors.extend(ov_errs + check_ring1_headers(repo_root, files) + check_banned_artifact_files(repo_root, files) + check_source_purity(repo_root, files) + check_manifest_placeholder_locators(repo_root, files) + check_runtime_loaded_modules() + lock_errs + py_errs + cargo_errs)
     sbom = generate_cyclonedx_sbom(list({c["purl"]: c for c in (py_c + cargo_c + lock_c)}.values()))
     errors.extend(validate_cyclonedx_sbom(sbom, category="third_party_code", allow_empty_components=static_only))
 

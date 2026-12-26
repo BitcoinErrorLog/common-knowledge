@@ -25,7 +25,7 @@ from ck_core.spdx import (
 )
 from ck_core.validators import ArtifactValidationError, MAX_SOURCE_FILE_BYTES, MAX_SOURCE_TREE_BYTES, MAX_SOURCE_TREE_FILES, MAX_TENSOR_NUMEL, SAFETENSORS_DTYPE_BYTES, _max_json_depth, reject_banned_magic_and_polyglots, validate_safetensors_bytes, validate_unpacked_source_tree
 from ck_diloco.codec import CodecValidationError, _check_bf16_bytes_finite, decode_safetensors_dict, encode_safetensors_dict, pack_f32_bytes, unpack_f32_bytes
-from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_dict, build_canonical_locators, crockford_encode_timestamp_id, file_digests, pubkey_z32_from_seed, read_apache_license_bytes, read_file_bounded_nofollow, serialize_records_bundle_jsonl, sign_public_record, validate_against_v1_schema, validate_records_bundle_acyclic, verify_dataset_manifest_authority, verify_public_record_strict, write_file_nofollow
+from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_dict, build_canonical_locators, crockford_encode_timestamp_id, file_digests, pubkey_z32_from_seed, read_apache_license_bytes, read_file_bounded_nofollow, serialize_records_bundle_jsonl, sign_public_record, validate_against_v1_schema, validate_non_placeholder_https_url, validate_records_bundle_acyclic, verify_dataset_manifest_authority, verify_public_record_strict, write_file_nofollow
 
 _PKG_DIR = Path(__file__).resolve().parent
 _CK_DILOCO_MODULES = ("__init__.py", "checkpoint.py", "cli.py", "codec.py", "daemon.py", "parity.py", "records.py", "runner.py", "sparseloco.py", "spdx_gate.py", "transport.py")
@@ -790,8 +790,20 @@ def save_four_slot_checkpoint(
     dataset_manifests: Sequence[Mapping[str, Any]] = (),
     source_files: Mapping[str, str] | None = None,
     sbom_bytes: bytes | None = None, tokenizer_bytes: bytes | None = None, attributions_bytes: bytes | None = None,
-    mirror_base_url: str = "https://mirror.example.org/ck/checkpoints/",
+    mirror_base_url: str | None = None,
+    allow_placeholder_locators: bool = False,
 ) -> tuple[dict[str, Any], Path]:
+    if not mirror_base_url:
+        raise CheckpointError(
+            "mirror_base_url is required when creating a CheckpointManifest; "
+            "supply a real HTTPS BEP 19 mirror URL (placeholder domains are rejected by default)"
+        )
+    try:
+        clean_mirror_base_url = validate_non_placeholder_https_url(
+            mirror_base_url, allow_placeholder_locators=allow_placeholder_locators,
+        )
+    except ValueError as exc:
+        raise CheckpointError(str(exc)) from exc
     expected_slots = set(range(int(config.get("logical_worker_slots", 4))))
     if not expected_slots.issubset(inner_optim_slots.keys()) or not expected_slots.issubset(ef_residuals_slots.keys()):
         raise CheckpointError(f"all {len(expected_slots)} logical worker slots required on checkpoint save")
@@ -899,7 +911,7 @@ def save_four_slot_checkpoint(
             experiment_record=experiment_record,
             file_entries=file_entries,
         )
-        bundle_merkle, torrent_name, base_url = compute_bundle_merkle_blake3(file_entries), f"{project_slug}-step-{global_step:012d}", mirror_base_url.rstrip("/") + "/"
+        bundle_merkle, torrent_name, base_url = compute_bundle_merkle_blake3(file_entries), f"{project_slug}-step-{global_step:012d}", clean_mirror_base_url.rstrip("/") + "/"
         _, infohash_v2 = build_bep52_v2_info_dict(torrent_name, [(e["relative_path"], e["byte_length"], e["pieces_root"]) for e in file_entries], 262_144, is_multi_file=True)
         body: dict[str, Any] = {
             "schema_version": "common-knowledge.checkpoint.v1", "checkpoint_id": ckpt_id, "project_slug": project_slug, "project_uri": project_uri,
@@ -910,7 +922,7 @@ def save_four_slot_checkpoint(
             "transitive_license_closure": derived_tlc,
             "dataset_manifest_blake3": dataset_manifest_blake3, "code_commit_sha": code_commit_sha, "metrics": {k: float(v) for k, v in metrics.items()},
             "data_stream_cursor": dict(data_stream_cursor), "rng_state_summary": {"format": "safetensors", "file_path": "rng_and_schedule.safetensors", "cross_device_deterministic": True, "seed_base": int(rng_state.get("seed_base", 0))},
-            "bundle_merkle_blake3": bundle_merkle, "bundle_locators": build_canonical_locators(torrent_name=torrent_name, infohash_v2=infohash_v2, https_url=f"{base_url}{torrent_name}/", piece_length=262_144, is_multi_file=True, mirror_operator=author_pubkey, web_seed_base=base_url), "files": file_entries,
+            "bundle_merkle_blake3": bundle_merkle, "bundle_locators": build_canonical_locators(torrent_name=torrent_name, infohash_v2=infohash_v2, https_url=f"{base_url}{torrent_name}/", piece_length=262_144, is_multi_file=True, mirror_operator=author_pubkey, web_seed_base=base_url, allow_placeholder_locators=allow_placeholder_locators), "files": file_entries,
         }
         manifest = sign_public_record(body, storage_path, seed_32b)
         validate_against_v1_schema(manifest, "common-knowledge.checkpoint.v1")

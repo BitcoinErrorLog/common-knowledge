@@ -105,3 +105,23 @@ def test_rustls_bep19_https_range_interop_via_ck_p2p_binary(tmp_path: Path) -> N
         assert (Path(ok_r.stdout.strip().split("VERIFIED:", 1)[1].strip().splitlines()[0]) / "config" / "qwen3-ck-v1-nothink.jinja").is_file()
         assert sum(1 for e in req_log if e["status"] == 206 and (e["range"] or "").startswith("bytes=") and (e["content_range"] or "").startswith("bytes ")) >= 3
     finally: srv.shutdown(); srv.server_close(); th.join(timeout=2.0)
+
+
+def test_ck_p2p_pack_strips_placeholder_default_and_rejects_rfc2606_hosts(tmp_path: Path) -> None:
+    ck_p2p, bdir = _rust_bin("ck-p2p"), tmp_path / "bundle"
+    _make_bundle(bdir)
+    desc_p, tor_p = tmp_path / "desc.json", tmp_path / "b.torrent"
+    r_local = subprocess.run([str(ck_p2p), "p2p", "pack", str(bdir), "--piece-length", "16384", "--out", str(desc_p), "--torrent-out", str(tor_p)], capture_output=True, text=True, check=False)
+    assert r_local.returncode == 0, r_local.stderr
+    desc = json.loads(desc_p.read_text(encoding="utf-8"))
+    assert desc["transports"]["bittorrent_v2"]["torrent_manifest_uri"] == ""
+    assert "example.org" not in desc_p.read_text(encoding="utf-8")
+
+    r_bad_mirror = subprocess.run([str(ck_p2p), "p2p", "pack", str(bdir), "--piece-length", "16384", "--mirror", "https://mirror.example.org/ck/", "--out", str(tmp_path / "bad1.json")], capture_output=True, text=True, check=False)
+    assert r_bad_mirror.returncode == 2 and "RFC 2606 placeholder" in r_bad_mirror.stderr
+
+    r_bad_uri = subprocess.run([str(ck_p2p), "p2p", "pack", str(bdir), "--piece-length", "16384", "--torrent-manifest-uri", "https://cdn.example.net/ck/b.torrent", "--out", str(tmp_path / "bad2.json")], capture_output=True, text=True, check=False)
+    assert r_bad_uri.returncode == 2 and "RFC 2606 placeholder" in r_bad_uri.stderr
+
+    r_allow = subprocess.run([str(ck_p2p), "p2p", "pack", str(bdir), "--piece-length", "16384", "--mirror", "https://mirror.example.org/ck/", "--allow-placeholder-locators", "--out", str(tmp_path / "ok_allow.json")], capture_output=True, text=True, check=False)
+    assert r_allow.returncode == 0, r_allow.stderr

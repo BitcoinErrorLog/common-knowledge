@@ -20,7 +20,7 @@ from ck_core.validators import validate_tok16_bytes
 from ck_diloco.records import (
     assert_no_symlink_components, build_bep52_v2_info_dict, build_canonical_locators, file_digests,
     pubkey_z32_from_seed, read_apache_license_bytes, sign_public_record,
-    verify_dataset_manifest_authority, write_file_nofollow,
+    validate_non_placeholder_https_url, verify_dataset_manifest_authority, write_file_nofollow,
 )
 
 DEFAULT_VOCAB_SIZE, DEFAULT_SEQUENCE_LENGTH, DEFAULT_PERMUTATION_SEED = 32_768, 2_048, 34_521
@@ -612,7 +612,8 @@ def _write_tok16_bytes(token_ids: Sequence[int], vocab_size: int) -> bytes:
 def build_permissive_dataset(
     documents: Sequence[Mapping[str, Any]], *, output_dir: Path, project_slug: str, seed_32b: bytes,
     created_at_micros: int, dataset_name: str = "common-pile-v0.1-permissive",
-    aggregate_license_spdx: str = "ODC-By-1.0", mirror_base_url: str = "https://mirror.example.org/ck/datasets/",
+    aggregate_license_spdx: str = "ODC-By-1.0", mirror_base_url: str | None = None,
+    allow_placeholder_locators: bool = False,
     tokenizer_vocab_size: int = DEFAULT_VOCAB_SIZE, tokenizer_max_merges: int = 128,
     shard_max_tokens: int = DEFAULT_SHARD_TOKENS, sequence_length: int = DEFAULT_SEQUENCE_LENGTH,
     permutation_seed: int = DEFAULT_PERMUTATION_SEED, include_selection_report: bool = True,
@@ -620,6 +621,17 @@ def build_permissive_dataset(
     schemas_dir: Path | None = None, license_path: Path | None = None,
 ) -> dict[str, Any]:
     """Filter corpus via OL9 gate + evidence hashes, train Pool-1-only Llama-3 BPE, write 6-tuple homogeneous shards."""
+    if not mirror_base_url:
+        raise SpdxGateError(
+            "mirror_base_url is required when building a DatasetManifest; "
+            "supply a real HTTPS BEP 19 mirror URL (placeholder domains are rejected by default)"
+        )
+    try:
+        clean_mirror_base_url = validate_non_placeholder_https_url(
+            mirror_base_url, allow_placeholder_locators=allow_placeholder_locators,
+        )
+    except ValueError as exc:
+        raise SpdxGateError(str(exc)) from exc
     evaluate_spdx_no_denied_leaves(aggregate_license_spdx, category="dataset_and_base_weights")
     lic_bytes = read_apache_license_bytes(license_path)
     author_pubkey = pubkey_z32_from_seed(seed_32b)
@@ -764,7 +776,7 @@ def build_permissive_dataset(
             if buf_tokens:
                 _flush()
 
-    torrent_name, base_url = f"ck-dataset-{project_slug}", mirror_base_url.rstrip("/") + "/"
+    torrent_name, base_url = f"ck-dataset-{project_slug}", clean_mirror_base_url.rstrip("/") + "/"
     bundle_tree_files = [
         ("LICENSE", lic_dig["byte_length"], lic_dig["pieces_root"]),
         ("NOTICE", notice_dig["byte_length"], notice_dig["pieces_root"]),
@@ -775,7 +787,7 @@ def build_permissive_dataset(
     ]
     _, bundle_infohash_v2 = build_bep52_v2_info_dict(torrent_name, bundle_tree_files, DEFAULT_PIECE_LENGTH, is_multi_file=True)
     shards_entries = [
-        {**sh, "locators": build_canonical_locators(torrent_name=torrent_name, infohash_v2=bundle_infohash_v2, https_url=f"{base_url}{torrent_name}/{sh['relative_path']}", piece_length=DEFAULT_PIECE_LENGTH, is_multi_file=True, mirror_operator=author_pubkey, web_seed_base=base_url)}
+        {**sh, "locators": build_canonical_locators(torrent_name=torrent_name, infohash_v2=bundle_infohash_v2, https_url=f"{base_url}{torrent_name}/{sh['relative_path']}", piece_length=DEFAULT_PIECE_LENGTH, is_multi_file=True, mirror_operator=author_pubkey, web_seed_base=base_url, allow_placeholder_locators=allow_placeholder_locators)}
         for sh in pending_shards
     ]
     shards_merkle = compute_bundle_merkle_blake3(shards_entries)
@@ -790,7 +802,7 @@ def build_permissive_dataset(
         "tokenizer": {
             "name": tokenizer.name, "format": "json", "vocab_size": tokenizer.vocab_size, "license_spdx": "Apache-2.0",
             "sha256": tok_dig["sha256"], "blake3": tok_dig["blake3"], "pieces_root": tok_dig["pieces_root"], "byte_length": tok_dig["byte_length"],
-            "locators": build_canonical_locators(torrent_name="tokenizer.json", infohash_v2=tok_infohash_v2, https_url=f"{base_url}{torrent_name}/tokenizer.json", piece_length=DEFAULT_PIECE_LENGTH, is_multi_file=False, single_file_pieces_root=tok_dig["pieces_root"], mirror_operator=author_pubkey),
+            "locators": build_canonical_locators(torrent_name="tokenizer.json", infohash_v2=tok_infohash_v2, https_url=f"{base_url}{torrent_name}/tokenizer.json", piece_length=DEFAULT_PIECE_LENGTH, is_multi_file=False, single_file_pieces_root=tok_dig["pieces_root"], mirror_operator=author_pubkey, allow_placeholder_locators=allow_placeholder_locators),
         },
         "deterministic_order": {"permutation_algorithm": "feistel_blake3_v1", "permutation_seed": permutation_seed, "packing_mode": "concat_eos", "sequence_length": sequence_length},
         "total_shards": len(shards_entries), "total_tokens": total_tokens, "total_bytes": total_bytes, "shards_merkle_blake3": shards_merkle,
@@ -802,7 +814,7 @@ def build_permissive_dataset(
         body["selection_provenance"] = {"rule_summary": "Affirmative per-document Common Pile v0.1 OL9 SPDX + evidence + PII gate with 6-tuple homogeneous shards.", "quarantined_conflict_count": quarantined_conflicts, "review_hours": float(review_hours), "selection_report_sha256": sel_dig["sha256"]}
         body["selection_report_file"] = {
             "relative_path": "meta/selection_report.jsonl", "format": "jsonl", "byte_length": sel_dig["byte_length"], "sha256": sel_dig["sha256"], "blake3": sel_dig["blake3"], "pieces_root": sel_dig["pieces_root"],
-            "locators": build_canonical_locators(torrent_name=torrent_name, infohash_v2=bundle_infohash_v2, https_url=f"{base_url}{torrent_name}/meta/selection_report.jsonl", piece_length=DEFAULT_PIECE_LENGTH, is_multi_file=True, mirror_operator=author_pubkey, web_seed_base=base_url),
+            "locators": build_canonical_locators(torrent_name=torrent_name, infohash_v2=bundle_infohash_v2, https_url=f"{base_url}{torrent_name}/meta/selection_report.jsonl", piece_length=DEFAULT_PIECE_LENGTH, is_multi_file=True, mirror_operator=author_pubkey, web_seed_base=base_url, allow_placeholder_locators=allow_placeholder_locators),
         }
 
     manifest = sign_public_record(body, storage_path, seed_32b)
