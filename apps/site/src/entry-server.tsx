@@ -3,15 +3,17 @@ import { StrictMode } from "react";
 import { renderToString } from "react-dom/server";
 import { App } from "./App";
 import { buildFaqJsonLd, FAQ_ITEMS, FAQ_PAGE_META } from "./data/faqContent";
-import { CLI_COMMANDS, GITHUB_PROOFS_URL, GITHUB_REPO_URL, GITHUB_VERIFY_URL, SITE_URL, SUBSTRATE_PRIMITIVES, THREE_RINGS, VERIFIED_PROOFS } from "./data/siteContent";
+import { ADVANCED_WORKFLOWS, CLI_COMMANDS, GITHUB_PROOFS_URL, GITHUB_REPO_URL, GITHUB_VERIFY_URL, SITE_URL, SUBSTRATE_PRIMITIVES, THREE_RINGS, VERIFIED_PROOFS } from "./data/siteContent";
 
 export function fullReference(): string {
   return [
     "# Common Knowledge (ck.tools): Full Reference",
     `Site: ${SITE_URL}/\nTechnical FAQ: ${SITE_URL}/faq\nSigned Benchmarks: ${GITHUB_PROOFS_URL}\nOffline Verification: ${GITHUB_VERIFY_URL}\nSource: ${GITHUB_REPO_URL}`,
     "Common Knowledge is a distributed network for collaborating on open-source AI. First-party code and trained weights use Apache-2.0.",
-    "## Command examples",
+    "## Fresh-clone quickstart",
     ...CLI_COMMANDS.map(({ title, command, summary }) => `### ${title}\n\n\`${command}\`\n\n${summary}`),
+    "## Multi-GPU training, P2P parity, and Pubky publishing",
+    ...ADVANCED_WORKFLOWS.map(({ title, command, summary }) => `### ${title}\n\n\`${command}\`\n\n${summary}`),
     "## Network architecture",
     ...SUBSTRATE_PRIMITIVES.map(([title, tech, summary]) => `### ${title} (${tech})\n\n${summary}`),
     "## Three-ring permissive licensing boundary",

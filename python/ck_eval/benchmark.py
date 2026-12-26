@@ -419,6 +419,38 @@ def build_signed_reproduction_attestation(
     return signed
 
 
+def compute_latency_metrics(base_tps: float, cand_tps: float) -> dict[str, float]:
+    """Compute time-per-token latency overhead and throughput drop from tok/s measurements."""
+    if isinstance(base_tps, bool) or not isinstance(base_tps, (int, float)) or not math.isfinite(float(base_tps)) or float(base_tps) <= 0.0:
+        raise EvalGateError(f"invalid baseline tokens_per_sec: {base_tps!r}")
+    if isinstance(cand_tps, bool) or not isinstance(cand_tps, (int, float)) or not math.isfinite(float(cand_tps)):
+        raise EvalGateError(f"invalid candidate tokens_per_sec: {cand_tps!r}")
+    b, c = float(base_tps), float(cand_tps)
+    if c <= 0.0:
+        return {
+            "arm1_tokens_per_sec": b,
+            "arm2_tokens_per_sec": c,
+            "arm1_ms_per_token": 1000.0 / b,
+            "arm2_ms_per_token": float("inf"),
+            "lora_overhead_fraction": float("inf"),
+            "latency_overhead_fraction": float("inf"),
+            "throughput_drop_ratio": 1.0,
+            "throughput_reduction": 1.0,
+        }
+    latency_overhead = max(0.0, (b / c) - 1.0)
+    throughput_drop = max(0.0, (b - c) / b)
+    return {
+        "arm1_tokens_per_sec": b,
+        "arm2_tokens_per_sec": c,
+        "arm1_ms_per_token": 1000.0 / b,
+        "arm2_ms_per_token": 1000.0 / c,
+        "lora_overhead_fraction": latency_overhead,
+        "latency_overhead_fraction": latency_overhead,
+        "throughput_drop_ratio": throughput_drop,
+        "throughput_reduction": throughput_drop,
+    }
+
+
 def evaluate_ol10_gate(
     suite: Mapping[str, Any], arm_results: Mapping[str, Any], *,
     expected_pool_seals: Mapping[str, Any], trusted_seal_pubkeys: frozenset[str] | set[str],
@@ -479,9 +511,14 @@ def evaluate_ol10_gate(
 
     lat = arm_results.get("latency")
     if not isinstance(lat, Mapping): raise EvalGateError("arm_results missing latency telemetry")
-    a1_tps, a2_tps = float(lat.get("arm1_tokens_per_sec", 0.0)), float(lat.get("arm2_tokens_per_sec", 0.0))
-    if not (math.isfinite(a1_tps) and math.isfinite(a2_tps) and a1_tps > 0.0 and a2_tps >= 0.0): raise EvalGateError("invalid latency telemetry")
-    overhead = max(0.0, (a1_tps - a2_tps) / a1_tps)
+    raw_a1, raw_a2 = lat.get("arm1_tokens_per_sec", 0.0), lat.get("arm2_tokens_per_sec", 0.0)
+    if isinstance(raw_a1, bool) or isinstance(raw_a2, bool) or not isinstance(raw_a1, (int, float)) or not isinstance(raw_a2, (int, float)):
+        raise EvalGateError("invalid latency telemetry")
+    a1_tps, a2_tps = float(raw_a1), float(raw_a2)
+    if not (math.isfinite(a1_tps) and math.isfinite(a2_tps) and a1_tps > 0.0 and a2_tps >= 0.0):
+        raise EvalGateError("invalid latency telemetry")
+    lat_metrics = compute_latency_metrics(a1_tps, a2_tps)
+    overhead = lat_metrics["latency_overhead_fraction"]
 
     limbs = (
         ("pool_b_positive_direction", b_main > c_main), ("pool_b_min_net_wins_16", (b_main - c_main) >= OL10_MIN_POOL_B_NET_WINS),
@@ -493,6 +530,8 @@ def evaluate_ol10_gate(
     promoted = not failed_limbs
     boot_ci = cluster_bootstrap_ci([(str(t["repo_family_id"]), int(arm2[t["task_id"]]), int(arm1[t["task_id"]])) for t in pool_b], n_draws=bootstrap_draws, seed=bootstrap_seed)
 
+    finite_overhead = overhead if math.isfinite(overhead) else None
+    finite_arm2_ms = lat_metrics["arm2_ms_per_token"] if math.isfinite(lat_metrics["arm2_ms_per_token"]) else None
     report: dict[str, Any] = {
         "schema_version": "common-knowledge.eval-report.v1", "context_length": PRIMARY_CONTEXT_LENGTH,
         "suite": suite_summary, "arm_identities": arm_identities, "review_hours": round(float(review_hours), 1),
@@ -503,7 +542,17 @@ def evaluate_ol10_gate(
             "agent_skills_executed_slice": {"b": b_as, "c": c_as, "net_wins": b_as - c_as}, "cluster_bootstrap_95ci": boot_ci.to_dict(),
         },
         "pool_c": {"arm0_pass_at_1": a0_cp / POOL_C_SIZE, "arm2_pass_at_1": a2_cp / POOL_C_SIZE, "b": b_gen, "c": c_gen, "net_losses": pc_net_losses},
-        "latency": {"arm1_tokens_per_sec": a1_tps, "arm2_tokens_per_sec": a2_tps, "lora_overhead_fraction": overhead},
+        "latency": {
+            "arm1_tokens_per_sec": a1_tps,
+            "arm2_tokens_per_sec": a2_tps,
+            "arm1_ms_per_token": lat_metrics["arm1_ms_per_token"],
+            "arm2_ms_per_token": finite_arm2_ms,
+            "lora_overhead_fraction": finite_overhead,
+            "latency_overhead_fraction": finite_overhead,
+            "throughput_drop_ratio": lat_metrics["throughput_drop_ratio"],
+            "throughput_reduction": lat_metrics["throughput_reduction"],
+            "unbounded_latency_overhead": not math.isfinite(overhead),
+        },
         "context_ladder": ladder_checks,
         "ol10_gate": {"promoted": promoted, "adapter_promotion_blocked": not promoted, "failed_limbs": failed_limbs, "recommended_release_kind": "lora_adapter" if promoted else "documentation_bundle"},
         "trigger_phase1_retrieval_pivot": not promoted,

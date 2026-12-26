@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import copy, hashlib, importlib.resources, os, site, stat, sys, time
+import copy, hashlib, importlib.resources, os, site, stat, sys, time, urllib.parse
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -350,24 +350,59 @@ def file_digests(data: bytes, piece_length: int = 262_144) -> dict[str, Any]:
     return {"byte_length": len(data), "sha256": hashlib.sha256(data).hexdigest(), "blake3": blake3.blake3(data).hexdigest(), "pieces_root": pieces_root}
 
 
+RFC2606_PLACEHOLDER_HOSTS: frozenset[str] = frozenset({
+    "example.com", "example.org", "example.net", "example", "invalid", "test", "localhost",
+})
+RFC2606_PLACEHOLDER_SUFFIXES: tuple[str, ...] = (
+    ".example.com", ".example.org", ".example.net", ".example", ".invalid", ".test", ".localhost",
+)
+
+
+def is_rfc2606_placeholder_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    return h in RFC2606_PLACEHOLDER_HOSTS or h.endswith(RFC2606_PLACEHOLDER_SUFFIXES)
+
+
+def validate_non_placeholder_https_url(url: str, *, allow_placeholder_locators: bool = False) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("locator URL must be a non-empty https:// URL")
+    parsed = urllib.parse.urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        raise ValueError(f"locator URL must be a valid https:// URL, got {url!r}")
+    if not allow_placeholder_locators and is_rfc2606_placeholder_host(host):
+        raise ValueError(
+            f"RFC 2606 placeholder mirror host disallowed on new manifests: {host!r}; "
+            "supply a real HTTPS mirror URL or pass allow_placeholder_locators=True for synthetic unit tests"
+        )
+    return url.strip()
+
+
 def build_canonical_locators(
     *, torrent_name: str, infohash_v2: str, https_url: str, piece_length: int = 262_144,
     is_multi_file: bool = True, single_file_pieces_root: str | None = None,
     mirror_operator: str | None = None, web_seed_base: str | None = None,
+    allow_placeholder_locators: bool = False,
 ) -> list[dict[str, Any]]:
     if not isinstance(infohash_v2, str) or len(infohash_v2) != 64:
         raise ValueError("infohash_v2 must be a 64-char lowercase hex SHA-256 BEP 52 infohash")
+    clean_https_url = validate_non_placeholder_https_url(https_url, allow_placeholder_locators=allow_placeholder_locators)
+    clean_web_seed = (
+        validate_non_placeholder_https_url(web_seed_base, allow_placeholder_locators=allow_placeholder_locators)
+        if web_seed_base is not None
+        else clean_https_url
+    )
     bt_loc: dict[str, Any] = {
         "scheme": "btih-v2", "infohash_v2": infohash_v2, "torrent_name": torrent_name,
         "piece_length": piece_length, "is_multi_file": is_multi_file,
         "magnet_uri": f"magnet:?xt=urn:btmh:1220{infohash_v2}&dn={torrent_name}",
-        "web_seeds": [web_seed_base or https_url],
+        "web_seeds": [clean_web_seed],
     }
     if not is_multi_file:
         if not single_file_pieces_root:
             raise ValueError("single_file_pieces_root is required when is_multi_file=False")
         bt_loc["single_file_pieces_root"] = single_file_pieces_root
-    https_loc: dict[str, Any] = {"scheme": "https", "url": https_url, "supports_range": True, "bep19_webseed": True}
+    https_loc: dict[str, Any] = {"scheme": "https", "url": clean_https_url, "supports_range": True, "bep19_webseed": True}
     if mirror_operator:
         https_loc["mirror_operator"] = mirror_operator
     return [bt_loc, https_loc]

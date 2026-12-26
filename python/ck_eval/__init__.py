@@ -5,9 +5,9 @@ from __future__ import annotations
 
 from ck_eval.benchmark import (
     EvalGateError, SuiteManifestError, bencode, build_signed_documentation_bundle_release,
-    build_signed_reproduction_attestation, compute_bep52_v2_infohash, compute_pool_seal_hash,
-    evaluate_ol10_gate, resolve_schemas_dir, sign_pool_seal_envelope, validate_benchmark_suite,
-    verify_pool_seal_envelope,
+    build_signed_reproduction_attestation, compute_bep52_v2_infohash, compute_latency_metrics,
+    compute_pool_seal_hash, evaluate_ol10_gate, resolve_schemas_dir, sign_pool_seal_envelope,
+    validate_benchmark_suite, verify_pool_seal_envelope,
 )
 from ck_eval.decontaminate import (
     Budget, DecontaminationIndex, ScrubFinding, check_decontamination, compute_unicode16_tables_blake3,
@@ -42,7 +42,7 @@ __all__ = [
     "build_signed_documentation_bundle_release", "build_signed_fork_record",
     "build_signed_host_isolation_attestation", "build_signed_operator_fork_approval",
     "build_signed_reproduction_attestation", "check_decontamination", "cluster_bootstrap_ci",
-    "compute_bep52_v2_infohash", "compute_c01_receipt_blake3", "compute_c07_task_receipts_blake3", "compute_host_isolation_attestation_blake3", "compute_pool_seal_hash",
+    "compute_bep52_v2_infohash", "compute_c01_receipt_blake3", "compute_c07_task_receipts_blake3", "compute_host_isolation_attestation_blake3", "compute_latency_metrics", "compute_pool_seal_hash",
     "compute_unicode16_tables_blake3", "compute_verdict_hmac", "derive_sandbox_receipt_outcome", "evaluate_ol10_gate",
     "evaluate_pure_cpu_host_oracle", "evaluate_synthetic_batch", "exact_mcnemar_fraction",
     "exact_mcnemar_test", "execute_sandbox_plan", "generate_dnsmasq_config",

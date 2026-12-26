@@ -20,9 +20,12 @@ from ck_diloco.checkpoint import (
     _verify_safetensors_file_streaming, load_and_verify_checkpoint, recover_checkpoint_journal, save_four_slot_checkpoint,
 )
 from ck_diloco.codec import CANONICAL_150M_ARCH, ModelArchSpec, SparseLoCoCodec, encode_safetensors_dict, pack_f32_bytes
-from ck_diloco.parity import ParityError, _verify_https_mirror, _verify_spdx_and_sbom, verify_checkpoint_parity
+from ck_diloco.parity import (
+    DEFAULT_MIN_TRANSFER_DEADLINE_SEC, DEFAULT_MIN_TRANSFER_MBPS, DEFAULT_TRANSFER_STARTUP_GRACE_SEC,
+    ParityError, _verify_https_mirror, _verify_spdx_and_sbom, compute_transfer_deadline_sec, verify_checkpoint_parity,
+)
 from ck_core.paths import build_dataset_path, compute_bundle_merkle_blake3, compute_dataset_id, compute_dataset_urn
-from ck_diloco.records import build_canonical_locators, file_digests, pubkey_z32_from_seed, sign_public_record
+from ck_diloco.records import build_canonical_locators, file_digests, is_rfc2606_placeholder_host, pubkey_z32_from_seed, sign_public_record, validate_non_placeholder_https_url
 from ck_diloco.runner import (
     EF_WARMUP_STEPS, GLOBAL_BATCH_TOKENS, ChurnSchedule, DeterministicTokenStream, DiLoCoConfig, DiLoCoRunner,
     NumericalFaultHygieneGate, allocate_microbatches, arch_forward_and_grad, feistel_permute_bijective,
@@ -36,6 +39,8 @@ from ck_diloco.transport import (
 COORD_SEED = bytes.fromhex("11" * 32)
 W0_SEED, W1_SEED, W2_SEED, W3_SEED = (bytes.fromhex(h * 32) for h in ("20", "21", "22", "23"))
 VERIFIER_SEED, COMMIT_40 = bytes.fromhex("44" * 32), "1f2e3d4c5b6a79808192a3b4c5d6e7f8091a2b3c"
+TEST_CKPT_MIRROR = "https://mirror-a.common-knowledge.pubky.org/ck/checkpoints/"
+TEST_DS_MIRROR = "https://mirror-a.common-knowledge.pubky.org/ck/datasets/"
 
 
 def _make_tok16_shard(path: Path, *, vocab_size: int = 32, n_tokens: int = 16384, salt: int = 1) -> Path:
@@ -62,7 +67,7 @@ def _make_signed_dataset_manifest(seed_32b: bytes, *, project_slug: str = "olmic
     shards = [{
         "shard_index": 0, "relative_path": "pool1/shard_00000.tok16", "format": "tok16",
         "record_count": 1, "token_count": 16, **dig, "provenance": prov,
-        "locators": build_canonical_locators(torrent_name=tname, infohash_v2="f" * 64, https_url=f"https://mirror.example.org/ck/{tname}/pool1/shard_00000.tok16", piece_length=16_384, is_multi_file=True, mirror_operator=pk, web_seed_base="https://mirror.example.org/ck/"),
+        "locators": build_canonical_locators(torrent_name=tname, infohash_v2="f" * 64, https_url=f"https://mirror-a.common-knowledge.pubky.org/ck/{tname}/pool1/shard_00000.tok16", piece_length=16_384, is_multi_file=True, mirror_operator=pk, web_seed_base="https://mirror-a.common-knowledge.pubky.org/ck/"),
     }]
     merkle = compute_bundle_merkle_blake3(shards)
     ds_id = compute_dataset_id(pk, project_slug, merkle)
@@ -74,7 +79,7 @@ def _make_signed_dataset_manifest(seed_32b: bytes, *, project_slug: str = "olmic
         "author_pubkey": pk, "aggregate_license_spdx": license_spdx, "allow_non_commercial": False,
         "tokenizer": {
             "name": "ck-bpe-32k-cp01", "format": "json", "vocab_size": 32_768, "license_spdx": "Apache-2.0", **tok_dig,
-            "locators": build_canonical_locators(torrent_name="tokenizer.json", infohash_v2="e" * 64, https_url=f"https://mirror.example.org/ck/{tname}/tokenizer.json", piece_length=16_384, is_multi_file=False, single_file_pieces_root=tok_dig["pieces_root"], mirror_operator=pk),
+            "locators": build_canonical_locators(torrent_name="tokenizer.json", infohash_v2="e" * 64, https_url=f"https://mirror-a.common-knowledge.pubky.org/ck/{tname}/tokenizer.json", piece_length=16_384, is_multi_file=False, single_file_pieces_root=tok_dig["pieces_root"], mirror_operator=pk),
         },
         "deterministic_order": {"permutation_algorithm": "feistel_blake3_v1", "permutation_seed": 34_521, "packing_mode": "concat_eos", "sequence_length": 2048},
         "total_shards": 1, "total_tokens": 16, "total_bytes": dig["byte_length"], "shards_merkle_blake3": merkle,
@@ -337,7 +342,7 @@ def test_p1_11_2_per_slot_torch_diloco_paired_transport_feistel_churn_and_hygien
             mst1 = DeterministicTokenStream([ms1], vocab_size=64, seq_len=6, permutation_seed=34_521, dataset_manifest_blake3=t_ds_b3, pool_name="pool1", microbatches_per_step=4, seqs_per_microbatch=1)
             mst2 = DeterministicTokenStream([ms2], vocab_size=64, seq_len=6, permutation_seed=34_521, dataset_manifest_blake3=t_ds_b3, pool_name="pool2", microbatches_per_step=4, seqs_per_microbatch=1)
             t_runner = DiLoCoRunner(m_cfg_nes, mst1, probe_stream=mst2, transport=tx_t, worker_seeds=w_seeds, coordinator_seed=COORD_SEED, use_torch_backend=True)
-            t_gen_m, _ = t_runner.save_checkpoint(checkpoint_dir=tmp_path / "t_ckpt_0", project_record=t_proj, experiment_record=t_exp, dataset_manifests=[t_ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_100_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+            t_gen_m, _ = t_runner.save_checkpoint(checkpoint_dir=tmp_path / "t_ckpt_0", project_record=t_proj, experiment_record=t_exp, dataset_manifests=[t_ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_100_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
             init_emb = list(t_runner._torch_global["model.embed_tokens.weight"].tolist())
             t_runner.run_steps(1)
             assert t_runner.outer_round == 0 and t_runner._torch_slot_opt[0]["step"] == 1 and t_runner._torch_slot_opt[1]["step"] == 1
@@ -351,7 +356,7 @@ def test_p1_11_2_per_slot_torch_diloco_paired_transport_feistel_churn_and_hygien
             assert dict(t_runner._torch_model.named_parameters())["model.embed_tokens.weight"].tolist() == synced_emb
             t_runner.run_steps(1)
             t_ck_dir = tmp_path / "t_ckpt_3"
-            t_ck_m, _ = t_runner.save_checkpoint(checkpoint_dir=t_ck_dir, project_record=t_proj, experiment_record=t_exp, dataset_manifests=[t_ds], parent_checkpoint_record=t_gen_m, seed_32b=COORD_SEED, created_at_micros=1_797_769_400_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40)
+            t_ck_m, _ = t_runner.save_checkpoint(checkpoint_dir=t_ck_dir, project_record=t_proj, experiment_record=t_exp, dataset_manifests=[t_ds], parent_checkpoint_record=t_gen_m, seed_32b=COORD_SEED, created_at_micros=1_797_769_400_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
             t_ld = load_and_verify_checkpoint(t_ck_dir, t_ck_m, expected_coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED))
             assert len(t_ld["model_weights"]) == 13 and "_empty_sentinel" not in t_ld["model_weights"] and "_empty_sentinel" not in t_ld["outer_opt_state"]
             t_res = DiLoCoRunner(m_cfg_nes, mst1, probe_stream=mst2, model_weights=t_ld["model_weights"], outer_opt_state=t_ld["outer_opt_state"], inner_optim_slots=t_ld["inner_optim_slots"], slot_weights_slots=t_ld["slot_weights_slots"], ef_residuals_slots=t_ld["ef_residuals_slots"], rng_state=t_ld["rng_state"], global_step=3, outer_round=t_ld["trainer_state"]["outer_round"], use_torch_backend=True)
@@ -421,7 +426,7 @@ def test_p1_11_3_4_5_mmap_resume_wal_fsync_dns_rebind_and_live_bep19_52_parity(t
 
     churn_s = ChurnSchedule(inner_steps_h=5, killed_slot=3, kill_step=14, rejoin_step=19, total_slots=4, total_microbatches=8, tokens_per_microbatch=48)
     runner = DiLoCoRunner(cfg, st1, probe_stream=st2, churn_schedule=churn_s)
-    gen_manifest, _ = runner.save_checkpoint(checkpoint_dir=tmp_path / "ckpt_0", project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_200_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    gen_manifest, _ = runner.save_checkpoint(checkpoint_dir=tmp_path / "ckpt_0", project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_200_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
     runner.run_steps(12)
     ckpt_dir, m_dir = tmp_path / "ckpt_12", tmp_path / "manifests"
     fsynced_before_commit: list[Path] = []
@@ -434,7 +439,7 @@ def test_p1_11_3_4_5_mmap_resume_wal_fsync_dns_rebind_and_live_bep19_52_parity(t
         orig_replace(src, dst)
     with monkeypatch.context() as mp:
         mp.setattr(ck_checkpoint_mod, "_fsync_dir", _spy_fsync); mp.setattr(os, "replace", _spy_replace)
-        manifest, manifest_path = runner.save_checkpoint(checkpoint_dir=ckpt_dir, manifest_out_path=m_dir / "ckpt_12.manifest.json", project_record=proj, experiment_record=exp, dataset_manifests=[ds], parent_checkpoint_record=gen_manifest, seed_32b=COORD_SEED, created_at_micros=1_797_772_200_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40)
+        manifest, manifest_path = runner.save_checkpoint(checkpoint_dir=ckpt_dir, manifest_out_path=m_dir / "ckpt_12.manifest.json", project_record=proj, experiment_record=exp, dataset_manifests=[ds], parent_checkpoint_record=gen_manifest, seed_32b=COORD_SEED, created_at_micros=1_797_772_200_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
     assert any(p.name == "ck_diloco" for p in fsynced_before_commit) and any(p.name == "meta" for p in fsynced_before_commit) and m_dir in fsynced_before_commit and ckpt_dir.parent in fsynced_before_commit
 
     ref_trace = runner.run_steps(20)
@@ -529,11 +534,11 @@ def test_p1_11_3_4_5_mmap_resume_wal_fsync_dns_rebind_and_live_bep19_52_parity(t
         evil_real, evil_sym, victim_m, sym_m = tmp_path / "outside_ckpt", tmp_path / "evil_sym", tmp_path / "victim_m.json", tmp_path / "sym_m.json"
         evil_real.mkdir(); evil_sym.symlink_to(evil_real); victim_m.write_text("KEEP_INTACT", encoding="utf-8"); sym_m.symlink_to(victim_m)
         r_runner = DiLoCoRunner(cfg, st1, probe_stream=st2)
-        with pytest.raises(CheckpointError, match="symlink"): r_runner.save_checkpoint(checkpoint_dir=evil_sym / "ckpt_evil", project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_301_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
-        with pytest.raises(CheckpointError, match="symlink"): r_runner.save_checkpoint(checkpoint_dir=tmp_path / "ckpt_sym_m", manifest_out_path=sym_m, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_302_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+        with pytest.raises(CheckpointError, match="symlink"): r_runner.save_checkpoint(checkpoint_dir=evil_sym / "ckpt_evil", project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_301_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
+        with pytest.raises(CheckpointError, match="symlink"): r_runner.save_checkpoint(checkpoint_dir=tmp_path / "ckpt_sym_m", manifest_out_path=sym_m, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_302_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
         assert not (evil_real / "ckpt_evil").exists() and victim_m.read_text(encoding="utf-8") == "KEEP_INTACT"
         with pytest.raises(CheckpointError, match="slot_weights_slots"):
-            save_four_slot_checkpoint(checkpoint_dir=tmp_path / "mid_nosw", project_record=proj, experiment_record=exp, dataset_manifests=[ds], parent_checkpoint_record=gen_manifest, seed_32b=COORD_SEED, created_at_micros=1_797_772_201_000_000, checkpoint_seq=1, global_step=12, outer_round=2, tokens_consumed=100, dataset_manifest_blake3=ds_b3, code_commit_sha=COMMIT_40, metrics=manifest["metrics"], data_stream_cursor=loaded["data_stream_cursor"], rng_state=loaded["rng_state"], model_weights=loaded["model_weights"], outer_opt_state=loaded["outer_opt_state"], inner_optim_slots=loaded["inner_optim_slots"], ef_residuals_slots=loaded["ef_residuals_slots"], trainer_state=loaded["trainer_state"], config=loaded["config"], slot_weights_slots=None)
+            save_four_slot_checkpoint(checkpoint_dir=tmp_path / "mid_nosw", project_record=proj, experiment_record=exp, dataset_manifests=[ds], parent_checkpoint_record=gen_manifest, seed_32b=COORD_SEED, created_at_micros=1_797_772_201_000_000, checkpoint_seq=1, global_step=12, outer_round=2, tokens_consumed=100, dataset_manifest_blake3=ds_b3, code_commit_sha=COMMIT_40, metrics=manifest["metrics"], data_stream_cursor=loaded["data_stream_cursor"], rng_state=loaded["rng_state"], model_weights=loaded["model_weights"], outer_opt_state=loaded["outer_opt_state"], inner_optim_slots=loaded["inner_optim_slots"], ef_residuals_slots=loaded["ef_residuals_slots"], trainer_state=loaded["trainer_state"], config=loaded["config"], slot_weights_slots=None, mirror_base_url=TEST_CKPT_MIRROR)
         hl_copy = tmp_path / "hl_model_alias"; os.link(wal_dir / "model.safetensors", hl_copy)
         with pytest.raises(CheckpointError, match="hardlinked"): load_and_verify_checkpoint(wal_dir, manifest, expected_coordinator_pubkey=coord_pk)
         hl_copy.unlink()
@@ -668,7 +673,7 @@ def test_canonical_fp32_packer_and_real_torch_microbatch_accum_amp_grad_ckpt(tmp
     assert torch.equal(r_q._torch_slot_opt[0]["m"]["model.embed_tokens.weight"], snap_m0) and torch.equal(r_q._torch_global["model.embed_tokens.weight"], snap_g)
     with pytest.raises(RuntimeError, match="quarantined"): r_q.run_steps(1)
     proj, exp, ds = _make_project_and_experiment(COORD_SEED)
-    with pytest.raises(RuntimeError, match="quarantined"): r_q.save_checkpoint(checkpoint_dir=tmp_path / "blocked_q", project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_999_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    with pytest.raises(RuntimeError, match="quarantined"): r_q.save_checkpoint(checkpoint_dir=tmp_path / "blocked_q", project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_999_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
     r_q.clear_quarantine(); assert not r_q.quarantined and len(r_q.run_steps(1)) == 1
 
     # _torch_eval_loss mid-load exception restores _torch_global onto _torch_model!
@@ -840,7 +845,7 @@ def test_calibrated_transport_budgets_eviction_prethread_singleflight_sbom_and_t
     r_inner.clear_quarantine(); assert not r_inner.quarantined
     # Tampered trainer_state.outer_round & bad optimizer tensor shape fail load_and_verify_checkpoint; bad rejoin leaves slot intact & quarantines!
     ck_ok_dir = tmp_path / "r4_ck_ok"
-    ck_ok_m, ck_ok_mp = r_inner.save_checkpoint(checkpoint_dir=ck_ok_dir, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_500_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    ck_ok_m, ck_ok_mp = r_inner.save_checkpoint(checkpoint_dir=ck_ok_dir, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_500_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
     assert len(r_inner.run_steps(1)) == 1
     def _resign_ckpt(dst: Path, mut_fn: Any) -> dict[str, Any]:
         from ck_core.paths import compute_bundle_merkle_blake3
@@ -861,7 +866,7 @@ def test_calibrated_transport_budgets_eviction_prethread_singleflight_sbom_and_t
     other_arch = ModelArchSpec("mini-128", vocab_size=128, d_model=64, n_layers=1, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
     so1, so2 = _make_tok16_shard(tmp_path / "ro1.tok16", vocab_size=128, n_tokens=2048, salt=3), _make_tok16_shard(tmp_path / "ro2.tok16", vocab_size=128, n_tokens=2048, salt=7)
     r_other = DiLoCoRunner(DiLoCoConfig.for_arch(other_arch, seq_len=6, inner_steps_h=2, ef_warmup_steps=1, microbatches_per_step=4, seqs_per_microbatch=1), DeterministicTokenStream([so1], vocab_size=128, seq_len=6, permutation_seed=34_521, dataset_manifest_blake3=ds_r3_b3, pool_name="pool1", microbatches_per_step=4, seqs_per_microbatch=1), probe_stream=DeterministicTokenStream([so2], vocab_size=128, seq_len=6, permutation_seed=34_521, dataset_manifest_blake3=ds_r3_b3, pool_name="pool2", microbatches_per_step=4, seqs_per_microbatch=1))
-    ck_other_m, _ = r_other.save_checkpoint(checkpoint_dir=tmp_path / "r4_ck_other", project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_600_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    ck_other_m, _ = r_other.save_checkpoint(checkpoint_dir=tmp_path / "r4_ck_other", project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_769_600_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
     pre_slot0 = copy.deepcopy(r_inner.slot_weights[0])
     with pytest.raises(ValueError, match="disagree|mismatch"): r_inner.rejoin_slot_from_checkpoint(0, tmp_path / "r4_ck_other", ck_other_m, expected_coordinator_pubkey=coord_pk)
     assert r_inner.quarantined is True and r_inner.slot_weights[0] == pre_slot0
@@ -1082,19 +1087,19 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
     st1 = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=ds_a_b3, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
     st2 = DeterministicTokenStream([s2], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=ds_a_b3, pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
     runner = DiLoCoRunner(cfg, st1, probe_stream=st2)
-    gen_m, _ = runner.save_checkpoint(checkpoint_dir=tmp_path / "gen", project_record=proj_a, experiment_record=exp_a, dataset_manifests=[ds_a], seed_32b=COORD_SEED, created_at_micros=1_797_770_000_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    gen_m, _ = runner.save_checkpoint(checkpoint_dir=tmp_path / "gen", project_record=proj_a, experiment_record=exp_a, dataset_manifests=[ds_a], seed_32b=COORD_SEED, created_at_micros=1_797_770_000_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
     runner.run_steps(4)
-    parent_m, _ = runner.save_checkpoint(checkpoint_dir=tmp_path / "parent_s4", project_record=proj_a, experiment_record=exp_a, dataset_manifests=[ds_a], parent_checkpoint_record=gen_m, seed_32b=COORD_SEED, created_at_micros=1_797_771_000_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40)
+    parent_m, _ = runner.save_checkpoint(checkpoint_dir=tmp_path / "parent_s4", project_record=proj_a, experiment_record=exp_a, dataset_manifests=[ds_a], parent_checkpoint_record=gen_m, seed_32b=COORD_SEED, created_at_micros=1_797_771_000_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
     parent_b3 = blake3.blake3(canonicalize_jcs(parent_m)).hexdigest()
 
     # 1. Default allow_cross_project_fork_anchor=False MUST reject cross-project anchor!
     with pytest.raises(CryptoContractError, match="different project"):
-        runner.save_checkpoint(checkpoint_dir=tmp_path / "fork_denied", project_record=proj_b, experiment_record=exp_b, dataset_manifests=[ds_a], parent_checkpoint_record=parent_m, seed_32b=fork_seed, created_at_micros=1_797_772_000_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40)
+        runner.save_checkpoint(checkpoint_dir=tmp_path / "fork_denied", project_record=proj_b, experiment_record=exp_b, dataset_manifests=[ds_a], parent_checkpoint_record=parent_m, seed_32b=fork_seed, created_at_micros=1_797_772_000_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
     assert not (tmp_path / "fork_denied").exists()
 
     # 2. allow_cross_project_fork_anchor=True without parent project/experiment records MUST still fail closed!
     with pytest.raises(CryptoContractError, match="parent_project and parent_experiment"):
-        runner.save_checkpoint(checkpoint_dir=tmp_path / "fork_no_ctx", project_record=proj_b, experiment_record=exp_b, dataset_manifests=[ds_a], parent_checkpoint_record=parent_m, allow_cross_project_fork_anchor=True, seed_32b=fork_seed, created_at_micros=1_797_772_050_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40)
+        runner.save_checkpoint(checkpoint_dir=tmp_path / "fork_no_ctx", project_record=proj_b, experiment_record=exp_b, dataset_manifests=[ds_a], parent_checkpoint_record=parent_m, allow_cross_project_fork_anchor=True, seed_32b=fork_seed, created_at_micros=1_797_772_050_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
 
     # 3. Same-slug cross-owner fork anchor at equal step (seq=1, step=4) succeeds and passes external parent pins!
     fork_dir = tmp_path / "fork_ok"
@@ -1103,6 +1108,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
         parent_checkpoint_record=parent_m, allow_cross_project_fork_anchor=True,
         parent_project_record=proj_a, parent_experiment_record=exp_a,
         seed_32b=fork_seed, created_at_micros=1_797_772_100_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40,
+        mirror_base_url=TEST_CKPT_MIRROR,
     )
     verify_publisher_authorization(fork_m, proj_b, exp_b, parent_checkpoint=parent_m, allow_cross_project_fork_anchor=True, parent_project=proj_a, parent_experiment=exp_a)
     with pytest.raises(CheckpointError, match="different project"):
@@ -1123,6 +1129,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
         checkpoint_dir=child_dir, project_record=proj_b, experiment_record=exp_b, dataset_manifests=[ds_a],
         parent_checkpoint_record=fork_m, prior_records=[parent_m, proj_a, exp_a],
         seed_32b=fork_seed, created_at_micros=1_797_772_200_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+        mirror_base_url=TEST_CKPT_MIRROR,
     )
     assert load_and_verify_checkpoint(child_dir, child_m, expected_coordinator_pubkey=fork_pk)["publisher_authorized"] is True
 
@@ -1138,6 +1145,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
         checkpoint_dir=uncorr_dir, project_record=proj_b, experiment_record=exp_b, dataset_manifests=[ds_a],
         parent_checkpoint_record=fork_m, prior_records=[rogue_proj],
         seed_32b=fork_seed, created_at_micros=1_797_772_250_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+        mirror_base_url=TEST_CKPT_MIRROR,
     )
     with pytest.raises(CheckpointError, match="unreferenced record"):
         load_and_verify_checkpoint(uncorr_dir, uncorr_m, expected_coordinator_pubkey=fork_pk)
@@ -1153,6 +1161,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
             checkpoint_dir=dup_parent / "fork_dup_conflict", project_record=proj_b, experiment_record=exp_b, dataset_manifests=[ds_a],
             parent_checkpoint_record=fork_m, prior_records=[conflict_proj],
             seed_32b=fork_seed, created_at_micros=1_797_772_260_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+            mirror_base_url=TEST_CKPT_MIRROR,
         )
     assert list(dup_parent.iterdir()) == []
 
@@ -1170,7 +1179,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
             "provenance_evidence": ev_obj, "provenance_evidence_sha256": ev_sha,
             "text": f"Open permissive sample {i} for Common Knowledge checkpoint binding.\n" * 6,
         })
-    ds_res = build_permissive_dataset(ds_docs, output_dir=tmp_path / "ds_bind", project_slug=same_slug, seed_32b=fork_seed, created_at_micros=1_797_769_000_000_000, tokenizer_max_merges=8)
+    ds_res = build_permissive_dataset(ds_docs, output_dir=tmp_path / "ds_bind", project_slug=same_slug, seed_32b=fork_seed, created_at_micros=1_797_769_000_000_000, mirror_base_url=TEST_DS_MIRROR, tokenizer_max_merges=8)
     ds_m = ds_res["manifest"]
     ds_b3 = blake3.blake3(canonicalize_jcs(ds_m)).hexdigest()
     ds_uri = f"pubky://{ds_m['author_pubkey']}{ds_m['signature']['canonical_storage_path']}"
@@ -1187,15 +1196,15 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
     st_ds_ok = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=ds_b3, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
     r_ds_ok = DiLoCoRunner(cfg, st_ds_ok, probe_stream=st2)
     ds_ok_dir = tmp_path / "ds_ckpt_ok"
-    ds_ok_m, _ = r_ds_ok.save_checkpoint(checkpoint_dir=ds_ok_dir, project_record=proj_b, experiment_record=exp_ds, prior_records=[ds_m], seed_32b=fork_seed, created_at_micros=1_797_772_300_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    ds_ok_m, _ = r_ds_ok.save_checkpoint(checkpoint_dir=ds_ok_dir, project_record=proj_b, experiment_record=exp_ds, prior_records=[ds_m], seed_32b=fork_seed, created_at_micros=1_797_772_300_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
     assert load_and_verify_checkpoint(ds_ok_dir, ds_ok_m, expected_coordinator_pubkey=fork_pk)["publisher_authorized"] is True
     # Mismatched manifest dataset_manifest_blake3 and omitted DatasetManifest fail closed at save_checkpoint AND load_and_verify_checkpoint!
     st_ds_bad = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3="a" * 64, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
     r_ds_bad = DiLoCoRunner(cfg, st_ds_bad, probe_stream=st2)
     with pytest.raises(CheckpointError, match="disagrees with dataset_manifest_blake3"):
-        r_ds_bad.save_checkpoint(checkpoint_dir=tmp_path / "ds_ckpt_bad", project_record=proj_b, experiment_record=exp_ds, prior_records=[ds_m], seed_32b=fork_seed, created_at_micros=1_797_772_350_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+        r_ds_bad.save_checkpoint(checkpoint_dir=tmp_path / "ds_ckpt_bad", project_record=proj_b, experiment_record=exp_ds, prior_records=[ds_m], seed_32b=fork_seed, created_at_micros=1_797_772_350_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
     with pytest.raises(CheckpointError, match="must be supplied"):
-        r_ds_ok.save_checkpoint(checkpoint_dir=tmp_path / "ds_ckpt_omit_bad", project_record=proj_b, experiment_record=exp_ds, prior_records=[], seed_32b=fork_seed, created_at_micros=1_797_772_360_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+        r_ds_ok.save_checkpoint(checkpoint_dir=tmp_path / "ds_ckpt_omit_bad", project_record=proj_b, experiment_record=exp_ds, prior_records=[], seed_32b=fork_seed, created_at_micros=1_797_772_360_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
     ds_omit_load = tmp_path / "ds_ckpt_omit_load"
     shutil.copytree(ds_ok_dir, ds_omit_load)
     rb_lines = [ln for ln in (ds_omit_load / "meta/records_bundle.jsonl").read_bytes().splitlines() if loads_strict_ijson(ln).get("schema_version") != "common-knowledge.dataset.v1"]
@@ -1264,6 +1273,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
         parent_checkpoint_record=fork_m, prior_records=[contrib_rec],
         included_contributions=[{"contribution_uri": contrib_uri, "contribution_record_blake3": contrib_b3, "contributor_pubkey": contrib_pk, "artifact_blake3": art_b3}],
         seed_32b=fork_seed, created_at_micros=1_797_772_370_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+        mirror_base_url=TEST_CKPT_MIRROR,
     )
     assert load_and_verify_checkpoint(contrib_ok_dir, contrib_ok_m, expected_coordinator_pubkey=fork_pk)["publisher_authorized"] is True
     contrib_bad_dir = tmp_path / "fork_with_contrib_bad"
@@ -1272,6 +1282,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
         parent_checkpoint_record=fork_m, prior_records=[contrib_rec],
         included_contributions=[{"contribution_uri": contrib_uri, "contribution_record_blake3": contrib_b3, "contributor_pubkey": contrib_pk, "artifact_blake3": "9" * 64}],
         seed_32b=fork_seed, created_at_micros=1_797_772_380_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+        mirror_base_url=TEST_CKPT_MIRROR,
     )
     with pytest.raises(CheckpointError, match="artifact\\.blake3 disagrees"):
         load_and_verify_checkpoint(contrib_bad_dir, contrib_bad_m, expected_coordinator_pubkey=fork_pk)
@@ -1283,6 +1294,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
             parent_checkpoint_record=fork_m, prior_records=[],
             included_contributions=[{"contribution_uri": contrib_uri, "contribution_record_blake3": contrib_b3, "contributor_pubkey": contrib_pk, "artifact_blake3": art_b3}],
             seed_32b=fork_seed, created_at_micros=1_797_772_382_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+            mirror_base_url=TEST_CKPT_MIRROR,
         )
     # Signed manifest referencing an absent contribution record while meta/records_bundle.jsonl omits it must fail closed on load.
     absent_contrib_dir = tmp_path / "fork_missing_contrib_load"
@@ -1347,6 +1359,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
         parent_checkpoint_record=fork_m, prior_records=[mr_rec],
         included_contributions=[{"contribution_uri": mr_uri, "contribution_record_blake3": mr_b3, "contributor_pubkey": contrib_pk, "artifact_blake3": fork_m["bundle_merkle_blake3"]}],
         seed_32b=fork_seed, created_at_micros=1_797_772_384_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+        mirror_base_url=TEST_CKPT_MIRROR,
     )
     assert load_and_verify_checkpoint(mr_ok_dir, mr_ok_m, expected_coordinator_pubkey=fork_pk)["publisher_authorized"] is True
     mr_bad_dir = tmp_path / "fork_with_mirror_bad"
@@ -1355,6 +1368,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
         parent_checkpoint_record=fork_m, prior_records=[mr_rec],
         included_contributions=[{"contribution_uri": mr_uri, "contribution_record_blake3": mr_b3, "contributor_pubkey": contrib_pk, "artifact_blake3": "f" * 64}],
         seed_32b=fork_seed, created_at_micros=1_797_772_385_000_000, checkpoint_seq=2, code_commit_sha=COMMIT_40,
+        mirror_base_url=TEST_CKPT_MIRROR,
     )
     with pytest.raises(CheckpointError, match="target_bundle_merkle_blake3 disagrees"):
         load_and_verify_checkpoint(mr_bad_dir, mr_bad_m, expected_coordinator_pubkey=fork_pk)
@@ -1389,7 +1403,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
     r_evil = DiLoCoRunner(cfg, st1, probe_stream=st2)
     evil_dir = tmp_path / "evil_proj_anchor"
     with pytest.raises(CryptoContractError, match="does not belong to supplied ProjectRecord"):
-        r_evil.save_checkpoint(checkpoint_dir=evil_dir, project_record=proj_a, experiment_record=evil_exp, dataset_manifests=[ds_a], seed_32b=evil_seed, created_at_micros=1_797_772_390_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+        r_evil.save_checkpoint(checkpoint_dir=evil_dir, project_record=proj_a, experiment_record=evil_exp, dataset_manifests=[ds_a], seed_32b=evil_seed, created_at_micros=1_797_772_390_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
 
     def _forge_bundle_dir(src_dir: Path, dst_dir: Path, base_m: dict[str, Any], records: list[dict[str, Any]], updates: dict[str, Any], storage_path: str, signer_seed: bytes) -> dict[str, Any]:
         shutil.copytree(src_dir, dst_dir)
@@ -1425,6 +1439,7 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
             parent_checkpoint_record=evil_m, allow_cross_project_fork_anchor=True,
             parent_project_record=proj_a, parent_experiment_record=evil_exp,
             seed_32b=fork_seed, created_at_micros=1_797_772_400_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40,
+            mirror_base_url=TEST_CKPT_MIRROR,
         )
     evil_m_uri, evil_m_b3 = f"pubky://{evil_pk}{evil_ckpt_path}", blake3.blake3(canonicalize_jcs(evil_m)).hexdigest()
     evil_fork_m = _forge_bundle_dir(
@@ -1518,3 +1533,92 @@ def test_cross_project_fork_checkpoint_anchor_and_standard_bep52_wire_peer(tmp_p
         _resolve_and_pin_host("mcast.example.invalid", 443, scheme="https", allow_loopback=False, deadline=_time.monotonic() + 3.0)
     with pytest.raises(ValueError, match="SSRF"):
         _resolve_and_pin_host("224.0.0.1", 443, scheme="https", allow_loopback=False, deadline=_time.monotonic() + 3.0)
+
+
+def test_size_aware_transfer_deadline_and_placeholder_locator_rejection(tmp_path: Path) -> None:
+    """Verify size-aware residential transfer deadlines on the 8.35 GB Exp 1 manifest, CLI overrides, and RFC 2606 rejection."""
+    repo_root = Path(__file__).resolve().parent.parent
+    exp1_manifest = loads_strict_ijson((repo_root / "proofs" / "exp1-150m-wan" / "checkpoint_manifest.json").read_text(encoding="utf-8"))
+    total_bytes = sum(int(f["byte_length"]) for f in exp1_manifest["files"])
+    assert total_bytes == 8_348_884_166
+
+    # Default 10 Mbps residential floor (1,250,000 B/s) plus 15s startup grace = ~6,694.11 s (never 15s).
+    default_deadline = compute_transfer_deadline_sec(exp1_manifest)
+    expected_default = DEFAULT_TRANSFER_STARTUP_GRACE_SEC + (total_bytes / ((DEFAULT_MIN_TRANSFER_MBPS * 1_000_000.0) / 8.0))
+    assert default_deadline == pytest.approx(expected_default, rel=1e-9)
+    assert default_deadline > 6_000.0
+
+    # Custom bandwidth floor scales linearly; explicit transfer_timeout_sec overrides cleanly; tiny manifests use floor.
+    fast_deadline = compute_transfer_deadline_sec(exp1_manifest, min_transfer_mbps=50.0)
+    assert fast_deadline == pytest.approx(15.0 + (total_bytes / 6_250_000.0), rel=1e-9)
+    assert compute_transfer_deadline_sec(exp1_manifest, transfer_timeout_sec=120.0) == 120.0
+    assert compute_transfer_deadline_sec({"files": [{"byte_length": 1024}]}) == DEFAULT_MIN_TRANSFER_DEADLINE_SEC
+
+    # Invalid timeout or bandwidth floor fails closed.
+    for bad in (0.0, -5.0, float("nan"), float("inf"), True):
+        with pytest.raises(ParityError, match="transfer_timeout_sec"):
+            compute_transfer_deadline_sec(exp1_manifest, transfer_timeout_sec=bad)  # type: ignore[arg-type]
+        with pytest.raises(ParityError, match="min_transfer_mbps"):
+            compute_transfer_deadline_sec(exp1_manifest, min_transfer_mbps=bad)  # type: ignore[arg-type]
+
+    # RFC 2606 placeholder rejection across records, checkpoint creation, and dataset creation.
+    for bad_host in ("example.org", "mirror.example.org", "example.com", "cdn.example.net", "node.example", "bad.invalid", "local.test"):
+        assert is_rfc2606_placeholder_host(bad_host) is True
+        with pytest.raises(ValueError, match="RFC 2606 placeholder"):
+            validate_non_placeholder_https_url(f"https://{bad_host}/ck/")
+    assert is_rfc2606_placeholder_host("mirror-a.common-knowledge.pubky.org") is False
+    assert validate_non_placeholder_https_url(TEST_CKPT_MIRROR) == TEST_CKPT_MIRROR
+
+    coord_pk = pubkey_z32_from_seed(COORD_SEED)
+    with pytest.raises(ValueError, match="RFC 2606 placeholder"):
+        build_canonical_locators(
+            torrent_name="ck-demo", infohash_v2="a" * 64,
+            https_url="https://mirror.example.org/ck/ck-demo/", piece_length=16_384,
+            is_multi_file=True, mirror_operator=coord_pk, web_seed_base="https://mirror.example.org/ck/",
+        )
+    locs_allowed = build_canonical_locators(
+        torrent_name="ck-demo", infohash_v2="a" * 64,
+        https_url="https://mirror.example.org/ck/ck-demo/", piece_length=16_384,
+        is_multi_file=True, mirror_operator=coord_pk, web_seed_base="https://mirror.example.org/ck/",
+        allow_placeholder_locators=True,
+    )
+    assert len(locs_allowed) == 2
+
+    proj, exp, ds = _make_project_and_experiment(COORD_SEED)
+    ds_b3 = exp["dataset_manifest_ref"]["record_blake3"]
+    cfg = DiLoCoConfig.smoke(inner_steps_h=2, ef_warmup_steps=2)
+    s1 = _make_tok16_shard(tmp_path / "dl_p1.tok16", salt=1)
+    s2 = _make_tok16_shard(tmp_path / "dl_p2.tok16", salt=2)
+    st1 = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=ds_b3, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
+    st2 = DeterministicTokenStream([s2], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=cfg.permutation_seed, dataset_manifest_blake3=ds_b3, pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
+    runner = DiLoCoRunner(cfg, st1, probe_stream=st2)
+
+    with pytest.raises(CheckpointError, match="mirror_base_url is required"):
+        runner.save_checkpoint(checkpoint_dir=tmp_path / "no_mirror", project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_773_000_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    with pytest.raises(CheckpointError, match="RFC 2606 placeholder"):
+        runner.save_checkpoint(checkpoint_dir=tmp_path / "bad_mirror", project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_773_000_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url="https://mirror.example.org/ck/checkpoints/")
+
+    from ck_diloco.spdx_gate import SpdxGateError, build_permissive_dataset
+    with pytest.raises(SpdxGateError, match="mirror_base_url is required"):
+        build_permissive_dataset([], output_dir=tmp_path / "ds_nomirror", project_slug="demo", seed_32b=COORD_SEED, created_at_micros=1_797_773_000_000_000)
+    with pytest.raises(SpdxGateError, match="RFC 2606 placeholder"):
+        build_permissive_dataset([], output_dir=tmp_path / "ds_badmirror", project_slug="demo", seed_32b=COORD_SEED, created_at_micros=1_797_773_000_000_000, mirror_base_url="https://mirror.example.com/ck/datasets/")
+
+    # CLI flags --transfer-timeout-sec, --min-transfer-mbps, --bundle-dir, and --https-url work end-to-end.
+    gen_manifest, _ = runner.save_checkpoint(checkpoint_dir=tmp_path / "cli_dl_gen", project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_773_050_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
+    runner.run_steps(4)
+    ckpt_dir = tmp_path / "cli_dl_ckpt"
+    manifest, manifest_path = runner.save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp, dataset_manifests=[ds], parent_checkpoint_record=gen_manifest, seed_32b=COORD_SEED, created_at_micros=1_797_773_100_000_000, checkpoint_seq=1, code_commit_sha=COMMIT_40, mirror_base_url=TEST_CKPT_MIRROR)
+    ref_trace = runner.run_steps(5)
+    trace_p = tmp_path / "cli_dl_trace.json"
+    trace_p.write_text(json.dumps(ref_trace), encoding="utf-8")
+    tname = str(next(l for l in manifest["bundle_locators"] if l["scheme"] == "btih-v2")["torrent_name"])
+    http_srv, http_url = _serve_bep19_range_mirror(ckpt_dir, tname)
+    bt_srv, bt_stop, bt_addr, _ = _serve_standard_bep52_bt_peer(ckpt_dir, manifest)
+    try:
+        assert ck_cli_main(["parity", "verify", "--bundle-dir", str(ckpt_dir), "--manifest", str(manifest_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", coord_pk, "--bt-peer", bt_addr, "--https-url", http_url, "--allow-loopback-http-mirror", "--min-transfer-mbps", "25.0"]) == 0
+        assert ck_cli_main(["parity", "verify", "--bundle-dir", str(ckpt_dir), "--manifest", str(manifest_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", coord_pk, "--bt-peer", bt_addr, "--https-url", http_url, "--allow-loopback-http-mirror", "--transfer-timeout-sec", "60"]) == 0
+        assert ck_cli_main(["parity", "verify", "--bundle-dir", str(ckpt_dir), "--manifest", str(manifest_path), "--reference-trace", str(trace_p), "--shard", str(s1), "--probe-shard", str(s2), "--steps", "5", "--test-profile", "smoke", "--expected-coordinator-pubkey", coord_pk, "--bt-peer", bt_addr, "--https-url", http_url, "--allow-loopback-http-mirror", "--transfer-timeout-sec", "-1"]) == 2
+    finally:
+        http_srv.shutdown(); http_srv.server_close()
+        bt_stop.set(); bt_srv.close()

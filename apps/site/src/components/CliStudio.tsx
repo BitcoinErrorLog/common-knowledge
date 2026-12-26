@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { CLI_COMMANDS, GITHUB_REPO_URL, type CliCommandSpec } from "../data/siteContent";
+import { ADVANCED_WORKFLOWS, CLI_COMMANDS, GITHUB_REPO_URL, GITHUB_VERIFY_URL, type CliCommandSpec } from "../data/siteContent";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { CheckIcon, CopyIcon } from "./Icons";
 
@@ -41,7 +41,7 @@ function renderOutputLine(text: string, tone?: "muted" | "accent" | "success") {
 }
 
 export function CliStudio() {
-  const [activeId, setActiveId] = useState<CliCommandSpec["id"]>("fit");
+  const [activeId, setActiveId] = useState<CliCommandSpec["id"]>("clone");
   const [copyState, setCopyState] = useState<"idle" | "copied" | "fallback">("idle");
   const timerRef = useRef<number | null>(null);
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
@@ -177,7 +177,7 @@ export function CliStudio() {
                   </code>
                 </div>
                 <div className="terminal-output" data-testid="cli-terminal-output">
-                  <span className="terminal-label">Illustrative result</span>
+                  <span className="terminal-label">Verified local output</span>
                   {activeSpec.outputLines.map((line, index) => (
                     <p key={`${activeSpec.id}-${index}`} className={`terminal-line ${line.tone ? `terminal-line-${line.tone}` : ""}`}>
                       {renderOutputLine(line.text, line.tone)}
@@ -190,9 +190,29 @@ export function CliStudio() {
             <div className="cli-explainer">
               <h3>{activeSpec.title}</h3>
               <p>{activeSpec.summary}</p>
-              <a href={`${GITHUB_REPO_URL}/blob/main/${activeId === "p2p" ? "crates/ck-p2p/src/main.rs" : "python/ck_runtime/cli.py"}`}
+              <a href={`${GITHUB_REPO_URL}/blob/main/${activeSpec.sourcePath}`}
                 className="text-link">View source</a>
             </div>
+          </div>
+        </div>
+
+        <div className="cli-advanced" data-testid="quickstart-advanced">
+          <div className="cli-advanced-head">
+            <div>
+              <p className="eyebrow">Next step (GPU, P2P &amp; Pubky)</p>
+              <h3>Multi-GPU training, parity replay, and Pubky publishing</h3>
+            </div>
+            <a className="text-link" href={GITHUB_VERIFY_URL}>Full Tier 2 guide in docs/VERIFY.md</a>
+          </div>
+          <div className="cli-advanced-grid">
+            {ADVANCED_WORKFLOWS.map((item) => (
+              <article key={item.id} className="cli-advanced-card">
+                <p className="eyebrow">{item.label}</p>
+                <h4>{item.title}</h4>
+                <pre className="cli-advanced-code"><code>{item.command}</code></pre>
+                <p>{item.summary}</p>
+              </article>
+            ))}
           </div>
         </div>
       </div>

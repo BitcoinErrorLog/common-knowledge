@@ -141,7 +141,7 @@ def _build_test_dataset_manifest(tmp_path: Path, *, seed_32b: bytes) -> dict[str
         if pd_prov is not None: d["public_domain_provenance"] = pd_prov
         return d
     docs = [_mk("arxiv_papers", f"ccby-{i}", "CC-BY-4.0", f"Open scientific paper number {i} for Common Knowledge permissive corpus pretraining. " * 4) for i in range(12)] + [_mk("pubmed", f"cc0-{i}", "CC0-1.0", f"Public domain biomedical article number {i} dedicated under CC0 terms. " * 4, pd_prov="cc0_dedication") for i in range(12)]
-    return build_permissive_dataset(docs, output_dir=tmp_path / "ds_out", project_slug="olmicro-150m-diloco", seed_32b=seed_32b, created_at_micros=1_797_768_500_000_000, dataset_name="c4-permissive-ds", aggregate_license_spdx="CC-BY-4.0")["manifest"]
+    return build_permissive_dataset(docs, output_dir=tmp_path / "ds_out", project_slug="olmicro-150m-diloco", seed_32b=seed_32b, created_at_micros=1_797_768_500_000_000, dataset_name="c4-permissive-ds", aggregate_license_spdx="CC-BY-4.0", mirror_base_url="https://mirror-a.common-knowledge.pubky.org/ck/datasets/")["manifest"]
 
 
 def test_c4_1_round_window_dos_hivemind_lock_and_commit_guard() -> None:
@@ -210,7 +210,7 @@ def test_c4_2_authenticated_dataset_manifest_closure_and_parity_gate(tmp_path: P
 
     for idx, bad_ds_arg in enumerate((None, [])):
         with pytest.raises(CheckpointError, match="authenticated DatasetManifest"): derive_transitive_license_closure(valid_sbom_raw, dataset_manifests=bad_ds_arg, experiment_record=exp_bound)
-        with pytest.raises(CheckpointError, match="authenticated DatasetManifest"): runner.save_checkpoint(checkpoint_dir=tmp_path / f"ckpt_missing_{idx}", project_record=proj, experiment_record=exp_bound, dataset_manifests=bad_ds_arg, seed_32b=COORD_SEED, created_at_micros=1_797_772_500_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+        with pytest.raises(CheckpointError, match="authenticated DatasetManifest"): runner.save_checkpoint(checkpoint_dir=tmp_path / f"ckpt_missing_{idx}", project_record=proj, experiment_record=exp_bound, dataset_manifests=bad_ds_arg, seed_32b=COORD_SEED, created_at_micros=1_797_772_500_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url="https://mirror-a.common-knowledge.pubky.org/ck/checkpoints/")
 
     unsigned_ds = {k: v for k, v in ds_manifest.items() if k != "signature"}
     with pytest.raises(CheckpointError, match="unsigned DatasetManifest"): derive_transitive_license_closure(valid_sbom_raw, dataset_manifests=[unsigned_ds], experiment_record=exp_bound)
@@ -220,7 +220,7 @@ def test_c4_2_authenticated_dataset_manifest_closure_and_parity_gate(tmp_path: P
     with pytest.raises(CheckpointError, match="dataset_manifest_ref"): derive_transitive_license_closure(valid_sbom_raw, dataset_manifests=[other_ds], experiment_record=exp_bound)
 
     ckpt_dir = tmp_path / "ckpt_dynamic_lic"
-    manifest, _ = runner.save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp_bound, dataset_manifests=[ds_manifest], seed_32b=COORD_SEED, created_at_micros=1_797_772_500_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    manifest, _ = runner.save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp_bound, dataset_manifests=[ds_manifest], seed_32b=COORD_SEED, created_at_micros=1_797_772_500_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url="https://mirror-a.common-knowledge.pubky.org/ck/checkpoints/")
     tlc = manifest["transitive_license_closure"]
     assert tlc["first_party_spdx"] == "Apache-2.0" and "PSF-2.0" in tlc["third_party_code_spdx_set"] and set(tlc["dataset_and_base_weights_spdx_set"]) == {"Apache-2.0", "CC-BY-4.0", "CC0-1.0"}
     loaded = load_and_verify_checkpoint(ckpt_dir, manifest, expected_coordinator_pubkey=pubkey_z32_from_seed(COORD_SEED))
@@ -260,7 +260,7 @@ def test_c4_3_bep52_rejects_json_legacy_and_missing_v2_bit(tmp_path: Path) -> No
     s1, s2, st1, st2 = _make_streams(tmp_path, cfg, ds_b3=blake3.blake3(canonicalize_jcs(ds)).hexdigest(), salt1=5, salt2=13)
     runner = DiLoCoRunner(cfg, st1, probe_stream=st2)
     ckpt_dir = tmp_path / "ckpt_bep52"
-    manifest, _ = runner.save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_772_600_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    manifest, _ = runner.save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_772_600_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url="https://mirror-a.common-knowledge.pubky.org/ck/checkpoints/")
     ref_trace = runner.run_steps(5)
     bt_loc = next(l for l in manifest["bundle_locators"] if l["scheme"] == "btih-v2")
     ih_v2 = str(bt_loc["infohash_v2"])
@@ -526,7 +526,7 @@ def test_c4_6_exp1_150m_parity_calibrations_and_first_step_spike_bounds(tmp_path
     s1, s2, st1, st2 = _make_streams(tmp_path, cfg, ds_b3=blake3.blake3(canonicalize_jcs(ds)).hexdigest(), salt1=71, salt2=73)
     runner = DiLoCoRunner(cfg, st1, probe_stream=st2, trailing_losses=[3.75] * 20)
     ckpt_dir = tmp_path / "ckpt_exp1_cal"
-    manifest, _ = runner.save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_773_000_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    manifest, _ = runner.save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_773_000_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url="https://mirror-a.common-knowledge.pubky.org/ck/checkpoints/")
     bt_loc = next(l for l in manifest["bundle_locators"] if l["scheme"] == "btih-v2")
     http_srv, http_url = _serve_bep19_range_mirror(ckpt_dir, str(bt_loc["torrent_name"]))
     bt_srv, bt_stop, bt_addr, _ = _serve_standard_bep52_bt_peer(ckpt_dir, manifest)

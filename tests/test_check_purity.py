@@ -375,3 +375,39 @@ def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:
     assert ok2, f"SBOM validation failed: {errors2}"
     assert sbom["specVersion"] == "1.6" and all(c.get("hashes") for c in sbom["components"])
     assert ck_cli_main(["purity", "--repo-root", str(REPO_ROOT), "--scan-binaries"]) == 0
+
+
+def test_check_manifest_placeholder_locators_rejects_new_manifests_and_exempts_historical(tmp_path: Path) -> None:
+    """Reject RFC 2606 placeholder domains on newly created manifests while keeping historical signed proofs exempted."""
+    from check_purity import check_manifest_placeholder_locators
+
+    assert check_manifest_placeholder_locators(REPO_ROOT) == []
+
+    bad_ckpt = tmp_path / "proofs" / "new-run" / "checkpoint_manifest.json"
+    bad_ckpt.parent.mkdir(parents=True)
+    bad_ckpt.write_text(
+        json.dumps({
+            "schema_version": "common-knowledge.checkpoint.v1",
+            "bundle_locators": [
+                {"scheme": "btih-v2", "web_seeds": ["https://mirror.example.org/ck/checkpoints/"]},
+                {"scheme": "https", "url": "https://cdn.example.com/ck/checkpoints/run1/"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    errs = check_manifest_placeholder_locators(tmp_path)
+    assert len(errs) == 2 and all("[placeholder-locator]" in e for e in errs)
+    assert any("mirror.example.org" in e for e in errs) and any("cdn.example.com" in e for e in errs)
+
+    good_ckpt = tmp_path / "proofs" / "new-run" / "checkpoint_manifest.json"
+    good_ckpt.write_text(
+        json.dumps({
+            "schema_version": "common-knowledge.checkpoint.v1",
+            "bundle_locators": [
+                {"scheme": "btih-v2", "web_seeds": ["https://mirror-a.common-knowledge.pubky.org/ck/checkpoints/"]},
+                {"scheme": "https", "url": "https://mirror-a.common-knowledge.pubky.org/ck/checkpoints/run1/"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    assert check_manifest_placeholder_locators(tmp_path) == []

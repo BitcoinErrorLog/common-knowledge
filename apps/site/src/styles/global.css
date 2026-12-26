@@ -183,6 +183,37 @@ em { font-family: var(--serif); font-weight: 400; }
 .cli-out-success::before { content: ""; display: inline-block; width: .42rem; height: .42rem; margin: 0 .5em .1em 0; background: #4ade80; border-radius: 50%; }
 .cli-explainer { align-content: center; border-left: 1px solid var(--line); }
 .cli-explainer p { margin: 1rem 0 1.5rem; }
+.cli-advanced { margin-top: 2.25rem; border: 1px solid var(--line); background: var(--surface); }
+.cli-advanced-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1.5rem;
+  padding: clamp(1.25rem, 2.2vw, 2rem);
+  border-bottom: 1px solid var(--line);
+}
+.cli-advanced-head h3 { margin-top: .35rem; font-size: clamp(1.15rem, 1.8vw, 1.4rem); }
+.cli-advanced-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.cli-advanced-card {
+  display: flex;
+  flex-direction: column;
+  gap: .75rem;
+  padding: clamp(1.25rem, 2.2vw, 2rem);
+  border-right: 1px solid var(--line);
+}
+.cli-advanced-card:last-child { border-right: 0; }
+.cli-advanced-card h4 { font-size: 1rem; font-weight: 600; color: var(--ink); }
+.cli-advanced-card p { font-size: .92rem; color: var(--body); }
+.cli-advanced-code {
+  margin: 0;
+  padding: .85rem 1rem;
+  background: var(--paper);
+  border: 1px solid var(--fine);
+  font: .78rem/1.6 var(--mono);
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* Principles, protocol and license boundaries */
 .split { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1fr); gap: 9%; }
@@ -291,7 +322,10 @@ article p { margin-top: .65rem; }
   .hero-copy .eyebrow { margin-bottom: 1.5rem; }
   .spec-grid { grid-template-columns: repeat(2, 1fr); }
   .proofs-grid { grid-template-columns: 1fr; }
-  .cli-panel-grid, .split, .exit-layout { grid-template-columns: 1fr; }
+  .cli-panel-grid, .cli-advanced-grid, .split, .exit-layout { grid-template-columns: 1fr; }
+  .cli-advanced-head { align-items: flex-start; flex-direction: column; }
+  .cli-advanced-card { border-right: 0; border-bottom: 1px solid var(--line); }
+  .cli-advanced-card:last-child { border-bottom: 0; }
   .cli-explainer { border: 0; border-top: 1px solid var(--line); }
   .split, .exit-layout { gap: 2.5rem; }
   .exit-layout figure { max-width: 560px; justify-self: center; }

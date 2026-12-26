@@ -106,7 +106,7 @@ def test_finding5_and_6_checkpoint_readonly_cas_hardlinks_and_bep52_v2_handshake
     st1 = DeterministicTokenStream([s1], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=1, dataset_manifest_blake3=ds_b3, pool_name="pool1", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
     st2 = DeterministicTokenStream([s2], vocab_size=cfg.vocab_size, seq_len=cfg.seq_len, permutation_seed=1, dataset_manifest_blake3=ds_b3, pool_name="pool2", microbatches_per_step=cfg.microbatches_per_step, seqs_per_microbatch=cfg.seqs_per_microbatch)
     ckpt_dir = tmp_path / "ckpt"
-    manifest, _ = DiLoCoRunner(cfg, st1, probe_stream=st2).save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_772_600_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40)
+    manifest, _ = DiLoCoRunner(cfg, st1, probe_stream=st2).save_checkpoint(checkpoint_dir=ckpt_dir, project_record=proj, experiment_record=exp, dataset_manifests=[ds], seed_32b=COORD_SEED, created_at_micros=1_797_772_600_000_000, checkpoint_seq=0, code_commit_sha=COMMIT_40, mirror_base_url="https://mirror-a.common-knowledge.pubky.org/ck/checkpoints/")
 
     (tmp_path / "ckpt.verified.json").write_text("{}", encoding="utf-8")
     baseline = load_and_verify_checkpoint(ckpt_dir, manifest, expected_project_blake3=proj_b3)

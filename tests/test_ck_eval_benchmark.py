@@ -16,8 +16,8 @@ from ck_core.crypto import ed25519_pubkey_from_seed, record_canonical_blake3, ve
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import compute_bep52_merkle
 from ck_eval.benchmark import (
-    EvalGateError, SuiteManifestError, compute_bep52_v2_infohash, compute_pool_seal_hash,
-    evaluate_ol10_gate, sign_pool_seal_envelope, validate_benchmark_suite,
+    EvalGateError, SuiteManifestError, compute_bep52_v2_infohash, compute_latency_metrics,
+    compute_pool_seal_hash, evaluate_ol10_gate, sign_pool_seal_envelope, validate_benchmark_suite,
 )
 from ck_eval.mcnemar import cluster_bootstrap_ci, exact_mcnemar_fraction, exact_mcnemar_test, pool_c_regression_rejection_prob, trinomial_mcnemar_power
 from ck_eval.sandbox import sign_sandbox_receipt
@@ -190,3 +190,107 @@ def test_ol17_identity_bound_receipts_probe_a_bep52_btih_and_unobserved_attestat
     sp, ep = tmp_path / "suite.json", tmp_path / "seal.json"
     sp.write_text(json.dumps(suite)); ep.write_text(json.dumps(seal_env))
     assert ck_cli_main(["eval", "validate-suite", "--suite", str(sp), "--expected-seals", str(ep), "--trusted-seal-pubkey", SEAL_PUBKEY]) == 0
+
+
+def test_latency_overhead_vs_throughput_drop_math_and_fail_closed(tmp_path: Path) -> None:
+    """Verify exact time-per-token latency overhead vs throughput reduction math and fail-closed non-positive cand_tps."""
+    import math
+
+    # Experiment 2 measured figures: 125.291 tok/s (Arm 1) vs 98.178 tok/s (Arm 2)
+    m = compute_latency_metrics(125.291, 98.178)
+    assert m["throughput_drop_ratio"] == pytest.approx(0.21640022, abs=1e-6)
+    assert m["throughput_reduction"] == pytest.approx(0.21640022, abs=1e-6)
+    assert m["latency_overhead_fraction"] == pytest.approx(0.27616167, abs=1e-6)
+    assert m["lora_overhead_fraction"] == pytest.approx(0.27616167, abs=1e-6)
+    assert m["arm1_ms_per_token"] == pytest.approx(7.981419, abs=1e-4)
+    assert m["arm2_ms_per_token"] == pytest.approx(10.185581, abs=1e-4)
+
+    # Faster candidate clamps both overhead and throughput drop at 0.0
+    m_fast = compute_latency_metrics(100.0, 120.0)
+    assert m_fast["latency_overhead_fraction"] == 0.0 and m_fast["throughput_drop_ratio"] == 0.0
+
+    # Zero and negative cand_tps fail closed to infinite time-per-token latency overhead
+    for bad_cand in (0.0, -5.0):
+        m_bad = compute_latency_metrics(125.291, bad_cand)
+        assert math.isinf(m_bad["latency_overhead_fraction"]) and m_bad["latency_overhead_fraction"] > 0
+        assert math.isinf(m_bad["lora_overhead_fraction"]) and math.isinf(m_bad["arm2_ms_per_token"])
+        assert m_bad["throughput_drop_ratio"] == 1.0 and m_bad["throughput_reduction"] == 1.0
+
+    for bad_base in (0.0, -10.0, float("nan"), float("inf"), True):
+        with pytest.raises(EvalGateError, match="tokens_per_sec"):
+            compute_latency_metrics(bad_base, 98.178)  # type: ignore[arg-type]
+
+    suite, seal_env = _build_320_suite()
+    # Passing boundary: 100 down to 87.5 tok/s is +14.29% time-per-token latency (<= 15% cap) and promotes.
+    arms_pass = _make_arms(suite, seal_env)
+    arms_pass["latency"] = {"arm1_tokens_per_sec": 100.0, "arm2_tokens_per_sec": 87.5}
+    rep_pass = evaluate_ol10_gate(suite, arms_pass, expected_pool_seals=seal_env, trusted_seal_pubkeys={SEAL_PUBKEY}, trusted_verifier_pubkeys={VERIFIER_PUBKEY}, review_hours=12.0)
+    assert rep_pass["ol10_gate"]["promoted"] is True
+    assert rep_pass["latency"]["latency_overhead_fraction"] == pytest.approx((100.0 / 87.5) - 1.0, abs=1e-6)
+
+    def _failed_preview(a1_tps: float, a2_tps: float) -> dict[str, Any]:
+        lm = compute_latency_metrics(a1_tps, a2_tps)
+        ov = lm["latency_overhead_fraction"]
+        f_ov = ov if math.isfinite(ov) else None
+        f_a2 = lm["arm2_ms_per_token"] if math.isfinite(lm["arm2_ms_per_token"]) else None
+        return {
+            **rep_pass,
+            "latency": {
+                "arm1_tokens_per_sec": a1_tps,
+                "arm2_tokens_per_sec": a2_tps,
+                "arm1_ms_per_token": lm["arm1_ms_per_token"],
+                "arm2_ms_per_token": f_a2,
+                "lora_overhead_fraction": f_ov,
+                "latency_overhead_fraction": f_ov,
+                "throughput_drop_ratio": lm["throughput_drop_ratio"],
+                "throughput_reduction": lm["throughput_reduction"],
+                "unbounded_latency_overhead": not math.isfinite(ov),
+            },
+            "ol10_gate": {
+                "promoted": False,
+                "adapter_promotion_blocked": True,
+                "failed_limbs": ["lora_latency_overhead_le_15pct"],
+                "recommended_release_kind": "documentation_bundle",
+            },
+            "trigger_phase1_retrieval_pivot": True,
+        }
+
+    # Boundary proof: 100 down to 86 tok/s is a 14.0% throughput drop but a +16.28% time-per-token latency increase (> 15% cap).
+    arms_boundary = _make_arms(suite, seal_env)
+    arms_boundary["latency"] = {"arm1_tokens_per_sec": 100.0, "arm2_tokens_per_sec": 86.0}
+    ctx_b, proj_b, bdir_b, seed_b = _make_real_bundle(tmp_path / "fb_boundary", _failed_preview(100.0, 86.0))
+    rep_b = evaluate_ol10_gate(suite, arms_boundary, expected_pool_seals=seal_env, trusted_seal_pubkeys={SEAL_PUBKEY}, trusted_verifier_pubkeys={VERIFIER_PUBKEY}, review_hours=12.0, release_context=ctx_b, project_record=proj_b, bundle_dir=bdir_b, signing_seed_hex=seed_b)
+    assert rep_b["ol10_gate"]["promoted"] is False
+    assert "lora_latency_overhead_le_15pct" in rep_b["ol10_gate"]["failed_limbs"]
+    assert rep_b["ol10_gate"]["recommended_release_kind"] == "documentation_bundle"
+    assert rep_b["latency"]["throughput_drop_ratio"] == pytest.approx(0.14, abs=1e-6)
+    assert rep_b["latency"]["latency_overhead_fraction"] == pytest.approx((100.0 / 86.0) - 1.0, abs=1e-6)
+    assert rep_b["latency"]["lora_overhead_fraction"] == pytest.approx((100.0 / 86.0) - 1.0, abs=1e-6)
+
+    # Experiment 2 measured figures through evaluate_ol10_gate also block promotion and emit documentation_bundle
+    arms_exp2 = _make_arms(suite, seal_env)
+    arms_exp2["latency"] = {"arm1_tokens_per_sec": 125.291, "arm2_tokens_per_sec": 98.178}
+    ctx_e2, proj_e2, bdir_e2, seed_e2 = _make_real_bundle(tmp_path / "fb_exp2", _failed_preview(125.291, 98.178))
+    rep_exp2 = evaluate_ol10_gate(suite, arms_exp2, expected_pool_seals=seal_env, trusted_seal_pubkeys={SEAL_PUBKEY}, trusted_verifier_pubkeys={VERIFIER_PUBKEY}, review_hours=12.0, release_context=ctx_e2, project_record=proj_e2, bundle_dir=bdir_e2, signing_seed_hex=seed_e2)
+    assert rep_exp2["ol10_gate"]["promoted"] is False
+    assert "lora_latency_overhead_le_15pct" in rep_exp2["ol10_gate"]["failed_limbs"]
+    assert rep_exp2["latency"]["throughput_drop_ratio"] == pytest.approx(0.21640022, abs=1e-6)
+    assert rep_exp2["latency"]["latency_overhead_fraction"] == pytest.approx(0.27616167, abs=1e-6)
+
+    # Zero arm2_tokens_per_sec fails closed and remains JCS-serializable (no NaN/Infinity in JSON output)
+    arms_zero = _make_arms(suite, seal_env)
+    arms_zero["latency"] = {"arm1_tokens_per_sec": 125.291, "arm2_tokens_per_sec": 0.0}
+    ctx_z, proj_z, bdir_z, seed_z = _make_real_bundle(tmp_path / "fb_zero", _failed_preview(125.291, 0.0))
+    rep_zero = evaluate_ol10_gate(suite, arms_zero, expected_pool_seals=seal_env, trusted_seal_pubkeys={SEAL_PUBKEY}, trusted_verifier_pubkeys={VERIFIER_PUBKEY}, review_hours=12.0, release_context=ctx_z, project_record=proj_z, bundle_dir=bdir_z, signing_seed_hex=seed_z)
+    assert rep_zero["ol10_gate"]["promoted"] is False
+    assert "lora_latency_overhead_le_15pct" in rep_zero["ol10_gate"]["failed_limbs"]
+    assert rep_zero["latency"]["unbounded_latency_overhead"] is True
+    assert rep_zero["latency"]["latency_overhead_fraction"] is None
+    assert rep_zero["latency"]["throughput_drop_ratio"] == 1.0
+    assert canonicalize_jcs(rep_zero)
+
+    # Negative arm2_tokens_per_sec raises EvalGateError
+    arms_neg = _make_arms(suite, seal_env)
+    arms_neg["latency"] = {"arm1_tokens_per_sec": 125.291, "arm2_tokens_per_sec": -1.0}
+    with pytest.raises(EvalGateError, match="invalid latency telemetry"):
+        evaluate_ol10_gate(suite, arms_neg, expected_pool_seals=seal_env, trusted_seal_pubkeys={SEAL_PUBKEY}, trusted_verifier_pubkeys={VERIFIER_PUBKEY}, review_hours=12.0)
