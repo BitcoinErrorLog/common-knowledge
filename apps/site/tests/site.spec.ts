@@ -110,9 +110,11 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   await expect(page.locator("#proofs")).toContainText("Measured runs and open manifests.");
   await expect(page.locator("#proofs .proof-card")).toHaveCount(4);
   await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("27.46x");
-  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("55.3 vs 22.6");
+  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("32.0 vs 22.6");
   await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("traffic-shaped cloud GPUs");
   await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("0.0");
+  await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("10/11");
+  await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("hard_fail");
   await expect(page.getByTestId("proof-card-fail-closed-eval")).toContainText("320");
   await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7/7");
   await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7/7 gate receipts offline in git");

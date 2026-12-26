@@ -200,11 +200,26 @@ def screen_round_torch(
         return HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, None, hygiene.g_ema, ()), None, None
 
     total_tok = sum(max(1, int(peer_tokens.get(s, 1))) for s in accepted)
-    agg_t: dict[str, Any] = {k: torch_mod.zeros_like(t) for k, t in theta_global.items()}
-    for slot in sorted(accepted.keys()):
-        w_r = max(1, int(peer_tokens.get(slot, 1))) / total_tok
-        for k, arr in accepted[slot].items():
-            agg_t[k] = agg_t[k] + (w_r * torch_mod.from_numpy(arr))
+    agg_t: dict[str, Any] = {}
+    with torch_mod.no_grad():
+        for k, t in theta_global.items():
+            if use_sparseloco and t.ndim == 2:
+                num = torch_mod.zeros_like(t)
+                den = torch_mod.zeros_like(t)
+                for slot in sorted(accepted.keys()):
+                    w_r = max(1, int(peer_tokens.get(slot, 1))) / total_tok
+                    d_t = torch_mod.from_numpy(accepted[slot][k]).to(device=t.device, dtype=t.dtype)
+                    nz = d_t != 0
+                    num.add_(d_t, alpha=w_r)
+                    den.add_(nz.to(dtype=t.dtype), alpha=w_r)
+                den_safe = torch_mod.where(den > 0, den, torch_mod.ones_like(den))
+                agg_t[k] = torch_mod.where(den > 0, num / den_safe, torch_mod.zeros_like(num))
+            else:
+                acc = torch_mod.zeros_like(t)
+                for slot in sorted(accepted.keys()):
+                    w_r = max(1, int(peer_tokens.get(slot, 1))) / total_tok
+                    acc.add_(torch_mod.from_numpy(accepted[slot][k]).to(device=t.device, dtype=t.dtype), alpha=w_r)
+                agg_t[k] = acc
 
     staged_g: dict[str, Any] = {}
     staged_v: dict[str, Any] = {n: t.detach().clone() for n, t in outer_v.items()}
@@ -471,12 +486,27 @@ class NumericalFaultHygieneGate:
             else: accepted[slot] = norm_ok[slot]
         if len(accepted) < max(1, int(min_accepted_workers)):
             return HygieneRoundResult((), rejected, tuple(clipped), loss_scores, None, True, base_loss, None, self.g_ema, ())
-        total_tok, agg = sum(max(1, int(peer_tokens.get(s, 1))) for s in accepted), {k: [0.0] * len(theta_prev[k][1]) for k in theta_prev}
-        for slot in sorted(accepted.keys()):
-            w_r = max(1, int(peer_tokens.get(slot, 1))) / total_tok
-            for k, dvals in accepted[slot].items():
-                dst = agg[k]
-                for i, v in enumerate(dvals): dst[i] += w_r * v
+        sparse_2d = wire_mode == "sparse"
+        total_tok = sum(max(1, int(peer_tokens.get(s, 1))) for s in accepted)
+        agg: dict[str, list[float]] = {}
+        for k, (sh, vals0) in theta_prev.items():
+            n = len(vals0)
+            if sparse_2d and len(sh) == 2:
+                num, den = [0.0] * n, [0.0] * n
+                for slot in sorted(accepted.keys()):
+                    w_r = max(1, int(peer_tokens.get(slot, 1))) / total_tok
+                    for i, v in enumerate(accepted[slot][k]):
+                        if v != 0.0:
+                            num[i] += w_r * v
+                            den[i] += w_r
+                agg[k] = [num[i] / den[i] if den[i] > 0.0 else 0.0 for i in range(n)]
+            else:
+                dst = [0.0] * n
+                for slot in sorted(accepted.keys()):
+                    w_r = max(1, int(peer_tokens.get(slot, 1))) / total_tok
+                    for i, v in enumerate(accepted[slot][k]):
+                        dst[i] += w_r * v
+                agg[k] = dst
         try:
             cand_comb, _ = _apply_nesterov_candidate(theta_prev, agg, outer_lr=outer_lr, outer_momentum=outer_momentum, outer_velocity=outer_velocity)
             combined_loss = eval_loss_fn(cand_comb, probe_batch)

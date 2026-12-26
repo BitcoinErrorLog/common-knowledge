@@ -86,17 +86,17 @@ Ed25519 signatures and BLAKE3 digests prove tamper-evident authorship and artifa
 
 ### Cross-continent run on traffic-shaped cloud GPUs (Distributed pretraining: 27.46x SparseLoCo wire compression)
 
-A 750-step 150M-parameter protocol run across four cloud GPUs (2 unthrottled, 2 Linux tc-shaped to 7.56 to 8.50 Mbps simulating asymmetrical home uplinks) compressed updates from 298.1 MB to 10.9 MB per slot. Validation perplexity ended at 55.3 vs 22.6 single-GPU control (hard_fail) due to a dense-warmup outer-momentum bug fixed in PR #33; the post-fix 4-GPU rerun is tracked openly.
+A 750-step 150M-parameter protocol run across traffic-shaped cloud GPUs (2 unthrottled + 2 shaped with Linux tc simulating asymmetrical home uplinks) compressed updates from 298.1 MB to 10.9 MB per slot. After restoring dense-warmup outer Nesterov momentum and coordinate-wise non-zero sparse averaging, sealed perplexity dropped from 55.3 to 32.0 vs 22.6 single-GPU AdamW control (+144.7% down to +41.6%); six outer rounds across four 131k-token replicas still trail 750 synchronous 524k-token AdamW steps.
 
-Key figures: 55.3 vs 22.6 ppl (pre-fix hard_fail), 2 unthrottled + 2 tc-shaped GPUs, 5.58 GiB consumer VRAM.
+Key figures: 32.0 vs 22.6 ppl (down from 55.3), 2 unthrottled + 2 shaped GPUs, 5.58 GiB consumer VRAM.
 
 [Read Experiment 1 report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/experiment-1-150m-wan.md)
 
 ### Mid-round node-kill survival and replay parity (Fault tolerance & parity: 0.0 Step-1 replay delta)
 
-When a traffic-shaped worker was killed mid-round at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step, welcomed a cold-cache rejoin at step 625 and reproduced step-750 checkpoints across 20 GPU continuation steps.
+When a traffic-shaped worker was killed mid-round at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step and welcomed a cold-cache rejoin at step 625. In the post-fix 20-step 4-slot replay, 10/11 automated parity checks passed (0.0 step-1 replay delta, 8.35 GB BitTorrent v2 and HTTPS Range mirror verification, and 3/3 tampered negative controls rejected), while reproduction_attestation.json records hard_fail solely on the 0.05 running-EMA spike cap (+0.0727 at step 765 on real Common Pile shards while overall loss fell from 3.4585 to 3.4379).
 
-Key figures: 22/21/21 post-kill split, 6.03e-6 20-step mean delta, 7.75 GB BEP 52 & BEP 19 checked.
+Key figures: 10/11 parity gates (EMA cap at 765), 5.40e-6 20-step mean delta, 8.35 GB BEP 52 & BEP 19 checked.
 
 [Inspect signed manifests](https://github.com/BitcoinErrorLog/common-knowledge/tree/main/proofs/exp1-150m-wan)
 
@@ -172,9 +172,9 @@ To move later, copy your records and publish an updated, signed PKARR packet poi
 
 With `DiLoCo`, a worker takes many local training steps before sending an update. For example, a run can use 125 or 500 local steps per round rather than synchronizing at every step.
 
-`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. In Experiment 1 across four cross-continent traffic-shaped cloud GPUs (two unthrottled and two shaped with Linux `tc` to 7.56 to 8.50 Mbps simulating asymmetrical home uplinks), `SparseLoCo k=128` delivered 27.46x wire compression (298.1 MB down to 10.9 MB per slot) while keeping consumer VRAM at 5.58 GiB.
+`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. In Experiment 1 across four cross-continent traffic-shaped cloud GPUs (2 unthrottled + 2 shaped with Linux `tc` simulating asymmetrical home uplinks), `SparseLoCo k=128` delivered 27.46x wire compression (298.1 MB down to 10.9 MB per slot), while the initial Stage 2 run verified the 5.58 GiB consumer VRAM envelope with gradient checkpointing enabled.
 
-That initial 750-step 150M-parameter protocol run ended at validation perplexity 55.3 versus 22.6 for the single-GPU control (`hard_fail`) due to a dense-warmup outer-momentum bug fixed in PR #33. The post-fix 4-GPU rerun is tracked openly; Phase 0 runs validate protocol and fault-tolerance engineering at 150M scale rather than frontier-scale pretraining.
+In the apples-to-apples 750-step post-fix 4-GPU rerun (after restoring dense-warmup outer Nesterov momentum and coordinate-wise non-zero sparse averaging), sealed validation perplexity dropped from pre-fix 55.3 to 32.0 versus 22.6 for the single-GPU AdamW control, cutting the relative gap from +144.7% to +41.6%. In the 20-step 4-slot continuation replay, 10/11 automated parity checks passed (0.0 step-1 replay delta, 8.35 GB BitTorrent v2 and HTTPS Range mirror verification, and 3/3 tampered negative controls rejected), while `reproduction_attestation.json` records `hard_fail` solely on the 0.05 running-EMA spike cap (+0.0727 at step 765 on real Common Pile shards while overall loss fell from 3.4585 to 3.4379). At 750 inner steps with 125 steps per round, four 131k-token replicas execute only six outer rounds (four dense Nesterov plus two cold error-feedback sparse rounds) and still trail 750 synchronous 524k-token AdamW steps; Phase 0 runs validate protocol and fault-tolerance engineering at 150M scale rather than frontier-scale pretraining.
 
 [Read Experiment 1 report](https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/proofs/experiment-1-150m-wan.md)
 

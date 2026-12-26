@@ -341,6 +341,36 @@ def test_published_sboms_and_evaluation_receipts_match_signed_records() -> None:
     assert exp1_att["checks"]["continuation_test"]["step1_abs_loss_delta"] == 0
     assert exp1_bench["parity_20step"]["metrics"]["step1_rel_loss_delta"] == 0.0
     assert exp1_bench["tokens_trained"] == exp1_ckpt["tokens_consumed"] == 393_216_000
+    exp1_ckpt_files = {f["relative_path"]: f for f in exp1_ckpt["files"]}
+    assert exp1_ckpt_files["outer_state.safetensors"]["tensor_count"] == 200
+    assert exp1_ckpt_files["outer_state.safetensors"]["byte_length"] == 596_260_508
+    assert exp1_bench["pool3_comparison"]["run_a_ppl"] == pytest.approx(31.9951, abs=1e-3)
+    assert exp1_bench["pool3_comparison"]["run_b_ppl"] == pytest.approx(22.6029, abs=1e-3)
+    assert exp1_bench["pool3_comparison"]["rel_ppl_gap_pct"] == pytest.approx(41.553, abs=1e-3)
+    assert exp1_bench["pre_fix_stage2_baseline"]["pool3_run_a_ppl"] == pytest.approx(55.317, abs=1e-3)
+    assert exp1_bench["run_a_summary"]["wire_compression_ratio"] == pytest.approx(27.4643, abs=1e-3)
+    exp1_rounds = exp1_bench["run_a_summary"]["rounds"]
+    assert len(exp1_rounds) == 6
+    assert all(r["outer_nesterov_applied"] is True for r in exp1_rounds[:4])
+    assert all(
+        r["sparseloco_2d_aggregation"] == "coordinate_nonzero_token_weighted_mean"
+        for r in exp1_rounds[4:]
+    )
+    exp1_evals = {e["metric"]: e["score"] for e in exp1_rel["evaluations"]}
+    assert exp1_evals["perplexity"] == pytest.approx(exp1_bench["pool3_comparison"]["run_a_ppl"], rel=1e-12, abs=1e-12)
+    assert exp1_evals["rel_ppl_gap_pct"] == pytest.approx(exp1_bench["pool3_comparison"]["rel_ppl_gap_pct"], rel=1e-6, abs=1e-6)
+    exp1_trace = loads_strict_ijson((exp1_dir / "parity_reference_trace_751_770.json").read_text(encoding="utf-8"))
+    assert len(exp1_trace) == 20 and exp1_trace[0]["global_step"] == 751 and exp1_trace[-1]["global_step"] == 770
+    assert exp1_trace[0]["loss"] == pytest.approx(
+        exp1_att["checks"]["continuation_test"]["reported_loss"], rel=1e-12, abs=1e-12
+    )
+    assert exp1_bench["parity_20step"]["gates"]["locators_verified"] is True
+    assert exp1_bench["parity_20step"]["gates"]["A-V4-NEG_off_by_one"] is True
+    assert {loc["scheme"]: loc["bytes_verified"] for loc in exp1_att["checks"]["locators_verified"]} == {
+        "btih-v2": 8_348_884_166,
+        "https": 8_348_884_166,
+    }
+    assert exp1_bench["parity_negative_controls"]["all_negative_controls_hard_failed"] is True
     exp1_art = {a["relative_path"]: a for a in exp1_rel["artifacts"]}
     _assert_release_artifact_file(exp1_art["meta/cyclonedx-sbom.json"], exp1_sbom)
     _assert_release_artifact_file(exp1_art["eval/benchmark_result.json"], exp1_dir / "benchmark_result.json")

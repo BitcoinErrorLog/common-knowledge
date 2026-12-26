@@ -744,3 +744,242 @@ def test_c4_9_round_boundary_model_cache_skip_catchup_and_fail_closed(tmp_path: 
         with pytest.raises(TransportError, match="304"): cli304.fetch_global_model(0)
     finally:
         srv304.shutdown(); srv304.server_close()
+
+
+def _build_sparseloco_wire_roundtrip_fixture() -> tuple[
+    SparseLoCoCodec,
+    dict[str, tuple[list[int], list[float]]],
+    dict[int, bytes],
+    dict[int, dict[str, list[float]]],
+    dict[int, int],
+    str,
+    str,
+]:
+    mini_arch = ModelArchSpec("mini-64", vocab_size=64, d_model=64, n_layers=1, n_q_heads=1, n_kv_heads=1, head_dim=64, ffn_dim=64)
+    codec = SparseLoCoCodec(mini_arch, fixed_header_json_bytes=2048)
+    specs = mini_arch.tensor_specs()
+    theta_py = {sp.name: (list(sp.shape), [0.5] * sp.numel) for sp in specs}
+    k2d = "model.embed_tokens.weight"
+    k1d = "model.norm.weight"
+    raw_slots: dict[int, dict[str, list[float]]] = {}
+    for slot in (0, 1, 2):
+        tmap: dict[str, list[float]] = {}
+        for sp in specs:
+            if sp.ndim == 2:
+                vals = [0.0] * sp.numel
+                if sp.name == k2d:
+                    # Slot 0 selects indices 0..40 (unique at 0, shared with slot 1 at 40, cancels with slot 2 at 1).
+                    # Slot 1 selects indices 40..80 (unique at 41..80).
+                    # Slot 2 selects index 1 (canceling slot 0) plus 81..120.
+                    if slot == 0:
+                        vals[0] = 0.4
+                        vals[1] = 0.5
+                        for idx in range(2, 40):
+                            vals[idx] = 0.15 + 0.005 * idx
+                        vals[40] = 0.2
+                    elif slot == 1:
+                        vals[40] = 0.8
+                        for idx in range(41, 81):
+                            vals[idx] = 0.15 + 0.005 * (idx - 40)
+                    else:
+                        vals[1] = -0.25
+                        for idx in range(81, 121):
+                            vals[idx] = -0.15 - 0.005 * (idx - 80)
+                else:
+                    for idx in range(41):
+                        vals[idx + slot * 41] = 0.12 + 0.002 * idx
+                tmap[sp.name] = vals
+            else:
+                if sp.name == k1d:
+                    vals1d = [0.0] * sp.numel
+                    if slot == 0:
+                        vals1d[0] = 0.6
+                    vals1d[1] = 0.1 * (slot + 1)
+                    tmap[sp.name] = vals1d
+                else:
+                    tmap[sp.name] = [0.05 * (slot + 1)] * sp.numel
+        raw_slots[slot] = tmap
+    wire_by_slot = {s: codec.encode_wire(raw_slots[s], k=41) for s in (0, 1, 2)}
+    decoded_by_slot = {s: codec.decode_wire_dense(wire_by_slot[s], expected_k=41) for s in (0, 1, 2)}
+    return codec, theta_py, wire_by_slot, decoded_by_slot, {0: 100, 1: 300, 2: 200}, k2d, k1d
+
+
+def test_sparseloco_2d_support_normalized_mean_python_and_wire_codec() -> None:
+    """Pure-Python SparseLoCo 2D peer aggregation averages each coordinate over non-zero peers only
+    (including negative and canceling coordinates and SparseLoCoCodec peer_wire_bytes round-trips),
+    while 1D tensors and dense warmup rounds average over all accepted peers."""
+    theta_py = {
+        "w2d": ([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        "n1d": ([2], [1.0, 1.0]),
+    }
+
+    # Coordinate (0,0): only slot 0 non-zero (0.4) yields 0.4 (NOT 0.0666667, i.e. 0.4 * 100/600).
+    # Coordinate (0,1): slot 0 (0.2, tok=100) and slot 1 (0.8, tok=300) yields (100*0.2 + 300*0.8)/400 = 0.65.
+    # Coordinate (0,2): negative-canceling slot 0 (+0.5, tok=100) and slot 2 (-0.25, tok=200), den > 0, yields 0.0.
+    # Coordinate (1,0): all zero yields 0.0 (no NaN/Inf).
+    # Coordinate (1,1): all 3 peers non-zero yields (100*0.1 + 300*0.2 + 200*0.4)/600 = 150/600 = 0.25.
+    # Coordinate (1,2): single negative peer on slot 0 (-0.4) yields -0.4 (proves != 0 rather than > 0).
+    # 1D tensor n1d[0]: only slot 0 non-zero (0.6) yields dense mean 100*0.6/600 = 0.1 (NOT 0.6).
+    # 1D tensor n1d[1]: all 3 peers yields (100*0.1 + 300*0.2 + 200*0.3)/600 = 130/600.
+    deltas_py = {
+        0: {"w2d": [0.4, 0.2, 0.5, 0.0, 0.1, -0.4], "n1d": [0.6, 0.1]},
+        1: {"w2d": [0.0, 0.8, 0.0, 0.0, 0.2, 0.0], "n1d": [0.0, 0.2]},
+        2: {"w2d": [0.0, 0.0, -0.25, 0.0, 0.4, 0.0], "n1d": [0.0, 0.3]},
+    }
+    peer_tokens = {0: 100, 1: 300, 2: 200}
+    const_eval = lambda th, b: 1.0
+
+    h_py_sp = NumericalFaultHygieneGate().screen_round(
+        round_idx=1, theta_prev=theta_py, peer_deltas=deltas_py, peer_tokens=peer_tokens,
+        eval_loss_fn=const_eval, probe_batch=[], outer_lr=0.7, outer_momentum=0.0,
+        min_accepted_workers=3, wire_mode="sparse",
+    )
+    assert not h_py_sp.rolled_back and h_py_sp.aggregated_delta is not None
+    expected_w2d_sp = [0.4, 0.65, 0.0, 0.0, 0.25, -0.4]
+    expected_n1d = [0.1, 130.0 / 600.0]
+    assert h_py_sp.aggregated_delta["w2d"] == pytest.approx(expected_w2d_sp, rel=1e-6, abs=1e-6)
+    assert h_py_sp.aggregated_delta["n1d"] == pytest.approx(expected_n1d, rel=1e-6, abs=1e-6)
+
+    h_py_dn = NumericalFaultHygieneGate().screen_round(
+        round_idx=1, theta_prev=theta_py, peer_deltas=deltas_py, peer_tokens=peer_tokens,
+        eval_loss_fn=const_eval, probe_batch=[], outer_lr=0.7, outer_momentum=0.9,
+        outer_velocity={k: (sh, [0.0] * len(v)) for k, (sh, v) in theta_py.items()},
+        min_accepted_workers=3, wire_mode="dense",
+    )
+    assert not h_py_dn.rolled_back and h_py_dn.aggregated_delta is not None
+    expected_w2d_dn = [40.0 / 600.0, 260.0 / 600.0, 0.0, 0.0, 0.25, -40.0 / 600.0]
+    assert h_py_dn.aggregated_delta["w2d"] == pytest.approx(expected_w2d_dn, rel=1e-6, abs=1e-6)
+    assert h_py_dn.aggregated_delta["n1d"] == pytest.approx(expected_n1d, rel=1e-6, abs=1e-6)
+
+    # Wire codec round-trip through peer_wire_bytes into support-normalized aggregation.
+    codec, theta_wire, wire_by_slot, dec, wire_toks, k2d, k1d = _build_sparseloco_wire_roundtrip_fixture()
+    h_wire = NumericalFaultHygieneGate().screen_round(
+        round_idx=1, theta_prev=theta_wire, peer_deltas=None, peer_tokens=wire_toks,
+        eval_loss_fn=const_eval, probe_batch=[], outer_lr=0.7, outer_momentum=0.0,
+        min_accepted_workers=3, peer_wire_bytes=wire_by_slot, wire_codec=codec,
+        wire_mode="sparse", expected_k=41,
+    )
+    assert not h_wire.rolled_back and h_wire.aggregated_delta is not None
+    agg_2d = h_wire.aggregated_delta[k2d]
+    # Disjoint coordinate 0 (only slot 0 non-zero) keeps full slot-0 value rather than 100/600 dilution.
+    assert dec[0][k2d][0] != 0.0 and dec[1][k2d][0] == 0.0 and dec[2][k2d][0] == 0.0
+    assert agg_2d[0] == pytest.approx(dec[0][k2d][0], rel=1e-6, abs=1e-6)
+    # Overlapping coordinate 40 (slots 0 and 1 non-zero) uses token-weighted mean over slots 0 and 1 only.
+    assert dec[0][k2d][40] != 0.0 and dec[1][k2d][40] != 0.0 and dec[2][k2d][40] == 0.0
+    exp_overlap = (100 * dec[0][k2d][40] + 300 * dec[1][k2d][40]) / 400.0
+    assert agg_2d[40] == pytest.approx(exp_overlap, rel=1e-6, abs=1e-6)
+    # Shared opposite-sign coordinate 1 (slots 0 and 2 non-zero) uses non-zero denominator 300.
+    assert dec[0][k2d][1] > 0.0 and dec[1][k2d][1] == 0.0 and dec[2][k2d][1] < 0.0
+    exp_signed = (100 * dec[0][k2d][1] + 200 * dec[2][k2d][1]) / 300.0
+    assert agg_2d[1] == pytest.approx(exp_signed, rel=1e-6, abs=1e-6)
+    # 1D tensor stays full-quorum dense token-weighted mean.
+    exp_1d_0 = (100 * dec[0][k1d][0]) / 600.0
+    assert h_wire.aggregated_delta[k1d][0] == pytest.approx(exp_1d_0, rel=1e-6, abs=1e-6)
+
+
+def test_sparseloco_2d_support_normalized_mean_torch_and_python_parity() -> None:
+    """PyTorch screen_round_torch matches pure-Python support-normalized 2D SparseLoCo aggregation
+    (including negative-canceling coordinates, dense warmup, and peer_wire codec round-trips)."""
+    torch = pytest.importorskip("torch")
+    import numpy as np
+    from ck_diloco.runner import screen_round_torch
+
+    theta_py = {
+        "w2d": ([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        "n1d": ([2], [1.0, 1.0]),
+    }
+    theta_t = {
+        "w2d": torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.float32),
+        "n1d": torch.tensor([1.0, 1.0], dtype=torch.float32),
+    }
+    outer_v_t = {k: torch.zeros_like(v) for k, v in theta_t.items()}
+
+    # Coordinate (0,0): only slot 0 non-zero (0.4) yields 0.4 (NOT 0.0666667, i.e. 0.4 * 100/600).
+    # Coordinate (0,1): slot 0 (0.2, tok=100) and slot 1 (0.8, tok=300) yields (100*0.2 + 300*0.8)/400 = 0.65.
+    # Coordinate (0,2): negative-canceling slot 0 (+0.5, tok=100) and slot 2 (-0.25, tok=200), den > 0, yields 0.0.
+    # Coordinate (1,0): all zero yields 0.0 (no NaN/Inf).
+    # Coordinate (1,1): all 3 peers non-zero yields (100*0.1 + 300*0.2 + 200*0.4)/600 = 150/600 = 0.25.
+    # Coordinate (1,2): single negative peer on slot 0 (-0.4) yields -0.4.
+    # 1D tensor n1d[0]: only slot 0 non-zero (0.6) yields dense mean 100*0.6/600 = 0.1 (NOT 0.6).
+    # 1D tensor n1d[1]: all 3 peers yields (100*0.1 + 300*0.2 + 200*0.3)/600 = 130/600.
+    deltas_py = {
+        0: {"w2d": [0.4, 0.2, 0.5, 0.0, 0.1, -0.4], "n1d": [0.6, 0.1]},
+        1: {"w2d": [0.0, 0.8, 0.0, 0.0, 0.2, 0.0], "n1d": [0.0, 0.2]},
+        2: {"w2d": [0.0, 0.0, -0.25, 0.0, 0.4, 0.0], "n1d": [0.0, 0.3]},
+    }
+    deltas_np = {
+        s: {
+            "w2d": np.array(d["w2d"], dtype=np.float32).reshape(2, 3),
+            "n1d": np.array(d["n1d"], dtype=np.float32),
+        }
+        for s, d in deltas_py.items()
+    }
+    peer_tokens = {0: 100, 1: 300, 2: 200}
+    const_eval = lambda th, b: 1.0
+
+    # Sparse mode: pure-Python and PyTorch must agree and match support-normalized mean on 2D, dense mean on 1D.
+    h_py_sp = NumericalFaultHygieneGate().screen_round(
+        round_idx=1, theta_prev=theta_py, peer_deltas=deltas_py, peer_tokens=peer_tokens,
+        eval_loss_fn=const_eval, probe_batch=[], outer_lr=0.7, outer_momentum=0.0,
+        min_accepted_workers=3, wire_mode="sparse",
+    )
+    h_t_sp, staged_g_sp, _ = screen_round_torch(
+        torch_mod=torch, hygiene=NumericalFaultHygieneGate(), round_idx=1,
+        theta_global=theta_t, outer_v=outer_v_t, peer_tokens=peer_tokens,
+        eval_loss_fn=const_eval, probe_batch=[], outer_lr=0.7, outer_momentum=0.9,
+        use_sparseloco=True, min_accepted_workers=3, peer_deltas=deltas_np, materialize_agg=True,
+    )
+    assert not h_py_sp.rolled_back and h_py_sp.aggregated_delta is not None
+    assert not h_t_sp.rolled_back and h_t_sp.aggregated_delta is not None and staged_g_sp is not None
+    expected_w2d_sp = [0.4, 0.65, 0.0, 0.0, 0.25, -0.4]
+    expected_n1d = [0.1, 130.0 / 600.0]
+    assert h_py_sp.aggregated_delta["w2d"] == pytest.approx(expected_w2d_sp, rel=1e-6, abs=1e-6)
+    assert h_t_sp.aggregated_delta["w2d"] == pytest.approx(expected_w2d_sp, rel=1e-6, abs=1e-6)
+    assert h_py_sp.aggregated_delta["n1d"] == pytest.approx(expected_n1d, rel=1e-6, abs=1e-6)
+    assert h_t_sp.aggregated_delta["n1d"] == pytest.approx(expected_n1d, rel=1e-6, abs=1e-6)
+    assert staged_g_sp["w2d"].reshape(-1).tolist() == pytest.approx(
+        [w - 0.7 * d for w, d in zip(theta_py["w2d"][1], expected_w2d_sp)], rel=1e-6, abs=1e-6
+    )
+
+    # Dense warmup mode: 2D and 1D both use full-peer token-weighted mean (0.0 entries count in denominator).
+    h_py_dn = NumericalFaultHygieneGate().screen_round(
+        round_idx=1, theta_prev=theta_py, peer_deltas=deltas_py, peer_tokens=peer_tokens,
+        eval_loss_fn=const_eval, probe_batch=[], outer_lr=0.7, outer_momentum=0.9,
+        outer_velocity={k: (sh, [0.0] * len(v)) for k, (sh, v) in theta_py.items()},
+        min_accepted_workers=3, wire_mode="dense",
+    )
+    h_t_dn, _, _ = screen_round_torch(
+        torch_mod=torch, hygiene=NumericalFaultHygieneGate(), round_idx=1,
+        theta_global=theta_t, outer_v=outer_v_t, peer_tokens=peer_tokens,
+        eval_loss_fn=const_eval, probe_batch=[], outer_lr=0.7, outer_momentum=0.9,
+        use_sparseloco=False, min_accepted_workers=3, peer_deltas=deltas_np, materialize_agg=True,
+    )
+    assert not h_py_dn.rolled_back and h_py_dn.aggregated_delta is not None
+    assert not h_t_dn.rolled_back and h_t_dn.aggregated_delta is not None
+    expected_w2d_dn = [40.0 / 600.0, 260.0 / 600.0, 0.0, 0.0, 0.25, -40.0 / 600.0]
+    assert h_py_dn.aggregated_delta["w2d"] == pytest.approx(expected_w2d_dn, rel=1e-6, abs=1e-6)
+    assert h_t_dn.aggregated_delta["w2d"] == pytest.approx(expected_w2d_dn, rel=1e-6, abs=1e-6)
+    assert h_py_dn.aggregated_delta["n1d"] == pytest.approx(expected_n1d, rel=1e-6, abs=1e-6)
+    assert h_t_dn.aggregated_delta["n1d"] == pytest.approx(expected_n1d, rel=1e-6, abs=1e-6)
+
+    # Wire codec round-trip parity between screen_round_torch(peer_wire=...) and pure-Python peer_wire_bytes.
+    codec, theta_wire, wire_by_slot, _, wire_toks, k2d, k1d = _build_sparseloco_wire_roundtrip_fixture()
+    theta_wire_t = {k: torch.tensor(vals, dtype=torch.float32).reshape(*sh) for k, (sh, vals) in theta_wire.items()}
+    outer_v_wire_t = {k: torch.zeros_like(v) for k, v in theta_wire_t.items()}
+    h_py_wire = NumericalFaultHygieneGate().screen_round(
+        round_idx=1, theta_prev=theta_wire, peer_deltas=None, peer_tokens=wire_toks,
+        eval_loss_fn=const_eval, probe_batch=[], outer_lr=0.7, outer_momentum=0.0,
+        min_accepted_workers=3, peer_wire_bytes=wire_by_slot, wire_codec=codec,
+        wire_mode="sparse", expected_k=41,
+    )
+    h_t_wire, _, _ = screen_round_torch(
+        torch_mod=torch, hygiene=NumericalFaultHygieneGate(), round_idx=1,
+        theta_global=theta_wire_t, outer_v=outer_v_wire_t, peer_tokens=wire_toks,
+        eval_loss_fn=const_eval, probe_batch=[], outer_lr=0.7, outer_momentum=0.9,
+        use_sparseloco=True, min_accepted_workers=3, peer_wire=wire_by_slot, wire_codec=codec,
+        expected_k=41, materialize_agg=True,
+    )
+    assert not h_py_wire.rolled_back and h_py_wire.aggregated_delta is not None
+    assert not h_t_wire.rolled_back and h_t_wire.aggregated_delta is not None
+    assert h_t_wire.aggregated_delta[k2d] == pytest.approx(h_py_wire.aggregated_delta[k2d], rel=1e-6, abs=1e-6)
+    assert h_t_wire.aggregated_delta[k1d] == pytest.approx(h_py_wire.aggregated_delta[k1d], rel=1e-6, abs=1e-6)

@@ -153,8 +153,8 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     metricLabel: "SparseLoCo wire compression",
     title: "Cross-continent run on traffic-shaped cloud GPUs",
     summary:
-      "A 750-step 150M-parameter protocol run across four cloud GPUs (2 unthrottled, 2 Linux tc-shaped to 7.56 to 8.50 Mbps simulating asymmetrical home uplinks) compressed updates from 298.1 MB to 10.9 MB per slot. Validation perplexity ended at 55.3 vs 22.6 single-GPU control (hard_fail) due to a dense-warmup outer-momentum bug fixed in PR #33; the post-fix 4-GPU rerun is tracked openly.",
-    facts: ["55.3 vs 22.6 ppl (pre-fix hard_fail)", "2 unthrottled + 2 tc-shaped GPUs", "5.58 GiB consumer VRAM"],
+      "A 750-step 150M-parameter protocol run across traffic-shaped cloud GPUs (2 unthrottled + 2 shaped with Linux tc simulating asymmetrical home uplinks) compressed updates from 298.1 MB to 10.9 MB per slot. After restoring dense-warmup outer Nesterov momentum and coordinate-wise non-zero sparse averaging, sealed perplexity dropped from 55.3 to 32.0 vs 22.6 single-GPU AdamW control (+144.7% down to +41.6%); six outer rounds across four 131k-token replicas still trail 750 synchronous 524k-token AdamW steps.",
+    facts: ["32.0 vs 22.6 ppl (down from 55.3)", "2 unthrottled + 2 shaped GPUs", "5.58 GiB consumer VRAM"],
     linkLabel: "Read Experiment 1 report",
     href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-1-150m-wan.md`,
   },
@@ -165,8 +165,8 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     metricLabel: "Step-1 replay delta",
     title: "Mid-round node-kill survival and replay parity",
     summary:
-      "When a traffic-shaped worker was killed mid-round at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step, welcomed a cold-cache rejoin at step 625 and reproduced step-750 checkpoints across 20 GPU continuation steps.",
-    facts: ["22/21/21 post-kill split", "6.03e-6 20-step mean delta", "7.75 GB BEP 52 & BEP 19 checked"],
+      "When a traffic-shaped worker was killed mid-round at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step and welcomed a cold-cache rejoin at step 625. In the post-fix 20-step 4-slot replay, 10/11 automated parity checks passed (0.0 step-1 replay delta, 8.35 GB BitTorrent v2 and HTTPS Range mirror verification, and 3/3 tampered negative controls rejected), while reproduction_attestation.json records hard_fail solely on the 0.05 running-EMA spike cap (+0.0727 at step 765 on real Common Pile shards while overall loss fell from 3.4585 to 3.4379).",
+    facts: ["10/11 parity gates (EMA cap at 765)", "5.40e-6 20-step mean delta", "8.35 GB BEP 52 & BEP 19 checked"],
     linkLabel: "Inspect signed manifests",
     href: `${GITHUB_REPO_URL}/tree/main/proofs/exp1-150m-wan`,
   },
