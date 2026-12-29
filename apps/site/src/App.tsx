@@ -15,7 +15,7 @@ import { normalizeRoute, parseInternalHref, scrollToTarget } from "./lib/router"
 
 const HOME_META = {
   title: "Common Knowledge | Free Knowledge with Open-Source AI",
-  description: "Build open-source AI together. Train, verify and share models across a distributed network, then run or fork them on hardware you own.",
+  description: "Build open-source AI together. Verify, merge, evaluate and share open models, adapters and datasets across a distributed network, then run or fork them on hardware you own.",
   canonicalUrl: `${SITE_URL}/`,
 };
 
@@ -68,10 +68,10 @@ export function App({ initialPath }: AppProps) {
             <section className="hero-section" aria-labelledby="hero-heading">
               <div className="container hero-grid">
                 <div className="hero-copy">
-                  <p className="eyebrow">Distributed research network</p>
+                  <p className="eyebrow">Distributed open AI network</p>
                   <h1 id="hero-heading">Open-source AI,<br /> built <em>together.</em></h1>
                   <p className="hero-thesis">
-                    Knowledge should be free. Common Knowledge connects people around the world to train, verify and share models anyone can run on their own hardware.
+                    Knowledge should be free. Common Knowledge is a distributed network for verifiable, forkable open models, merged adapters, datasets and sealed evaluations you can verify offline and run on hardware you own.
                   </p>
                   <div className="actions">
                     <a href="/#quickstart" className="btn btn-primary" onClick={(event) => navigate("/#quickstart", event)}>

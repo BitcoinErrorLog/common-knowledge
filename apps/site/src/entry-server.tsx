@@ -9,17 +9,17 @@ export function fullReference(): string {
   return [
     "# Common Knowledge (ck.tools): Full Reference",
     `Site: ${SITE_URL}/\nTechnical FAQ: ${SITE_URL}/faq\nSigned Benchmarks: ${GITHUB_PROOFS_URL}\nOffline Verification: ${GITHUB_VERIFY_URL}\nSource: ${GITHUB_REPO_URL}`,
-    "Common Knowledge is a distributed network for collaborating on open-source AI. First-party code and trained weights use Apache-2.0.",
+    "Common Knowledge is a distributed network for building, verifying, evaluating and sharing open-source AI models, merged adapters, datasets and sealed benchmarks without a token. First-party code and trained weights use Apache-2.0. Distributed WAN pretraining (ck diloco) is maintained as an active experimental research track.",
     "## Fresh-clone quickstart",
     ...CLI_COMMANDS.map(({ title, command, summary }) => `### ${title}\n\n\`${command}\`\n\n${summary}`),
-    "## Multi-GPU training, P2P parity, and Pubky publishing",
+    "## Local release workflows (merge, serve, and publish mirrors)",
     ...ADVANCED_WORKFLOWS.map(({ title, command, summary }) => `### ${title}\n\n\`${command}\`\n\n${summary}`),
     "## Network architecture",
     ...SUBSTRATE_PRIMITIVES.map(([title, tech, summary]) => `### ${title} (${tech})\n\n${summary}`),
-    "## Three-ring permissive licensing boundary",
+    "## Three-tier permissive open-source boundary",
     ...THREE_RINGS.map(([title, summary], i) => `### ${i + 1}. ${title}\n\n${summary}`),
     "## Signed benchmarks",
-    "Ed25519 signatures and BLAKE3 digests prove tamper-evident authorship and artifact integrity, not independent third-party validation. Independent verification comes from re-checking manifests offline or reproducing a run on your own hardware using docs/VERIFY.md. Phase 0 runs validate protocol and fault-tolerance engineering at 150M and 4B scale rather than frontier-scale pretraining.",
+    "Ed25519 signatures and BLAKE3 digests prove tamper-evident authorship and artifact integrity, not independent third-party validation. Independent verification comes from re-checking manifests offline or reproducing a run on your own hardware using docs/VERIFY.md. These signed runs benchmark our verifiable release, sealed two-container evaluation and coordinator-disconnect tools today, alongside our active experimental ck diloco WAN pretraining research track at 150M-parameter scale.",
     ...VERIFIED_PROOFS.map(({ category, metric, metricLabel, title, summary, facts, linkLabel, href }) =>
       `### ${title} (${category}: ${metric} ${metricLabel})\n\n${summary}\n\nKey figures: ${facts.join(", ")}.\n\n[${linkLabel}](${href})`
     ),

@@ -9,7 +9,7 @@ export function ThreeRingsSection() {
         <div className="section-header">
           <div>
             <p className="eyebrow">Licensing</p>
-            <h2 id="open-source-heading">Three rings of <em>open source.</em></h2>
+            <h2 id="open-source-heading">Three tiers of <em>open source.</em></h2>
           </div>
           <a className="text-link" href={`${GITHUB_REPO_URL}/blob/main/ci/check_purity.py`}>Inspect the license checks</a>
         </div>

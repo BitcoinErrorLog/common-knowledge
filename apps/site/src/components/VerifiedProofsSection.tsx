@@ -19,7 +19,7 @@ export function VerifiedProofsSection() {
               >
                 docs/VERIFY.md
               </a>
-              . Phase 0 runs validate protocol and fault-tolerance engineering at 150M and 4B scale rather than frontier-scale pretraining.
+              . These signed runs benchmark our verifiable release, sealed two-container evaluation and coordinator-disconnect tools today, alongside our active experimental ck diloco WAN pretraining research track at 150M-parameter scale.
             </p>
           </div>
           <a
