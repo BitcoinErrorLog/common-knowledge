@@ -675,8 +675,11 @@ impl<R: Read + Seek> StreamGgufReader<R> {
         Ok(u64::from_le_bytes(b))
     }
     fn string(&mut self) -> Result<String, ValidationError> {
-        let len = to_usize(self.u64()?, "str_len")?;
+        let len_u64 = self.u64()?;
+        let len = to_usize(len_u64, "str_len")?;
         ensure(len <= 1_048_576, "GGUF string > 1 MiB")?;
+        let end = some_or(self.pos()?.checked_add(len_u64), "GGUF overflow")?;
+        ensure(end <= self.bound, "GGUF EOF or metadata cap")?;
         let mut b = vec![0u8; len];
         self.read_exact_bounded(&mut b)?;
         String::from_utf8(b).map_err(|_| verr("bad UTF-8"))
@@ -765,7 +768,6 @@ fn validate_gguf_stream<R: Read + Seek>(
         let vt = r.u32()?;
         kv.insert(key, r.read_val(vt, 0)?);
     }
-    r.bound = tot;
 
     let has_arch = matches!(kv.get("general.architecture"), Some(GVal::Str(s)) if !s.is_empty());
     ensure(has_arch, "no architecture")?;
@@ -863,6 +865,7 @@ fn validate_gguf_stream<R: Read + Seek>(
         !needs_primary || w2d_primary > 0,
         "GGUF needs >=1 primary core weight",
     )?;
+    r.bound = tot;
     let pos = r.pos()?;
     let dstart = some_or(pos.div_ceil(align).checked_mul(align), "dstart overflow")?;
     ensure(dstart <= tot, "bad GGUF header pad")?;
@@ -1607,6 +1610,24 @@ mod quantized_finite_tests {
             assert!(check_quantized_finite(prod_b, prod_fields, &vec![0u8; blk_b - 1]).is_err());
         }
         assert!(ggml_quantized_float_fields("IQ4_XS").is_none());
+        let sp = tmp.join("sparse_tdesc_bomb.gguf");
+        {
+            use std::io::Write;
+            let gs = |s: &str| [&(s.len() as u64).to_le_bytes()[..], s.as_bytes()].concat();
+            let mut f = std::fs::File::create(&sp).unwrap();
+            f.write_all(&[&b"GGUF"[..], &3u32.to_le_bytes(), &65u64.to_le_bytes(), &2u64.to_le_bytes()].concat()).unwrap();
+            f.write_all(&[gs("general.architecture"), 8u32.to_le_bytes().to_vec(), gs("qwen3"), gs("general.file_type"), 4u32.to_le_bytes().to_vec(), 2u32.to_le_bytes().to_vec()].concat()).unwrap();
+            for i in 0..65u32 {
+                let pfx = format!("t{i:02}");
+                f.write_all(&[&1_048_576u64.to_le_bytes()[..], pfx.as_bytes()].concat()).unwrap();
+                f.seek(SeekFrom::Current(1_048_576 - (pfx.len() as i64))).unwrap();
+                f.write_all(&[&1u32.to_le_bytes()[..], &32u64.to_le_bytes(), &2u32.to_le_bytes(), &(u64::from(i) * 32).to_le_bytes()].concat()).unwrap();
+            }
+            let end_pos = f.stream_position().unwrap();
+            f.set_len(end_pos.div_ceil(32) * 32 + 65 * 32).unwrap();
+        }
+        let err = validate_gguf_file(&sp, true, false).unwrap_err();
+        assert!(err.0.contains("metadata cap"), "unexpected err: {}", err.0);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

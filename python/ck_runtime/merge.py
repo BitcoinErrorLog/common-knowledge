@@ -6,7 +6,7 @@ from __future__ import annotations
 import contextlib, errno, hashlib, json, math, os, re, secrets, signal, stat, struct, subprocess, sys, time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 try:
     import fcntl
@@ -30,7 +30,17 @@ from ck_core.jcs import loads_strict_ijson
 from ck_core.spdx import evaluate_spdx_no_denied_leaves
 from ck_core.validators import ArtifactValidationError, GGUF_FILE_TYPE_ALLOWED_TENSORS, GGUF_FILE_TYPE_PRIMARY_GGML, parse_gguf_header_fd, reject_banned_magic_and_polyglots, validate_gguf_bytes, validate_gguf_fd, validate_safetensors_bytes
 from ck_runtime.lora import LoraGateError, export_lora_to_gguf, parse_strict_adapter_config
-from ck_runtime.tensor_io import (GGUF_TYPE_ARRAY, GGUF_TYPE_BOOL, GGUF_TYPE_FLOAT32, GGUF_TYPE_INT32, GGUF_TYPE_STRING, GGUF_TYPE_UINT32, RawGgufBytes, TensorData, _GGML_TO_ST, _ST_TO_GGML, assert_no_symlink_components, atomic_write_bytes, canonical_adapter_sha256, canonical_layer_base_from_lora_name, dequant_q4_0_bytes, file_digests, fsync_dir, gguf_to_peft_lora_name, hf_to_gguf_base_weight_name, parse_gguf_header, parse_safetensors_header_prefix, read_gguf_tensor_slice, read_regular_nofollow, read_safetensors_tensor_slice, stream_file_digests, stream_raw_slice, stream_write_gguf_v3, stream_write_safetensors, write_safetensors)
+from ck_runtime.tensor_io import (
+    GGUF_TYPE_ARRAY, GGUF_TYPE_BOOL, GGUF_TYPE_FLOAT32, GGUF_TYPE_INT32, GGUF_TYPE_STRING, GGUF_TYPE_UINT32,
+    MAX_EAGER_READ_BYTES, RawGgufBytes, TensorData, _DIR_NOFOLLOW_FLAGS, _GGML_TO_ST, _ST_TO_GGML,
+    _open_dir_chain_nofollow, _open_regular_at_dir_fd, _open_regular_nofollow, assert_no_symlink_components,
+    atomic_write_bytes, canonical_adapter_sha256, canonical_layer_base_from_lora_name, dequant_q4_0_bytes,
+    fd_stat_key, file_digests, fsync_dir, gguf_to_peft_lora_name, hf_to_gguf_base_weight_name, parse_gguf_header,
+    parse_safetensors_header_prefix, pread_exact, publish_exclusive_at_dir_fd, read_gguf_tensor_slice,
+    read_gguf_tensor_slice_fd, read_regular_nofollow, read_safetensors_tensor_slice, read_safetensors_tensor_slice_fd,
+    stream_fd_digests, stream_fd_raw_slice, stream_file_digests, stream_raw_slice, stream_write_gguf_v3,
+    stream_write_safetensors, verify_pinned_fd, write_safetensors,
+)
 
 EXIT_CLI_PARSE, EXIT_ENERGY_FLOOR, MIN_ENERGY_FLOOR = 2, 25, 0.95
 DEFAULT_QUANTIZE_TIMEOUT_SEC = 1800.0
@@ -679,11 +689,18 @@ def _refactor_delta_to_lora_f64_inner(delta: Sequence[Sequence[float]] | np.ndar
     return b_t, a_t, {"layer_name": layer_name, "shape": [d_out, d_in], "svd_algorithm": alg, "retained_frobenius_energy_sq": min(1.0, max(0.0, f32_ratio)), "zero_norm": False}
 
 
-@dataclass(frozen=True)
+@dataclass
 class AdapterIndex:
     adapter_sha256: str; base_model_sha256: str; weight: float; rank: int; alpha: float; use_rslora: bool
     rank_pattern: dict[str, int]; alpha_pattern: dict[str, float]; kind: str; tensor_file: Path; data_start: int
     layer_descs: dict[str, tuple[dict[str, Any], dict[str, Any]]]
+    fd: int = -1; st0: os.stat_result | None = None; file_sha256: str = ""
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            fd, self.fd = self.fd, -1
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def scale_for_layer(self, layer_name: str) -> float:
         pbase = gguf_to_peft_lora_name(f"{layer_name}.lora_a").rsplit(".lora_A.weight", 1)[0]
@@ -695,6 +712,9 @@ class AdapterIndex:
 
     def read_layer_np(self, layer_name: str) -> tuple[np.ndarray, np.ndarray]:
         da, db = self.layer_descs[layer_name]
+        if self.fd >= 0:
+            rfn = read_safetensors_tensor_slice_fd if self.kind == "safetensors" else read_gguf_tensor_slice_fd
+            return _tensor_to_f64_array(rfn(self.fd, da, self.data_start)), _tensor_to_f64_array(rfn(self.fd, db, self.data_start))
         fn = read_safetensors_tensor_slice if self.kind == "safetensors" else read_gguf_tensor_slice
         return _tensor_to_f64_array(fn(self.tensor_file, da, self.data_start)), _tensor_to_f64_array(fn(self.tensor_file, db, self.data_start))
 
@@ -706,13 +726,18 @@ class AdapterIndex:
 def _index_adapter_header(path: Path, weight: float) -> AdapterIndex:
     if not (math.isfinite(weight) and weight >= 0.0):
         raise MergeConfigError(f"invalid adapter weight={weight!r}")
+    fd = -1
     try:
         assert_no_symlink_components(path)
         if path.is_dir():
             if any(ch.is_symlink() or ch.suffix.lower() in BANNED_ARTIFACT_EXTENSIONS for ch in path.iterdir()):
                 raise MergeConfigError(f"disallowed symlink or banned file in {path}")
             st_p, cfg_p = path / "adapter_model.safetensors", path / "adapter_config.json"
-            st_raw = read_regular_nofollow(st_p, check_hardlink=True); validate_safetensors_bytes(st_raw)
+            fd = _open_regular_nofollow(st_p, check_hardlink=True, max_bytes=MAX_EAGER_READ_BYTES)
+            st0 = os.fstat(fd)
+            st_raw = pread_exact(fd, 0, st0.st_size, label=st_p.name)
+            file_sha = hashlib.sha256(st_raw).hexdigest()
+            validate_safetensors_bytes(st_raw)
             hdr = parse_safetensors_header_prefix(st_raw, total_size=len(st_raw)); del st_raw
             cfg = loads_strict_ijson(read_regular_nofollow(cfg_p, check_hardlink=True))
             rank, alpha, rsl, r_pat, a_pat = parse_strict_adapter_config(cfg, allow_patterns=True, gate="merge")
@@ -725,7 +750,11 @@ def _index_adapter_header(path: Path, weight: float) -> AdapterIndex:
                     bsha = lm["base_model_sha256"]
             kind, tfile, ds, descs = "safetensors", st_p, int(hdr["data_start_offset"]), hdr["tensors"]
         elif path.is_file() and path.suffix.lower() == ".gguf":
-            raw = read_regular_nofollow(path, check_hardlink=True); validate_gguf_bytes(raw, require_v3=True)
+            fd = _open_regular_nofollow(path, check_hardlink=True, max_bytes=MAX_EAGER_READ_BYTES)
+            st0 = os.fstat(fd)
+            raw = pread_exact(fd, 0, st0.st_size, label=path.name)
+            file_sha = hashlib.sha256(raw).hexdigest()
+            validate_gguf_bytes(raw, require_v3=True)
             hdr = parse_gguf_header(raw, require_v3=True, skip_large_arrays=False, total_size=len(raw)); del raw
             meta, bsha = hdr["metadata"], hdr["metadata"].get("ck.base_model_sha256")
             rv, rsl_v, eav, rav = meta.get("ck.lora.rank", 16), meta.get("ck.lora.use_rslora", False), meta.get("adapter.lora.alpha"), meta.get("ck.lora.raw_alpha")
@@ -737,29 +766,36 @@ def _index_adapter_header(path: Path, weight: float) -> AdapterIndex:
             r_pat, a_pat, kind, tfile, ds, descs = {}, {}, "gguf", path, int(hdr["data_start_offset"]), hdr["tensors"]
         else:
             raise MergeConfigError(f"adapter path must be a safetensors directory or .gguf file: {path}")
+        if not isinstance(bsha, str) or not _HEX64_RE.match(bsha) or rank < 1 or not math.isfinite(alpha) or alpha <= 0.0 or any(isinstance(v, bool) or v < 1 for v in r_pat.values()) or any(not math.isfinite(v) or v <= 0.0 for v in a_pat.values()):
+            raise MergeConfigError(f"missing base_model_sha256 or invalid rank/alpha/patterns in {path}")
+        grouped: dict[str, dict[str, dict[str, Any]]] = {}
+        for d in descs:
+            dims = d["shape"] if kind == "safetensors" else list(reversed(d["dims"]))
+            if len(dims) != 2 or dims[0] <= 0 or dims[1] <= 0:
+                raise MergeConfigError(f"non-2D or zero-dim LoRA tensor {d['name']!r}")
+            bl, side = canonical_layer_base_from_lora_name(str(d["name"]))
+            if side in grouped.setdefault(bl, {}):
+                raise MergeConfigError(f"duplicate canonical LoRA layer alias {bl!r}")
+            grouped[bl][side] = d
+        ld = {}
+        for bl, pair in sorted(grouped.items()):
+            if set(pair) != {"a", "b"}:
+                raise MergeConfigError(f"incomplete LoRA pair for {bl!r}")
+            da, db = pair["a"], pair["b"]
+            ar, br = (int(da["shape"][0]), int(db["shape"][1])) if kind == "safetensors" else (int(da["dims"][1]), int(db["dims"][0]))
+            if ar != br:
+                raise MergeConfigError(f"rank mismatch on {bl!r}: A={ar} != B={br}")
+            ld[bl] = (da, db)
+        ad_sha = canonical_adapter_sha256(kind, tfile, ds, ld, fd=fd)
+        verify_pinned_fd(fd, st0, path=tfile, expected_sha256=file_sha, check_hardlink=True, label=f"adapter {tfile.name}")
+        out_idx, fd = AdapterIndex(ad_sha, bsha, weight, rank, alpha, rsl, r_pat, a_pat, kind, tfile, ds, ld, fd, st0, file_sha), -1
+        return out_idx
     except (ArtifactValidationError, LoraGateError) as exc:
         raise MergeConfigError(str(exc)) from exc
-    if not isinstance(bsha, str) or not _HEX64_RE.match(bsha) or rank < 1 or not math.isfinite(alpha) or alpha <= 0.0 or any(isinstance(v, bool) or v < 1 for v in r_pat.values()) or any(not math.isfinite(v) or v <= 0.0 for v in a_pat.values()):
-        raise MergeConfigError(f"missing base_model_sha256 or invalid rank/alpha/patterns in {path}")
-    grouped: dict[str, dict[str, dict[str, Any]]] = {}
-    for d in descs:
-        dims = d["shape"] if kind == "safetensors" else list(reversed(d["dims"]))
-        if len(dims) != 2 or dims[0] <= 0 or dims[1] <= 0:
-            raise MergeConfigError(f"non-2D or zero-dim LoRA tensor {d['name']!r}")
-        bl, side = canonical_layer_base_from_lora_name(str(d["name"]))
-        if side in grouped.setdefault(bl, {}):
-            raise MergeConfigError(f"duplicate canonical LoRA layer alias {bl!r}")
-        grouped[bl][side] = d
-    ld = {}
-    for bl, pair in sorted(grouped.items()):
-        if set(pair) != {"a", "b"}:
-            raise MergeConfigError(f"incomplete LoRA pair for {bl!r}")
-        da, db = pair["a"], pair["b"]
-        ar, br = (int(da["shape"][0]), int(db["shape"][1])) if kind == "safetensors" else (int(da["dims"][1]), int(db["dims"][0]))
-        if ar != br:
-            raise MergeConfigError(f"rank mismatch on {bl!r}: A={ar} != B={br}")
-        ld[bl] = (da, db)
-    return AdapterIndex(canonical_adapter_sha256(kind, tfile, ds, ld), bsha, weight, rank, alpha, rsl, r_pat, a_pat, kind, tfile, ds, ld)
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _compute_layer_delta_np(indexed: Sequence[AdapterIndex], sorted_w: Sequence[float], lname: str, d_out: int, d_in: int, *, method: str, density: float, drop_rate: float, merge_lambda: float, merge_seed_hex: str) -> np.ndarray:
@@ -1067,61 +1103,13 @@ def _resolve_llama_quantize_bin(llama_quantize_bin: Path | str | None) -> str:
     return _search_trusted_quantize_dirs(raw)
 
 
-_DIR_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-_REG_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-
-
-def _open_dir_chain_nofollow(path: Path) -> int:
-    if ".." in path.parts:
-        raise ArtifactValidationError(f"parent traversal rejected in directory path: {path}")
-    parts = Path(os.path.abspath(path)).parts
-    if not parts or parts[0] != os.sep:
-        raise ArtifactValidationError(f"expected absolute directory path: {path}")
-    fd = os.open(os.sep, _DIR_NOFOLLOW_FLAGS)
-    try:
-        for idx, seg in enumerate(parts[1:], 1):
-            try:
-                nxt = os.open(seg, _DIR_NOFOLLOW_FLAGS, dir_fd=fd)
-            except OSError as exc:
-                if sys.platform == "darwin" and idx == 1 and seg in {"tmp", "var", "etc"} and exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    if os.readlink(f"/{seg}") not in {f"private/{seg}", f"/private/{seg}"}:
-                        raise ArtifactValidationError(f"symlink rejected: /{seg}") from exc
-                    priv_fd = os.open("private", _DIR_NOFOLLOW_FLAGS, dir_fd=fd)
-                    try:
-                        nxt = os.open(seg, _DIR_NOFOLLOW_FLAGS, dir_fd=priv_fd)
-                    finally:
-                        os.close(priv_fd)
-                else:
-                    raise ArtifactValidationError(f"symlink or non-directory component rejected at {seg!r} in {path}: {exc}") from exc
-            if not stat.S_ISDIR(os.fstat(nxt).st_mode):
-                os.close(nxt); raise ArtifactValidationError(f"non-directory component rejected at {seg!r} in {path}")
-            os.close(fd); fd = nxt
-    except BaseException:
-        os.close(fd); raise
-    return fd
-
-
-def _open_regular_at_dir_fd(dir_fd: int, name: str, *, max_bytes: int | None = None, check_hardlink: bool = True) -> tuple[int, os.stat_result]:
-    if not name or "/" in name or "\\" in name or name in {".", ".."}:
-        raise ArtifactValidationError(f"invalid leaf filename {name!r}")
-    try:
-        fd = os.open(name, _REG_NOFOLLOW_FLAGS, dir_fd=dir_fd)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ArtifactValidationError(f"symlink rejected: {name!r}: {exc}") from exc
-        raise ArtifactValidationError(f"cannot open {name!r} without following symlinks: {exc}") from exc
-    try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or (check_hardlink and fst.st_nlink > 1):
-            raise ArtifactValidationError(f"non-regular or hardlinked file rejected: {name!r}")
-        if max_bytes is not None and fst.st_size > max_bytes:
-            raise ArtifactValidationError(f"file {name!r} size {fst.st_size} exceeds cap {max_bytes}")
-        o_nb = getattr(os, "O_NONBLOCK", 0)
-        if fcntl is not None and o_nb and ((fl := fcntl.fcntl(fd, fcntl.F_GETFL)) & o_nb):
-            fcntl.fcntl(fd, fcntl.F_SETFL, fl & ~o_nb)
-    except BaseException:
-        os.close(fd); raise
-    return fd, fst
+def _assert_no_existing_targets(dir_fd: int, names: Sequence[str], out_dir: Path) -> None:
+    for leaf in names:
+        try:
+            os.lstat(leaf, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        raise ArtifactValidationError(f"refusing to overwrite existing output target {leaf!r} in {out_dir}")
 
 
 def _sanitized_quantize_env(home_dir: Path, tmp_dir: Path) -> dict[str, str]:
@@ -1145,101 +1133,51 @@ def _llama_weight_order_key(name: str) -> tuple[int, int, str]:
     return (0, -1, name)
 
 
-def _validate_quantized_equivalence_and_types(
-    u_hdr: Mapping[str, Any],
-    q_hdr: Mapping[str, Any],
-    *,
-    quantize_type: str,
-    q_file_type: int,
-) -> None:
+def _validate_quantized_equivalence_and_types(u_hdr: Mapping[str, Any], q_hdr: Mapping[str, Any], *, quantize_type: str, q_file_type: int) -> None:
     if q_hdr["metadata"].get("general.type") != "model":
-        raise ArtifactValidationError(
-            f"quantized GGUF general.type must be 'model', got {q_hdr['metadata'].get('general.type')!r}"
-        )
+        raise ArtifactValidationError(f"quantized GGUF general.type must be 'model', got {q_hdr['metadata'].get('general.type')!r}")
     evaluate_spdx_no_denied_leaves(str(q_hdr["metadata"].get("general.license", "")), category="first_party")
-
-    q_kv_types = q_hdr["kv_types"]
-    u_kv_types = u_hdr["kv_types"]
-    q_kv_sha = q_hdr.get("kv_sha256")
-    u_kv_sha = u_hdr.get("kv_sha256")
-    q_kv_raw = q_hdr.get("kv_raw")
-    u_kv_raw = u_hdr.get("kv_raw")
-
+    q_kv_types, u_kv_types = q_hdr["kv_types"], u_hdr["kv_types"]
+    q_kv_sha, u_kv_sha, q_kv_raw, u_kv_raw = q_hdr.get("kv_sha256"), u_hdr.get("kv_sha256"), q_hdr.get("kv_raw"), u_hdr.get("kv_raw")
     if q_kv_types.get("general.file_type") != GGUF_TYPE_UINT32:
         raise ArtifactValidationError("quantized GGUF general.file_type must have GGUF type UINT32")
     if "general.quantization_version" in q_kv_types:
         qv = q_hdr["metadata"].get("general.quantization_version")
-        if (
-            q_kv_types["general.quantization_version"] != GGUF_TYPE_UINT32
-            or not isinstance(qv, int)
-            or isinstance(qv, bool)
-            or not (1 <= qv <= 1024)
-        ):
+        if q_kv_types["general.quantization_version"] != GGUF_TYPE_UINT32 or not isinstance(qv, int) or isinstance(qv, bool) or not (1 <= qv <= 1024):
             raise ArtifactValidationError(f"invalid quantized GGUF general.quantization_version: {qv!r}")
-
     mutable_keys = {"general.file_type", "general.quantization_version"}
-    u_inv = set(u_kv_types) - mutable_keys
-    q_inv = set(q_kv_types) - mutable_keys
+    u_inv, q_inv = set(u_kv_types) - mutable_keys, set(q_kv_types) - mutable_keys
     if q_inv != u_inv:
-        missing = sorted(u_inv - q_inv)
-        extra = sorted(q_inv - u_inv)
-        raise ArtifactValidationError(
-            f"quantized GGUF metadata key set diverged from input (missing={missing}, extra={extra})"
-        )
+        raise ArtifactValidationError(f"quantized GGUF metadata key set diverged from input (missing={sorted(u_inv - q_inv)}, extra={sorted(q_inv - u_inv)})")
     for k in sorted(u_inv):
         u_dig = u_kv_sha[k] if u_kv_sha is not None else hashlib.sha256(u_kv_raw[k]).digest()
         q_dig = q_kv_sha[k] if q_kv_sha is not None else hashlib.sha256(q_kv_raw[k]).digest()
         if q_kv_types[k] != u_kv_types[k] or q_dig != u_dig:
             raise ArtifactValidationError(f"quantized GGUF mutated invariant metadata key {k!r}")
-
-    u_tensors = u_hdr["tensors"]
-    q_tensors = q_hdr["tensors"]
+    u_tensors, q_tensors = u_hdr["tensors"], q_hdr["tensors"]
     if len(q_tensors) != len(u_tensors):
-        raise ArtifactValidationError(
-            f"quantized GGUF tensor count {len(q_tensors)} != unquantized {len(u_tensors)}"
-        )
-    u_names = [str(t["name"]) for t in u_tensors]
-    q_names = [str(t["name"]) for t in q_tensors]
+        raise ArtifactValidationError(f"quantized GGUF tensor count {len(q_tensors)} != unquantized {len(u_tensors)}")
+    u_names, q_names = [str(t["name"]) for t in u_tensors], [str(t["name"]) for t in q_tensors]
     if set(q_names) != set(u_names):
         raise ArtifactValidationError("quantized GGUF tensor names diverged from unquantized input")
     if q_names != u_names and q_names != sorted(u_names, key=_llama_weight_order_key):
         raise ArtifactValidationError("quantized GGUF tensor ordering diverged from input/llama-quantize canonical order")
-
-    u_by_name = {str(t["name"]): t for t in u_tensors}
-    primary_ggml = GGUF_FILE_TYPE_PRIMARY_GGML[q_file_type]
-    allowed_quant_2d = GGUF_FILE_TYPE_ALLOWED_TENSORS[q_file_type] - _GGUF_UNQUANT_GGML_TYPES
-    is_pure = quantize_type in PURE_QUANTIZE_TYPES
+    u_by_name, primary_ggml = {str(t["name"]): t for t in u_tensors}, GGUF_FILE_TYPE_PRIMARY_GGML[q_file_type]
+    allowed_quant_2d, is_pure = GGUF_FILE_TYPE_ALLOWED_TENSORS[q_file_type] - _GGUF_UNQUANT_GGML_TYPES, (quantize_type in PURE_QUANTIZE_TYPES)
     for qt in q_tensors:
         name = str(qt["name"])
-        ut = u_by_name[name]
-        u_dims = [int(x) for x in ut["dims"]]
-        q_dims = [int(x) for x in qt["dims"]]
+        u_dims, q_dims = [int(x) for x in u_by_name[name]["dims"]], [int(x) for x in qt["dims"]]
         prefix_len = min(len(u_dims), len(q_dims))
-        if (
-            _canonical_gguf_dims(q_dims) != _canonical_gguf_dims(u_dims)
-            or math.prod(q_dims) != math.prod(u_dims)
-            or q_dims[:prefix_len] != u_dims[:prefix_len]
-        ):
-            raise ArtifactValidationError(
-                f"quantized GGUF tensor {name!r} dims {q_dims} diverged from input dims {u_dims}"
-            )
+        if _canonical_gguf_dims(q_dims) != _canonical_gguf_dims(u_dims) or math.prod(q_dims) != math.prod(u_dims) or q_dims[:prefix_len] != u_dims[:prefix_len]:
+            raise ArtifactValidationError(f"quantized GGUF tensor {name!r} dims {q_dims} diverged from input dims {u_dims}")
         gt = int(qt["ggml_type"])
         if len(u_dims) >= 2:
-            if is_pure:
-                if gt != primary_ggml:
-                    raise ArtifactValidationError(
-                        f"pure --quantize-type {quantize_type} requires ggml_type={primary_ggml} on 2D+ weight {name!r}, got {gt}"
-                    )
-            else:
-                if gt not in allowed_quant_2d:
-                    raise ArtifactValidationError(
-                        f"--quantize-type {quantize_type} requires quantized ggml_type in {sorted(allowed_quant_2d)} on 2D+ weight {name!r}, got {gt}"
-                    )
-        else:
-            if gt not in (frozenset({0, 1, 30}) | {primary_ggml}):
-                raise ArtifactValidationError(
-                    f"unexpected ggml_type={gt} on 1D tensor {name!r} for --quantize-type {quantize_type}"
-                )
+            if is_pure and gt != primary_ggml:
+                raise ArtifactValidationError(f"pure --quantize-type {quantize_type} requires ggml_type={primary_ggml} on 2D+ weight {name!r}, got {gt}")
+            if not is_pure and gt not in allowed_quant_2d:
+                raise ArtifactValidationError(f"--quantize-type {quantize_type} requires quantized ggml_type in {sorted(allowed_quant_2d)} on 2D+ weight {name!r}, got {gt}")
+        elif gt not in (frozenset({0, 1, 30}) | {primary_ggml}):
+            raise ArtifactValidationError(f"unexpected ggml_type={gt} on 1D tensor {name!r} for --quantize-type {quantize_type}")
 
 
 def _write_all_fd(fd: int, data: bytes) -> None:
@@ -1327,7 +1265,7 @@ def _checked_remove_tree_nofollow(
                 os.close(pfd)
 
 
-def _kill_and_reap_process_group(proc: subprocess.Popen[Any], pgid: int) -> None:
+def _kill_and_reap_process_group(proc: subprocess.Popen[Any], pgid: int) -> str | None:
     deadline = time.monotonic() + 2.0
     while True:
         try:
@@ -1343,14 +1281,18 @@ def _kill_and_reap_process_group(proc: subprocess.Popen[Any], pgid: int) -> None
         if time.monotonic() >= deadline:
             break
         time.sleep(0.01)
-    with contextlib.suppress(OSError):
+    try:
         proc.wait(timeout=5.0)
+        return None
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"failed to reap llama-quantize process group {pgid} (pid={proc.pid}): {exc}"
 
 
-def _quantize_merged_gguf(unquant_path: Path, final_gguf_path: Path, work_dir: Path, *, work_fd: int, out_dir_fd: int, u_hdr: Mapping[str, Any], unquant_size: int, quantize_type: str, quantize_bin: str, timeout_sec: float) -> dict[str, Any]:
+def _quantize_merged_gguf(unquant_path: Path, final_gguf_path: Path, work_dir: Path, *, work_fd: int, out_dir_fd: int, u_hdr: Mapping[str, Any], unquant_size: int, quantize_type: str, quantize_bin: str, timeout_sec: float, pre_publish_check: Callable[[], None] | None = None) -> dict[str, Any]:
     work_dir_abs, unquant_abs, leaf_name = work_dir.resolve(strict=True), unquant_path.resolve(strict=True), final_gguf_path.name
     if not leaf_name or "/" in leaf_name or "\\" in leaf_name or leaf_name in {".", ".."}:
         raise ArtifactValidationError(f"invalid publication leaf name {leaf_name!r}")
+    _assert_no_existing_targets(out_dir_fd, (leaf_name,), final_gguf_path.parent)
     quant_tmp, run_dir = work_dir_abs / "quantized.gguf", work_dir_abs / "run"
     os.mkdir("run", 0o700, dir_fd=work_fd)
     run_fd = os.open("run", _DIR_NOFOLLOW_FLAGS, dir_fd=work_fd)
@@ -1370,24 +1312,37 @@ def _quantize_merged_gguf(unquant_path: Path, final_gguf_path: Path, work_dir: P
     except OSError as exc:
         raise MergeConfigError(f"failed to execute llama-quantize: {exc}") from exc
 
-    pgid, timed_out, rc = proc.pid, False, None
+    pgid, timed_out, rc, primary_proc_err, reap_err = proc.pid, False, None, None, None
     try:
         try:
             rc = proc.wait(timeout=float(timeout_sec))
         except subprocess.TimeoutExpired:
             timed_out = True
+    except BaseException as exc:
+        primary_proc_err = exc
+        raise
     finally:
-        _kill_and_reap_process_group(proc, pgid)
+        reap_err = _kill_and_reap_process_group(proc, pgid)
+        if reap_err is not None and primary_proc_err is not None:
+            primary_proc_err.add_note(reap_err)
     if timed_out:
-        raise MergeConfigError(f"llama-quantize timed out after {timeout_sec}s")
+        err = MergeConfigError(f"llama-quantize timed out after {timeout_sec}s")
+        if reap_err is not None:
+            err.add_note(reap_err)
+        raise err
     if rc != 0:
-        raise MergeConfigError(f"llama-quantize exited with code {rc}")
+        err = MergeConfigError(f"llama-quantize exited with code {rc}")
+        if reap_err is not None:
+            err.add_note(reap_err)
+        raise err
+    if reap_err is not None:
+        raise ArtifactValidationError(reap_err)
 
     max_quant_bytes = min(unquant_size + MAX_QUANTIZED_GGUF_OVERHEAD_BYTES, MAX_QUANTIZED_GGUF_HARD_CAP)
     expected_fts = ALLOWED_QUANTIZE_TYPES[quantize_type]
     tmp_name = f".{leaf_name}.{secrets.token_hex(12)}.tmp"
-    src_fd = tmp_fd = vfd = -1
-    created_tmp = replaced_target = False
+    src_fd = tmp_fd = -1
+    created_tmp = False
     try:
         # 1) Open child output via anchored work_fd (no symlink/FIFO/hardlink).
         src_fd, src_st0 = _open_regular_at_dir_fd(work_fd, "quantized.gguf", max_bytes=max_quant_bytes, check_hardlink=True)
@@ -1409,7 +1364,7 @@ def _quantize_merged_gguf(unquant_path: Path, final_gguf_path: Path, work_dir: P
                 raise ArtifactValidationError("concurrent truncation while copying quantized.gguf")
             _write_all_fd(tmp_fd, ch); c_sha.update(ch); c_b3.update(ch); copied += len(ch)
         src_st1 = os.fstat(src_fd)
-        if os.read(src_fd, 1) != b"" or (src_st1.st_dev, src_st1.st_ino, src_st1.st_size, src_st1.st_mtime_ns) != (src_st0.st_dev, src_st0.st_ino, src_st0.st_size, src_st0.st_mtime_ns):
+        if os.read(src_fd, 1) != b"" or fd_stat_key(src_st1) != fd_stat_key(src_st0):
             raise ArtifactValidationError("concurrent modification detected on quantized.gguf during copy")
         os.close(src_fd); src_fd = -1
         copy_sha256, copy_blake3 = c_sha.hexdigest(), c_b3.hexdigest()
@@ -1423,27 +1378,17 @@ def _quantize_merged_gguf(unquant_path: Path, final_gguf_path: Path, work_dir: P
         if val["file_type"] not in expected_fts:
             raise ArtifactValidationError(f"quantized GGUF general.file_type={val['file_type']} does not match requested --quantize-type {quantize_type} (expected {sorted(expected_fts)})")
         _validate_quantized_equivalence_and_types(u_hdr, val["header"], quantize_type=quantize_type, q_file_type=int(val["file_type"]))
-        tmp_st1 = os.fstat(tmp_fd)
-        if (tmp_st1.st_dev, tmp_st1.st_ino, tmp_st1.st_size, tmp_st1.st_mtime_ns) != (tmp_st0.st_dev, tmp_st0.st_ino, tmp_st0.st_size, tmp_st0.st_mtime_ns):
+        if fd_stat_key(os.fstat(tmp_fd)) != fd_stat_key(tmp_st0):
             raise ArtifactValidationError("concurrent modification detected on staging temp file during validation")
         os.fsync(tmp_fd); pub_st = os.fstat(tmp_fd); os.close(tmp_fd); tmp_fd = -1
-        # 5) Atomic publish via out_dir_fd + post-replace verification + rollback on failure.
-        try:
-            dst_st = os.lstat(leaf_name, dir_fd=out_dir_fd)
-        except FileNotFoundError:
-            dst_st = None
-        if dst_st is not None and (stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode) or dst_st.st_nlink > 1):
-            raise ArtifactValidationError(f"existing publication target {leaf_name!r} is a symlink, non-regular file, or hardlink")
-        os.replace(tmp_name, leaf_name, src_dir_fd=out_dir_fd, dst_dir_fd=out_dir_fd)
-        created_tmp, replaced_target = False, True
-        os.fsync(out_dir_fd)
-        vfd, vst = _open_regular_at_dir_fd(out_dir_fd, leaf_name, check_hardlink=True)
-        if (vst.st_dev, vst.st_ino, vst.st_size) != (pub_st.st_dev, pub_st.st_ino, copied):
-            raise ArtifactValidationError(f"published {leaf_name} failed post-replace inode verification")
-        os.close(vfd); vfd = -1; replaced_target = False
+        if pre_publish_check is not None:
+            pre_publish_check()
+        # 5) Exclusive non-clobbering link publish via out_dir_fd + identity-checked rollback.
+        created_tmp = False
+        publish_exclusive_at_dir_fd(out_dir_fd, tmp_name, leaf_name, pub_st)
         return {"byte_length": copied, "sha256": val["sha256"], "blake3": val["blake3"]}
     except BaseException as exc:
-        for fd_c in (vfd, tmp_fd, src_fd):
+        for fd_c in (tmp_fd, src_fd):
             if fd_c >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd_c)
@@ -1452,11 +1397,6 @@ def _quantize_merged_gguf(unquant_path: Path, final_gguf_path: Path, work_dir: P
                 os.unlink(tmp_name, dir_fd=out_dir_fd)
             except OSError as rb_exc:
                 exc.add_note(f"rollback unlink of {tmp_name!r} failed: {rb_exc}")
-        if replaced_target:
-            try:
-                os.unlink(leaf_name, dir_fd=out_dir_fd); os.fsync(out_dir_fd)
-            except OSError as rb_exc:
-                exc.add_note(f"rollback unlink of published {leaf_name!r} failed: {rb_exc}")
         raise
 
 
@@ -1470,151 +1410,166 @@ def _stream_merged_model(indexed: Sequence[AdapterIndex], sorted_w: Sequence[flo
     if quantize_type is not None:
         quantize_type = validate_quantize_type(quantize_type)
         resolved_qbin = _resolve_llama_quantize_bin(llama_quantize_bin)
-    if stream_file_digests(base_path, check_hardlink=True)["sha256"] != base_sha:
-        raise MergeConfigError("base weights SHA-256 mismatch against pinned base_model_sha256")
-    st_size = base_path.stat().st_size
-    prefix = read_regular_nofollow(base_path, max_bytes=min(st_size, 67_108_864), check_hardlink=True)
-    reject_banned_magic_and_polyglots(prefix)
-    if st_size > 67_108_864 and b"PK\x05\x06" in b"".join(stream_raw_slice(base_path, st_size - min(st_size, 65_557), min(st_size, 65_557))):
-        raise ArtifactValidationError("ZIP EOCD polyglot trailer detected in base model")
     is_st = base_safetensors_path is not None
-    if is_st:
-        hdr = parse_safetensors_header_prefix(prefix, total_size=st_size)
-        ds, base_descs = int(hdr["data_start_offset"]), hdr["tensors"]
-        gg_arch, base_kv = _safetensors_base_gguf_kv(base_path, hdr)
-        by_canon = {hf_to_gguf_base_weight_name(str(d["name"])): d for d in base_descs}
-        raw_dts = {str(d["dtype"]) for d in base_descs}
-        if not raw_dts <= {"F32", "F16", "BF16", "F64"}:
-            raise MergeConfigError(f"unsupported safetensors base dtypes for merged GGUF: {sorted(raw_dts)}")
-        dequant_all = not (raw_dts <= {"F32", "F16"} or raw_dts <= {"F32", "BF16"})
-        gg_ft = 0 if (dequant_all or raw_dts == {"F32"}) else (1 if raw_dts <= {"F32", "F16"} else 32)
-    else:
-        hdr = parse_gguf_header(prefix, require_v3=True, skip_large_arrays=False, total_size=st_size)
-        ds, base_descs, by_canon = int(hdr["data_start_offset"]), hdr["tensors"], {str(d["name"]): d for d in hdr["tensors"]}
-        has_q = any(int(d["ggml_type"]) not in _GGML_TO_ST for d in base_descs)
-        if has_q and (not allow_dequant_merge or any(int(d["ggml_type"]) not in _GGML_TO_ST and int(d["ggml_type"]) != 2 for d in base_descs)):
-            raise MergeConfigError("quantized GGUF base requires --allow-dequant-merge (Q4_0 + dense tensors only)")
-        dequant_all, gg_ft, gg_arch = has_q, (0 if has_q else int(hdr["metadata"].get("general.file_type", 0))), str(hdr["metadata"].get("general.architecture", "qwen3"))
-        base_kv = {k: (int(hdr["kv_types"][k]), RawGgufBytes(hdr["kv_raw"][k])) for k in hdr["metadata"] if k not in {"general.alignment", "general.file_type", "general.type", "general.license"}}
-    adapted_set, layer_dims = set(all_layers), {}
-    for ln in all_layers:
-        if ln not in by_canon:
-            raise MergeConfigError(f"base model missing adapted target layer {ln!r}")
-        bd, fa = by_canon[ln], next(a for a in indexed if ln in a.layer_descs)
-        da0, db0 = fa.layer_descs[ln]
-        b_shp = tuple(int(x) for x in bd["shape"]) if is_st else tuple(reversed([int(x) for x in bd["dims"]]))
-        exp_shp = (int(db0["shape"][0]), int(da0["shape"][1])) if fa.kind == "safetensors" else (int(db0["dims"][1]), int(da0["dims"][0]))
-        if b_shp != exp_shp:
-            raise MergeConfigError(f"base weight shape {b_shp} != adapter shape {exp_shp} on {ln!r}")
-        layer_dims[ln] = exp_shp
-    def _merged_bytes(d: dict[str, Any], cname: str, target_dt: str) -> bytes:
+    base_fd = _open_regular_nofollow(base_path, check_hardlink=True)
+    try:
+        base_st0 = os.fstat(base_fd)
+        st_size = base_st0.st_size
+        if stream_fd_digests(base_fd)["sha256"] != base_sha:
+            raise MergeConfigError("base weights SHA-256 mismatch against pinned base_model_sha256")
+        if fd_stat_key(os.fstat(base_fd)) != fd_stat_key(base_st0):
+            raise ArtifactValidationError("concurrent modification detected on pinned base model fd")
+        prefix = pread_exact(base_fd, 0, min(st_size, 67_108_864), label="base model prefix")
+        reject_banned_magic_and_polyglots(prefix)
+        if st_size > 67_108_864 and b"PK\x05\x06" in pread_exact(base_fd, st_size - min(st_size, 65_557), min(st_size, 65_557), label="base model tail"):
+            raise ArtifactValidationError("ZIP EOCD polyglot trailer detected in base model")
         if is_st:
-            td = read_safetensors_tensor_slice(base_path, d, ds)
-        elif int(d["ggml_type"]) == 2:
-            shp = tuple(reversed([int(x) for x in d["dims"]]))
-            td = TensorData("F32", shp, dequant_q4_0_bytes(b"".join(stream_raw_slice(base_path, ds + int(d["offset"]), int(d["n_bytes"]))), math.prod(shp)))
+            hdr = parse_safetensors_header_prefix(prefix, total_size=st_size)
+            ds, base_descs = int(hdr["data_start_offset"]), hdr["tensors"]
+            gg_arch, base_kv = _safetensors_base_gguf_kv(base_path, hdr)
+            by_canon = {hf_to_gguf_base_weight_name(str(d["name"])): d for d in base_descs}
+            raw_dts = {str(d["dtype"]) for d in base_descs}
+            if not raw_dts <= {"F32", "F16", "BF16", "F64"}:
+                raise MergeConfigError(f"unsupported safetensors base dtypes for merged GGUF: {sorted(raw_dts)}")
+            dequant_all = not (raw_dts <= {"F32", "F16"} or raw_dts <= {"F32", "BF16"})
+            gg_ft = 0 if (dequant_all or raw_dts == {"F32"}) else (1 if raw_dts <= {"F32", "F16"} else 32)
         else:
-            td = read_gguf_tensor_slice(base_path, d, ds)
-        if cname not in adapted_set:
-            return td.data if td.dtype == target_dt else _array_to_tensor(_tensor_to_f64_array(td), target_dt).data
-        d_out, d_in = layer_dims[cname]; bm = _tensor_to_f64_array(td)
-        dm = _compute_layer_delta_np(indexed, sorted_w, cname, d_out, d_in, method=method, density=density, drop_rate=drop_rate, merge_lambda=merge_lambda, merge_seed_hex=merge_seed_hex)
-        return _array_to_tensor(bm + dm, target_dt).data
-    gg_specs, gg_items = [], []
-    for d in sorted(base_descs, key=lambda x: hf_to_gguf_base_weight_name(str(x["name"])) if is_st else str(x["name"])):
-        cn = hf_to_gguf_base_weight_name(str(d["name"])) if is_st else str(d["name"])
-        shp = [int(x) for x in d["shape"]] if is_st else list(reversed([int(x) for x in d["dims"]]))
-        force_f32_1d = is_st and len(shp) == 1 and str(d["dtype"]) in {"F16", "BF16"}
-        dt, gt, nb = ("F32", 0, math.prod(shp) * 4) if (dequant_all or force_f32_1d or (is_st and d["dtype"] not in _ST_TO_GGML)) else ((str(d["dtype"]), _ST_TO_GGML[str(d["dtype"])], int(d["n_bytes"])) if is_st else (_GGML_TO_ST[int(d["ggml_type"])], int(d["ggml_type"]), int(d["n_bytes"])))
-        gg_specs.append((cn, list(reversed(shp)), gt, nb)); gg_items.append((cn, d, dt))
-    kv_out = {**base_kv, "general.architecture": (GGUF_TYPE_STRING, gg_arch), "general.type": (GGUF_TYPE_STRING, "model"), "general.file_type": (GGUF_TYPE_UINT32, gg_ft), "general.license": (GGUF_TYPE_STRING, "Apache-2.0"), "general.alignment": (GGUF_TYPE_UINT32, 32), "ck.base_model_sha256": (GGUF_TYPE_STRING, base_sha), "ck.merge_method": (GGUF_TYPE_STRING, method)}
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_dir_abs = out_dir.resolve(strict=True)
-    gg_out = out_dir_abs / "model.gguf"
-    assert_no_symlink_components(gg_out, check_leaf_hardlink=True)
-    gg_stream = ((cn, [_merged_bytes(d, cn, dt)] if (cn in adapted_set or dequant_all or (is_st and dt != str(d["dtype"]))) else stream_raw_slice(base_path, ds + (int(d["begin"]) if is_st else int(d["offset"])), int(d["n_bytes"]))) for cn, d, dt in gg_items)
-    quant_meta: dict[str, Any] | None = None
-    if quantize_type is None:
-        outputs = {"model.gguf": stream_write_gguf_v3(gg_out, kv_out, gg_specs, gg_stream, alignment=32)}
-        gg_sz = gg_out.stat().st_size
-        gg_h = parse_gguf_header(read_regular_nofollow(gg_out, max_bytes=min(gg_sz, 75_497_472)), require_v3=True, skip_large_arrays=True, total_size=gg_sz)
-        allowed_gt = GGUF_FILE_TYPE_ALLOWED_TENSORS.get(gg_h["metadata"].get("general.file_type"))
-        if allowed_gt is None or any(int(t["ggml_type"]) not in allowed_gt for t in gg_h["tensors"]):
-            raise ArtifactValidationError("merged model.gguf tensor types violate general.file_type")
-        evaluate_spdx_no_denied_leaves(str(gg_h["metadata"].get("general.license", "")), category="first_party")
-    else:
-        assert resolved_qbin is not None
+            hdr = parse_gguf_header(prefix, require_v3=True, skip_large_arrays=False, total_size=st_size)
+            ds, base_descs, by_canon = int(hdr["data_start_offset"]), hdr["tensors"], {str(d["name"]): d for d in hdr["tensors"]}
+            has_q = any(int(d["ggml_type"]) not in _GGML_TO_ST for d in base_descs)
+            if has_q and (not allow_dequant_merge or any(int(d["ggml_type"]) not in _GGML_TO_ST and int(d["ggml_type"]) != 2 for d in base_descs)):
+                raise MergeConfigError("quantized GGUF base requires --allow-dequant-merge (Q4_0 + dense tensors only)")
+            dequant_all, gg_ft, gg_arch = has_q, (0 if has_q else int(hdr["metadata"].get("general.file_type", 0))), str(hdr["metadata"].get("general.architecture", "qwen3"))
+            base_kv = {k: (int(hdr["kv_types"][k]), RawGgufBytes(hdr["kv_raw"][k])) for k in hdr["metadata"] if k not in {"general.alignment", "general.file_type", "general.type", "general.license"}}
+        adapted_set, layer_dims = set(all_layers), {}
+        for ln in all_layers:
+            if ln not in by_canon:
+                raise MergeConfigError(f"base model missing adapted target layer {ln!r}")
+            bd, fa = by_canon[ln], next(a for a in indexed if ln in a.layer_descs)
+            da0, db0 = fa.layer_descs[ln]
+            b_shp = tuple(int(x) for x in bd["shape"]) if is_st else tuple(reversed([int(x) for x in bd["dims"]]))
+            exp_shp = (int(db0["shape"][0]), int(da0["shape"][1])) if fa.kind == "safetensors" else (int(db0["dims"][1]), int(da0["dims"][0]))
+            if b_shp != exp_shp:
+                raise MergeConfigError(f"base weight shape {b_shp} != adapter shape {exp_shp} on {ln!r}")
+            layer_dims[ln] = exp_shp
+
+        def _verify_all_inputs() -> None:
+            verify_pinned_fd(base_fd, base_st0, path=base_path, expected_sha256=base_sha, check_hardlink=True, label="base model")
+            for ad in indexed:
+                if ad.fd >= 0 and ad.st0 is not None:
+                    verify_pinned_fd(ad.fd, ad.st0, path=ad.tensor_file, expected_sha256=ad.file_sha256, check_hardlink=True, label=f"adapter {ad.tensor_file.name}")
+
+        def _merged_bytes(d: dict[str, Any], cname: str, target_dt: str) -> bytes:
+            if is_st:
+                td = read_safetensors_tensor_slice_fd(base_fd, d, ds)
+            elif int(d["ggml_type"]) == 2:
+                shp = tuple(reversed([int(x) for x in d["dims"]]))
+                td = TensorData("F32", shp, dequant_q4_0_bytes(pread_exact(base_fd, ds + int(d["offset"]), int(d["n_bytes"]), label=cname), math.prod(shp)))
+            else:
+                td = read_gguf_tensor_slice_fd(base_fd, d, ds)
+            if cname not in adapted_set:
+                return td.data if td.dtype == target_dt else _array_to_tensor(_tensor_to_f64_array(td), target_dt).data
+            d_out, d_in = layer_dims[cname]; bm = _tensor_to_f64_array(td)
+            dm = _compute_layer_delta_np(indexed, sorted_w, cname, d_out, d_in, method=method, density=density, drop_rate=drop_rate, merge_lambda=merge_lambda, merge_seed_hex=merge_seed_hex)
+            return _array_to_tensor(bm + dm, target_dt).data
+
+        gg_specs, gg_items = [], []
+        for d in sorted(base_descs, key=lambda x: hf_to_gguf_base_weight_name(str(x["name"])) if is_st else str(x["name"])):
+            cn = hf_to_gguf_base_weight_name(str(d["name"])) if is_st else str(d["name"])
+            shp = [int(x) for x in d["shape"]] if is_st else list(reversed([int(x) for x in d["dims"]]))
+            force_f32_1d = is_st and len(shp) == 1 and str(d["dtype"]) in {"F16", "BF16"}
+            dt, gt, nb = ("F32", 0, math.prod(shp) * 4) if (dequant_all or force_f32_1d or (is_st and d["dtype"] not in _ST_TO_GGML)) else ((str(d["dtype"]), _ST_TO_GGML[str(d["dtype"])], int(d["n_bytes"])) if is_st else (_GGML_TO_ST[int(d["ggml_type"])], int(d["ggml_type"]), int(d["n_bytes"])))
+            gg_specs.append((cn, list(reversed(shp)), gt, nb)); gg_items.append((cn, d, dt))
+        kv_out = {**base_kv, "general.architecture": (GGUF_TYPE_STRING, gg_arch), "general.type": (GGUF_TYPE_STRING, "model"), "general.file_type": (GGUF_TYPE_UINT32, gg_ft), "general.license": (GGUF_TYPE_STRING, "Apache-2.0"), "general.alignment": (GGUF_TYPE_UINT32, 32), "ck.base_model_sha256": (GGUF_TYPE_STRING, base_sha), "ck.merge_method": (GGUF_TYPE_STRING, method)}
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir_abs = out_dir.resolve(strict=True)
+        gg_out = out_dir_abs / "model.gguf"
+        assert_no_symlink_components(gg_out, check_leaf_hardlink=True)
+        planned = ("model.gguf", "merge_manifest.json") + (("merged_model.safetensors",) if is_st else ())
         out_dir_fd = _open_dir_chain_nofollow(out_dir_abs)
-        work_name = f".ck_quantize_{secrets.token_hex(12)}"
-        work_dir = out_dir_abs / work_name
-        work_fd = -1
-        work_id: tuple[int, int] | None = None
-        primary_err: BaseException | None = None
+        quant_meta: dict[str, Any] | None = None
         try:
-            os.mkdir(work_name, 0o700, dir_fd=out_dir_fd)
-            work_fd = os.open(work_name, _DIR_NOFOLLOW_FLAGS, dir_fd=out_dir_fd)
-            wst = os.fstat(work_fd)
-            if not stat.S_ISDIR(wst.st_mode):
-                raise ArtifactValidationError("quantization staging directory is not a directory")
-            work_id = (wst.st_dev, wst.st_ino)
-            unquant_tmp = work_dir / "unquantized.gguf"
-            unquant_dig = stream_write_gguf_v3(unquant_tmp, kv_out, gg_specs, gg_stream, alignment=32)
-            uq_fd, uq_st = _open_regular_at_dir_fd(work_fd, "unquantized.gguf", check_hardlink=True)
-            try:
-                uq_sz = uq_st.st_size
-                uq_h = parse_gguf_header_fd(uq_fd, total_size=uq_sz, require_v3=True)["header"]
-            finally:
-                os.close(uq_fd)
-            allowed_gt = GGUF_FILE_TYPE_ALLOWED_TENSORS.get(uq_h["metadata"].get("general.file_type"))
-            if allowed_gt is None or any(int(t["ggml_type"]) not in allowed_gt for t in uq_h["tensors"]):
-                raise ArtifactValidationError("merged unquantized GGUF tensor types violate general.file_type")
-            evaluate_spdx_no_denied_leaves(str(uq_h["metadata"].get("general.license", "")), category="first_party")
-            final_dig = _quantize_merged_gguf(
-                unquant_tmp, gg_out, work_dir,
-                work_fd=work_fd, out_dir_fd=out_dir_fd,
-                u_hdr=uq_h, unquant_size=uq_sz,
-                quantize_type=quantize_type, quantize_bin=resolved_qbin, timeout_sec=quantize_timeout_sec,
-            )
-            outputs = {"model.gguf": final_dig}
-            quant_meta = {
-                "quantize_type": quantize_type,
-                "unquantized_gguf_sha256": unquant_dig["sha256"],
-                "gguf_sha256": final_dig["sha256"],
-                "gguf_blake3": final_dig["blake3"],
-            }
-        except BaseException as exc:
-            primary_err = exc
-            raise
-        finally:
-            if work_fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(work_fd)
-            try:
-                if work_id is not None:
+            _assert_no_existing_targets(out_dir_fd, planned, out_dir_abs)
+            gg_stream = ((cn, [_merged_bytes(d, cn, dt)] if (cn in adapted_set or dequant_all or (is_st and dt != str(d["dtype"]))) else stream_fd_raw_slice(base_fd, ds + (int(d["begin"]) if is_st else int(d["offset"])), int(d["n_bytes"]))) for cn, d, dt in gg_items)
+            if quantize_type is None:
+                outputs = {"model.gguf": stream_write_gguf_v3(gg_out, kv_out, gg_specs, gg_stream, alignment=32, no_clobber=True, pre_publish_check=_verify_all_inputs)}
+                gfd, gst = _open_regular_at_dir_fd(out_dir_fd, "model.gguf", check_hardlink=True)
+                try:
+                    gg_h = parse_gguf_header_fd(gfd, total_size=gst.st_size, require_v3=True)["header"]
+                finally:
+                    os.close(gfd)
+                allowed_gt = GGUF_FILE_TYPE_ALLOWED_TENSORS.get(gg_h["metadata"].get("general.file_type"))
+                if allowed_gt is None or any(int(t["ggml_type"]) not in allowed_gt for t in gg_h["tensors"]):
+                    raise ArtifactValidationError("merged model.gguf tensor types violate general.file_type")
+                evaluate_spdx_no_denied_leaves(str(gg_h["metadata"].get("general.license", "")), category="first_party")
+            else:
+                assert resolved_qbin is not None
+                work_name = f".ck_quantize_{secrets.token_hex(12)}"
+                work_dir = out_dir_abs / work_name
+                work_fd, work_id, primary_err = -1, None, None
+                try:
+                    os.mkdir(work_name, 0o700, dir_fd=out_dir_fd)
+                    work_fd = os.open(work_name, _DIR_NOFOLLOW_FLAGS, dir_fd=out_dir_fd)
+                    wst = os.fstat(work_fd)
+                    if not stat.S_ISDIR(wst.st_mode):
+                        raise ArtifactValidationError("quantization staging directory is not a directory")
+                    work_id = (wst.st_dev, wst.st_ino)
+                    unquant_tmp = work_dir / "unquantized.gguf"
+                    unquant_dig = stream_write_gguf_v3(unquant_tmp, kv_out, gg_specs, gg_stream, alignment=32, no_clobber=True, pre_publish_check=_verify_all_inputs)
+                    uq_fd, uq_st = _open_regular_at_dir_fd(work_fd, "unquantized.gguf", check_hardlink=True)
                     try:
-                        os.lstat(work_name, dir_fd=out_dir_fd)
-                        work_exists = True
-                    except FileNotFoundError:
-                        work_exists = False
-                    if work_exists:
-                        _checked_remove_tree_nofollow(
-                            work_dir, parent_dir_fd=out_dir_fd, leaf_name=work_name, expected_id=work_id
-                        )
-            except (OSError, ArtifactValidationError) as cleanup_exc:
-                if primary_err is None:
-                    raise MergeConfigError(
-                        f"failed to clean quantization staging directory {work_dir}: {cleanup_exc}"
-                    ) from cleanup_exc
-                primary_err.add_note(f"staging cleanup also failed for {work_dir}: {cleanup_exc}")
-            finally:
-                with contextlib.suppress(OSError):
-                    os.close(out_dir_fd)
-    if is_st:
-        sts, mm_out = sorted(base_descs, key=lambda x: str(x["name"])), out_dir_abs / "merged_model.safetensors"
-        outputs["merged_model.safetensors"] = stream_write_safetensors(mm_out, [(str(d["name"]), str(d["dtype"]), [int(x) for x in d["shape"]], int(d["n_bytes"])) for d in sts], ((str(d["name"]), str(d["dtype"]), [_merged_bytes(d, hf_to_gguf_base_weight_name(str(d["name"])), str(d["dtype"]))] if hf_to_gguf_base_weight_name(str(d["name"])) in adapted_set else stream_raw_slice(base_path, ds + int(d["begin"]), int(d["n_bytes"]))) for d in sts), metadata={"format": "pt", "license": "Apache-2.0", "base_model_sha256": base_sha, "merge_method": method})
-        mm_sz = mm_out.stat().st_size
-        parse_safetensors_header_prefix(read_regular_nofollow(mm_out, max_bytes=min(mm_sz, 104_857_608)), total_size=mm_sz)
-    return outputs, [{"layer_name": ln, "shape": [layer_dims[ln][0], layer_dims[ln][1]], "svd_algorithm": "none_full_rank", "retained_frobenius_energy_sq": 1.0, "zero_norm": False} for ln in all_layers], quant_meta
+                        uq_sz = uq_st.st_size
+                        uq_h = parse_gguf_header_fd(uq_fd, total_size=uq_sz, require_v3=True)["header"]
+                    finally:
+                        os.close(uq_fd)
+                    allowed_gt = GGUF_FILE_TYPE_ALLOWED_TENSORS.get(uq_h["metadata"].get("general.file_type"))
+                    if allowed_gt is None or any(int(t["ggml_type"]) not in allowed_gt for t in uq_h["tensors"]):
+                        raise ArtifactValidationError("merged unquantized GGUF tensor types violate general.file_type")
+                    evaluate_spdx_no_denied_leaves(str(uq_h["metadata"].get("general.license", "")), category="first_party")
+                    final_dig = _quantize_merged_gguf(
+                        unquant_tmp, gg_out, work_dir,
+                        work_fd=work_fd, out_dir_fd=out_dir_fd,
+                        u_hdr=uq_h, unquant_size=uq_sz,
+                        quantize_type=quantize_type, quantize_bin=resolved_qbin,
+                        timeout_sec=quantize_timeout_sec, pre_publish_check=_verify_all_inputs,
+                    )
+                    outputs = {"model.gguf": final_dig}
+                    quant_meta = {"quantize_type": quantize_type, "unquantized_gguf_sha256": unquant_dig["sha256"], "gguf_sha256": final_dig["sha256"], "gguf_blake3": final_dig["blake3"]}
+                except BaseException as exc:
+                    primary_err = exc
+                    raise
+                finally:
+                    if work_fd >= 0:
+                        with contextlib.suppress(OSError):
+                            os.close(work_fd)
+                    try:
+                        if work_id is not None:
+                            try:
+                                os.lstat(work_name, dir_fd=out_dir_fd); work_exists = True
+                            except FileNotFoundError:
+                                work_exists = False
+                            if work_exists:
+                                _checked_remove_tree_nofollow(work_dir, parent_dir_fd=out_dir_fd, leaf_name=work_name, expected_id=work_id)
+                    except (OSError, ArtifactValidationError) as cleanup_exc:
+                        if primary_err is None:
+                            raise MergeConfigError(f"failed to clean quantization staging directory {work_dir}: {cleanup_exc}") from cleanup_exc
+                        primary_err.add_note(f"staging cleanup also failed for {work_dir}: {cleanup_exc}")
+            if is_st:
+                sts, mm_out = sorted(base_descs, key=lambda x: str(x["name"])), out_dir_abs / "merged_model.safetensors"
+                outputs["merged_model.safetensors"] = stream_write_safetensors(mm_out, [(str(d["name"]), str(d["dtype"]), [int(x) for x in d["shape"]], int(d["n_bytes"])) for d in sts], ((str(d["name"]), str(d["dtype"]), [_merged_bytes(d, hf_to_gguf_base_weight_name(str(d["name"])), str(d["dtype"]))] if hf_to_gguf_base_weight_name(str(d["name"])) in adapted_set else stream_fd_raw_slice(base_fd, ds + int(d["begin"]), int(d["n_bytes"]))) for d in sts), metadata={"format": "pt", "license": "Apache-2.0", "base_model_sha256": base_sha, "merge_method": method}, no_clobber=True, pre_publish_check=_verify_all_inputs)
+                mfd, mst = _open_regular_at_dir_fd(out_dir_fd, "merged_model.safetensors", check_hardlink=True)
+                try:
+                    parse_safetensors_header_prefix(pread_exact(mfd, 0, min(mst.st_size, 104_857_608), label="merged_model.safetensors"), total_size=mst.st_size)
+                finally:
+                    os.close(mfd)
+            _verify_all_inputs()
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(out_dir_fd)
+        return outputs, [{"layer_name": ln, "shape": [layer_dims[ln][0], layer_dims[ln][1]], "svd_algorithm": "none_full_rank", "retained_frobenius_energy_sq": 1.0, "zero_norm": False} for ln in all_layers], quant_meta
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(base_fd)
 
 
 def merge_adapters(adapter_paths: Sequence[Path], out_dir: Path, *, weights: Sequence[float] | None = None, method: str = "dare_ties", out_rank: int | None = None, density: float = 0.5, drop_rate: float = 0.1, merge_lambda: float = 1.0, merge_seed_hex: str = "0" * 64, min_energy: float = MIN_ENERGY_FLOOR, svd_mode: str = "auto", output_kind: str = "adapter", base_gguf_path: Path | None = None, base_safetensors_path: Path | None = None, allow_dequant_merge: bool = False, quantize_type: str | None = None, llama_quantize_bin: Path | str | None = None, quantize_timeout_sec: float = DEFAULT_QUANTIZE_TIMEOUT_SEC) -> dict[str, Any]:
@@ -1643,46 +1598,67 @@ def _merge_adapters_inner(adapter_paths: Sequence[Path], out_dir: Path, *, weigh
     elif llama_quantize_bin is not None:
         raise MergeConfigError("--llama-quantize-bin requires --quantize-type")
     assert_no_symlink_components(out_dir)
+    if out_dir.exists():
+        chk_fd = _open_dir_chain_nofollow(out_dir.resolve(strict=True))
+        try:
+            planned_out = (("model.gguf", "merge_manifest.json") + (("merged_model.safetensors",) if base_safetensors_path is not None else ())) if output_kind == "merged-model" else ("adapter_model.safetensors", "adapter_config.json", "model.gguf", "merge_manifest.json")
+            _assert_no_existing_targets(chk_fd, planned_out, out_dir)
+        finally:
+            os.close(chk_fd)
     eff_w = [1.0 / len(adapter_paths)] * len(adapter_paths) if weights is None else [float(w) for w in weights]
     if len(eff_w) != len(adapter_paths) or kbn_sum(eff_w) <= 0.0:
         raise MergeConfigError("weights count mismatch or non-positive total weight")
-    indexed = [_index_adapter_header(p, w) for p, w in zip(adapter_paths, eff_w)]
-    base_sha = indexed[0].base_model_sha256
-    if any(a.base_model_sha256 != base_sha for a in indexed[1:]) or len({a.adapter_sha256 for a in indexed}) != len(indexed):
-        raise MergeConfigError("base_model_sha256 mismatch or duplicate adapter_sha256")
-    indexed.sort(key=lambda a: a.adapter_sha256)
-    sorted_w, target_rank, all_layers = [a.weight for a in indexed], (out_rank if out_rank is not None else max(a.rank for a in indexed)), sorted({l for a in indexed for l in a.layer_descs})
-    if target_rank < 1 or not all_layers:
-        raise MergeConfigError("invalid out_rank or empty adapter layers")
-    quant_meta: dict[str, Any] | None = None
-    if output_kind == "merged-model":
-        outputs, lreps, quant_meta = _stream_merged_model(indexed, sorted_w, all_layers, out_dir, base_sha=base_sha, method=method, density=density, drop_rate=drop_rate, merge_lambda=merge_lambda, merge_seed_hex=merge_seed_hex, base_gguf_path=base_gguf_path, base_safetensors_path=base_safetensors_path, allow_dequant_merge=allow_dequant_merge, quantize_type=quantize_type, llama_quantize_bin=llama_quantize_bin, quantize_timeout_sec=quantize_timeout_sec)
-        summary_alg, global_energy = "none_full_rank", 1.0
-    else:
-        out_st, lreps, le_list, ret_list, used_algs, projs = {}, [], [], [], set(), set()
-        for lname in all_layers:
-            fa = next(a for a in indexed if lname in a.layer_descs); da0, db0 = fa.layer_descs[lname]
-            d_out, d_in = (int(db0["shape"][0]), int(da0["shape"][1])) if fa.kind == "safetensors" else (int(db0["dims"][1]), int(da0["dims"][0]))
-            merged = _compute_layer_delta_np(indexed, sorted_w, lname, d_out, d_in, method=method, density=density, drop_rate=drop_rate, merge_lambda=merge_lambda, merge_seed_hex=merge_seed_hex)
-            m_abs = float(np.max(np.abs(merged))) if merged.size else 0.0
-            le = (m_abs * m_abs) * _kbn_frobenius_sq_f64(merged, divisor=m_abs) if m_abs > 0.0 else 0.0
-            b_t, a_t, rep = refactor_delta_to_lora_f64(merged, out_rank=target_rank, min_energy=min_energy, merge_seed_hex=merge_seed_hex, layer_name=lname, svd_mode=svd_mode); del merged
-            lreps.append(rep); le_list.append(le); ret_list.append(le * float(rep["retained_frobenius_energy_sq"]))
-            if rep["svd_algorithm"] != "zero_norm_skip":
-                used_algs.add(str(rep["svd_algorithm"]))
-            pa, pb = gguf_to_peft_lora_name(f"{lname}.lora_a"), gguf_to_peft_lora_name(f"{lname}.lora_b")
-            out_st[pa], out_st[pb] = a_t, b_t; projs.add(pa.split(".")[-3])
-        out_dir.mkdir(parents=True, exist_ok=True)
-        st_b = write_safetensors(out_st, metadata={"format": "pt", "license": "Apache-2.0", "base_model_sha256": base_sha, "merge_method": method})
-        cfg_b = (json.dumps({"peft_type": "LORA", "r": target_rank, "lora_alpha": float(target_rank), "use_rslora": False, "target_modules": sorted(projs), "bias": "none", "base_model_sha256": base_sha}, indent=2, sort_keys=True) + "\n").encode("utf-8")
-        atomic_write_bytes(out_dir / "adapter_model.safetensors", st_b); atomic_write_bytes(out_dir / "adapter_config.json", cfg_b)
-        export_lora_to_gguf(out_dir, out_dir / "model.gguf", base_gguf_path=base_gguf_path, base_model_sha256=base_sha)
-        outputs = {fn: file_digests(raw) for fn, raw in (("adapter_model.safetensors", st_b), ("adapter_config.json", cfg_b), ("model.gguf", read_regular_nofollow(out_dir / "model.gguf")))}
-        summary_alg = "hmt_randomized_f64_q2_p16" if "hmt_randomized_f64_q2_p16" in used_algs else "lapack_dgesdd_f64"
-        g_den = kbn_sum(le_list); global_energy = 1.0 if g_den == 0.0 else min(1.0, kbn_sum(ret_list) / g_den)
-    receipt: dict[str, Any] = {"schema": "common-knowledge.merge.v1", "method": method, "output_kind": output_kind, "base_model_sha256": base_sha, "sorted_adapters": [{"adapter_sha256": a.adapter_sha256, "weight": a.weight, "scaling_mode": "rslora" if a.use_rslora else "standard", "rank": a.rank, "alpha": a.alpha} for a in indexed], "density": float(density), "drop_rate": float(drop_rate), "lambda": float(merge_lambda), "merge_seed_hex": merge_seed_hex, "out_rank": int(target_rank), "min_energy_threshold": float(min_energy), "svd_algorithm": summary_alg, "global_retained_frobenius_energy_sq": global_energy, "layers": lreps, "outputs": outputs}
-    if quant_meta is not None:
-        receipt.update(quant_meta)
-    validate_merge_manifest(receipt)
-    atomic_write_bytes(out_dir / "merge_manifest.json", (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"))
-    return receipt
+    indexed: list[AdapterIndex] = []
+    try:
+        for p, w in zip(adapter_paths, eff_w):
+            indexed.append(_index_adapter_header(p, w))
+        base_sha = indexed[0].base_model_sha256
+        if any(a.base_model_sha256 != base_sha for a in indexed[1:]) or len({a.adapter_sha256 for a in indexed}) != len(indexed):
+            raise MergeConfigError("base_model_sha256 mismatch or duplicate adapter_sha256")
+        indexed.sort(key=lambda a: a.adapter_sha256)
+        sorted_w, target_rank, all_layers = [a.weight for a in indexed], (out_rank if out_rank is not None else max(a.rank for a in indexed)), sorted({l for a in indexed for l in a.layer_descs})
+        if target_rank < 1 or not all_layers:
+            raise MergeConfigError("invalid out_rank or empty adapter layers")
+
+        def _verify_adapters() -> None:
+            for ad in indexed:
+                if ad.fd >= 0 and ad.st0 is not None:
+                    verify_pinned_fd(ad.fd, ad.st0, path=ad.tensor_file, expected_sha256=ad.file_sha256, check_hardlink=True, label=f"adapter {ad.tensor_file.name}")
+
+        quant_meta: dict[str, Any] | None = None
+        if output_kind == "merged-model":
+            outputs, lreps, quant_meta = _stream_merged_model(indexed, sorted_w, all_layers, out_dir, base_sha=base_sha, method=method, density=density, drop_rate=drop_rate, merge_lambda=merge_lambda, merge_seed_hex=merge_seed_hex, base_gguf_path=base_gguf_path, base_safetensors_path=base_safetensors_path, allow_dequant_merge=allow_dequant_merge, quantize_type=quantize_type, llama_quantize_bin=llama_quantize_bin, quantize_timeout_sec=quantize_timeout_sec)
+            summary_alg, global_energy = "none_full_rank", 1.0
+        else:
+            out_st, lreps, le_list, ret_list, used_algs, projs = {}, [], [], [], set(), set()
+            for lname in all_layers:
+                fa = next(a for a in indexed if lname in a.layer_descs); da0, db0 = fa.layer_descs[lname]
+                d_out, d_in = (int(db0["shape"][0]), int(da0["shape"][1])) if fa.kind == "safetensors" else (int(db0["dims"][1]), int(da0["dims"][0]))
+                merged = _compute_layer_delta_np(indexed, sorted_w, lname, d_out, d_in, method=method, density=density, drop_rate=drop_rate, merge_lambda=merge_lambda, merge_seed_hex=merge_seed_hex)
+                m_abs = float(np.max(np.abs(merged))) if merged.size else 0.0
+                le = (m_abs * m_abs) * _kbn_frobenius_sq_f64(merged, divisor=m_abs) if m_abs > 0.0 else 0.0
+                b_t, a_t, rep = refactor_delta_to_lora_f64(merged, out_rank=target_rank, min_energy=min_energy, merge_seed_hex=merge_seed_hex, layer_name=lname, svd_mode=svd_mode); del merged
+                lreps.append(rep); le_list.append(le); ret_list.append(le * float(rep["retained_frobenius_energy_sq"]))
+                if rep["svd_algorithm"] != "zero_norm_skip":
+                    used_algs.add(str(rep["svd_algorithm"]))
+                pa, pb = gguf_to_peft_lora_name(f"{lname}.lora_a"), gguf_to_peft_lora_name(f"{lname}.lora_b")
+                out_st[pa], out_st[pb] = a_t, b_t; projs.add(pa.split(".")[-3])
+            _verify_adapters()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            st_b = write_safetensors(out_st, metadata={"format": "pt", "license": "Apache-2.0", "base_model_sha256": base_sha, "merge_method": method})
+            cfg_b = (json.dumps({"peft_type": "LORA", "r": target_rank, "lora_alpha": float(target_rank), "use_rslora": False, "target_modules": sorted(projs), "bias": "none", "base_model_sha256": base_sha}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            atomic_write_bytes(out_dir / "adapter_model.safetensors", st_b, no_clobber=True, pre_publish_check=_verify_adapters)
+            atomic_write_bytes(out_dir / "adapter_config.json", cfg_b, no_clobber=True, pre_publish_check=_verify_adapters)
+            export_lora_to_gguf(out_dir, out_dir / "model.gguf", base_gguf_path=base_gguf_path, base_model_sha256=base_sha)
+            outputs = {fn: file_digests(raw) for fn, raw in (("adapter_model.safetensors", st_b), ("adapter_config.json", cfg_b), ("model.gguf", read_regular_nofollow(out_dir / "model.gguf")))}
+            summary_alg = "hmt_randomized_f64_q2_p16" if "hmt_randomized_f64_q2_p16" in used_algs else "lapack_dgesdd_f64"
+            g_den = kbn_sum(le_list); global_energy = 1.0 if g_den == 0.0 else min(1.0, kbn_sum(ret_list) / g_den)
+        receipt: dict[str, Any] = {"schema": "common-knowledge.merge.v1", "method": method, "output_kind": output_kind, "base_model_sha256": base_sha, "sorted_adapters": [{"adapter_sha256": a.adapter_sha256, "weight": a.weight, "scaling_mode": "rslora" if a.use_rslora else "standard", "rank": a.rank, "alpha": a.alpha} for a in indexed], "density": float(density), "drop_rate": float(drop_rate), "lambda": float(merge_lambda), "merge_seed_hex": merge_seed_hex, "out_rank": int(target_rank), "min_energy_threshold": float(min_energy), "svd_algorithm": summary_alg, "global_retained_frobenius_energy_sq": global_energy, "layers": lreps, "outputs": outputs}
+        if quant_meta is not None:
+            receipt.update(quant_meta)
+        validate_merge_manifest(receipt)
+        atomic_write_bytes(out_dir / "merge_manifest.json", (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"), no_clobber=True, pre_publish_check=_verify_adapters)
+        return receipt
+    finally:
+        for a in indexed:
+            a.close()

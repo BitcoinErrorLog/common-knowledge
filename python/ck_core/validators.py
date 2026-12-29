@@ -567,7 +567,6 @@ def _validate_gguf_core(
         kv[key] = _read_gguf_value(reader, vtype)
         if collect_header:
             kv_sha256[key] = reader.end_kv_hash()
-    reader.bound = total_size
 
     arch = kv.get("general.architecture")
     if kv_types.get("general.architecture") != 8 or not isinstance(arch, str) or not arch:
@@ -674,6 +673,7 @@ def _validate_gguf_core(
     if (weight_2d_total > 0 or (tensor_count > 0 and primary_ggml not in _GGUF_UNQUANT_TYPES)) and weight_2d_primary == 0:
         raise ArtifactValidationError(f"GGUF file_type={file_type} requires at least one primary ggml_type={primary_ggml} core weight tensor")
 
+    reader.bound = total_size
     header_end = reader.pos
     data_start = ((header_end + alignment - 1) // alignment) * alignment
     if data_start > total_size:
