@@ -26,7 +26,7 @@ git clone https://github.com/BitcoinErrorLog/common-knowledge.git
 cd common-knowledge
 python3 -m venv .venv
 . .venv/bin/activate
-pip install pytest blake3 cryptography jsonschema numpy ijson
+pip install pytest blake3 cryptography jsonschema "numpy>=1.26.0,<2.4" ijson
 ```
 
 ### 2. Verify signed proof manifests via the `ck` CLI

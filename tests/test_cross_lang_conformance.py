@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared cross-language v1 conformance runner consuming tests/conformance/v1_conformance_pack.json."""
 from __future__ import annotations
-import base64, hashlib, json
+import base64, hashlib, importlib.metadata as importlib_metadata, json
 from pathlib import Path
 from typing import Any
 import blake3, pytest
+from ck_core.constants import THIRD_PARTY_CODE_SPDX
 from ck_core.contract_gen import build_schema_registry, make_ecma_validator
 from ck_core.crypto import CryptoContractError, RECORD_SIG_DOMAIN, decode_canonical_ed25519_sig, ed25519_verify_strict, record_canonical_blake3, verify_fetched_public_record, verify_publisher_authorization, z32_decode
 from ck_core.jcs import canonicalize_jcs
 from ck_core.paths import PathContractError, day_bucket, parse_canonical_storage_path, step_bucket, validate_relative_path
-from ck_core.spdx import SpdxError, evaluate_spdx
+from ck_core.spdx import SpdxError, canonicalize_pep503, evaluate_spdx, evaluate_spdx_no_denied_leaves, resolve_python_dist_spdx
 from ck_core.validators import ArtifactValidationError, MAX_SOURCE_FILE_BYTES, validate_gguf_bytes, validate_jinja_template_bytes, validate_safetensors_bytes, validate_tok16_bytes
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACK_PATH = REPO_ROOT / "tests" / "conformance" / "v1_conformance_pack.json"
@@ -90,3 +91,45 @@ def test_adversarial_records_and_binary_artifacts_fail_closed() -> None:
         else:
             with pytest.raises(ArtifactValidationError): _chk(bv, raw)
     with pytest.raises(ArtifactValidationError): validate_jinja_template_bytes(b"a" * (MAX_SOURCE_FILE_BYTES + 1))
+
+
+def test_third_party_spdx_14_and_simulated_numpy_2_6_pep639(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ck_diloco import checkpoint as ckpt_mod
+
+    assert len(THIRD_PARTY_CODE_SPDX) == 14 and "CC0-1.0" in THIRD_PARTY_CODE_SPDX and "Unlicense" in THIRD_PARTY_CODE_SPDX
+    common_schema = json.loads((REPO_ROOT / "schemas" / "v1" / "common-knowledge.common.v1.schema.json").read_text(encoding="utf-8"))
+    project_schema = json.loads((REPO_ROOT / "schemas" / "v1" / "common-knowledge.project.v1.schema.json").read_text(encoding="utf-8"))
+    assert common_schema["$defs"]["ThirdPartyCodeSpdx"]["enum"] == list(THIRD_PARTY_CODE_SPDX)
+    assert project_schema["properties"]["license_policy"]["properties"]["third_party_code_spdx"]["maxItems"] == 14
+
+    np_expr = "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+    assert evaluate_spdx("CC0-1.0", "third_party_code") == "CC0-1.0"
+    assert evaluate_spdx("Unlicense", "third_party_code") == "Unlicense"
+    assert evaluate_spdx_no_denied_leaves(np_expr, "third_party_code")[1] == frozenset({"BSD-3-Clause", "0BSD", "MIT", "Zlib", "CC0-1.0"})
+    for bad in ("MPL-2.0", "BSD-3-Clause OR MPL-2.0"):
+        with pytest.raises(SpdxError):
+            evaluate_spdx_no_denied_leaves(bad, "third_party_code")
+
+    def _mk_dist(sub: str, expr: str) -> importlib_metadata.PathDistribution:
+        base = tmp_path / sub
+        (base / "numpy").mkdir(parents=True, exist_ok=True)
+        (base / "numpy" / "__init__.py").write_text('__version__ = "2.6.0"\n', encoding="utf-8")
+        di = base / "numpy-2.6.0.dist-info"
+        di.mkdir(parents=True, exist_ok=True)
+        (di / "METADATA").write_text(f"Metadata-Version: 2.4\nName: numpy\nVersion: 2.6.0\nLicense-Expression: {expr}\n", encoding="utf-8")
+        (di / "RECORD").write_text("numpy/__init__.py,,\nnumpy-2.6.0.dist-info/METADATA,,\nnumpy-2.6.0.dist-info/RECORD,,\n", encoding="utf-8")
+        return importlib_metadata.PathDistribution(di)
+
+    ok_dist = _mk_dist("ok", np_expr)
+    assert resolve_python_dist_spdx(ok_dist, "numpy") == np_expr
+    real_dist = importlib_metadata.distribution
+    monkeypatch.setattr(ckpt_mod.importlib_metadata, "distribution", lambda n: ok_dist if canonicalize_pep503(n) == "numpy" else real_dist(n))
+    fp_spdx, tp_leaves = ckpt_mod.validate_cyclonedx_sbom_bytes(ckpt_mod._default_cyclonedx_sbom())
+    assert fp_spdx == "Apache-2.0" and "CC0-1.0" in tp_leaves
+
+    bad_dist = _mk_dist("bad", "BSD-3-Clause OR MPL-2.0")
+    with pytest.raises(SpdxError):
+        resolve_python_dist_spdx(bad_dist, "numpy")
+    monkeypatch.setattr(ckpt_mod.importlib_metadata, "distribution", lambda n: bad_dist if canonicalize_pep503(n) == "numpy" else real_dist(n))
+    with pytest.raises(ckpt_mod.CheckpointError):
+        ckpt_mod._default_cyclonedx_sbom()

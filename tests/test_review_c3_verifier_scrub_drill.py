@@ -853,8 +853,23 @@ def test_r2_item8_wheel_packaging_and_launch_serve_template_integrity(tmp_path: 
     res_bytes = (_ires.files("ck_runtime") / "templates" / "qwen3-ck-v1.jinja").read_bytes()
     assert hashlib.sha256(res_bytes).hexdigest() == QWEN3_CK_V1_TEMPLATE_SHA256
 
+    import socket as _sock
     model_p = tmp_path / "qwen3_tpl.gguf"; model_p.write_bytes(_mini_gguf())
-    plan = build_serve_plan(model_path=model_p, ck_home=tmp_path / "ck_home", llama_server_bin=sys.executable)
+    ck_home = tmp_path / "ck_home"
+    with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as _ps:
+        _ps.bind(("127.0.0.1", 0)); free_port = int(_ps.getsockname()[1])
+    with monkeypatch.context() as mp_none:
+        mp_none.setattr(serve, "detect_egress_wrapper", lambda *a, **kw: None)
+        with pytest.raises(ServeSecurityError, match="OS zero-egress wrapper"):
+            build_serve_plan(model_path=model_p, port=free_port, ck_home=ck_home, llama_server_bin=sys.executable)
+    if serve.detect_egress_wrapper(ck_home, ro_bind_paths=[model_p]) is None:
+        mock_wrap = (
+            ("unshare", ["/usr/bin/unshare", "-r", "-n", "-m", "-p", "-f", "--mount-proc", "--"])
+            if sys.platform.startswith("linux")
+            else ("sandbox-exec", ["/usr/bin/sandbox-exec", "-p", serve.MACOS_SANDBOX_PROFILE])
+        )
+        monkeypatch.setattr(serve, "detect_egress_wrapper", lambda *a, **kw: mock_wrap)
+    plan = build_serve_plan(model_path=model_p, port=free_port, ck_home=ck_home, llama_server_bin=sys.executable)
     tpl_path = Path(plan["chat_template_path"])
 
     # R3-6: Stripping all template fields/flags/env from serve plan MUST fail closed unconditionally!

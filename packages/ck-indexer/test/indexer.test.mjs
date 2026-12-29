@@ -123,7 +123,12 @@ test("rejects adversarial JCS, duplicate keys, non-canonical base64url, small-or
   assert.throws(() => domain.reduce(st, putEvt(proj, { rawBytes: projRaw, etag: `"${"A".repeat(43)}="` })), /ETag mismatch/);
   assert.equal(evaluateSpdx("MIT OR CC0-1.0", "dataset_and_base_weights"), "MIT");
   assert.equal(evaluateSpdx("Apache-2.0 WITH LLVM-exception", "third_party_code"), "Apache-2.0 WITH LLVM-exception");
-  for (const [e, c] of [["MPL-2.0", "third_party_code"], ["BUSL-1.1", "third_party_code"], ["CC-BY-NC-4.0", "dataset_and_base_weights"]]) assert.throws(() => evaluateSpdx(e, c));
+  assert.equal(evaluateSpdx("CC0-1.0", "third_party_code"), "CC0-1.0");
+  assert.equal(evaluateSpdx("Unlicense", "third_party_code"), "Unlicense");
+  assert.equal(evaluateSpdx("BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0", "third_party_code"), "((((BSD-3-Clause AND 0BSD) AND MIT) AND Zlib) AND CC0-1.0)");
+  assert.throws(() => evaluateSpdx("CC0-1.0", "third_party_code", "cc0_dedication"));
+  assert.throws(() => evaluateSpdx("CC0-1.0", "dataset_and_base_weights", null));
+  for (const [e, c] of [["MPL-2.0", "third_party_code"], ["BSD-3-Clause AND MPL-2.0", "third_party_code"], ["BUSL-1.1", "third_party_code"], ["CC-BY-NC-4.0", "dataset_and_base_weights"]]) assert.throws(() => evaluateSpdx(e, c));
 });
 
 test("enforces Draft 2020-12 JSON Schema, semantic attestation checks, and singular/plural artifact & locator bans", () => {
@@ -1056,6 +1061,9 @@ test("R2-6b & R3-8: runtime index.mjs and TypeScript index.d.ts export surface a
     assert.equal(Array.isArray(mod[arrName]), true, `${arrName} must be an array at runtime`);
     assert.match(dts, new RegExp(`export const ${arrName}: readonly string\\[\\];`));
   }
+  assert.equal(mod.THIRD_PARTY_CODE_SPDX.length, 14);
+  assert.equal(mod.THIRD_PARTY_CODE_SPDX.includes("CC0-1.0"), true);
+  assert.equal(mod.THIRD_PARTY_CODE_SPDX.includes("Unlicense"), true);
   for (const setName of ["BANNED_LOCATOR_SCHEMES", "PUBLIC_DOMAIN_SPDX", "PUBLIC_DOMAIN_PROVENANCE"]) {
     assert.equal(mod[setName] instanceof Set, true, `${setName} must be a Set at runtime`);
     assert.match(dts, new RegExp(`export const ${setName}: ReadonlySet<string>;`));

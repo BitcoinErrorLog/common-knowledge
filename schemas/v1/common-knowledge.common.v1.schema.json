@@ -124,7 +124,9 @@
         "BSL-1.0",
         "PostgreSQL",
         "PSF-2.0",
-        "curl"
+        "curl",
+        "CC0-1.0",
+        "Unlicense"
       ]
     },
     "DatasetAndBaseWeightsSpdx": {

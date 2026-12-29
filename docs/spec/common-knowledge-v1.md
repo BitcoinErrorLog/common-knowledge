@@ -7,8 +7,7 @@
 **Unified CLI:** `ck` (`ck fit`, `ck lora`, `ck diloco`, `ck parity`, `ck eval-sandbox`, `ck scrub`, `ck merge`)
 **Pubky Namespaces:** `/pub/common-knowledge/v1/` (public manifests) and `/priv/common-knowledge/v1/` (encrypted per-device policy, FSM state, and saved index)
 **Governing Decisions:** [decisions.md](../decisions.md) (`OL0` through `OL21`)
-**Sibling Specifications:** [core-wire-profile-v1.md](core-wire-profile-v1.md), [pubky-pkarr-architecture-grounding.md](pubky-pkarr-architecture-grounding.md), [common-knowledge-runtime-p2p.md](common-knowledge-runtime-p2p.md), [phase-0-harnesses.md](phase-0-harnesses.md), [ck-nexus-proposal-review.md](ck-nexus-proposal-review.md), [project-context.md](../project-context.md), [common-knowledge-phase-0.plan.md](../../plans/common-knowledge-phase-0.plan.md)
-**Export Note (`V1-P3-04`):** Exported from the Common Knowledge Phase 0 design archive with all internal cross-links rewritten to verified repository-relative paths.
+**Sibling Specifications:** [core-wire-profile-v1.md](core-wire-profile-v1.md), [pubky-pkarr-architecture-grounding.md](pubky-pkarr-architecture-grounding.md), [common-knowledge-runtime-p2p.md](common-knowledge-runtime-p2p.md), [phase-0-harnesses.md](phase-0-harnesses.md), [project-context.md](../project-context.md), [common-knowledge-phase-0.plan.md](../../plans/common-knowledge-phase-0.plan.md)
 **Historical Note (`OL2`):** Formerly named Mixup during early Phase 0 drafting; all normative paths, schemas, and signatures in v1 use `common-knowledge` exclusively.
 
 ---
@@ -19,7 +18,7 @@ Common Knowledge is Synonym's 100 percent permissive open-source Independent Int
 
 ### 0.1 Hard Protocol Invariants
 
-1. **Three-Ring 100 Percent Permissive Open-Source Boundary (`OL0`, `OL4`, `OL9`):** Every artifact is governed by machine-enforced per-category SPDX allowlists (Section 3.1): Ring 1 first-party code and weights (`Apache-2.0`), Ring 2A consumed third-party code (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `Unicode-3.0`, `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl`), Ring 2B datasets and base weights (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `0BSD`, `Unlicense`, `CC0-1.0`, `PDM-1.0`, `CC-BY-3.0`, `CC-BY-4.0`, `ODC-By-1.0`, `CDLA-Permissive-2.0` plus mandatory `public_domain_provenance` codes), and Ring 3 out-of-tree optional hardware acceleration plugins (`common-knowledge-accel-*`). There is no `research-nc` tier: `MPL-2.0`, `GPL-*`, `LGPL-*`, `AGPL-*`, `SSPL-*`, `EPL-*`, `CDDL-*`, `BUSL-*` (explicitly never `BSL-*`), `CC-BY-NC-*`, `CC-BY-SA-*`, `CC-BY-ND-*`, `ODbL-*`, `UNLICENSED`, and proprietary licenses fail schema and client validation outright.
+1. **Three-Ring 100 Percent Permissive Open-Source Boundary (`OL0`, `OL4`, `OL9`):** Every artifact is governed by machine-enforced per-category SPDX allowlists (Section 3.1): Ring 1 first-party code and weights (`Apache-2.0`), Ring 2A consumed third-party code (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `Unicode-3.0`, `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl`, `CC0-1.0`, `Unlicense`), Ring 2B datasets and base weights (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `0BSD`, `Unlicense`, `CC0-1.0`, `PDM-1.0`, `CC-BY-3.0`, `CC-BY-4.0`, `ODC-By-1.0`, `CDLA-Permissive-2.0` plus mandatory `public_domain_provenance` codes), and Ring 3 out-of-tree optional hardware acceleration plugins (`common-knowledge-accel-*`). There is no `research-nc` tier: `MPL-2.0`, `GPL-*`, `LGPL-*`, `AGPL-*`, `SSPL-*`, `EPL-*`, `CDDL-*`, `BUSL-*` (explicitly never `BSL-*`), `CC-BY-NC-*`, `CC-BY-SA-*`, `CC-BY-ND-*`, `ODbL-*`, `UNLICENSED`, and proprietary licenses fail schema and client validation outright.
 2. **Zero `pickle` and Strictly Validated Artifact Formats:** Python `pickle`, unsafe `torch.load`, `.pkl`, `.pickle`, `.pt`, `.pth`, `.bin`, `.tar`, `.gz`, `.zip`, `.whl`, and archive polyglots are banned everywhere. Only structurally validated `.safetensors`, `.gguf`, `.json`, `.jsonl`, `.parquet`, `.tok16` (`uint16_le` token shards), and unpacked UTF-8 text roles (`source_file`, `license_text`, `attribution_notice`, `sbom_cyclonedx`, `retrieval_index`, `selection_report`) with pinned SHA-256, BLAKE3, and per-file BEP 52 `pieces_root` digests are allowed.
 3. **BitTorrent v2 (`BEP 52`) plus HTTPS (`BEP 19`) Canonical Locators (`OL1`, `OL5`):** Bulk artifact transfer mandates BitTorrent v2 (`btih-v2` / `btmh` over Mainline DHT `btih_v2[0..20]`) paired with interchangeable `https` `BEP 19` web-seed and HTTP Range mirrors. Common Knowledge v1 has zero Tether/QVAC dependency and zero Holepunch/Hypercore (`pear://`, `hyperdrive`, `hyperblob`) requirement.
 4. **Offline-Verifiable Authorized Credible Exit (`OL3`, `OL6`, `V1-P0-01`):** Every `/pub/common-knowledge/v1/` record embeds an Ed25519 signature over RFC 8785 JCS and its canonical storage path (`b"common-knowledge-record-v1\x00"`), and checkpoints and releases require strict publisher authorization (`ExperimentRecord.coordinator_pubkey` or a valid non-expired `PublisherDelegation` cert). Credible-exit bundles are self-contained, shipping model/optimizer/residual/cursor/RNG states together with unpacked source code, CycloneDX 1.6 SBOM, `LICENSE`, `NOTICE`, `ATTRIBUTIONS.jsonl`, and `records_bundle.jsonl`.
@@ -170,7 +169,7 @@ All Common Knowledge schemas, CI gates, and verifiers enforce one unified three-
 | Ring / Category | Machine-Enforced SPDX Allowlist | Mandatory Provenance / Packaging Rules |
 | --- | --- | --- |
 | **Ring 1 (`first_party_code_and_weights_spdx`)** | `Apache-2.0` | All first-party code, specs, schemas, CLIs (`BitcoinErrorLog/common-knowledge`), and trained model weights/adapters carry `SPDX-License-Identifier: Apache-2.0`. Zero non-`Apache-2.0` vendored source in core packages. |
-| **Ring 2A (`third_party_code_spdx`)** | `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `Unicode-3.0`, `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl` | Consumed open-source runtime/build/bundled dependencies linked via lockfile + **CycloneDX 1.6 JSON SBOM** (`sbom_blake3`) + `THIRD_PARTY_NOTICES`. Boost `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, and `curl` are explicitly allowed (`OL9`). |
+| **Ring 2A (`third_party_code_spdx`)** | `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `Unicode-3.0`, `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl`, `CC0-1.0`, `Unlicense` | Consumed open-source runtime/build/bundled dependencies linked via lockfile + **CycloneDX 1.6 JSON SBOM** (`sbom_blake3`) + `THIRD_PARTY_NOTICES`. Boost `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl`, `CC0-1.0`, and `Unlicense` are explicitly allowed (`OL9`). |
 | **Ring 2B (`dataset_and_base_weights_spdx`)** | `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `0BSD`, `Unlicense`, `CC0-1.0`, `PDM-1.0`, `CC-BY-3.0`, `CC-BY-4.0`, `ODC-By-1.0`, `CDLA-Permissive-2.0` | Affirmative per-document provenance required (`affirmative_per_doc_verified: true`). Public-domain sources (`CC0-1.0`, `PDM-1.0`, `Unlicense`) MUST set `public_domain_provenance` (`us_gov_work`, `copyright_expired`, `cc0_dedication`, or `pdm_1_0`). Attribution licenses (`CC-BY-3.0`, `CC-BY-4.0`, `ODC-By-1.0`) MUST ship per-document `ATTRIBUTIONS.jsonl` and `copyright_notice`. |
 | **Ring 3 (`common-knowledge-accel-*` Plugin Boundary)** | Out-of-tree dynamic runtime plugin outside `BitcoinErrorLog/common-knowledge` | Default lockfiles, containers, SBOMs, and Credible-Exit bundles remain 100 percent pure permissive open source (CPU, Metal, Vulkan, open `llama.cpp`) with zero `nvidia-*` CUDA/NVML wheels or proprietary blobs. Optional host vendor GPU bridges live solely in separate out-of-tree `common-knowledge-accel-*` packages. |
 
@@ -380,7 +379,9 @@ All Common Knowledge v1 public, metadata-torrent, and private records use JSON S
         "BSL-1.0",
         "PostgreSQL",
         "PSF-2.0",
-        "curl"
+        "curl",
+        "CC0-1.0",
+        "Unlicense"
       ]
     },
     "DatasetAndBaseWeightsSpdx": {
@@ -1187,7 +1188,7 @@ All Common Knowledge v1 public, metadata-torrent, and private records use JSON S
         "third_party_code_spdx": {
           "type": "array",
           "minItems": 1,
-          "maxItems": 12,
+          "maxItems": 14,
           "uniqueItems": true,
           "items": {
             "$ref": "common-knowledge.common.v1.schema.json#/$defs/ThirdPartyCodeSpdx"

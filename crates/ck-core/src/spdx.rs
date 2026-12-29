@@ -23,6 +23,8 @@ pub const THIRD_PARTY_CODE_SPDX: &[&str] = &[
     "PostgreSQL",
     "PSF-2.0",
     "curl",
+    "CC0-1.0",
+    "Unlicense",
 ];
 pub const DATASET_AND_BASE_WEIGHTS_SPDX: &[&str] = &[
     "Apache-2.0",
@@ -402,6 +404,43 @@ pub fn validate_spdx_expression(
     evaluate_spdx(expr, category, None)
 }
 
+fn ast_has_denied_leaf(expr: &Expr) -> bool {
+    match expr {
+        Expr::Simple { license, .. } => is_hard_denied(license),
+        Expr::And(l, r) | Expr::Or(l, r) => ast_has_denied_leaf(l) || ast_has_denied_leaf(r),
+    }
+}
+
+fn ast_allowlisted_leaves(expr: &Expr, cat: LicenseCategory, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Simple { license, .. } => {
+            if cat.allowlist().contains(&license.as_str()) {
+                out.insert(license.clone());
+            }
+        }
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            ast_allowlisted_leaves(l, cat, out);
+            ast_allowlisted_leaves(r, cat, out);
+        }
+    }
+}
+
+pub fn evaluate_spdx_no_denied_leaves(
+    expr: &str,
+    category: LicenseCategory,
+) -> Result<(String, HashSet<String>), SpdxError> {
+    let parsed = Parser::parse(tokenize(expr)?)?;
+    if ast_has_denied_leaf(&parsed) {
+        return Err(SpdxError::new(format!(
+            "SPDX expression '{expr}' contains a hard-denied license leaf"
+        )));
+    }
+    let (chosen, _) = evaluate_spdx_with_leaves(expr, category, None)?;
+    let mut leaves = HashSet::new();
+    ast_allowlisted_leaves(&parsed, category, &mut leaves);
+    Ok((chosen, leaves))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,8 +458,23 @@ mod tests {
                 DATASET_AND_BASE_WEIGHTS_SPDX.len(),
                 PUBLIC_DOMAIN_PROVENANCE.len()
             ),
-            (1, 12, 12, 4)
+            (1, 14, 12, 4)
         );
+        assert_eq!(evaluate_spdx("CC0-1.0", tp, None).unwrap(), "CC0-1.0");
+        assert_eq!(evaluate_spdx("Unlicense", tp, None).unwrap(), "Unlicense");
+        assert!(evaluate_spdx(
+            "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
+            tp,
+            None
+        )
+        .is_ok());
+        assert!(evaluate_spdx_no_denied_leaves(
+            "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
+            tp
+        )
+        .is_ok());
+        assert!(evaluate_spdx_no_denied_leaves("BSD-3-Clause OR MPL-2.0", tp).is_err());
+        assert!(evaluate_spdx_no_denied_leaves("MPL-2.0", tp).is_err());
         assert_eq!(evaluate_spdx("MIT OR CC0-1.0", ds, None).unwrap(), "MIT");
         assert_eq!(evaluate_spdx("CC0-1.0 OR MIT", ds, None).unwrap(), "MIT");
         assert_eq!(
@@ -432,8 +486,10 @@ mod tests {
             ("GPL-3.0-only OR CC0-1.0", ds, None),
             ("CC0-1.0", ds, Some("pdm_1_0")),
             ("PDM-1.0", ds, Some("cc0_dedication")),
+            ("CC0-1.0", tp, Some("cc0_dedication")),
             ("CC0-1.0 WITH LLVM-exception", ds, Some("cc0_dedication")),
             ("MIT\u{00a0}OR\u{00a0}GPL-3.0-only", tp, None),
+            ("BSD-3-Clause AND MPL-2.0", tp, None),
         ] {
             assert!(evaluate_spdx(expr, cat, prov).is_err());
         }

@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
-import base64, hashlib, json, os, re, shutil, struct, subprocess, zipfile
+import base64, hashlib, importlib.metadata as importlib_metadata, json, os, re, shutil, struct, subprocess, zipfile
 from pathlib import Path
 
 import pytest
 
+import ci.check_purity as check_purity_mod
 from ci.binary_scan import parse_macho_dependencies, parse_pe_dependencies, scan_binary_artifact
 from ci.check_purity import (
     check_banned_artifact_files, check_lockfiles_and_node, check_ring1_headers,
@@ -17,9 +18,36 @@ from ci.check_purity import (
 )
 from ck_core.cli import main as ck_cli_main
 from ck_core.constants import DATASET_AND_BASE_WEIGHTS_SPDX, PUBLIC_DOMAIN_PROVENANCE, THIRD_PARTY_CODE_SPDX
-from ck_core.spdx import SpdxError, canonicalize_pep503, evaluate_spdx
+from ck_core.spdx import SpdxError, canonicalize_pep503, evaluate_spdx, evaluate_spdx_no_denied_leaves, resolve_python_dist_spdx
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _require_node_or_skip() -> str:
+    if (node_bin := shutil.which("node")) is not None:
+        return node_bin
+    msg = "'node' binary not found on PATH; install Node 22+ to run Node check-spdx.mjs parity (set CK_CI_STRICT=1 to fail closed)"
+    if os.environ.get("CK_CI_STRICT") == "1":
+        pytest.fail(msg)
+    pytest.skip(msg)
+
+
+def _make_simulated_pep639_dist(root: Path, name: str, version: str, license_expr: str) -> importlib_metadata.PathDistribution:
+    pkg_dir = root / name.replace("-", "_")
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    init_file = pkg_dir / "__init__.py"
+    init_file.write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    dist_info = root / f"{name.replace('-', '_')}-{version}.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\nLicense-Expression: {license_expr}\n",
+        encoding="utf-8",
+    )
+    (dist_info / "RECORD").write_text(
+        f"{name.replace('-', '_')}/__init__.py,,\n{dist_info.name}/METADATA,,\n{dist_info.name}/RECORD,,\n",
+        encoding="utf-8",
+    )
+    return importlib_metadata.PathDistribution(dist_info)
 
 
 def _synth_macho64(dylib_path: bytes, fat: bool = False) -> bytes:
@@ -44,29 +72,109 @@ def _synth_pe64(dll_name: bytes, extra_utf16: bytes = b"") -> bytes:
 
 def test_a8_selected_branch_spdx_provenance_and_cli_parity() -> None:
     ds, tp = "dataset_and_base_weights", "third_party_code"
-    assert (len(THIRD_PARTY_CODE_SPDX), len(DATASET_AND_BASE_WEIGHTS_SPDX), len(PUBLIC_DOMAIN_PROVENANCE)) == (12, 12, 4)
+    assert (len(THIRD_PARTY_CODE_SPDX), len(DATASET_AND_BASE_WEIGHTS_SPDX), len(PUBLIC_DOMAIN_PROVENANCE)) == (14, 12, 4)
+    assert "CC0-1.0" in THIRD_PARTY_CODE_SPDX and "Unlicense" in THIRD_PARTY_CODE_SPDX
     for expr, cat, prov, exp in (
         ("MIT OR CC0-1.0", ds, None, "MIT"), ("CC0-1.0 OR MIT", ds, None, "MIT"),
         ("(CC0-1.0 OR Apache-2.0) AND MIT", ds, None, "(Apache-2.0 AND MIT)"),
         ("GPL-3.0-only OR CC0-1.0", ds, "cc0_dedication", "CC0-1.0"),
         ("Apache-2.0 WITH LLVM-exception", tp, None, "Apache-2.0 WITH LLVM-exception"), ("BSL-1.0", tp, None, "BSL-1.0"),
+        ("CC0-1.0", tp, None, "CC0-1.0"), ("Unlicense", tp, None, "Unlicense"),
+        ("BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0", tp, None, "((((BSD-3-Clause AND 0BSD) AND MIT) AND Zlib) AND CC0-1.0)"),
     ):
         assert evaluate_spdx(expr, cat, prov) == exp
+    assert evaluate_spdx_no_denied_leaves("BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0", tp)[1] == frozenset({"BSD-3-Clause", "0BSD", "MIT", "Zlib", "CC0-1.0"})
+    for bad_nd in ("MPL-2.0", "BSD-3-Clause OR MPL-2.0", "BSD-3-Clause AND MPL-2.0"):
+        with pytest.raises(SpdxError):
+            evaluate_spdx_no_denied_leaves(bad_nd, tp)
     for bad in (
         ("GPL-3.0-only OR CC0-1.0", ds, None), ("CC0-1.0 AND MIT", ds, None), ("CC0-1.0", ds, "pdm_1_0"),
         ("PDM-1.0", ds, "cc0_dedication"), ("Apache-2.0", ds, "cc0_dedication"), ("CC0-1.0", tp, "cc0_dedication"),
         ("CC0-1.0 WITH LLVM-exception", ds, "cc0_dedication"), ("MIT\u00a0OR\u00a0GPL-3.0-only", tp, None),
         ("(" * 33 + "MIT" + ")" * 33, tp, None), ("BUSL-1.1", tp, None), ("MPL-2.0", tp, None),
+        ("BSD-3-Clause AND MPL-2.0", tp, None),
     ):
         with pytest.raises(SpdxError):
             evaluate_spdx(*bad)
     assert validate_dataset_record_licenses(["CC0-1.0", "Apache-2.0"], "cc0_dedication") == []
     assert validate_dataset_record_licenses(["Apache-2.0"], "cc0_dedication")
+    assert ck_cli_main(["spdx-check", "CC0-1.0", "--category", tp]) == 0
+    assert ck_cli_main(["spdx-check", "Unlicense", "--category", tp]) == 0
     assert ck_cli_main(["spdx-check", "CC0-1.0", "--category", ds]) == 2
     assert ck_cli_main(["spdx-check", "CC0-1.0", "--category", ds, "--provenance", "cc0_dedication"]) == 0
-    if shutil.which("cargo"):
-        assert subprocess.run(["cargo", "run", "-q", "--locked", "--", "spdx-check", "CC0-1.0", "--category", ds], cwd=REPO_ROOT, capture_output=True).returncode != 0
-        assert subprocess.run(["cargo", "run", "-q", "--locked", "--", "spdx-check", "CC0-1.0", "--category", ds, "--provenance", "cc0_dedication"], cwd=REPO_ROOT, capture_output=True).returncode == 0
+
+
+def test_a8_rust_ck_core_spdx_cli_parity() -> None:
+    ds, tp = "dataset_and_base_weights", "third_party_code"
+    tdir = Path(os.environ.get("CARGO_TARGET_DIR", str(REPO_ROOT / "target")))
+    ck_core_bin = next((c for sub in ("debug", "release") if (c := tdir / sub / "ck-core").is_file()), None)
+    if ck_core_bin is not None:
+        base_cmd = [str(ck_core_bin)]
+    elif os.environ.get("CK_CI_STRICT") == "1":
+        if shutil.which("cargo") is None:
+            pytest.fail("CK_CI_STRICT=1 set but neither built ck-core binary nor 'cargo' is available")
+        base_cmd = ["cargo", "run", "-q", "--locked", "--"]
+    else:
+        pytest.skip(f"Rust binary 'ck-core' not built under {tdir}; run 'cargo build --workspace --locked' (set CK_CI_STRICT=1 to fail closed)")
+    assert subprocess.run([*base_cmd, "spdx-check", "CC0-1.0", "--category", tp], cwd=REPO_ROOT, capture_output=True).returncode == 0
+    assert subprocess.run([*base_cmd, "spdx-check", "Unlicense", "--category", tp], cwd=REPO_ROOT, capture_output=True).returncode == 0
+    assert subprocess.run([*base_cmd, "spdx-check", "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0", "--category", tp], cwd=REPO_ROOT, capture_output=True).returncode == 0
+    assert subprocess.run([*base_cmd, "spdx-check", "MPL-2.0", "--category", tp], cwd=REPO_ROOT, capture_output=True).returncode != 0
+    assert subprocess.run([*base_cmd, "spdx-check", "CC0-1.0", "--category", ds], cwd=REPO_ROOT, capture_output=True).returncode != 0
+    assert subprocess.run([*base_cmd, "spdx-check", "CC0-1.0", "--category", ds, "--provenance", "cc0_dedication"], cwd=REPO_ROOT, capture_output=True).returncode == 0
+
+
+def test_numpy_2_6_pep639_cc0_passes_purity_and_checkpoint_sbom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulated numpy 2.6 PEP 639 Metadata-Version 2.4 with CC0-1.0 passes purity and checkpoint SBOM; MPL-2.0 fails closed."""
+    from ck_diloco import checkpoint as ckpt_mod
+
+    np_expr = "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+    sim_numpy = _make_simulated_pep639_dist(tmp_path / "site_ok", "numpy", "2.6.0", np_expr)
+    assert resolve_python_dist_spdx(sim_numpy, "numpy") == np_expr
+
+    mini_repo = tmp_path / "mini_repo"
+    mini_repo.mkdir()
+    (mini_repo / "pyproject.toml").write_text('[project]\nname = "ck-demo"\nversion = "0.1.0"\nlicense = "Apache-2.0"\ndependencies = ["numpy>=2.6.0"]\n', encoding="utf-8")
+    real_dist_fn = importlib_metadata.distribution
+    monkeypatch.setattr(
+        check_purity_mod.importlib_metadata,
+        "distribution",
+        lambda name: sim_numpy if canonicalize_pep503(name) == "numpy" else real_dist_fn(name),
+    )
+    comps, errs, _ = check_purity_mod._collect_python_components(mini_repo, {}, static_only=False)
+    assert errs == [] and len(comps) == 1
+    assert comps[0]["name"] == "numpy" and comps[0]["version"] == "2.6.0"
+    assert comps[0]["licenses"] == [{"expression": np_expr}]
+    assert validate_cyclonedx_sbom(generate_cyclonedx_sbom(comps)) == []
+
+    monkeypatch.setattr(
+        ckpt_mod.importlib_metadata,
+        "distribution",
+        lambda name: sim_numpy if canonicalize_pep503(name) == "numpy" else real_dist_fn(name),
+    )
+    sbom_bytes = ckpt_mod._default_cyclonedx_sbom()
+    fp_spdx, tp_leaves = ckpt_mod.validate_cyclonedx_sbom_bytes(sbom_bytes)
+    assert fp_spdx == "Apache-2.0"
+    assert {"BSD-3-Clause", "0BSD", "MIT", "Zlib", "CC0-1.0"}.issubset(set(tp_leaves))
+
+    for bad_idx, bad_expr in enumerate(("MPL-2.0", "BSD-3-Clause OR MPL-2.0")):
+        bad_numpy = _make_simulated_pep639_dist(tmp_path / f"site_bad_{bad_idx}", "numpy", "2.6.0", bad_expr)
+        with pytest.raises(SpdxError):
+            resolve_python_dist_spdx(bad_numpy, "numpy")
+        monkeypatch.setattr(
+            check_purity_mod.importlib_metadata,
+            "distribution",
+            lambda name, _d=bad_numpy: _d if canonicalize_pep503(name) == "numpy" else real_dist_fn(name),
+        )
+        _, bad_errs, _ = check_purity_mod._collect_python_components(mini_repo, {}, static_only=False)
+        assert bad_errs, f"purity must reject {bad_expr}"
+        monkeypatch.setattr(
+            ckpt_mod.importlib_metadata,
+            "distribution",
+            lambda name, _d=bad_numpy: _d if canonicalize_pep503(name) == "numpy" else real_dist_fn(name),
+        )
+        with pytest.raises(ckpt_mod.CheckpointError):
+            ckpt_mod._default_cyclonedx_sbom()
 
 
 def test_a1_a2_python_ast_bypasses_blocked() -> None:
@@ -301,8 +409,7 @@ def test_pnpm_adversarial_yaml_probes_fail_closed_in_python_and_node(tmp_path: P
 
     _, py_errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
     assert py_errs, f"Python check_purity bypassed on {probe_name}"
-    node_bin = shutil.which("node")
-    assert node_bin is not None
+    node_bin = _require_node_or_skip()
     env = {**os.environ, "CK_SPDX_REPO_ROOT": str(tmp_path), "CK_SPDX_SITE_ROOT": str(site_dir)}
     proc = subprocess.run([node_bin, str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode != 0, f"Node check-spdx.mjs bypassed on {probe_name}"
@@ -356,8 +463,9 @@ def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path)
     otxt = "\n".join(opt_fail)
     for needle in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/same-host", "@scope/uncovered", "@scope/no-sri", "@scope/bad-hash", "@scope/gpl-aix"):
         assert needle in otxt
+    node_bin = _require_node_or_skip()
     env = {**os.environ, "CK_SPDX_REPO_ROOT": str(tmp_path), "CK_SPDX_SITE_ROOT": str(site_dir)}
-    proc = subprocess.run([shutil.which("node"), str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run([node_bin, str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode != 0 and all(n in proc.stderr for n in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/same-host", "@scope/uncovered", "@scope/bad-hash", "@scope/gpl-aix"))
 
 
@@ -366,7 +474,20 @@ def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:
     uses = re.findall(r"uses:\s*(\S+)", ci_txt)
     assert uses and all(re.search(r"@[0-9a-f]{40}$", u) for u in uses)
     assert "persist-credentials: false" in ci_txt and "--require-hashes" in ci_txt and "cargo fmt --all -- --check" in ci_txt
+    assert 'CK_CI_STRICT: "1"' in ci_txt
     assert check_runtime_loaded_modules() == []
+
+    ok_static, errors_static, _ = run_purity_gate(REPO_ROOT, static_only=True)
+    assert ok_static, f"Repository failed static OL9 purity gate: {errors_static}"
+
+    strict = os.environ.get("CK_CI_STRICT") == "1"
+    has_pnpm = (REPO_ROOT / "node_modules" / ".pnpm").is_dir()
+    has_cargo = shutil.which("cargo") is not None
+    if not strict and (not has_pnpm or not has_cargo):
+        pytest.skip(
+            f"Installed workspace artifacts missing (node_modules/.pnpm={has_pnpm}, cargo={has_cargo}); "
+            "run 'pnpm install --frozen-lockfile' and ensure cargo is on PATH (set CK_CI_STRICT=1 to fail closed)"
+        )
 
     sbom_path = tmp_path / "repo.cdx.json"
     ok, errors, sbom = run_purity_gate(REPO_ROOT, scan_binaries=True, emit_sbom=sbom_path)

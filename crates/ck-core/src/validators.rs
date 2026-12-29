@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::jcs::{canonicalize_jcs, parse_strict_ijson, JsonValue};
 use crate::paths::validate_relative_path;
-use crate::spdx::{validate_spdx_expression, LicenseCategory};
+use crate::spdx::{evaluate_spdx_no_denied_leaves, validate_spdx_expression, LicenseCategory};
 use crate::SAFETENSORS_HEADER_HARD_CAP;
 
 pub const MAX_SOURCE_FILE_BYTES: usize = 1_048_576;
@@ -969,13 +969,13 @@ fn validate_cdx_license_entries(
             "CycloneDX license entry cannot specify both expression and license",
         )?;
         if let Some(expr) = entry.get("expression").and_then(JsonValue::as_str) {
-            validate_spdx_expression(expr, category).map_err(|e| verr(e.message))?;
+            evaluate_spdx_no_denied_leaves(expr, category).map_err(|e| verr(e.message))?;
         } else if let Some(lic) = entry.get("license").filter(|v| v.as_object().is_some()) {
             let id = some_or(
                 lic.get("id").and_then(JsonValue::as_str),
                 "CycloneDX license entry requires SPDX license.id or expression",
             )?;
-            validate_spdx_expression(id, category).map_err(|e| verr(e.message))?;
+            evaluate_spdx_no_denied_leaves(id, category).map_err(|e| verr(e.message))?;
         } else {
             return Err(verr(
                 "CycloneDX license entry must specify SPDX expression or license.id",

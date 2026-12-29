@@ -102,7 +102,7 @@ Signature validity proves only author identity; it never grants write authority 
 | Ring | Allowlist | Hard-Rejected Categories |
 |---|---|---|
 | **Ring 1 (First-Party Core & Produced Weights)** | `Apache-2.0` (`SPDX-License-Identifier: Apache-2.0`) | Any vendored non-`Apache-2.0` source in core packages. |
-| **Ring 2A (`third_party_code_spdx`, 12 items)** | `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `Unicode-3.0`, `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl` | `MPL-2.0`, `GPL-*`, `LGPL-*`, `AGPL-*`, `SSPL-*`, `EPL-*`, `CDDL-*`, `BUSL-*`, Intel MKL ISSL, `OpenRAIL*`, `LicenseRef-*`, `NOASSERTION`, `UNLICENSED`, proprietary blobs. |
+| **Ring 2A (`third_party_code_spdx`, 14 items)** | `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `Unicode-3.0`, `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl`, `CC0-1.0`, `Unlicense` | `MPL-2.0`, `GPL-*`, `LGPL-*`, `AGPL-*`, `SSPL-*`, `EPL-*`, `CDDL-*`, `BUSL-*`, Intel MKL ISSL, `OpenRAIL*`, `LicenseRef-*`, `NOASSERTION`, `UNLICENSED`, proprietary blobs. |
 | **Ring 2B (`dataset_and_base_weights_spdx`, 12 items)** | `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `0BSD`, `Unlicense`, `CC0-1.0`, `PDM-1.0`, `CC-BY-3.0`, `CC-BY-4.0`, `ODC-By-1.0`, `CDLA-Permissive-2.0` (public-domain sources require `public_domain_provenance` in `{us_gov_work, copyright_expired, cc0_dedication, pdm_1_0}`) | `CC-BY-NC-*`, `CC-BY-SA-*`, `CC-BY-ND-*`, `ODbL-*`, `GFDL-*`, custom restrictive model licenses (`Llama-*`, `Gemma-*`, `Meta-*`). |
 | **Ring 3 (`common-knowledge-accel-*`)** | Out-of-tree dynamic accelerator plugins outside core lockfiles/containers | Zero `nvidia-*` CUDA/NVML wheels inside default lockfiles, containers, or Credible-Exit bundles. |
 

@@ -25,6 +25,7 @@ FIRST_PARTY_SPDX: tuple[str, ...] = ("Apache-2.0",)
 THIRD_PARTY_CODE_SPDX: tuple[str, ...] = (
     "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD",
     "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl",
+    "CC0-1.0", "Unlicense",
 )
 DATASET_AND_BASE_WEIGHTS_SPDX: tuple[str, ...] = (
     "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "Unlicense",

@@ -717,7 +717,7 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
     }
 
     // 4. Role-aware CycloneDX 1.6 SBOM license validation (OL9 Ring 2 allowlist + Ring 3 vendor ban + recursive walk).
-    let ok_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":[{"expression":"Apache-2.0"}],"component":{"name":"app-root","licenses":[{"expression":"Apache-2.0"}],"components":[{"name":"sub-mod","licenses":[{"license":{"id":"MIT"}}]}]}},"components":[{"name":"rustls","licenses":[{"expression":"Apache-2.0 OR MIT"}],"components":[{"name":"ring-sub","licenses":[{"expression":"ISC"}]}]},{"name":"blake3","licenses":[{"license":{"id":"Apache-2.0"}}]}]}"#;
+    let ok_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":[{"expression":"Apache-2.0"}],"component":{"name":"app-root","licenses":[{"expression":"Apache-2.0"}],"components":[{"name":"sub-mod","licenses":[{"license":{"id":"MIT"}}]}]}},"components":[{"name":"rustls","licenses":[{"expression":"Apache-2.0 OR MIT"}],"components":[{"name":"ring-sub","licenses":[{"expression":"ISC"}]}]},{"name":"blake3","licenses":[{"license":{"id":"Apache-2.0"}}]},{"name":"numpy","licenses":[{"expression":"BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"}]},{"name":"tiny-util","licenses":[{"license":{"id":"Unlicense"}}]}]}"#;
     let sbom_ok_p = tmp.join("sbom.cdx.json");
     fs::write(&sbom_ok_p, ok_sbom).unwrap();
     ck_core::validators::validate_artifact_file_with_role(
@@ -776,6 +776,10 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
         (
             "mpl.json",
             br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"weakcopyleft","licenses":[{"license":{"id":"MPL-2.0"}}]}]}"#,
+        ),
+        (
+            "or_mpl.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"dual-mpl","licenses":[{"expression":"BSD-3-Clause OR MPL-2.0"}]}]}"#,
         ),
         (
             "nc.json",

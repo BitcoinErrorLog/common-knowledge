@@ -7,10 +7,11 @@ const DEFAULT_SITE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.ur
 const SITE_ROOT = process.env.CK_SPDX_SITE_ROOT ? path.resolve(process.env.CK_SPDX_SITE_ROOT) : DEFAULT_SITE_ROOT;
 const REPO_ROOT = process.env.CK_SPDX_REPO_ROOT ? path.resolve(process.env.CK_SPDX_REPO_ROOT) : path.resolve(DEFAULT_SITE_ROOT, "..", "..");
 
-// Strict OL9 third_party_code_spdx 12-item allowlist and banned package parity with ci/check_purity.py.
+// Strict OL9 third_party_code_spdx 14-item allowlist and banned package parity with ci/check_purity.py.
 const ALLOWLIST = new Set([
   "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD",
   "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl",
+  "CC0-1.0", "Unlicense",
 ]);
 const BANNED_EXACT = new Set([
   "tqdm", "certifi", "pynvml", "nvidia-ml-py", "mkl", "mkl-service", "intel-openmp",
@@ -317,8 +318,8 @@ function auditFirstParty() {
 }
 
 function runSelfTest() {
-  const allowed = ["Apache-2.0", "MIT", "(MIT OR Apache-2.0)", "(BSD-2-Clause OR MIT OR Apache-2.0)", "(BSD-3-Clause AND MIT)", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl"];
-  const rejected = ["MPL-2.0", "(MPL-2.0 AND MIT)", "(MPL-2.0 OR MIT)", "GPL-3.0-only", "(GPL-3.0-only OR MIT)", "LGPL-2.1-only", "(LGPL-2.1-only OR Apache-2.0)", "AGPL-3.0-only", "BUSL-1.1", "CC-BY-NC-4.0", "CC-BY-4.0", "Apache-2.0 WITH LLVM-exception", "Unlicense", "UNLICENSED", "SEE LICENSE IN LICENSE.md", ""];
+  const allowed = ["Apache-2.0", "MIT", "(MIT OR Apache-2.0)", "(BSD-2-Clause OR MIT OR Apache-2.0)", "(BSD-3-Clause AND MIT)", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl", "CC0-1.0", "Unlicense", "(BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0)"];
+  const rejected = ["MPL-2.0", "(MPL-2.0 AND MIT)", "(MPL-2.0 OR MIT)", "(BSD-3-Clause OR MPL-2.0)", "GPL-3.0-only", "(GPL-3.0-only OR MIT)", "LGPL-2.1-only", "(LGPL-2.1-only OR Apache-2.0)", "AGPL-3.0-only", "BUSL-1.1", "CC-BY-NC-4.0", "CC-BY-4.0", "Apache-2.0 WITH LLVM-exception", "PDM-1.0", "UNLICENSED", "SEE LICENSE IN LICENSE.md", ""];
   const badSpecs = ["file:../evil", "link:../evil", "workspace:*", "portal:../p", "patch:pkg@1.0.0", "git+https://x/y.git", "git://x/y.git", "github:a/b", "gitlab:a/b", "bitbucket:a/b", "ssh://git@x/y", "npm:gpl@1.0.0", "jsr:@a/b", "http://x/y", "https://x/y.tgz", "foo.tgz", "foo.tar.gz", "foo.tar"];
   for (const e of allowed) if (!isSpdxExpressionAllowed(e).allowed) throw new Error(`Expected allow for "${e}"`);
   for (const e of rejected) if (isSpdxExpressionAllowed(e).allowed) throw new Error(`Expected reject for "${e}"`);
