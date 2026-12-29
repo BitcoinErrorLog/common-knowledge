@@ -96,6 +96,19 @@ def test_gguf_v3_file_type_compatibility_and_alignment_cases() -> None:
         _gguf(kvs, tensors, payload, version=2),     # v2 rejected under strict require_v3=True
         _gguf(kvs + [("general.architecture", 8, _gguf_str("x"))], [], b""),
         _gguf([("general.architecture", 8, _gguf_str("q")), ("general.file_type", 4, struct.pack("<I", 0)), ("general.license", 8, _gguf_str("CC-BY-NC-4.0"))], [], b""),
+        *[
+            _gguf([("general.architecture", 8, _gguf_str("q")), ("general.file_type", 4, struct.pack("<I", 0)), ("general.license", 8, _gguf_str(bad_lic))], [], b"")
+            for bad_lic in (
+                "MIT OR GPL-3.0-only",
+                "MIT OR MPL-2.0",
+                "MIT OR Apache-2.0 WITH LicenseRef-Evil",
+                "MIT OR Apache-2.0 WITH GPL-3.0-only",
+                "MIT OR DocumentRef-Evil",
+                "MIT OR Apache-2.0+",
+                "CC0-1.0 OR AGPL-3.0-only",
+                "MIT OR ISC",
+            )
+        ],
         _gguf(kvs[:-1] + [("general.alignment", 4, struct.pack("<I", 48))], [], b""),
         _gguf(kvs, [("w", [30], 2, 0)], b"\x00" * 18),
         _gguf(kvs, [], b"", pad_byte=0xFF),

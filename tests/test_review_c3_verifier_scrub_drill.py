@@ -843,7 +843,12 @@ def test_r2_item7_preimport_blas_unset_env_and_blis_fail_closed(monkeypatch: pyt
     assert verify_single_thread_blas()["runtime_blas_probe"] == "threadpoolctl_verified"
 
 
+def _is_ci_strict() -> bool:
+    return os.environ.get("CK_CI_STRICT", "").strip().lower() in {"1", "true", "yes"}
+
+
 def test_r2_item8_wheel_packaging_and_launch_serve_template_integrity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pure command-template unit test using an explicit synthetic OS wrapper fixture (not a live isolation proof)."""
     import importlib.resources as _ires, tomllib
     from ck_runtime.serve import ServeSecurityError, build_serve_plan, launch_serve
     from test_runtime_sandbox_parity import _mini_gguf
@@ -858,17 +863,20 @@ def test_r2_item8_wheel_packaging_and_launch_serve_template_integrity(tmp_path: 
     ck_home = tmp_path / "ck_home"
     with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as _ps:
         _ps.bind(("127.0.0.1", 0)); free_port = int(_ps.getsockname()[1])
+
+    # Missing OS wrapper MUST fail closed in build_serve_plan.
     with monkeypatch.context() as mp_none:
         mp_none.setattr(serve, "detect_egress_wrapper", lambda *a, **kw: None)
         with pytest.raises(ServeSecurityError, match="OS zero-egress wrapper"):
             build_serve_plan(model_path=model_p, port=free_port, ck_home=ck_home, llama_server_bin=sys.executable)
-    if serve.detect_egress_wrapper(ck_home, ro_bind_paths=[model_p]) is None:
-        mock_wrap = (
-            ("unshare", ["/usr/bin/unshare", "-r", "-n", "-m", "-p", "-f", "--mount-proc", "--"])
-            if sys.platform.startswith("linux")
-            else ("sandbox-exec", ["/usr/bin/sandbox-exec", "-p", serve.MACOS_SANDBOX_PROFILE])
-        )
-        monkeypatch.setattr(serve, "detect_egress_wrapper", lambda *a, **kw: mock_wrap)
+
+    # Explicit synthetic OS wrapper fixture for deterministic template/argv/env unit assertions.
+    synthetic_wrap = (
+        ("unshare", ["/usr/bin/unshare", "-r", "-n", "-m", "-p", "-f", "--mount-proc", "--"])
+        if sys.platform.startswith("linux")
+        else ("sandbox-exec", ["/usr/bin/sandbox-exec", "-p", serve.MACOS_SANDBOX_PROFILE])
+    )
+    monkeypatch.setattr(serve, "detect_egress_wrapper", lambda *a, **kw: synthetic_wrap)
     plan = build_serve_plan(model_path=model_p, port=free_port, ck_home=ck_home, llama_server_bin=sys.executable)
     tpl_path = Path(plan["chat_template_path"])
 
@@ -913,3 +921,74 @@ def test_r2_item8_wheel_packaging_and_launch_serve_template_integrity(tmp_path: 
     called: list[list[str]] = []
     monkeypatch.setattr(serve.subprocess, "run", lambda argv, **kw: (called.append(list(argv)), type("R", (), {"returncode": 0})())[1])
     assert launch_serve(plan) == 0 and len(called) == 1
+
+
+def test_r2_item8_live_zero_egress_wrapper_launch_serve_integration(tmp_path: Path) -> None:
+    """Live zero-egress integration test (no mocked wrapper or subprocess.run); fails closed under CK_CI_STRICT."""
+    import socket as _sock
+    from ck_runtime.serve import build_serve_plan, launch_serve
+    from test_runtime_sandbox_parity import _mini_gguf
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    model_p = tmp_path / "qwen3_live.gguf"; model_p.write_bytes(_mini_gguf())
+    ck_home = tmp_path / "ck_home_live"
+    (ck_home / "runtime").mkdir(parents=True, exist_ok=True)
+    os.chmod(ck_home, 0o700); os.chmod(ck_home / "runtime", 0o700)
+    marker_p = ck_home / "runtime" / "live_zero_egress.ok"
+
+    fake_srv = tmp_path / "live_zero_egress_probe.py"
+    fake_srv.write_text(
+        f"#!{sys.executable}\n"
+        "import hashlib, pathlib, socket, sys\n"
+        "try:\n"
+        "    s = socket.create_connection(('1.1.1.1', 443), timeout=1.0)\n"
+        "    s.close()\n"
+        "    raise SystemExit(91)\n"
+        "except OSError:\n"
+        "    pass\n"
+        "tpl = pathlib.Path(sys.argv[sys.argv.index('--chat-template-file') + 1])\n"
+        f"assert hashlib.sha256(tpl.read_bytes()).hexdigest() == {QWEN3_CK_V1_TEMPLATE_SHA256!r}\n"
+        f"pathlib.Path({str(marker_p)!r}).write_text('LIVE_ISOLATION_OK', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    fake_srv.chmod(0o755)
+
+    with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as _ps:
+        _ps.bind(("127.0.0.1", 0)); free_port = int(_ps.getsockname()[1])
+
+    live_wrapper = serve.detect_egress_wrapper(
+        ck_home,
+        ro_bind_paths=[model_p.resolve(), *serve._collect_binary_ro_binds(str(fake_srv))],
+        host="127.0.0.1",
+        port=free_port,
+    )
+    if live_wrapper is None:
+        msg = "no functional OS zero-egress wrapper (bwrap/unshare/sandbox-exec) detected on this host; set CK_CI_STRICT=1 to fail closed"
+        if _is_ci_strict():
+            pytest.fail(msg)
+        pytest.skip(msg)
+
+    plan = build_serve_plan(model_path=model_p, port=free_port, ck_home=ck_home, llama_server_bin=str(fake_srv))
+    assert plan["egress_isolated"] is True and plan["egress_isolation_kind"] == live_wrapper[0]
+    assert launch_serve(plan) == 0
+    assert marker_p.read_text(encoding="utf-8") == "LIVE_ISOLATION_OK"
+
+
+def test_r2_item8_ci_strict_truthiness_and_missing_wrapper_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify CK_CI_STRICT truthiness parsing and fail-closed vs skip policy when no OS wrapper exists."""
+    for truthy in ("1", "true", "TRUE", "True", "yes", "YES", " 1 "):
+        monkeypatch.setenv("CK_CI_STRICT", truthy)
+        assert _is_ci_strict() is True
+    for falsy in ("", "0", "false", "FALSE", "no", "NO", "   "):
+        monkeypatch.setenv("CK_CI_STRICT", falsy)
+        assert _is_ci_strict() is False
+    monkeypatch.delenv("CK_CI_STRICT", raising=False)
+    assert _is_ci_strict() is False
+
+    monkeypatch.setattr(serve, "detect_egress_wrapper", lambda *a, **kw: None)
+    monkeypatch.setenv("CK_CI_STRICT", "1")
+    with pytest.raises(pytest.fail.Exception, match="no functional OS zero-egress wrapper"):
+        test_r2_item8_live_zero_egress_wrapper_launch_serve_integration(tmp_path / "strict")
+    monkeypatch.setenv("CK_CI_STRICT", "0")
+    with pytest.raises(pytest.skip.Exception, match="no functional OS zero-egress wrapper"):
+        test_r2_item8_live_zero_egress_wrapper_launch_serve_integration(tmp_path / "non_strict")

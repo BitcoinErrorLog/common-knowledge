@@ -709,6 +709,35 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
     fs::write(&g_pad_p, &g_bad_pad).unwrap();
     assert!(validate_artifact_file(&g_pad_p, "badpad.gguf", g_bad_pad.len() as u64).is_err());
 
+    // Strict all-leaf GGUF general.license enforcement (reject disallowed OR / WITH branches).
+    for (idx, bad_lic) in [
+        "MIT OR GPL-3.0-only",
+        "MIT OR MPL-2.0",
+        "MIT OR Apache-2.0 WITH LicenseRef-Evil",
+        "MIT OR Apache-2.0 WITH GPL-3.0-only",
+        "MIT OR DocumentRef-Evil",
+        "MIT OR Apache-2.0+",
+        "CC0-1.0 OR AGPL-3.0-only",
+        "MIT OR ISC",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let bkv = vec![
+            ("general.architecture", 8, gstr("qwen3")),
+            ("general.file_type", 4, 0u32.to_le_bytes().to_vec()),
+            ("general.license", 8, gstr(bad_lic)),
+        ];
+        let g_bad_lic = gguf_v3(&bkv, &[], &[]);
+        let p = tmp.join(format!("bad_lic_{idx}.gguf"));
+        fs::write(&p, &g_bad_lic).unwrap();
+        assert!(
+            validate_artifact_file(&p, &format!("bad_lic_{idx}.gguf"), g_bad_lic.len() as u64)
+                .is_err(),
+            "GGUF must reject general.license='{bad_lic}'"
+        );
+    }
+
     #[cfg(unix)]
     {
         let sym = tmp.join("link.safetensors");
@@ -748,6 +777,46 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
         (
             "meta_bad_lic.json",
             br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":[{"expression":"GPL-3.0-only"}]},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_ring1_cc0_or_apache.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":{"name":"app","licenses":[{"expression":"CC0-1.0 OR Apache-2.0"}]}},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_ring1_unlicense_or_apache.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":{"name":"app","licenses":[{"expression":"Unlicense OR Apache-2.0"}]}},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_ring1_with_evil.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":{"name":"app","licenses":[{"expression":"Apache-2.0 OR Apache-2.0 WITH LicenseRef-Evil"}]}},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "comp_mit_or_gpl.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"dep","licenses":[{"expression":"MIT OR GPL-3.0-only"}]}]}"#,
+        ),
+        (
+            "comp_mit_or_mpl.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"dep","licenses":[{"expression":"MIT OR MPL-2.0"}]}]}"#,
+        ),
+        (
+            "comp_mit_or_ccby.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"dep","licenses":[{"expression":"MIT OR CC-BY-4.0"}]}]}"#,
+        ),
+        (
+            "comp_mit_or_docref.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"dep","licenses":[{"expression":"MIT OR DocumentRef-Evil"}]}]}"#,
+        ),
+        (
+            "comp_mit_or_plus.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"dep","licenses":[{"expression":"MIT OR Apache-2.0+"}]}]}"#,
+        ),
+        (
+            "comp_mit_or_with_evil.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"dep","licenses":[{"expression":"MIT OR Apache-2.0 WITH LicenseRef-Evil"}]}]}"#,
+        ),
+        (
+            "comp_cc0_or_agpl.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"dep","licenses":[{"expression":"CC0-1.0 OR AGPL-3.0-only"}]}]}"#,
         ),
         (
             "meta_nvidia.json",

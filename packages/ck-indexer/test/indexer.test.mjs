@@ -405,6 +405,8 @@ test("enforces /events-stream numeric BIGINT cursors, hard query caps, and untru
     ast: { kind: "perspective_ast_v1", collection: "projects", filters: [{ field: "project_slug", op: "eq", value: "olmicro-150m-diloco" }], limit: 1 },
     acceleratorQuery: async () => [
       { uri: "hf://org/model" }, { uri: projUri, catalog_license: "Apache-2.0 AND ODbL-1.0" },
+      { uri: projUri, catalog_license: "CC0-1.0 OR AGPL-3.0-only" },
+      { uri: projUri, catalog_license: "MIT OR Apache-2.0 WITH LicenseRef-Evil" },
       { uri: `pubky://${GOLDEN.test_seeds.fork_coordinator.pubkey_z32}${proj.signature.canonical_storage_path}` },
       { uri: expUri }, { uri: proj2Uri }, { uri: projUri },
     ],
@@ -414,7 +416,7 @@ test("enforces /events-stream numeric BIGINT cursors, hard query caps, and untru
   });
   assert.equal(resAcc.usedSovereignFallback, false);
   assert.equal(resAcc.verified.length, 1);
-  assert.equal(resAcc.rejected.length, 5);
+  assert.equal(resAcc.rejected.length, 7);
 
   const resFb = await domain.resolveWithUntrustedAccelerator({
     ast: { kind: "perspective_ast_v1", collection: "projects" },
@@ -1061,9 +1063,11 @@ test("R2-6b & R3-8: runtime index.mjs and TypeScript index.d.ts export surface a
     assert.equal(Array.isArray(mod[arrName]), true, `${arrName} must be an array at runtime`);
     assert.match(dts, new RegExp(`export const ${arrName}: readonly string\\[\\];`));
   }
-  assert.equal(mod.THIRD_PARTY_CODE_SPDX.length, 14);
+  assert.equal(mod.THIRD_PARTY_CODE_SPDX.length, 16);
   assert.equal(mod.THIRD_PARTY_CODE_SPDX.includes("CC0-1.0"), true);
   assert.equal(mod.THIRD_PARTY_CODE_SPDX.includes("Unlicense"), true);
+  assert.equal(mod.THIRD_PARTY_CODE_SPDX.includes("MIT-0"), true);
+  assert.equal(mod.THIRD_PARTY_CODE_SPDX.includes("BSD-1-Clause"), true);
   for (const setName of ["BANNED_LOCATOR_SCHEMES", "PUBLIC_DOMAIN_SPDX", "PUBLIC_DOMAIN_PROVENANCE"]) {
     assert.equal(mod[setName] instanceof Set, true, `${setName} must be a Set at runtime`);
     assert.match(dts, new RegExp(`export const ${setName}: ReadonlySet<string>;`));
@@ -1071,6 +1075,7 @@ test("R2-6b & R3-8: runtime index.mjs and TypeScript index.d.ts export surface a
   assert.match(dts, /export function z32Decode\(s: string, expectedBytes\?: number\): Uint8Array;/);
   assert.match(dts, /export function ed25519VerifyStrict\(pubKeyBytes: Uint8Array, sigBytes: Uint8Array, msgBytes: Uint8Array\): void;/);
   assert.match(dts, /export function evaluateSpdxWithLeaves\([^)]+\): \{ chosen: string; leaves: Set<string> \};/);
+  assert.match(dts, /export function evaluateSpdxNoDeniedLeaves\([^)]+\): \{ chosen: string; leaves: Set<string> \};/);
   assert.match(dts, /\bsourceCheckpoint\?: Record<string, unknown> \| null;/);
   assert.match(dts, /\bevictedRecords\?: string\[\];/);
   assert.equal("buildKeyAuthorityGraphWithCache" in mod, false);
@@ -1355,4 +1360,80 @@ test("C6-2: DatasetManifest v1.1 dataset_role, eval_oracle_suite, and OL12 Persp
   for (const d of [dOra, dDoc, dDef]) assert.equal(domain.reduce(st, putEvt(d)).action, "indexed_record");
   assert.throws(() => domain.reduce(st, putEvt(mkDs(0x11, "bad-net", (r) => { r.dataset_role = "eval_oracle_suite"; r.eval_oracle_suite = { ...suite, allow_network: true }; })))); assert.throws(() => domain.reduce(st, putEvt(mkDs(0x11, "bad-doc", (r) => { r.dataset_role = "documentation_bundle"; r.shards = [{ ...r.shards[0], relative_path: "shards/s0.tok16" }]; }))));
   assert.deepEqual(queryDiscoveryState(st, { ast: { kind: "perspective_ast_v1", collection: "datasets", filters: [{ field: "dataset_role", op: "eq", value: "eval_oracle_suite" }], limit: 10 } }).records.map((e) => e.uri), [dOra.uri]); assert.deepEqual(new Set(queryDiscoveryState(st, { ast: { kind: "perspective_ast_v1", collection: "datasets", filters: [{ field: "dataset_role", op: "in", value: ["eval_oracle_suite", "documentation_bundle"] }], limit: 10 } }).records.map((e) => e.uri)), new Set([dOra.uri, dDoc.uri]));
+});
+
+test("SPDX evalCandidates right-nested AND of 7-way OR completes in bounded time (< 2000 ms)", async () => {
+  const spdxMod = await import("../src/spdx.mjs");
+  const chunk = "(MIT OR Apache-2.0 OR BSD-2-Clause OR BSD-3-Clause OR 0BSD OR CC0-1.0 OR Unlicense)";
+  let expr = chunk;
+  for (let i = 0; i < 13; i += 1) expr = `(${chunk} AND ${expr})`;
+  const t0 = performance.now();
+  const chosen = spdxMod.evaluateSpdx(expr, "third_party_code");
+  const strictRes = spdxMod.evaluateSpdxNoDeniedLeaves(expr, "third_party_code");
+  const elapsedMs = performance.now() - t0;
+  assert.ok(typeof chosen === "string" && chosen.includes("MIT"));
+  assert.equal(strictRes.chosen, chosen);
+  assert.ok(elapsedMs < 2000, `right-nested SPDX DoS regression: took ${elapsedMs.toFixed(1)} ms (expected < 2000 ms)`);
+});
+
+test("Strict all-leaf / WITH-pair / category SPDX enforcement across evaluateSpdxNoDeniedLeaves, evaluateCatalogLicense, and GGUF", async () => {
+  const spdxMod = await import("../src/spdx.mjs");
+  const valMod = await import("../src/validators.mjs");
+
+  // Positive Ring 2A cases (including MIT-0, BSD-1-Clause, and LLVM-exception).
+  assert.equal(spdxMod.evaluateSpdxNoDeniedLeaves("CC0-1.0 OR MIT-0 OR Apache-2.0", "third_party_code").leaves.has("MIT-0"), true);
+  assert.equal(spdxMod.evaluateSpdxNoDeniedLeaves("MIT OR Apache-2.0 OR BSD-1-Clause", "third_party_code").leaves.has("BSD-1-Clause"), true);
+  assert.equal(spdxMod.evaluateSpdxNoDeniedLeaves("CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception", "third_party_code").chosen, "CC0-1.0");
+  assert.equal(spdxMod.evaluateCatalogLicense("CC0-1.0"), "CC0-1.0");
+  assert.equal(spdxMod.evaluateCatalogLicense("Apache-2.0"), "Apache-2.0");
+
+  // Ring 1 & Ring 2 strict all-leaf rejections.
+  for (const [badExpr, cat] of [
+    ["CC0-1.0 OR Apache-2.0", "first_party"],
+    ["Unlicense OR Apache-2.0", "first_party"],
+    ["Apache-2.0 OR Apache-2.0 WITH LicenseRef-Evil", "first_party"],
+    ["Apache-2.0 WITH LLVM-exception", "first_party"],
+    ["MIT OR GPL-3.0-only", "third_party_code"],
+    ["MIT OR MPL-2.0", "third_party_code"],
+    ["MIT OR CC-BY-4.0", "third_party_code"],
+    ["MIT OR DocumentRef-Evil", "third_party_code"],
+    ["MIT OR Apache-2.0+", "third_party_code"],
+    ["MIT OR Apache-2.0 WITH LicenseRef-Evil", "third_party_code"],
+    ["MIT OR Apache-2.0 WITH GPL-3.0-only", "third_party_code"],
+    ["MIT OR CC0-1.0 WITH LLVM-exception", "third_party_code"],
+    ["CC0-1.0 OR AGPL-3.0-only", "third_party_code"],
+  ]) {
+    assert.throws(() => spdxMod.evaluateSpdxNoDeniedLeaves(badExpr, cat), `must reject ${badExpr} in ${cat}`);
+  }
+
+  // Minimal GGUF v3 header builder + evaluateCatalogLicense strict rejections.
+  const mkGguf = (lic) => {
+    const parts = [];
+    const pushU32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v, 0); parts.push(b); };
+    const pushU64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v), 0); parts.push(b); };
+    const pushStr = (s) => { const sb = Buffer.from(s, "utf8"); pushU64(sb.length); parts.push(sb); };
+    parts.push(Buffer.from("GGUF", "ascii"));
+    pushU32(3); pushU64(0); pushU64(3);
+    pushStr("general.architecture"); pushU32(8); pushStr("qwen3");
+    pushStr("general.file_type"); pushU32(4); pushU32(0);
+    pushStr("general.license"); pushU32(8); pushStr(lic);
+    const hdr = Buffer.concat(parts);
+    const pad = (32 - (hdr.length % 32)) % 32;
+    return Buffer.concat([hdr, Buffer.alloc(pad)]);
+  };
+
+  assert.equal(valMod.validateGgufBytes(mkGguf("Apache-2.0")).version, 3);
+  for (const badLic of [
+    "MIT OR GPL-3.0-only",
+    "MIT OR MPL-2.0",
+    "MIT OR Apache-2.0 WITH LicenseRef-Evil",
+    "MIT OR Apache-2.0 WITH GPL-3.0-only",
+    "MIT OR DocumentRef-Evil",
+    "MIT OR Apache-2.0+",
+    "CC0-1.0 OR AGPL-3.0-only",
+    "MIT OR ISC",
+  ]) {
+    assert.throws(() => spdxMod.evaluateCatalogLicense(badLic), `evaluateCatalogLicense must reject ${badLic}`);
+    assert.throws(() => valMod.validateGgufBytes(mkGguf(badLic)), `validateGgufBytes must reject ${badLic}`);
+  }
 });

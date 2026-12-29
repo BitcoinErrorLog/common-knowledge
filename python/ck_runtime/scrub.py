@@ -11,7 +11,7 @@ from typing import Any, Mapping, Sequence
 
 import blake3
 
-from ck_core.spdx import SpdxError, evaluate_spdx
+from ck_core.spdx import SpdxError, evaluate_spdx_no_denied_leaves
 from ck_core.validators import ArtifactValidationError
 from ck_runtime.tensor_io import read_regular_nofollow
 
@@ -712,7 +712,7 @@ def _verify_provenance_digest(provenance: Any, text: str, rel_file: str, categor
     if not isinstance(sha, str) or not _SHA40_RE.match(sha) or len(set(sha.lower())) < 4 or not isinstance(lic, str):
         return False
     try:
-        evaluate_spdx(lic, category=category)  # type: ignore[arg-type]
+        evaluate_spdx_no_denied_leaves(lic, category=category)  # type: ignore[arg-type]
     except SpdxError:
         return False
     entry: Mapping[str, Any] = provenance
@@ -823,7 +823,7 @@ def _scan_view(
             continue
         eff_cat = _resolve_spdx_category(rel_file, is_hdr, license_category)
         try:
-            evaluate_spdx(expr, category=eff_cat)  # type: ignore[arg-type]
+            evaluate_spdx_no_denied_leaves(expr, category=eff_cat)  # type: ignore[arg-type]
             ln_idx = _pos_to_lc(m.start())[0]
             if is_hdr and eff_cat == "third_party_code" and ln_idx <= 15 and lines[ln_idx - 1].lstrip().startswith(("#", "//", "/*", "*", "--", ";")):
                 has_valid_code_header = True
@@ -950,7 +950,7 @@ def scrub_text(
                     continue
                 expr = sm.group(1).strip().rstrip("*/-->").strip()
                 try:
-                    evaluate_spdx(expr, category=eff_cat)  # type: ignore[arg-type]
+                    evaluate_spdx_no_denied_leaves(expr, category=eff_cat)  # type: ignore[arg-type]
                     has_spdx_hdr = True
                     break
                 except SpdxError:

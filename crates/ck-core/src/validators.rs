@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::jcs::{canonicalize_jcs, parse_strict_ijson, JsonValue};
 use crate::paths::validate_relative_path;
-use crate::spdx::{evaluate_spdx_no_denied_leaves, validate_spdx_expression, LicenseCategory};
+use crate::spdx::{evaluate_spdx_no_denied_leaves, LicenseCategory};
 use crate::SAFETENSORS_HEADER_HARD_CAP;
 
 pub const MAX_SOURCE_FILE_BYTES: usize = 1_048_576;
@@ -733,7 +733,7 @@ fn validate_gguf_stream<R: Read + Seek>(
         let GVal::Str(s) = lic else {
             return Err(verr("general.license not string"));
         };
-        validate_spdx_expression(s, LicenseCategory::DatasetAndBaseWeights)
+        evaluate_spdx_no_denied_leaves(s, LicenseCategory::DatasetAndBaseWeights)
             .map_err(|e| verr(e.message))?;
     }
     let align = match kv.get("general.alignment") {
@@ -987,6 +987,8 @@ fn validate_cdx_license_entries(
 
 fn validate_cdx_component(
     comp: &JsonValue,
+    category: LicenseCategory,
+    child_category: LicenseCategory,
     depth: usize,
     total: &mut usize,
 ) -> Result<(), ValidationError> {
@@ -1031,7 +1033,7 @@ fn validate_cdx_component(
         comp.get("licenses").and_then(JsonValue::as_array),
         "CycloneDX component missing licenses array",
     )?;
-    validate_cdx_license_entries(lics, LicenseCategory::ThirdPartyCode)?;
+    validate_cdx_license_entries(lics, category)?;
     if let Some(children_val) = comp
         .get("components")
         .filter(|v| !matches!(v, JsonValue::Null))
@@ -1041,7 +1043,7 @@ fn validate_cdx_component(
             "CycloneDX nested components must be array",
         )?;
         for child in children {
-            validate_cdx_component(child, depth + 1, total)?;
+            validate_cdx_component(child, child_category, child_category, depth + 1, total)?;
         }
     }
     Ok(())
@@ -1077,13 +1079,19 @@ pub fn validate_cyclonedx_sbom_json(val: &JsonValue) -> Result<(), ValidationErr
                 meta_lics_val.as_array(),
                 "CycloneDX metadata.licenses must be array",
             )?;
-            validate_cdx_license_entries(meta_lics, LicenseCategory::ThirdPartyCode)?;
+            validate_cdx_license_entries(meta_lics, LicenseCategory::FirstParty)?;
         }
         if let Some(meta_comp) = meta_val
             .get("component")
             .filter(|v| !matches!(v, JsonValue::Null))
         {
-            validate_cdx_component(meta_comp, 0, &mut total)?;
+            validate_cdx_component(
+                meta_comp,
+                LicenseCategory::FirstParty,
+                LicenseCategory::ThirdPartyCode,
+                0,
+                &mut total,
+            )?;
         }
     }
     let components = some_or(
@@ -1095,7 +1103,13 @@ pub fn validate_cyclonedx_sbom_json(val: &JsonValue) -> Result<(), ValidationErr
         "CycloneDX SBOM components must contain 1..=65,536 entries",
     )?;
     for comp in components {
-        validate_cdx_component(comp, 0, &mut total)?;
+        validate_cdx_component(
+            comp,
+            LicenseCategory::ThirdPartyCode,
+            LicenseCategory::ThirdPartyCode,
+            0,
+            &mut total,
+        )?;
     }
     Ok(())
 }

@@ -7,12 +7,16 @@ const DEFAULT_SITE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.ur
 const SITE_ROOT = process.env.CK_SPDX_SITE_ROOT ? path.resolve(process.env.CK_SPDX_SITE_ROOT) : DEFAULT_SITE_ROOT;
 const REPO_ROOT = process.env.CK_SPDX_REPO_ROOT ? path.resolve(process.env.CK_SPDX_REPO_ROOT) : path.resolve(DEFAULT_SITE_ROOT, "..", "..");
 
-// Strict OL9 third_party_code_spdx 14-item allowlist and banned package parity with ci/check_purity.py.
+// Strict OL9 third_party_code_spdx 16-item allowlist and banned package parity with ci/check_purity.py.
+const MAX_SPDX_BYTES = 4096;
+const MAX_SPDX_TOKENS = 256;
+const MAX_SPDX_DEPTH = 32;
 const ALLOWLIST = new Set([
-  "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD",
+  "Apache-2.0", "MIT", "MIT-0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD",
   "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl",
   "CC0-1.0", "Unlicense",
 ]);
+const ALLOWED_WITH_PAIRS = new Set(["Apache-2.0 WITH LLVM-exception"]);
 const BANNED_EXACT = new Set([
   "tqdm", "certifi", "pynvml", "nvidia-ml-py", "mkl", "mkl-service", "intel-openmp",
   "forgather", "mergekit", "torf", "mktorrent", "crowdgpt", "hypercore", "hyperswarm",
@@ -86,24 +90,47 @@ function parseEntryKey(raw, allowPeers) {
 
 function isSpdxExpressionAllowed(rawExpr) {
   if (typeof rawExpr !== "string" || !rawExpr.trim()) return { allowed: false, reason: "missing or empty license field" };
+  if (Buffer.byteLength(rawExpr, "utf8") > MAX_SPDX_BYTES) {
+    return { allowed: false, reason: `SPDX expression exceeds ${MAX_SPDX_BYTES}-byte cap` };
+  }
+  const trimmed = rawExpr.trim();
   const tokens = [];
   const rx = /\(|\)|\bAND\b|\bOR\b|\bWITH\b|[A-Za-z0-9.+-]+/g;
   let last = 0, m;
-  while ((m = rx.exec(rawExpr.trim())) !== null) {
-    if (rawExpr.trim().slice(last, m.index).trim()) return { allowed: false, reason: `Invalid SPDX token in "${rawExpr}"` };
+  while ((m = rx.exec(trimmed)) !== null) {
+    if (trimmed.slice(last, m.index).trim()) return { allowed: false, reason: `Invalid SPDX token in "${rawExpr}"` };
+    if (tokens.length >= MAX_SPDX_TOKENS) {
+      return { allowed: false, reason: `SPDX expression exceeds ${MAX_SPDX_TOKENS}-token cap` };
+    }
     tokens.push(m[0]);
     last = rx.lastIndex;
   }
-  if (!tokens.length || rawExpr.trim().slice(last).trim()) return { allowed: false, reason: `Malformed SPDX "${rawExpr}"` };
-  let i = 0;
+  if (!tokens.length || trimmed.slice(last).trim()) return { allowed: false, reason: `Malformed SPDX "${rawExpr}"` };
+  let i = 0, depth = 0;
   const parseOr = () => { let v = parseAnd(); while (tokens[i] === "OR") { i++; const r = parseAnd(); v = v && r; } return v; };
   const parseAnd = () => { let v = parsePrimary(); while (tokens[i] === "AND") { i++; const r = parsePrimary(); v = v && r; } return v; };
   const parsePrimary = () => {
     const t = tokens[i];
     if (!t || t === "AND" || t === "OR" || t === "WITH" || t === ")") throw new Error(`Malformed SPDX "${rawExpr}"`);
-    if (t === "(") { i++; const v = parseOr(); if (tokens[i] !== ")") throw new Error(`Unclosed "("`); i++; return v; }
+    if (t === "(") {
+      depth += 1;
+      if (depth > MAX_SPDX_DEPTH) throw new Error(`SPDX parenthesis depth exceeds ${MAX_SPDX_DEPTH}`);
+      i++;
+      const v = parseOr();
+      if (tokens[i] !== ")") throw new Error(`Unclosed "("`);
+      i++;
+      depth -= 1;
+      return v;
+    }
     i++;
-    if (tokens[i] === "WITH") { i++; const exc = tokens[i++]; if (!exc) throw new Error("Missing WITH exception"); return ALLOWLIST.has(`${t} WITH ${exc}`); }
+    if (tokens[i] === "WITH") {
+      i++;
+      const exc = tokens[i++];
+      if (!exc || exc === "AND" || exc === "OR" || exc === "WITH" || exc === "(" || exc === ")") {
+        throw new Error("Missing WITH exception");
+      }
+      return ALLOWED_WITH_PAIRS.has(`${t} WITH ${exc}`);
+    }
     return ALLOWLIST.has(t);
   };
   try {
@@ -318,8 +345,8 @@ function auditFirstParty() {
 }
 
 function runSelfTest() {
-  const allowed = ["Apache-2.0", "MIT", "(MIT OR Apache-2.0)", "(BSD-2-Clause OR MIT OR Apache-2.0)", "(BSD-3-Clause AND MIT)", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl", "CC0-1.0", "Unlicense", "(BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0)"];
-  const rejected = ["MPL-2.0", "(MPL-2.0 AND MIT)", "(MPL-2.0 OR MIT)", "(BSD-3-Clause OR MPL-2.0)", "GPL-3.0-only", "(GPL-3.0-only OR MIT)", "LGPL-2.1-only", "(LGPL-2.1-only OR Apache-2.0)", "AGPL-3.0-only", "BUSL-1.1", "CC-BY-NC-4.0", "CC-BY-4.0", "Apache-2.0 WITH LLVM-exception", "PDM-1.0", "UNLICENSED", "SEE LICENSE IN LICENSE.md", ""];
+  const allowed = ["Apache-2.0", "MIT", "MIT-0", "BSD-1-Clause", "(MIT OR Apache-2.0)", "(CC0-1.0 OR MIT-0 OR Apache-2.0)", "(MIT OR Apache-2.0 OR BSD-1-Clause)", "(BSD-2-Clause OR MIT OR Apache-2.0)", "(BSD-3-Clause AND MIT)", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl", "CC0-1.0", "Unlicense", "(BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0)", "Apache-2.0 WITH LLVM-exception", "(MIT OR Apache-2.0 WITH LLVM-exception)"];
+  const rejected = ["MPL-2.0", "(MPL-2.0 AND MIT)", "(MPL-2.0 OR MIT)", "(BSD-3-Clause OR MPL-2.0)", "GPL-3.0-only", "(GPL-3.0-only OR MIT)", "LGPL-2.1-only", "(LGPL-2.1-only OR Apache-2.0)", "AGPL-3.0-only", "BUSL-1.1", "CC-BY-NC-4.0", "CC-BY-4.0", "(MIT OR CC-BY-4.0)", "(MIT OR DocumentRef-Evil)", "(MIT OR Apache-2.0+)", "CC0-1.0 WITH LLVM-exception", "(MIT OR Apache-2.0 WITH LicenseRef-Evil)", "(MIT OR Apache-2.0 WITH GPL-3.0-only)", "PDM-1.0", "UNLICENSED", "SEE LICENSE IN LICENSE.md", "", "(".repeat(33) + "MIT" + ")".repeat(33), "MIT" + " OR MIT".repeat(130), "A".repeat(MAX_SPDX_BYTES + 1)];
   const badSpecs = ["file:../evil", "link:../evil", "workspace:*", "portal:../p", "patch:pkg@1.0.0", "git+https://x/y.git", "git://x/y.git", "github:a/b", "gitlab:a/b", "bitbucket:a/b", "ssh://git@x/y", "npm:gpl@1.0.0", "jsr:@a/b", "http://x/y", "https://x/y.tgz", "foo.tgz", "foo.tar.gz", "foo.tar"];
   for (const e of allowed) if (!isSpdxExpressionAllowed(e).allowed) throw new Error(`Expected allow for "${e}"`);
   for (const e of rejected) if (isSpdxExpressionAllowed(e).allowed) throw new Error(`Expected reject for "${e}"`);

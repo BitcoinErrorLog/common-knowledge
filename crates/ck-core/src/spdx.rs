@@ -13,6 +13,8 @@ pub const FIRST_PARTY_SPDX: &[&str] = &["Apache-2.0"];
 pub const THIRD_PARTY_CODE_SPDX: &[&str] = &[
     "Apache-2.0",
     "MIT",
+    "MIT-0",
+    "BSD-1-Clause",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",
@@ -286,7 +288,9 @@ fn eval_candidates(expr: &Expr, cat: LicenseCategory) -> Vec<(String, HashSet<&s
             let mut leaves = HashSet::new();
             leaves.insert(license.as_str());
             if let Some(exc) = exception {
-                if !ALLOWED_SPDX_WITH_PAIRS.contains(&(license.as_str(), exc.as_str())) {
+                if cat == LicenseCategory::FirstParty
+                    || !ALLOWED_SPDX_WITH_PAIRS.contains(&(license.as_str(), exc.as_str()))
+                {
                     return Vec::new();
                 }
                 vec![(format!("{license} WITH {exc}"), leaves)]
@@ -297,10 +301,10 @@ fn eval_candidates(expr: &Expr, cat: LicenseCategory) -> Vec<(String, HashSet<&s
         Expr::And(l, r) => {
             let (lc, rc) = (eval_candidates(l, cat), eval_candidates(r, cat));
             let mut out = Vec::new();
-            for (ls, ll) in &lc {
+            'outer: for (ls, ll) in &lc {
                 for (rs, rl) in &rc {
                     if out.len() >= 64 {
-                        break;
+                        break 'outer;
                     }
                     let mut merged = ll.clone();
                     merged.extend(rl.iter().copied());
@@ -404,41 +408,59 @@ pub fn validate_spdx_expression(
     evaluate_spdx(expr, category, None)
 }
 
-fn ast_has_denied_leaf(expr: &Expr) -> bool {
+fn assert_ast_all_leaves_allowed(
+    expr: &Expr,
+    cat: LicenseCategory,
+    out: &mut HashSet<String>,
+) -> Result<(), SpdxError> {
     match expr {
-        Expr::Simple { license, .. } => is_hard_denied(license),
-        Expr::And(l, r) | Expr::Or(l, r) => ast_has_denied_leaf(l) || ast_has_denied_leaf(r),
+        Expr::Simple { license, exception } => {
+            if is_hard_denied(license) {
+                return Err(SpdxError::new(format!(
+                    "SPDX expression contains hard-denied license leaf '{license}'"
+                )));
+            }
+            if !cat.allowlist().contains(&license.as_str()) {
+                return Err(SpdxError::new(format!(
+                    "SPDX leaf '{license}' is outside OL9 {cat:?} allowlist"
+                )));
+            }
+            if let Some(exc) = exception {
+                if cat == LicenseCategory::FirstParty
+                    || !ALLOWED_SPDX_WITH_PAIRS.contains(&(license.as_str(), exc.as_str()))
+                {
+                    return Err(SpdxError::new(format!(
+                        "SPDX WITH pair '{license} WITH {exc}' is not allowed for OL9 {cat:?}"
+                    )));
+                }
+            }
+            out.insert(license.clone());
+            Ok(())
+        }
+        Expr::And(l, r) | Expr::Or(l, r) => {
+            assert_ast_all_leaves_allowed(l, cat, out)?;
+            assert_ast_all_leaves_allowed(r, cat, out)
+        }
     }
 }
 
-fn ast_allowlisted_leaves(expr: &Expr, cat: LicenseCategory, out: &mut HashSet<String>) {
-    match expr {
-        Expr::Simple { license, .. } => {
-            if cat.allowlist().contains(&license.as_str()) {
-                out.insert(license.clone());
-            }
-        }
-        Expr::And(l, r) | Expr::Or(l, r) => {
-            ast_allowlisted_leaves(l, cat, out);
-            ast_allowlisted_leaves(r, cat, out);
-        }
-    }
+pub fn evaluate_spdx_no_denied_leaves_with_provenance(
+    expr: &str,
+    category: LicenseCategory,
+    public_domain_provenance: Option<&str>,
+) -> Result<(String, HashSet<String>), SpdxError> {
+    let parsed = Parser::parse(tokenize(expr)?)?;
+    let mut leaves = HashSet::new();
+    assert_ast_all_leaves_allowed(&parsed, category, &mut leaves)?;
+    let (chosen, _) = evaluate_spdx_with_leaves(expr, category, public_domain_provenance)?;
+    Ok((chosen, leaves))
 }
 
 pub fn evaluate_spdx_no_denied_leaves(
     expr: &str,
     category: LicenseCategory,
 ) -> Result<(String, HashSet<String>), SpdxError> {
-    let parsed = Parser::parse(tokenize(expr)?)?;
-    if ast_has_denied_leaf(&parsed) {
-        return Err(SpdxError::new(format!(
-            "SPDX expression '{expr}' contains a hard-denied license leaf"
-        )));
-    }
-    let (chosen, _) = evaluate_spdx_with_leaves(expr, category, None)?;
-    let mut leaves = HashSet::new();
-    ast_allowlisted_leaves(&parsed, category, &mut leaves);
-    Ok((chosen, leaves))
+    evaluate_spdx_no_denied_leaves_with_provenance(expr, category, None)
 }
 
 #[cfg(test)]
@@ -458,10 +480,15 @@ mod tests {
                 DATASET_AND_BASE_WEIGHTS_SPDX.len(),
                 PUBLIC_DOMAIN_PROVENANCE.len()
             ),
-            (1, 14, 12, 4)
+            (1, 16, 12, 4)
         );
         assert_eq!(evaluate_spdx("CC0-1.0", tp, None).unwrap(), "CC0-1.0");
         assert_eq!(evaluate_spdx("Unlicense", tp, None).unwrap(), "Unlicense");
+        assert_eq!(evaluate_spdx("MIT-0", tp, None).unwrap(), "MIT-0");
+        assert_eq!(
+            evaluate_spdx("BSD-1-Clause", tp, None).unwrap(),
+            "BSD-1-Clause"
+        );
         assert!(evaluate_spdx(
             "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0",
             tp,
@@ -473,8 +500,40 @@ mod tests {
             tp
         )
         .is_ok());
-        assert!(evaluate_spdx_no_denied_leaves("BSD-3-Clause OR MPL-2.0", tp).is_err());
-        assert!(evaluate_spdx_no_denied_leaves("MPL-2.0", tp).is_err());
+        assert!(evaluate_spdx_no_denied_leaves("CC0-1.0 OR MIT-0 OR Apache-2.0", tp).is_ok());
+        assert!(evaluate_spdx_no_denied_leaves("MIT OR Apache-2.0 OR BSD-1-Clause", tp).is_ok());
+        assert!(evaluate_spdx_no_denied_leaves(
+            "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception",
+            tp
+        )
+        .is_ok());
+        let fp = LicenseCategory::FirstParty;
+        for (bad_nd, cat) in [
+            ("BSD-3-Clause OR MPL-2.0", tp),
+            ("MPL-2.0", tp),
+            ("MIT OR GPL-3.0-only", tp),
+            ("MIT OR MPL-2.0", tp),
+            ("MIT OR CC-BY-4.0", tp),
+            ("MIT OR DocumentRef-Evil", tp),
+            ("MIT OR Apache-2.0+", tp),
+            ("MIT OR Apache-2.0 WITH LicenseRef-Evil", tp),
+            ("MIT OR Apache-2.0 WITH GPL-3.0-only", tp),
+            ("MIT OR CC0-1.0 WITH LLVM-exception", tp),
+            ("CC0-1.0 OR AGPL-3.0-only", tp),
+            ("CC0-1.0 OR Apache-2.0", fp),
+            ("Unlicense OR Apache-2.0", fp),
+            ("Apache-2.0 OR Apache-2.0 WITH LicenseRef-Evil", fp),
+            ("Apache-2.0 WITH LLVM-exception", fp),
+            ("MIT OR GPL-3.0-only", ds),
+            ("MIT OR MPL-2.0", ds),
+            ("MIT OR Apache-2.0 WITH LicenseRef-Evil", ds),
+            ("CC0-1.0 OR AGPL-3.0-only", ds),
+        ] {
+            assert!(
+                evaluate_spdx_no_denied_leaves(bad_nd, cat).is_err(),
+                "expected strict reject for '{bad_nd}' in {cat:?}"
+            );
+        }
         assert_eq!(evaluate_spdx("MIT OR CC0-1.0", ds, None).unwrap(), "MIT");
         assert_eq!(evaluate_spdx("CC0-1.0 OR MIT", ds, None).unwrap(), "MIT");
         assert_eq!(

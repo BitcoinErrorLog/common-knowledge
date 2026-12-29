@@ -17,7 +17,10 @@ use ck_core::jcs::{parse_strict_ijson, JsonValue as Jv};
 use ck_core::paths::{
     compute_bundle_merkle_blake3, is_valid_pubky_id as is_pk, parse_common_knowledge_uri as puri,
 };
-use ck_core::spdx::{evaluate_spdx, LicenseCategory as LC};
+use ck_core::spdx::{
+    evaluate_spdx_no_denied_leaves, evaluate_spdx_no_denied_leaves_with_provenance,
+    LicenseCategory as LC,
+};
 use ck_dirfd::VerifiedDir;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -348,9 +351,11 @@ pub fn stage2_validate_authorized_content(rec: &Jv, sbom: Option<&[&str]>) -> SR
                         && ex == lvec.join(" AND ");
                     if !canonical {
                         false
-                    } else if let Ok((_, parsed)) =
-                        ck_core::spdx::evaluate_spdx_with_leaves(ex, LC::DatasetAndBaseWeights, pd)
-                    {
+                    } else if let Ok((_, parsed)) = evaluate_spdx_no_denied_leaves_with_provenance(
+                        ex,
+                        LC::DatasetAndBaseWeights,
+                        pd,
+                    ) {
                         let decl: std::collections::HashSet<String> =
                             lvec.iter().map(|s| (*s).to_string()).collect();
                         let attr_need = parsed.iter().any(|x| {
@@ -368,7 +373,10 @@ pub fn stage2_validate_authorized_content(rec: &Jv, sbom: Option<&[&str]>) -> SR
                         false
                     }
                 }
-                (None, None) => evaluate_spdx(l, LC::DatasetAndBaseWeights, pd).is_ok(),
+                (None, None) => {
+                    evaluate_spdx_no_denied_leaves_with_provenance(l, LC::DatasetAndBaseWeights, pd)
+                        .is_ok()
+                }
                 _ => false,
             };
             chk!(ok, "prov".into());
@@ -382,7 +390,7 @@ pub fn stage2_validate_authorized_content(rec: &Jv, sbom: Option<&[&str]>) -> SR
         chk!(pok && lok, "att".into());
     }
     for &l in sbom.unwrap_or(&[]) {
-        let ok = evaluate_spdx(l, LC::ThirdPartyCode, None).is_ok();
+        let ok = evaluate_spdx_no_denied_leaves(l, LC::ThirdPartyCode).is_ok();
         chk!(ok, "sbom".into());
     }
     Ok(())

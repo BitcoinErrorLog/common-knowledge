@@ -148,11 +148,19 @@ def _eval_candidates(node: _Expr, category: LicenseCategory) -> list[tuple[str, 
         if is_hard_denied_spdx(node.license_id) or node.license_id not in allow:
             return []
         if node.exception is not None:
-            return [(f"{node.license_id} WITH {node.exception}", frozenset({node.license_id}))] if (node.license_id, node.exception) in ALLOWED_SPDX_WITH_PAIRS else []
+            if category == "first_party" or (node.license_id, node.exception) not in ALLOWED_SPDX_WITH_PAIRS:
+                return []
+            return [(f"{node.license_id} WITH {node.exception}", frozenset({node.license_id}))]
         return [(node.license_id, frozenset({node.license_id}))]
     if isinstance(node, _And):
         lc, rc = _eval_candidates(node.left, category), _eval_candidates(node.right, category)
-        return [(f"({ls} AND {rs})", ll | rl) for ls, ll in lc for rs, rl in rc][:64]
+        out: list[tuple[str, frozenset[str]]] = []
+        for ls, ll in lc:
+            for rs, rl in rc:
+                if len(out) >= 64:
+                    return out
+                out.append((f"({ls} AND {rs})", ll | rl))
+        return out
     return (_eval_candidates(node.left, category) + _eval_candidates(node.right, category))[:64]
 
 
@@ -248,11 +256,24 @@ def _ast_has_denied_leaf(node: _Expr) -> bool:
 def _ast_allowlisted_leaves(node: _Expr, category: LicenseCategory) -> frozenset[str]:
     return (frozenset({node.license_id}) if node.license_id in _ALLOWLISTS[category] else frozenset()) if isinstance(node, _Simple) else (_ast_allowlisted_leaves(node.left, category) | _ast_allowlisted_leaves(node.right, category))
 
-def evaluate_spdx_no_denied_leaves(expr: str, category: LicenseCategory = "third_party_code") -> tuple[str, frozenset[str]]:
+def _assert_ast_all_leaves_allowed(node: _Expr, category: LicenseCategory) -> frozenset[str]:
+    if isinstance(node, _Simple):
+        if is_hard_denied_spdx(node.license_id):
+            raise SpdxError(f"SPDX expression contains a hard-denied license leaf {node.license_id!r}")
+        if node.license_id not in _ALLOWLISTS[category]:
+            raise SpdxError(f"SPDX leaf {node.license_id!r} is outside OL9 {category} allowlist")
+        if node.exception is not None:
+            if category == "first_party" or (node.license_id, node.exception) not in ALLOWED_SPDX_WITH_PAIRS:
+                raise SpdxError(f"SPDX WITH pair '{node.license_id} WITH {node.exception}' is not allowed for OL9 {category}")
+        return frozenset({node.license_id})
+    return _assert_ast_all_leaves_allowed(node.left, category) | _assert_ast_all_leaves_allowed(node.right, category)
+
+def evaluate_spdx_no_denied_leaves(expr: str, category: LicenseCategory = "third_party_code", public_domain_provenance: str | None = None) -> tuple[str, frozenset[str]]:
     if not isinstance(expr, str) or not expr.strip(): raise SpdxError("SPDX expression must be a non-empty string")
+    if category not in _ALLOWLISTS: raise SpdxError(f"unknown OL9 license category {category!r}")
     ast = _Parser(_tokenize(expr)).parse()
-    if _ast_has_denied_leaf(ast): raise SpdxError(f"SPDX expression {expr!r} contains a hard-denied license leaf")
-    return evaluate_spdx_with_leaves(expr, category=category)[0], _ast_allowlisted_leaves(ast, category)
+    leaves = _assert_ast_all_leaves_allowed(ast, category)
+    return evaluate_spdx_with_leaves(expr, category=category, public_domain_provenance=public_domain_provenance)[0], leaves
 
 def resolve_python_dist_spdx(dist: object, pkg_name: str) -> str:
     """Fail-closed SPDX resolver across License-Expression, legacy License, and all License :: classifiers."""

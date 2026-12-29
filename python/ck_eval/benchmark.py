@@ -22,7 +22,7 @@ from ck_core.paths import (
     CROCKFORD_ALPHABET, PathContractError, build_attestation_path, build_release_path,
     compute_bep52_merkle, compute_bundle_merkle_blake3, day_bucket, validate_relative_path,
 )
-from ck_core.spdx import SpdxError, evaluate_spdx
+from ck_core.spdx import SpdxError, evaluate_spdx_no_denied_leaves
 from ck_eval.mcnemar import MIN_BOOTSTRAP_DRAWS, cluster_bootstrap_ci, exact_mcnemar_test
 from ck_eval.sandbox import SandboxSecurityError, derive_sandbox_receipt_outcome, open_regular_nofollow, verify_sandbox_receipt, write_regular_nofollow
 
@@ -143,7 +143,7 @@ def _validate_task_common(task: Mapping[str, Any], seen_ids: set[str], pool_name
     seen_ids.add(tid)
     if not isinstance(fam, str) or not fam.strip() or not isinstance(spdx, str) or not spdx.strip():
         raise SuiteManifestError(f"{pool_name} task {tid!r}: missing repo_family_id or license_spdx")
-    try: evaluate_spdx(spdx, category="third_party_code")
+    try: evaluate_spdx_no_denied_leaves(spdx, category="third_party_code")
     except SpdxError as exc: raise SuiteManifestError(f"{pool_name} task {tid!r}: OL9 license rejected ({exc})") from exc
     if require_oracle_sha and (not isinstance(task.get("oracle_manifest_sha256"), str) or not _HEX64_RE.match(task["oracle_manifest_sha256"]) or task["oracle_manifest_sha256"] == "0" * 64):
         raise SuiteManifestError(f"{pool_name} task {tid!r}: missing non-zero 64-hex oracle_manifest_sha256")
@@ -279,6 +279,15 @@ def _validate_real_sbom(raw: bytes) -> None:
     except Exception as exc: raise EvalGateError(f"invalid sbom_cyclonedx JSON: {exc}") from exc
     if not isinstance(bom, dict) or bom.get("bomFormat") != "CycloneDX" or bom.get("specVersion") != "1.6" or not isinstance(bom.get("serialNumber"), str) or not _UUID_URN_RE.match(bom["serialNumber"]):
         raise EvalGateError("sbom_cyclonedx requires CycloneDX 1.6 with urn:uuid serialNumber")
+    md = bom.get("metadata")
+    if isinstance(md, dict) and isinstance(md.get("component"), dict):
+        mc = md["component"]
+        if not isinstance(mc.get("licenses"), list) or not mc["licenses"]: raise EvalGateError("sbom metadata.component missing licenses")
+        for le in mc["licenses"]:
+            expr = le.get("expression") if isinstance(le, dict) else None
+            if not isinstance(expr, str): raise EvalGateError("sbom metadata.component license requires SPDX expression")
+            try: evaluate_spdx_no_denied_leaves(expr, category="first_party")
+            except SpdxError as exc: raise EvalGateError(f"sbom metadata.component license rejected under OL9: {exc}") from exc
     comps = bom.get("components")
     if not isinstance(comps, list) or not comps: raise EvalGateError("sbom_cyclonedx requires non-empty components[]")
     for c in comps:
@@ -289,7 +298,7 @@ def _validate_real_sbom(raw: bytes) -> None:
         for le in c["licenses"]:
             expr = le.get("expression") if isinstance(le, dict) else None
             if not isinstance(expr, str): raise EvalGateError("sbom license requires SPDX expression")
-            try: evaluate_spdx(expr, category="third_party_code")
+            try: evaluate_spdx_no_denied_leaves(expr, category="third_party_code")
             except SpdxError as exc: raise EvalGateError(f"sbom license rejected under OL9: {exc}") from exc
 
 
@@ -302,7 +311,7 @@ def _hash_real_bundle_artifacts(bundle_dir: Path, artifact_specs: Sequence[Mappi
         role, rel, fmt, spdx = str(spec["role"]), str(spec["relative_path"]), str(spec["format"]), str(spec.get("license_spdx", ""))
         try: validate_relative_path(rel, safe_only=True)
         except PathContractError as exc: raise EvalGateError(f"unsafe bundle artifact relative_path {rel!r}: {exc}") from exc
-        try: evaluate_spdx(spdx, category="dataset_and_base_weights")
+        try: evaluate_spdx_no_denied_leaves(spdx, category="dataset_and_base_weights")
         except SpdxError as exc: raise EvalGateError(f"artifact {rel!r} license_spdx rejected under OL9: {exc}") from exc
         fpath = bundle_dir / rel
         if not fpath.resolve().is_relative_to(root_res): raise EvalGateError(f"artifact path escapes bundle_dir: {rel!r}")

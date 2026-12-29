@@ -1327,10 +1327,10 @@ def validate_dataset_record_licenses(licenses: Sequence[str], public_domain_prov
     errors, pd_used = [], False
     for expr in licenses:
         try:
-            evaluate_spdx_with_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=None)
+            evaluate_spdx_no_denied_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=None)
         except SpdxError:
             try:
-                _, leaves = evaluate_spdx_with_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=public_domain_provenance)
+                _, leaves = evaluate_spdx_no_denied_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=public_domain_provenance)
                 if leaves & PUBLIC_DOMAIN_SPDX:
                     pd_used = True
             except SpdxError as exc:

@@ -93,22 +93,32 @@ def test_adversarial_records_and_binary_artifacts_fail_closed() -> None:
     with pytest.raises(ArtifactValidationError): validate_jinja_template_bytes(b"a" * (MAX_SOURCE_FILE_BYTES + 1))
 
 
-def test_third_party_spdx_14_and_simulated_numpy_2_6_pep639(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_third_party_spdx_16_and_simulated_numpy_2_6_pep639(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from ck_diloco import checkpoint as ckpt_mod
 
-    assert len(THIRD_PARTY_CODE_SPDX) == 14 and "CC0-1.0" in THIRD_PARTY_CODE_SPDX and "Unlicense" in THIRD_PARTY_CODE_SPDX
+    assert len(THIRD_PARTY_CODE_SPDX) == 16 and {"CC0-1.0", "Unlicense", "MIT-0", "BSD-1-Clause"}.issubset(set(THIRD_PARTY_CODE_SPDX))
     common_schema = json.loads((REPO_ROOT / "schemas" / "v1" / "common-knowledge.common.v1.schema.json").read_text(encoding="utf-8"))
     project_schema = json.loads((REPO_ROOT / "schemas" / "v1" / "common-knowledge.project.v1.schema.json").read_text(encoding="utf-8"))
     assert common_schema["$defs"]["ThirdPartyCodeSpdx"]["enum"] == list(THIRD_PARTY_CODE_SPDX)
-    assert project_schema["properties"]["license_policy"]["properties"]["third_party_code_spdx"]["maxItems"] == 14
+    assert project_schema["properties"]["license_policy"]["properties"]["third_party_code_spdx"]["maxItems"] == 16
 
     np_expr = "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
     assert evaluate_spdx("CC0-1.0", "third_party_code") == "CC0-1.0"
     assert evaluate_spdx("Unlicense", "third_party_code") == "Unlicense"
     assert evaluate_spdx_no_denied_leaves(np_expr, "third_party_code")[1] == frozenset({"BSD-3-Clause", "0BSD", "MIT", "Zlib", "CC0-1.0"})
-    for bad in ("MPL-2.0", "BSD-3-Clause OR MPL-2.0"):
+    assert evaluate_spdx_no_denied_leaves("CC0-1.0 OR MIT-0 OR Apache-2.0", "third_party_code")[1] == frozenset({"CC0-1.0", "MIT-0", "Apache-2.0"})
+    assert evaluate_spdx_no_denied_leaves("MIT OR Apache-2.0 OR BSD-1-Clause", "third_party_code")[1] == frozenset({"MIT", "Apache-2.0", "BSD-1-Clause"})
+    for bad, cat in (
+        ("MPL-2.0", "third_party_code"), ("BSD-3-Clause OR MPL-2.0", "third_party_code"),
+        ("MIT OR GPL-3.0-only", "third_party_code"), ("MIT OR CC-BY-4.0", "third_party_code"),
+        ("MIT OR DocumentRef-Evil", "third_party_code"), ("MIT OR Apache-2.0+", "third_party_code"),
+        ("MIT OR Apache-2.0 WITH LicenseRef-Evil", "third_party_code"),
+        ("CC0-1.0 OR AGPL-3.0-only", "third_party_code"),
+        ("CC0-1.0 OR Apache-2.0", "first_party"), ("Unlicense OR Apache-2.0", "first_party"),
+        ("Apache-2.0 OR Apache-2.0 WITH LicenseRef-Evil", "first_party"),
+    ):
         with pytest.raises(SpdxError):
-            evaluate_spdx_no_denied_leaves(bad, "third_party_code")
+            evaluate_spdx_no_denied_leaves(bad, cat)
 
     def _mk_dist(sub: str, expr: str) -> importlib_metadata.PathDistribution:
         base = tmp_path / sub

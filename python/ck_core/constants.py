@@ -23,7 +23,7 @@ A_V4_NEG_MIN_SHIFT: float = 1e-2
 
 FIRST_PARTY_SPDX: tuple[str, ...] = ("Apache-2.0",)
 THIRD_PARTY_CODE_SPDX: tuple[str, ...] = (
-    "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD",
+    "Apache-2.0", "MIT", "MIT-0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD",
     "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl",
     "CC0-1.0", "Unlicense",
 )

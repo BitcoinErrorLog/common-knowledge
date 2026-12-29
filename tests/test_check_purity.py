@@ -23,11 +23,15 @@ from ck_core.spdx import SpdxError, canonicalize_pep503, evaluate_spdx, evaluate
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _is_ci_strict() -> bool:
+    return os.environ.get("CK_CI_STRICT", "").strip().lower() in {"1", "true", "yes"}
+
+
 def _require_node_or_skip() -> str:
     if (node_bin := shutil.which("node")) is not None:
         return node_bin
     msg = "'node' binary not found on PATH; install Node 22+ to run Node check-spdx.mjs parity (set CK_CI_STRICT=1 to fail closed)"
-    if os.environ.get("CK_CI_STRICT") == "1":
+    if _is_ci_strict():
         pytest.fail(msg)
     pytest.skip(msg)
 
@@ -71,22 +75,57 @@ def _synth_pe64(dll_name: bytes, extra_utf16: bytes = b"") -> bytes:
 
 
 def test_a8_selected_branch_spdx_provenance_and_cli_parity() -> None:
-    ds, tp = "dataset_and_base_weights", "third_party_code"
-    assert (len(THIRD_PARTY_CODE_SPDX), len(DATASET_AND_BASE_WEIGHTS_SPDX), len(PUBLIC_DOMAIN_PROVENANCE)) == (14, 12, 4)
-    assert "CC0-1.0" in THIRD_PARTY_CODE_SPDX and "Unlicense" in THIRD_PARTY_CODE_SPDX
+    ds, tp, fp = "dataset_and_base_weights", "third_party_code", "first_party"
+    assert (len(THIRD_PARTY_CODE_SPDX), len(DATASET_AND_BASE_WEIGHTS_SPDX), len(PUBLIC_DOMAIN_PROVENANCE)) == (16, 12, 4)
+    assert {"CC0-1.0", "Unlicense", "MIT-0", "BSD-1-Clause"}.issubset(set(THIRD_PARTY_CODE_SPDX))
     for expr, cat, prov, exp in (
         ("MIT OR CC0-1.0", ds, None, "MIT"), ("CC0-1.0 OR MIT", ds, None, "MIT"),
         ("(CC0-1.0 OR Apache-2.0) AND MIT", ds, None, "(Apache-2.0 AND MIT)"),
         ("GPL-3.0-only OR CC0-1.0", ds, "cc0_dedication", "CC0-1.0"),
         ("Apache-2.0 WITH LLVM-exception", tp, None, "Apache-2.0 WITH LLVM-exception"), ("BSL-1.0", tp, None, "BSL-1.0"),
         ("CC0-1.0", tp, None, "CC0-1.0"), ("Unlicense", tp, None, "Unlicense"),
+        ("MIT-0", tp, None, "MIT-0"), ("BSD-1-Clause", tp, None, "BSD-1-Clause"),
         ("BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0", tp, None, "((((BSD-3-Clause AND 0BSD) AND MIT) AND Zlib) AND CC0-1.0)"),
     ):
         assert evaluate_spdx(expr, cat, prov) == exp
     assert evaluate_spdx_no_denied_leaves("BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0", tp)[1] == frozenset({"BSD-3-Clause", "0BSD", "MIT", "Zlib", "CC0-1.0"})
-    for bad_nd in ("MPL-2.0", "BSD-3-Clause OR MPL-2.0", "BSD-3-Clause AND MPL-2.0"):
+    assert evaluate_spdx_no_denied_leaves("CC0-1.0 OR MIT-0 OR Apache-2.0", tp)[1] == frozenset({"CC0-1.0", "MIT-0", "Apache-2.0"})
+    assert evaluate_spdx_no_denied_leaves("MIT OR Apache-2.0 OR BSD-1-Clause", tp)[1] == frozenset({"MIT", "Apache-2.0", "BSD-1-Clause"})
+    assert evaluate_spdx_no_denied_leaves("CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception", tp)[1] == frozenset({"CC0-1.0", "Apache-2.0"})
+    for bad_nd, bad_cat in (
+        ("MPL-2.0", tp), ("BSD-3-Clause OR MPL-2.0", tp), ("BSD-3-Clause AND MPL-2.0", tp),
+        ("MIT OR GPL-3.0-only", tp), ("MIT OR MPL-2.0", tp), ("MIT OR CC-BY-4.0", tp),
+        ("MIT OR DocumentRef-Evil", tp), ("MIT OR Apache-2.0+", tp),
+        ("MIT OR Apache-2.0 WITH LicenseRef-Evil", tp), ("MIT OR Apache-2.0 WITH GPL-3.0-only", tp),
+        ("MIT OR CC0-1.0 WITH LLVM-exception", tp), ("CC0-1.0 OR AGPL-3.0-only", tp),
+        ("CC0-1.0 OR Apache-2.0", fp), ("Unlicense OR Apache-2.0", fp),
+        ("Apache-2.0 OR Apache-2.0 WITH LicenseRef-Evil", fp), ("Apache-2.0 WITH LLVM-exception", fp),
+        ("MIT OR GPL-3.0-only", ds), ("MIT OR MPL-2.0", ds),
+        ("MIT OR Apache-2.0 WITH LicenseRef-Evil", ds), ("CC0-1.0 OR AGPL-3.0-only", ds),
+    ):
         with pytest.raises(SpdxError):
-            evaluate_spdx_no_denied_leaves(bad_nd, tp)
+            evaluate_spdx_no_denied_leaves(bad_nd, bad_cat)
+    # SBOM validator rejects disallowed OR leaves in both metadata.component (Ring 1) and components[] (Ring 2A).
+    for meta_lic, comp_lic in (
+        ("CC0-1.0 OR Apache-2.0", "MIT"),
+        ("Unlicense OR Apache-2.0", "MIT"),
+        ("Apache-2.0 OR Apache-2.0 WITH LicenseRef-Evil", "MIT"),
+        ("Apache-2.0 WITH LLVM-exception", "MIT"),
+        ("Apache-2.0", "MIT OR GPL-3.0-only"),
+        ("Apache-2.0", "MIT OR MPL-2.0"),
+        ("Apache-2.0", "MIT OR CC-BY-4.0"),
+        ("Apache-2.0", "MIT OR DocumentRef-Evil"),
+        ("Apache-2.0", "MIT OR Apache-2.0+"),
+        ("Apache-2.0", "MIT OR Apache-2.0 WITH LicenseRef-Evil"),
+        ("Apache-2.0", "CC0-1.0 OR AGPL-3.0-only"),
+    ):
+        bad_sbom = {
+            "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+            "serialNumber": "urn:uuid:11111111-2222-4333-8444-555555555555",
+            "metadata": {"component": {"type": "application", "name": "ck", "version": "0.1.0", "licenses": [{"expression": meta_lic}]}},
+            "components": [{"type": "library", "name": "dep", "version": "1.0.0", "purl": "pkg:cargo/dep@1.0.0", "licenses": [{"expression": comp_lic}], "hashes": [{"alg": "SHA-256", "content": "a" * 64}]}],
+        }
+        assert validate_cyclonedx_sbom(bad_sbom), f"SBOM must reject meta={meta_lic!r} comp={comp_lic!r}"
     for bad in (
         ("GPL-3.0-only OR CC0-1.0", ds, None), ("CC0-1.0 AND MIT", ds, None), ("CC0-1.0", ds, "pdm_1_0"),
         ("PDM-1.0", ds, "cc0_dedication"), ("Apache-2.0", ds, "cc0_dedication"), ("CC0-1.0", tp, "cc0_dedication"),
@@ -110,7 +149,7 @@ def test_a8_rust_ck_core_spdx_cli_parity() -> None:
     ck_core_bin = next((c for sub in ("debug", "release") if (c := tdir / sub / "ck-core").is_file()), None)
     if ck_core_bin is not None:
         base_cmd = [str(ck_core_bin)]
-    elif os.environ.get("CK_CI_STRICT") == "1":
+    elif _is_ci_strict():
         if shutil.which("cargo") is None:
             pytest.fail("CK_CI_STRICT=1 set but neither built ck-core binary nor 'cargo' is available")
         base_cmd = ["cargo", "run", "-q", "--locked", "--"]
@@ -480,7 +519,7 @@ def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:
     ok_static, errors_static, _ = run_purity_gate(REPO_ROOT, static_only=True)
     assert ok_static, f"Repository failed static OL9 purity gate: {errors_static}"
 
-    strict = os.environ.get("CK_CI_STRICT") == "1"
+    strict = _is_ci_strict()
     has_pnpm = (REPO_ROOT / "node_modules" / ".pnpm").is_dir()
     has_cargo = shutil.which("cargo") is not None
     if not strict and (not has_pnpm or not has_cargo):

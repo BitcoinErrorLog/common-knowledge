@@ -522,16 +522,13 @@ def _eval_dataset_spdx_leaves(expr: Any, *, public_domain_provenance: str | None
     if not isinstance(expr, str) or not expr.strip():
         raise CheckpointError("dataset/base-weights SPDX expression must be a non-empty string")
     try:
-        ast = _Parser(_tokenize(expr)).parse()
-        if _ast_has_denied_leaf(ast):
-            raise CheckpointError(f"dataset/base-weights SPDX expression {expr!r} contains hard-denied license leaf")
         if require_pd_provenance:
-            _, leaves = evaluate_spdx_with_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=public_domain_provenance)
+            _, leaves = evaluate_spdx_no_denied_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=public_domain_provenance)
         else:
-            cands = _eval_candidates(ast, "dataset_and_base_weights")
-            if not cands:
-                raise CheckpointError(f"dataset/base-weights SPDX expression {expr!r} failed OL9 allowlist")
-            leaves = cands[0][1]
+            try:
+                _, leaves = evaluate_spdx_no_denied_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=None)
+            except SpdxError:
+                _, leaves = evaluate_spdx_no_denied_leaves(expr, category="dataset_and_base_weights", public_domain_provenance="us_gov_work")
     except SpdxError as exc:
         raise CheckpointError(f"forbidden or invalid dataset/base-weights SPDX {expr!r}: {exc}") from exc
     if not leaves or not leaves.issubset(DATASET_AND_BASE_WEIGHTS_SPDX):

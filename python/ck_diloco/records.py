@@ -553,7 +553,7 @@ def verify_dataset_manifest_authority(
     if manifest["signature"]["canonical_storage_path"] != build_dataset_path(slug, expected_id):
         raise CryptoContractError("DatasetManifest canonical_storage_path mismatch")
     from ck_core.constants import PUBLIC_DOMAIN_SPDX
-    from ck_core.spdx import SpdxError, evaluate_spdx, evaluate_spdx_with_leaves
+    from ck_core.spdx import SpdxError, evaluate_spdx_no_denied_leaves
     attr_spdx = frozenset({"CC-BY-3.0", "CC-BY-4.0", "ODC-By-1.0"})
     for sh in manifest.get("shards", ()):
         pv = sh.get("provenance") if isinstance(sh, Mapping) else None
@@ -568,7 +568,7 @@ def verify_dataset_manifest_authority(
                 sorted_u = sorted(set(leaves))
                 if leaves != sorted_u or lic not in sorted_u or expr != " AND ".join(sorted_u):
                     raise CryptoContractError("DatasetManifest shard license_spdx_leaves / license_expression must be sorted unique canonical AND")
-                _, parsed_leaves = evaluate_spdx_with_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=pd)
+                _, parsed_leaves = evaluate_spdx_no_denied_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=pd)
                 if parsed_leaves != frozenset(sorted_u):
                     raise CryptoContractError("DatasetManifest shard license_spdx_leaves inconsistent with parsed expression")
                 if bool(parsed_leaves & attr_spdx) and (not isinstance(pv.get("attribution_file_path"), str) or not isinstance(pv.get("copyright_notice"), str)):
@@ -576,7 +576,7 @@ def verify_dataset_manifest_authority(
                 if bool(parsed_leaves & PUBLIC_DOMAIN_SPDX) and pd is None:
                     raise CryptoContractError("DatasetManifest conjunctive public-domain shard missing public_domain_provenance")
             else:
-                evaluate_spdx(str(lic or ""), category="dataset_and_base_weights", public_domain_provenance=pd)
+                evaluate_spdx_no_denied_leaves(str(lic or ""), category="dataset_and_base_weights", public_domain_provenance=pd)
         except SpdxError as exc:
             raise CryptoContractError(f"DatasetManifest shard provenance SPDX check failed: {exc}") from exc
     from ck_core.key_lifecycle import verify_dataset_role_profile

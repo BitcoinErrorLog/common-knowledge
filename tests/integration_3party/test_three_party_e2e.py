@@ -19,17 +19,19 @@ EMIT_VERDICT_SCRIPT = REPO_ROOT / "containers" / "ck-verifier" / "emit_verdict.p
 COMMIT_40, BASE_US, NOW_US = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", 1_797_768_000_000_000, 1_797_768_600_000_000
 CE_BASE = {"checkpoint_cadence_sec": 3600, "grace_window_sec": 1800, "hardware_parity_profile": "heterogeneous_accel", "max_20step_max_abs_loss_delta": 0.04, "max_20step_max_rel_loss_delta": 0.01, "max_20step_mean_abs_loss_delta": 0.02, "max_20step_mean_rel_loss_delta": 0.005, "max_manifest_staleness_sec": 3600, "max_step1_abs_loss_delta": 0.01, "max_step1_rel_loss_delta": 0.002, "min_independent_mirrors_k": 3, "min_wot_attestations_m": 2}
 REQ_ROLES = ["model_weights", "outer_optimizer_state", "inner_optimizer_state", "error_feedback_residuals", "data_stream_cursor", "rng_state", "source_file", "sbom_cyclonedx", "license_text", "attribution_notice", "records_bundle"]
+def _is_ci_strict() -> bool:
+    return os.environ.get("CK_CI_STRICT", "").strip().lower() in {"1", "true", "yes"}
 def _rust_bin(name: str) -> Path:
     tdir = Path(os.environ.get("CARGO_TARGET_DIR", str(REPO_ROOT / "target")))
     for sub in ("debug", "release"):
         if (c := tdir / sub / name).is_file(): return c
     msg = f"missing Rust binary {name!r} under {tdir}; run 'cargo build --workspace --locked' (set CK_CI_STRICT=1 to fail closed)"
-    if os.environ.get("CK_CI_STRICT") == "1": pytest.fail(msg)
+    if _is_ci_strict(): pytest.fail(msg)
     pytest.skip(msg)
 def _node_bin() -> str:
     if (node := shutil.which("node")) is not None: return node
     msg = "missing 'node' binary on PATH; install Node 22+ to run ck-indexer E2E (set CK_CI_STRICT=1 to fail closed)"
-    if os.environ.get("CK_CI_STRICT") == "1": pytest.fail(msg)
+    if _is_ci_strict(): pytest.fail(msg)
     pytest.skip(msg)
 def _free_udp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s: s.bind(("127.0.0.1", 0)); return int(s.getsockname()[1])

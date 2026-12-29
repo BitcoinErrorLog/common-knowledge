@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Production zero-pickle structural validators for safetensors, GGUF, and .tok16 (parity with Python & Rust ck-core).
 import { parseStrictIJson } from "./crypto.mjs";
-import { evaluateSpdx } from "./spdx.mjs";
+import { evaluateSpdxNoDeniedLeaves } from "./spdx.mjs";
 
 export const SAFETENSORS_HEADER_HARD_CAP = 67_108_864;
 export const MAX_GGUF_METADATA_BYTES = 67_108_864;
@@ -146,7 +146,7 @@ export function validateGgufBytes(input, { requireV3 = true, pureTrainingProfile
   const ftRaw = kv.get("general.file_type"), ft = typeof ftRaw === "bigint" ? Number(ftRaw) : ftRaw;
   ensure(Number.isSafeInteger(ft) && Object.hasOwn(GGUF_PROF, ft), "bad file_type");
   const [prim, allowArr] = GGUF_PROF[ft], allow = new Set(allowArr);
-  if (kv.has("general.license")) { const lic = kv.get("general.license"); ensure(typeof lic === "string", "license str"); try { evaluateSpdx(lic, "dataset_and_base_weights"); } catch (e) { fail(`GGUF license: ${e.message}`); } }
+  if (kv.has("general.license")) { const lic = kv.get("general.license"); ensure(typeof lic === "string", "license str"); try { evaluateSpdxNoDeniedLeaves(lic, "dataset_and_base_weights"); } catch (e) { fail(`GGUF license: ${e.message}`); } }
   const aRaw = kv.has("general.alignment") ? kv.get("general.alignment") : 32, align = typeof aRaw === "bigint" ? Number(aRaw) : aRaw;
   ensure(Number.isSafeInteger(align) && align >= 32 && align <= 4096 && (align & (align - 1)) === 0, "bad alignment");
   const seen = new Set(), descs = [], isMixed = ft >= 10 && ft <= 17; let wTot = 0, wPrim = 0;
