@@ -154,6 +154,9 @@ def _open_regular_nofollow(path: Path, *, check_hardlink: bool = False, max_byte
     return fd
 
 
+MAX_EAGER_READ_BYTES = 134_217_728
+
+
 def read_regular_nofollow(
     path: Path,
     *,
@@ -172,21 +175,14 @@ def read_regular_nofollow(
         st0 = os.fstat(fh.fileno())
         if max_bytes is not None and not reject_if_exceeds:
             return fh.read(max_bytes)
+        if reject_if_exceeds and st0.st_size > MAX_EAGER_READ_BYTES:
+            raise ArtifactValidationError(
+                f"file {path} size {st0.st_size} exceeds eager-read cap {MAX_EAGER_READ_BYTES}; use a streaming FD path"
+            )
         if reject_if_exceeds and max_bytes is not None:
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                step = min(1_048_576, (max_bytes + 1) - total)
-                if step <= 0:
-                    raise ArtifactValidationError(f"file {path} exceeds cap {max_bytes}")
-                ch = fh.read(step)
-                if not ch:
-                    break
-                total += len(ch)
-                if total > max_bytes:
-                    raise ArtifactValidationError(f"file {path} exceeds cap {max_bytes}")
-                chunks.append(ch)
-            data = b"".join(chunks)
+            data = fh.read(min(st0.st_size, max_bytes) + 1)
+            if len(data) > max_bytes:
+                raise ArtifactValidationError(f"file {path} exceeds cap {max_bytes}")
         else:
             data = fh.read()
         st1 = os.fstat(fh.fileno())
@@ -429,7 +425,9 @@ def _decode_gguf_value(reader: _PrefixReader, vt: int, *, skip_large_arrays: boo
             raise ArtifactValidationError(f"GGUF array length {cnt} > 1,048,576")
         if et in GGUF_SCALAR_SIZES:
             raw = reader.take(cnt * GGUF_SCALAR_SIZES[et])
-            return {"_skipped_array_len": cnt} if (skip_large_arrays and cnt > 256) else [struct.unpack_from(_GGUF_SCALAR_FMT[et], raw, i * GGUF_SCALAR_SIZES[et])[0] for i in range(cnt)]
+            if et == GGUF_TYPE_BOOL and (raw.count(0) + raw.count(1) != len(raw)):
+                raise ArtifactValidationError("invalid GGUF bool byte in array")
+            return {"_skipped_array_len": cnt} if (skip_large_arrays and cnt > 256) else [bool(b) if et == GGUF_TYPE_BOOL else struct.unpack_from(_GGUF_SCALAR_FMT[et], raw, i * GGUF_SCALAR_SIZES[et])[0] for i, b in (enumerate(raw) if et == GGUF_TYPE_BOOL else ((i, 0) for i in range(cnt)))]
         if et == GGUF_TYPE_STRING:
             if skip_large_arrays and cnt > 256:
                 for _ in range(cnt):
@@ -473,11 +471,13 @@ def parse_gguf_header(data: bytes, *, require_v3: bool = False, skip_large_array
         vt = r.u32(); vs = r.pos; kv_t[k] = vt; kv[k] = _decode_gguf_value(r, vt, skip_large_arrays=skip_large_arrays); kv_raw[k] = data[vs : r.pos]
     r.bound = len(data)
     align = kv.get("general.alignment", 32)
-    if not isinstance(align, int) or isinstance(align, bool) or not (32 <= align <= 4096) or (align & (align - 1)) != 0:
+    if ("general.alignment" in kv_t and kv_t["general.alignment"] not in (GGUF_TYPE_UINT32, GGUF_TYPE_UINT64)) or not isinstance(align, int) or isinstance(align, bool) or not (32 <= align <= 4096) or (align & (align - 1)) != 0:
         raise ArtifactValidationError(f"invalid GGUF alignment {align!r}")
     seen, tensors, intervals, total_b = set(), [], [], 0
     for _ in range(tc):
         nm = r.string()
+        if not nm:
+            raise ArtifactValidationError("empty GGUF tensor name rejected")
         if nm in seen:
             raise ArtifactValidationError(f"duplicate GGUF tensor name: {nm!r}")
         seen.add(nm); nd = r.u32()

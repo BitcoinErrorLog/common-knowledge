@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
-import contextlib, json, math, os, re, secrets, signal, stat, subprocess, sys, tempfile, time
+import contextlib, errno, hashlib, json, math, os, re, secrets, signal, stat, struct, subprocess, sys, time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from ck_runtime import (
     SINGLE_THREAD_BLAS_ENV_VARS,
@@ -23,7 +28,7 @@ import blake3, jsonschema, numpy as np
 from ck_core.constants import BANNED_ARTIFACT_EXTENSIONS
 from ck_core.jcs import loads_strict_ijson
 from ck_core.spdx import evaluate_spdx_no_denied_leaves
-from ck_core.validators import ArtifactValidationError, GGUF_FILE_TYPE_ALLOWED_TENSORS, GGUF_FILE_TYPE_PRIMARY_GGML, reject_banned_magic_and_polyglots, validate_gguf_bytes, validate_safetensors_bytes
+from ck_core.validators import ArtifactValidationError, GGUF_FILE_TYPE_ALLOWED_TENSORS, GGUF_FILE_TYPE_PRIMARY_GGML, parse_gguf_header_fd, reject_banned_magic_and_polyglots, validate_gguf_bytes, validate_gguf_fd, validate_safetensors_bytes
 from ck_runtime.lora import LoraGateError, export_lora_to_gguf, parse_strict_adapter_config
 from ck_runtime.tensor_io import (GGUF_TYPE_ARRAY, GGUF_TYPE_BOOL, GGUF_TYPE_FLOAT32, GGUF_TYPE_INT32, GGUF_TYPE_STRING, GGUF_TYPE_UINT32, RawGgufBytes, TensorData, _GGML_TO_ST, _ST_TO_GGML, assert_no_symlink_components, atomic_write_bytes, canonical_adapter_sha256, canonical_layer_base_from_lora_name, dequant_q4_0_bytes, file_digests, fsync_dir, gguf_to_peft_lora_name, hf_to_gguf_base_weight_name, parse_gguf_header, parse_safetensors_header_prefix, read_gguf_tensor_slice, read_regular_nofollow, read_safetensors_tensor_slice, stream_file_digests, stream_raw_slice, stream_write_gguf_v3, stream_write_safetensors, write_safetensors)
 
@@ -815,6 +820,27 @@ def _extract_embedding_vocab_rows(hdr: Mapping[str, Any]) -> int | None:
     return None
 
 
+_MAX_GGUF_VOCAB_SIZE = 1_048_576
+_MAX_UINT32 = 0xFFFF_FFFF
+
+
+def _parse_token_id(raw: Any, *, label: str, vocab_bound: int | None) -> int | None:
+    if raw is None:
+        return None
+    if type(raw) is int:
+        items = [raw]
+    elif isinstance(raw, list) and raw and all(type(x) is int for x in raw):
+        items = raw
+    else:
+        raise ArtifactValidationError(f"invalid {label}: expected non-negative int or non-empty int list, got {raw!r}")
+    for x in items:
+        if x < 0 or x > _MAX_UINT32:
+            raise ArtifactValidationError(f"{label} token id {x} outside UINT32 range [0, {_MAX_UINT32}]")
+        if vocab_bound is not None and x >= vocab_bound:
+            raise ArtifactValidationError(f"{label} token id {x} out of range for vocab_size {vocab_bound}")
+    return items[0]
+
+
 def _safetensors_base_gguf_kv(base_path: Path, hdr: dict[str, Any]) -> tuple[str, dict[str, tuple[int, Any]]]:
     src: dict[str, Any] = {}
     if isinstance((md := hdr.get("metadata")), dict) and isinstance(md.get("architecture_summary"), str) and isinstance((s := loads_strict_ijson(md["architecture_summary"])), dict):
@@ -822,143 +848,154 @@ def _safetensors_base_gguf_kv(base_path: Path, hdr: dict[str, Any]) -> tuple[str
     cfg_p = base_path.parent / "config.json"
     if os.path.lexists(cfg_p):
         src.update(_read_bounded_json_object(cfg_p, max_bytes=MAX_CONFIG_JSON_BYTES, label="config.json"))
-    arch, kv = str(src.get("model_type") or src.get("arch") or src.get("general.architecture") or "qwen3").strip().lower(), {}
-    for g_suf, keys in (
-        ("block_count", ("num_hidden_layers", "num_layers")),
-        ("embedding_length", ("hidden_size",)),
-        ("attention.head_count", ("num_attention_heads", "num_q_heads")),
-        ("attention.head_count_kv", ("num_key_value_heads", "num_kv_heads")),
-        ("attention.key_length", ("head_dim",)),
-        ("attention.value_length", ("head_dim",)),
-        ("feed_forward_length", ("intermediate_size",)),
-        ("context_length", ("max_position_embeddings",)),
-        ("vocab_size", ("vocab_size",)),
-        ("rope.dimension_count", ("head_dim",)),
-    ):
+    arch_raw: str | None = None
+    for ak in ("model_type", "arch", "general.architecture"):
+        if (av := src.get(ak)) is not None:
+            if not isinstance(av, str) or not av.strip() or "\x00" in av or len(av) > 128:
+                raise ArtifactValidationError(f"invalid config {ak}: {av!r}")
+            arch_raw = arch_raw or av.strip().lower()
+    arch, kv = (arch_raw or "qwen3"), {}
+    uint32_groups = (
+        ("block_count", ("num_hidden_layers", "num_layers")), ("embedding_length", ("hidden_size",)),
+        ("attention.head_count", ("num_attention_heads", "num_q_heads")), ("attention.head_count_kv", ("num_key_value_heads", "num_kv_heads")),
+        ("attention.key_length", ("head_dim",)), ("attention.value_length", ("head_dim",)),
+        ("feed_forward_length", ("intermediate_size",)), ("context_length", ("max_position_embeddings",)),
+        ("vocab_size", ("vocab_size",)), ("rope.dimension_count", ("head_dim",)),
+    )
+    for g_suf, keys in uint32_groups:
+        chosen_u32: int | None = None
         for k in keys:
-            if isinstance((v := src.get(k)), int) and not isinstance(v, bool) and v > 0:
-                kv[f"{arch}.{g_suf}"] = (GGUF_TYPE_UINT32, v); break
+            if (v := src.get(k)) is not None:
+                if type(v) is not int or not (1 <= v <= _MAX_UINT32):
+                    raise ArtifactValidationError(f"invalid config {k}: expected int in [1, {_MAX_UINT32}], got {v!r}")
+                if chosen_u32 is None:
+                    chosen_u32 = v
+        if chosen_u32 is not None:
+            kv[f"{arch}.{g_suf}"] = (GGUF_TYPE_UINT32, chosen_u32)
     for g_suf, k in (("rope.freq_base", "rope_theta"), ("attention.layer_norm_rms_epsilon", "rms_norm_eps")):
-        if not isinstance((v := src.get(k)), bool) and isinstance(v, (int, float)) and math.isfinite(float(v)) and float(v) > 0.0:
-            kv[f"{arch}.{g_suf}"] = (GGUF_TYPE_FLOAT32, float(v))
+        if (v := src.get(k)) is not None:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not (math.isfinite(fv := float(v)) and fv > 0.0):
+                raise ArtifactValidationError(f"invalid config {k}: expected finite positive float, got {v!r}")
+            try:
+                f32 = struct.unpack("<f", struct.pack("<f", fv))[0]
+            except OverflowError as exc:
+                raise ArtifactValidationError(f"config {k} {v!r} overflows IEEE-754 float32") from exc
+            if not (math.isfinite(f32) and f32 > 0.0):
+                raise ArtifactValidationError(f"config {k} {v!r} is not finite positive IEEE-754 float32")
+            kv[f"{arch}.{g_suf}"] = (GGUF_TYPE_FLOAT32, f32)
+
     emb_rows = _extract_embedding_vocab_rows(hdr)
-    cfg_vocab_raw = src.get("vocab_size")
-    cfg_vocab: int | None = None
-    if cfg_vocab_raw is not None:
-        if not isinstance(cfg_vocab_raw, int) or isinstance(cfg_vocab_raw, bool) or cfg_vocab_raw <= 0:
-            raise ArtifactValidationError(f"invalid config vocab_size {cfg_vocab_raw!r}")
-        cfg_vocab = int(cfg_vocab_raw)
+    cfg_vocab = int(src["vocab_size"]) if src.get("vocab_size") is not None else None
     if cfg_vocab is not None and emb_rows is not None and cfg_vocab != emb_rows:
-        raise ArtifactValidationError(
-            f"config vocab_size {cfg_vocab} does not match embedding row count {emb_rows}"
-        )
+        raise ArtifactValidationError(f"config vocab_size {cfg_vocab} does not match embedding row count {emb_rows}")
     declared_vocab = cfg_vocab if cfg_vocab is not None else emb_rows
-    if declared_vocab is not None and declared_vocab > 1_048_576:
-        raise ArtifactValidationError(f"tokenizer vocab_size {declared_vocab} exceeds GGUF array cap 1,048,576")
+    if declared_vocab is not None and declared_vocab > _MAX_GGUF_VOCAB_SIZE:
+        raise ArtifactValidationError(f"tokenizer vocab_size {declared_vocab} exceeds GGUF array cap {_MAX_GGUF_VOCAB_SIZE}")
+
+    # Always read and validate tokenizer_config.json when present, even if tokenizer.json is absent.
+    tok_cfg: dict[str, Any] = {}
+    tcfg_p = base_path.parent / "tokenizer_config.json"
+    if os.path.lexists(tcfg_p):
+        tok_cfg = _read_bounded_json_object(tcfg_p, max_bytes=MAX_TOKENIZER_CONFIG_JSON_BYTES, label="tokenizer_config.json")
+    add_bos_val = tok_cfg.get("add_bos_token")
+    if add_bos_val is not None and not isinstance(add_bos_val, bool):
+        raise ArtifactValidationError(f"tokenizer_config.json add_bos_token must be a strict boolean, got {add_bos_val!r}")
+    chat_tpl = tok_cfg.get("chat_template")
+    if chat_tpl is not None:
+        if not isinstance(chat_tpl, str):
+            raise ArtifactValidationError("tokenizer_config.json chat_template must be a string")
+        if "\x00" in chat_tpl:
+            raise ArtifactValidationError("tokenizer_config.json chat_template contains NUL byte")
+        if len(chat_tpl.encode("utf-8")) > MAX_CHAT_TEMPLATE_BYTES:
+            raise ArtifactValidationError(f"tokenizer_config.json chat_template exceeds {MAX_CHAT_TEMPLATE_BYTES} UTF-8 bytes")
 
     tok_p = base_path.parent / "tokenizer.json"
-    if os.path.lexists(tok_p):
+    has_tok = os.path.lexists(tok_p)
+    n_vocab_loaded: int | None = None
+    if has_tok:
         tobj = _read_bounded_json_object(tok_p, max_bytes=MAX_TOKENIZER_JSON_BYTES, label="tokenizer.json")
         tmod = tobj.get("model")
-        if isinstance(tmod, dict) and isinstance(tmod.get("vocab"), dict) and tmod["vocab"]:
-            kv["tokenizer.ggml.model"] = (GGUF_TYPE_STRING, "gpt2")
-            if arch in {"qwen2", "qwen3"}:
-                kv["tokenizer.ggml.pre"] = (GGUF_TYPE_STRING, "qwen2")
-            vocab_by_id: dict[int, str] = {}
-            for tok, tid in tmod["vocab"].items():
-                if not isinstance(tok, str) or not isinstance(tid, int) or isinstance(tid, bool) or tid < 0:
-                    raise ArtifactValidationError(f"malformed tokenizer.model.vocab entry ({tok!r}: {tid!r})")
-                if tid in vocab_by_id:
-                    raise ArtifactValidationError(f"duplicate token id {tid} in tokenizer.model.vocab")
-                vocab_by_id[tid] = tok
+        if not isinstance(tmod, dict):
+            raise ArtifactValidationError("tokenizer.json missing required JSON object 'model'")
+        raw_vocab = tmod.get("vocab")
+        if not isinstance(raw_vocab, dict) or not raw_vocab or len(raw_vocab) > _MAX_GGUF_VOCAB_SIZE:
+            raise ArtifactValidationError(f"tokenizer.json model.vocab must be a non-empty JSON object (<= {_MAX_GGUF_VOCAB_SIZE} entries)")
+        kv["tokenizer.ggml.model"] = (GGUF_TYPE_STRING, "gpt2")
+        if arch in {"qwen2", "qwen3"}:
+            kv["tokenizer.ggml.pre"] = (GGUF_TYPE_STRING, "qwen2")
+        vocab_by_id: dict[int, str] = {}
+        for tok, tid in raw_vocab.items():
+            if not isinstance(tok, str) or type(tid) is not int or tid < 0:
+                raise ArtifactValidationError(f"malformed tokenizer.model.vocab entry ({tok!r}: {tid!r})")
+            if tid in vocab_by_id:
+                raise ArtifactValidationError(f"duplicate token id {tid} in tokenizer.model.vocab")
+            vocab_by_id[tid] = tok
 
-            added_items: list[tuple[int, str, bool]] = []
-            seen_added_ids: set[int] = set()
-            if "added_tokens" in tobj and tobj["added_tokens"] is not None:
-                added_raw = tobj["added_tokens"]
-                if not isinstance(added_raw, list):
-                    raise ArtifactValidationError("tokenizer.json added_tokens must be a JSON array")
-                for idx, entry in enumerate(added_raw):
-                    if not isinstance(entry, dict):
-                        raise ArtifactValidationError(f"added_tokens[{idx}] must be a JSON object")
-                    tid = entry.get("id")
-                    if not isinstance(tid, int) or isinstance(tid, bool) or tid < 0:
-                        raise ArtifactValidationError(f"added_tokens[{idx}].id must be a non-negative int, got {tid!r}")
-                    content = entry.get("content")
-                    if not isinstance(content, str) or not content:
-                        raise ArtifactValidationError(f"added_tokens[{idx}].content must be a non-empty string")
-                    special = entry.get("special", False)
-                    if not isinstance(special, bool):
-                        raise ArtifactValidationError(
-                            f"added_tokens[{idx}].special must be a strict boolean, got {special!r}"
-                        )
-                    if tid in seen_added_ids:
-                        raise ArtifactValidationError(f"duplicate added_tokens id {tid}")
-                    if tid in vocab_by_id and vocab_by_id[tid] != content:
-                        raise ArtifactValidationError(
-                            f"added_tokens id {tid} content {content!r} conflicts with vocab token {vocab_by_id[tid]!r}"
-                        )
-                    seen_added_ids.add(tid)
-                    added_items.append((tid, content, special))
+        added_items: list[tuple[int, str, bool]] = []
+        seen_added_ids: set[int] = set()
+        if (added_raw := tobj.get("added_tokens")) is not None:
+            if not isinstance(added_raw, list):
+                raise ArtifactValidationError("tokenizer.json added_tokens must be a JSON array")
+            for idx, entry in enumerate(added_raw):
+                if not isinstance(entry, dict):
+                    raise ArtifactValidationError(f"added_tokens[{idx}] must be a JSON object")
+                tid, content, special = entry.get("id"), entry.get("content"), entry.get("special", False)
+                if type(tid) is not int or tid < 0:
+                    raise ArtifactValidationError(f"added_tokens[{idx}].id must be a non-negative int, got {tid!r}")
+                if not isinstance(content, str) or not content:
+                    raise ArtifactValidationError(f"added_tokens[{idx}].content must be a non-empty string")
+                if not isinstance(special, bool):
+                    raise ArtifactValidationError(f"added_tokens[{idx}].special must be a strict boolean, got {special!r}")
+                if tid in seen_added_ids:
+                    raise ArtifactValidationError(f"duplicate added_tokens id {tid}")
+                if tid in vocab_by_id and vocab_by_id[tid] != content:
+                    raise ArtifactValidationError(f"added_tokens id {tid} content {content!r} conflicts with vocab token {vocab_by_id[tid]!r}")
+                seen_added_ids.add(tid); added_items.append((tid, content, special))
 
-            all_ids = list(vocab_by_id.keys()) + [i for i, _, _ in added_items]
-            if all_ids:
-                max_id = max(all_ids)
-                if max_id >= 1_048_576:
-                    raise ArtifactValidationError(f"tokenizer vocab_size {max_id + 1} exceeds GGUF array cap 1,048,576")
-                if declared_vocab is not None:
-                    if max_id >= declared_vocab:
-                        raise ArtifactValidationError(
-                            f"tokenizer token id {max_id} out of range for vocab_size {declared_vocab}"
-                        )
-                    n_vocab = declared_vocab
+        max_id = max([*vocab_by_id.keys(), *(i for i, _, _ in added_items)])
+        if max_id >= _MAX_GGUF_VOCAB_SIZE:
+            raise ArtifactValidationError(f"tokenizer vocab_size {max_id + 1} exceeds GGUF array cap {_MAX_GGUF_VOCAB_SIZE}")
+        if declared_vocab is not None and max_id >= declared_vocab:
+            raise ArtifactValidationError(f"tokenizer token id {max_id} out of range for vocab_size {declared_vocab}")
+        n_vocab = declared_vocab if declared_vocab is not None else max_id + 1
+        n_vocab_loaded = n_vocab
+        toks, ttypes = [f"[PAD{i}]" for i in range(n_vocab)], [5] * n_vocab
+        for i, t in vocab_by_id.items():
+            toks[i], ttypes[i] = t, 1
+        for i, t, is_special in added_items:
+            # GGUF token types: 3 = CONTROL (special), 4 = USER_DEFINED (non-special added tokens).
+            toks[i], ttypes[i] = t, (3 if is_special else 4)
+        kv["tokenizer.ggml.tokens"] = (GGUF_TYPE_ARRAY, (GGUF_TYPE_STRING, toks))
+        kv["tokenizer.ggml.token_type"] = (GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, ttypes))
+        kv[f"{arch}.vocab_size"] = (GGUF_TYPE_UINT32, n_vocab)
+
+        if (raw_merges := tmod.get("merges")) is not None:
+            if not isinstance(raw_merges, list) or len(raw_merges) > _MAX_GGUF_VOCAB_SIZE:
+                raise ArtifactValidationError(f"tokenizer.json model.merges must be a JSON array (<= {_MAX_GGUF_VOCAB_SIZE} entries)")
+            clean_merges: list[str] = []
+            for idx, m in enumerate(raw_merges):
+                if isinstance(m, str) and m and "\x00" not in m:
+                    clean_merges.append(m)
+                elif isinstance(m, list) and len(m) == 2 and all(isinstance(p, str) and p and "\x00" not in p for p in m):
+                    clean_merges.append(f"{m[0]} {m[1]}")
                 else:
-                    n_vocab = max_id + 1
-                toks = [f"[PAD{i}]" for i in range(n_vocab)]
-                ttypes = [5] * n_vocab
-                for i, t in vocab_by_id.items():
-                    toks[i] = t
-                    ttypes[i] = 1
-                for i, t, is_special in added_items:
-                    toks[i] = t
-                    # GGUF token types: 3 = CONTROL (special added tokens), 4 = USER_DEFINED
-                    # (non-special added tokens such as Qwen3 <think>/<tool_call> that must still match atomically).
-                    ttypes[i] = 3 if is_special else 4
-                kv["tokenizer.ggml.tokens"] = (GGUF_TYPE_ARRAY, (GGUF_TYPE_STRING, toks))
-                kv["tokenizer.ggml.token_type"] = (GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, ttypes))
-                kv[f"{arch}.vocab_size"] = (GGUF_TYPE_UINT32, n_vocab)
-            if isinstance(tmod.get("merges"), list):
-                kv["tokenizer.ggml.merges"] = (GGUF_TYPE_ARRAY, (GGUF_TYPE_STRING, [" ".join(m) if isinstance(m, list) else str(m) for m in tmod["merges"] if (isinstance(m, str) and m) or (isinstance(m, list) and len(m) == 2)]))
-            tok_cfg: dict[str, Any] = {}
-            tcfg_p = base_path.parent / "tokenizer_config.json"
-            if os.path.lexists(tcfg_p):
-                tok_cfg = _read_bounded_json_object(
-                    tcfg_p, max_bytes=MAX_TOKENIZER_CONFIG_JSON_BYTES, label="tokenizer_config.json"
-                )
-            for g_key, c_key in (("tokenizer.ggml.bos_token_id", "bos_token_id"), ("tokenizer.ggml.eos_token_id", "eos_token_id"), ("tokenizer.ggml.padding_token_id", "pad_token_id")):
-                tv = src.get(c_key)
-                if isinstance(tv, list) and tv:
-                    tv = tv[0]
-                if isinstance(tv, int) and not isinstance(tv, bool) and tv >= 0:
-                    kv[g_key] = (GGUF_TYPE_UINT32, tv)
-            if "add_bos_token" in tok_cfg and tok_cfg["add_bos_token"] is not None:
-                if not isinstance(tok_cfg["add_bos_token"], bool):
-                    raise ArtifactValidationError(
-                        f"tokenizer_config.json add_bos_token must be a strict boolean, got {tok_cfg['add_bos_token']!r}"
-                    )
-                kv["tokenizer.ggml.add_bos_token"] = (GGUF_TYPE_BOOL, tok_cfg["add_bos_token"])
-            elif arch in {"qwen2", "qwen3"}:
-                kv["tokenizer.ggml.add_bos_token"] = (GGUF_TYPE_BOOL, False)
-            if "chat_template" in tok_cfg and tok_cfg["chat_template"] is not None:
-                tpl = tok_cfg["chat_template"]
-                if not isinstance(tpl, str):
-                    raise ArtifactValidationError("tokenizer_config.json chat_template must be a string")
-                if len(tpl.encode("utf-8")) > MAX_CHAT_TEMPLATE_BYTES:
-                    raise ArtifactValidationError(
-                        f"tokenizer_config.json chat_template exceeds {MAX_CHAT_TEMPLATE_BYTES} UTF-8 bytes"
-                    )
-                if tpl:
-                    kv["tokenizer.chat_template"] = (GGUF_TYPE_STRING, tpl)
+                    raise ArtifactValidationError(f"malformed tokenizer.json model.merges[{idx}]: {m!r}")
+            kv["tokenizer.ggml.merges"] = (GGUF_TYPE_ARRAY, (GGUF_TYPE_STRING, clean_merges))
+
+        if add_bos_val is not None:
+            kv["tokenizer.ggml.add_bos_token"] = (GGUF_TYPE_BOOL, add_bos_val)
+        elif arch in {"qwen2", "qwen3"}:
+            kv["tokenizer.ggml.add_bos_token"] = (GGUF_TYPE_BOOL, False)
+        if chat_tpl:
+            kv["tokenizer.chat_template"] = (GGUF_TYPE_STRING, chat_tpl)
+
+    vocab_bound = n_vocab_loaded if n_vocab_loaded is not None else declared_vocab
+    for g_key, c_key in (("tokenizer.ggml.bos_token_id", "bos_token_id"), ("tokenizer.ggml.eos_token_id", "eos_token_id"), ("tokenizer.ggml.padding_token_id", "pad_token_id")):
+        cfg_val = _parse_token_id(src.get(c_key), label=f"config.{c_key}", vocab_bound=vocab_bound)
+        tcfg_val = _parse_token_id(tok_cfg.get(c_key), label=f"tokenizer_config.{c_key}", vocab_bound=vocab_bound)
+        chosen = cfg_val if cfg_val is not None else tcfg_val
+        if has_tok and chosen is not None:
+            kv[g_key] = (GGUF_TYPE_UINT32, chosen)
     return arch, kv
 
 
@@ -1030,22 +1067,65 @@ def _resolve_llama_quantize_bin(llama_quantize_bin: Path | str | None) -> str:
     return _search_trusted_quantize_dirs(raw)
 
 
-def _sanitized_quantize_env(staging_run_dir: Path) -> dict[str, str]:
-    home_dir = staging_run_dir / "home"
-    tmp_dir = staging_run_dir / "tmp"
-    home_dir.mkdir(mode=0o700, exist_ok=False)
-    tmp_dir.mkdir(mode=0o700, exist_ok=False)
-    env: dict[str, str] = {
-        "PATH": "/usr/bin:/bin",
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "HOME": str(home_dir),
-        "TMPDIR": str(tmp_dir),
-        "HF_HUB_OFFLINE": "1",
-        "TRANSFORMERS_OFFLINE": "1",
-        "HF_DATASETS_OFFLINE": "1",
-        "DO_NOT_TRACK": "1",
-    }
+_DIR_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_REG_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open_dir_chain_nofollow(path: Path) -> int:
+    if ".." in path.parts:
+        raise ArtifactValidationError(f"parent traversal rejected in directory path: {path}")
+    parts = Path(os.path.abspath(path)).parts
+    if not parts or parts[0] != os.sep:
+        raise ArtifactValidationError(f"expected absolute directory path: {path}")
+    fd = os.open(os.sep, _DIR_NOFOLLOW_FLAGS)
+    try:
+        for idx, seg in enumerate(parts[1:], 1):
+            try:
+                nxt = os.open(seg, _DIR_NOFOLLOW_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                if sys.platform == "darwin" and idx == 1 and seg in {"tmp", "var", "etc"} and exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    if os.readlink(f"/{seg}") not in {f"private/{seg}", f"/private/{seg}"}:
+                        raise ArtifactValidationError(f"symlink rejected: /{seg}") from exc
+                    priv_fd = os.open("private", _DIR_NOFOLLOW_FLAGS, dir_fd=fd)
+                    try:
+                        nxt = os.open(seg, _DIR_NOFOLLOW_FLAGS, dir_fd=priv_fd)
+                    finally:
+                        os.close(priv_fd)
+                else:
+                    raise ArtifactValidationError(f"symlink or non-directory component rejected at {seg!r} in {path}: {exc}") from exc
+            if not stat.S_ISDIR(os.fstat(nxt).st_mode):
+                os.close(nxt); raise ArtifactValidationError(f"non-directory component rejected at {seg!r} in {path}")
+            os.close(fd); fd = nxt
+    except BaseException:
+        os.close(fd); raise
+    return fd
+
+
+def _open_regular_at_dir_fd(dir_fd: int, name: str, *, max_bytes: int | None = None, check_hardlink: bool = True) -> tuple[int, os.stat_result]:
+    if not name or "/" in name or "\\" in name or name in {".", ".."}:
+        raise ArtifactValidationError(f"invalid leaf filename {name!r}")
+    try:
+        fd = os.open(name, _REG_NOFOLLOW_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ArtifactValidationError(f"symlink rejected: {name!r}: {exc}") from exc
+        raise ArtifactValidationError(f"cannot open {name!r} without following symlinks: {exc}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (check_hardlink and fst.st_nlink > 1):
+            raise ArtifactValidationError(f"non-regular or hardlinked file rejected: {name!r}")
+        if max_bytes is not None and fst.st_size > max_bytes:
+            raise ArtifactValidationError(f"file {name!r} size {fst.st_size} exceeds cap {max_bytes}")
+        o_nb = getattr(os, "O_NONBLOCK", 0)
+        if fcntl is not None and o_nb and ((fl := fcntl.fcntl(fd, fcntl.F_GETFL)) & o_nb):
+            fcntl.fcntl(fd, fcntl.F_SETFL, fl & ~o_nb)
+    except BaseException:
+        os.close(fd); raise
+    return fd, fst
+
+
+def _sanitized_quantize_env(home_dir: Path, tmp_dir: Path) -> dict[str, str]:
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "HOME": str(home_dir), "TMPDIR": str(tmp_dir), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "DO_NOT_TRACK": "1"}
     for k in SINGLE_THREAD_BLAS_ENV_VARS:
         env[k] = "1"
     return env
@@ -1079,9 +1159,11 @@ def _validate_quantized_equivalence_and_types(
     evaluate_spdx_no_denied_leaves(str(q_hdr["metadata"].get("general.license", "")), category="first_party")
 
     q_kv_types = q_hdr["kv_types"]
-    q_kv_raw = q_hdr["kv_raw"]
     u_kv_types = u_hdr["kv_types"]
-    u_kv_raw = u_hdr["kv_raw"]
+    q_kv_sha = q_hdr.get("kv_sha256")
+    u_kv_sha = u_hdr.get("kv_sha256")
+    q_kv_raw = q_hdr.get("kv_raw")
+    u_kv_raw = u_hdr.get("kv_raw")
 
     if q_kv_types.get("general.file_type") != GGUF_TYPE_UINT32:
         raise ArtifactValidationError("quantized GGUF general.file_type must have GGUF type UINT32")
@@ -1105,7 +1187,9 @@ def _validate_quantized_equivalence_and_types(
             f"quantized GGUF metadata key set diverged from input (missing={missing}, extra={extra})"
         )
     for k in sorted(u_inv):
-        if q_kv_types[k] != u_kv_types[k] or q_kv_raw[k] != u_kv_raw[k]:
+        u_dig = u_kv_sha[k] if u_kv_sha is not None else hashlib.sha256(u_kv_raw[k]).digest()
+        q_dig = q_kv_sha[k] if q_kv_sha is not None else hashlib.sha256(q_kv_raw[k]).digest()
+        if q_kv_types[k] != u_kv_types[k] or q_dig != u_dig:
             raise ArtifactValidationError(f"quantized GGUF mutated invariant metadata key {k!r}")
 
     u_tensors = u_hdr["tensors"]
@@ -1170,83 +1254,77 @@ def _write_all_fd(fd: int, data: bytes) -> None:
         written += n
 
 
-def _publish_validated_bytes_at_dir(out_dir_abs: Path, leaf_name: str, data: bytes) -> None:
-    if not leaf_name or "/" in leaf_name or "\\" in leaf_name or leaf_name in {".", ".."}:
-        raise ArtifactValidationError(f"invalid publication leaf name {leaf_name!r}")
-    assert_no_symlink_components(out_dir_abs / leaf_name, check_leaf_hardlink=True)
-    dir_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    dir_fd = os.open(out_dir_abs, dir_flags)
-    tmp_name = f".{leaf_name}.{secrets.token_hex(12)}.tmp"
-    created_tmp = False
+def _checked_remove_tree_nofollow(
+    root: Path,
+    *,
+    parent_dir_fd: int | None = None,
+    leaf_name: str | None = None,
+    expected_id: tuple[int, int] | None = None,
+) -> None:
+    if parent_dir_fd is not None:
+        if not leaf_name or "/" in leaf_name or "\\" in leaf_name or leaf_name in {".", ".."}:
+            raise ArtifactValidationError(f"invalid cleanup leaf name: {leaf_name!r}")
+        pfd, own_pfd, name = parent_dir_fd, False, leaf_name
+    else:
+        abs_root = Path(os.path.abspath(root))
+        if abs_root == abs_root.parent:
+            raise ArtifactValidationError(f"refusing to remove root directory {abs_root}")
+        pfd, own_pfd, name = _open_dir_chain_nofollow(abs_root.parent), True, abs_root.name
+
     try:
-        tmp_flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        tmp_fd = os.open(tmp_name, tmp_flags, 0o600, dir_fd=dir_fd)
-        created_tmp = True
+        st_root = os.lstat(name, dir_fd=pfd)
+        if expected_id is not None and (st_root.st_dev, st_root.st_ino) != expected_id:
+            raise ArtifactValidationError(f"staging directory identity changed before cleanup: {root}")
+        if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+            os.unlink(name, dir_fd=pfd)
+            return
+        root_fd = os.open(name, _DIR_NOFOLLOW_FLAGS, dir_fd=pfd)
         try:
-            _write_all_fd(tmp_fd, data)
-            os.fsync(tmp_fd)
-            pub_st = os.fstat(tmp_fd)
-        finally:
-            os.close(tmp_fd)
-        os.replace(tmp_name, leaf_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        created_tmp = False
-        os.fsync(dir_fd)
-        ver_flags = (
-            os.O_RDONLY
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        vfd = os.open(leaf_name, ver_flags, dir_fd=dir_fd)
+            rfst = os.fstat(root_fd)
+            if not stat.S_ISDIR(rfst.st_mode) or (rfst.st_dev, rfst.st_ino) != (st_root.st_dev, st_root.st_ino):
+                raise ArtifactValidationError(f"staging directory identity changed on open: {root}")
+            root_it = iter(os.listdir(root_fd))
+        except BaseException:
+            os.close(root_fd)
+            raise
+        stack: list[tuple[int, tuple[int, int], int, str, Iterator[str]]] = [
+            (root_fd, (rfst.st_dev, rfst.st_ino), pfd, name, root_it)
+        ]
         try:
-            vst = os.fstat(vfd)
-            if (
-                not stat.S_ISREG(vst.st_mode)
-                or vst.st_nlink != 1
-                or (vst.st_dev, vst.st_ino, vst.st_size) != (pub_st.st_dev, pub_st.st_ino, len(data))
-            ):
-                raise ArtifactValidationError(f"published {leaf_name} failed post-replace inode verification")
-        finally:
-            os.close(vfd)
-    except Exception:
-        if created_tmp:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name, dir_fd=dir_fd)
-        raise
-    finally:
-        os.close(dir_fd)
-
-
-def _checked_remove_tree_nofollow(root: Path) -> None:
-    st_root = os.lstat(root)
-    if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
-        os.unlink(root)
-        return
-    stack: list[tuple[Path, bool]] = [(root, False)]
-    while stack:
-        cur, visited = stack.pop()
-        if visited:
-            os.rmdir(cur)
-            continue
-        stack.append((cur, True))
-        with os.scandir(cur) as it:
-            for entry in it:
-                ep = Path(entry.path)
-                if entry.is_dir(follow_symlinks=False):
-                    stack.append((ep, False))
+            while stack:
+                cur_fd, cur_id, par_fd, cur_name, it = stack[-1]
+                entry = next(it, None)
+                if entry is None:
+                    stack.pop()
+                    os.close(cur_fd)
+                    st_chk = os.lstat(cur_name, dir_fd=par_fd)
+                    if not stat.S_ISDIR(st_chk.st_mode) or (st_chk.st_dev, st_chk.st_ino) != cur_id:
+                        raise ArtifactValidationError(f"directory identity changed before rmdir: {cur_name!r}")
+                    os.rmdir(cur_name, dir_fd=par_fd)
+                    continue
+                st = os.lstat(entry, dir_fd=cur_fd)
+                if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                    sub_fd = os.open(entry, _DIR_NOFOLLOW_FLAGS, dir_fd=cur_fd)
+                    try:
+                        sfst = os.fstat(sub_fd)
+                        if not stat.S_ISDIR(sfst.st_mode) or (sfst.st_dev, sfst.st_ino) != (st.st_dev, st.st_ino):
+                            raise ArtifactValidationError(f"subdirectory identity changed during cleanup: {entry!r}")
+                        sub_it = iter(os.listdir(sub_fd))
+                    except BaseException:
+                        os.close(sub_fd)
+                        raise
+                    stack.append((sub_fd, (sfst.st_dev, sfst.st_ino), cur_fd, entry, sub_it))
                 else:
-                    os.unlink(ep)
+                    os.unlink(entry, dir_fd=cur_fd)
+        finally:
+            while stack:
+                rem_fd = stack.pop()[0]
+                with contextlib.suppress(OSError):
+                    os.close(rem_fd)
+    finally:
+        if own_pfd:
+            with contextlib.suppress(OSError):
+                os.close(pfd)
 
 
 def _kill_and_reap_process_group(proc: subprocess.Popen[Any], pgid: int) -> None:
@@ -1269,51 +1347,30 @@ def _kill_and_reap_process_group(proc: subprocess.Popen[Any], pgid: int) -> None
         proc.wait(timeout=5.0)
 
 
-def _quantize_merged_gguf(
-    unquant_path: Path,
-    final_gguf_path: Path,
-    work_dir: Path,
-    *,
-    u_hdr: Mapping[str, Any],
-    unquant_size: int,
-    quantize_type: str,
-    quantize_bin: str,
-    timeout_sec: float,
-) -> dict[str, Any]:
-    work_dir_abs = work_dir.resolve(strict=True)
-    unquant_abs = unquant_path.resolve(strict=True)
-    out_dir_abs = final_gguf_path.parent.resolve(strict=True)
-    quant_tmp = work_dir_abs / "quantized.gguf"
-    run_dir = work_dir_abs / "run"
-    run_dir.mkdir(mode=0o700, exist_ok=False)
+def _quantize_merged_gguf(unquant_path: Path, final_gguf_path: Path, work_dir: Path, *, work_fd: int, out_dir_fd: int, u_hdr: Mapping[str, Any], unquant_size: int, quantize_type: str, quantize_bin: str, timeout_sec: float) -> dict[str, Any]:
+    work_dir_abs, unquant_abs, leaf_name = work_dir.resolve(strict=True), unquant_path.resolve(strict=True), final_gguf_path.name
+    if not leaf_name or "/" in leaf_name or "\\" in leaf_name or leaf_name in {".", ".."}:
+        raise ArtifactValidationError(f"invalid publication leaf name {leaf_name!r}")
+    quant_tmp, run_dir = work_dir_abs / "quantized.gguf", work_dir_abs / "run"
+    os.mkdir("run", 0o700, dir_fd=work_fd)
+    run_fd = os.open("run", _DIR_NOFOLLOW_FLAGS, dir_fd=work_fd)
+    try:
+        if not stat.S_ISDIR(os.fstat(run_fd).st_mode):
+            raise ArtifactValidationError("quantizer run directory is not a directory")
+        os.mkdir("home", 0o700, dir_fd=run_fd); os.mkdir("tmp", 0o700, dir_fd=run_fd)
+    finally:
+        os.close(run_fd)
     for arg_path in (quantize_bin, str(unquant_abs), str(quant_tmp)):
         if not arg_path.startswith("/") or arg_path.startswith("-"):
             raise MergeConfigError(f"non-canonical quantizer path rejected: {arg_path!r}")
 
-    clean_env = _sanitized_quantize_env(run_dir)
-    cmd = [quantize_bin]
-    if quantize_type in PURE_QUANTIZE_TYPES:
-        cmd.append("--pure")
-    cmd.extend([str(unquant_abs), str(quant_tmp), quantize_type])
-
+    cmd = [quantize_bin, *(["--pure"] if quantize_type in PURE_QUANTIZE_TYPES else []), str(unquant_abs), str(quant_tmp), quantize_type]
     try:
-        proc = subprocess.Popen(
-            cmd,
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=clean_env,
-            cwd=str(run_dir),
-            start_new_session=True,
-            close_fds=True,
-        )
+        proc = subprocess.Popen(cmd, shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_sanitized_quantize_env(run_dir / "home", run_dir / "tmp"), cwd=str(run_dir), start_new_session=True, close_fds=True)
     except OSError as exc:
         raise MergeConfigError(f"failed to execute llama-quantize: {exc}") from exc
 
-    pgid = proc.pid
-    timed_out = False
-    rc: int | None = None
+    pgid, timed_out, rc = proc.pid, False, None
     try:
         try:
             rc = proc.wait(timeout=float(timeout_sec))
@@ -1321,38 +1378,86 @@ def _quantize_merged_gguf(
             timed_out = True
     finally:
         _kill_and_reap_process_group(proc, pgid)
-
     if timed_out:
         raise MergeConfigError(f"llama-quantize timed out after {timeout_sec}s")
     if rc != 0:
         raise MergeConfigError(f"llama-quantize exited with code {rc}")
 
     max_quant_bytes = min(unquant_size + MAX_QUANTIZED_GGUF_OVERHEAD_BYTES, MAX_QUANTIZED_GGUF_HARD_CAP)
-    raw_quant = read_regular_nofollow(
-        quant_tmp, max_bytes=max_quant_bytes, reject_if_exceeds=True, check_hardlink=True
-    )
-    if not raw_quant:
-        raise ArtifactValidationError("quantized GGUF output is empty")
-
-    val = validate_gguf_bytes(raw_quant, require_v3=True)
     expected_fts = ALLOWED_QUANTIZE_TYPES[quantize_type]
-    if val["file_type"] not in expected_fts:
-        raise ArtifactValidationError(
-            f"quantized GGUF general.file_type={val['file_type']} does not match requested --quantize-type {quantize_type} (expected {sorted(expected_fts)})"
-        )
-    q_hdr = parse_gguf_header(
-        raw_quant[: min(len(raw_quant), 75_497_472)],
-        require_v3=True,
-        skip_large_arrays=True,
-        total_size=len(raw_quant),
-    )
-    _validate_quantized_equivalence_and_types(
-        u_hdr, q_hdr, quantize_type=quantize_type, q_file_type=int(val["file_type"])
-    )
-    final_digests = file_digests(raw_quant)
-    _publish_validated_bytes_at_dir(out_dir_abs, final_gguf_path.name, raw_quant)
-    del raw_quant
-    return final_digests
+    tmp_name = f".{leaf_name}.{secrets.token_hex(12)}.tmp"
+    src_fd = tmp_fd = vfd = -1
+    created_tmp = replaced_target = False
+    try:
+        # 1) Open child output via anchored work_fd (no symlink/FIFO/hardlink).
+        src_fd, src_st0 = _open_regular_at_dir_fd(work_fd, "quantized.gguf", max_bytes=max_quant_bytes, check_hardlink=True)
+        if src_st0.st_size <= 0:
+            raise ArtifactValidationError("quantized GGUF output is empty")
+        # 2) Zero-copy fast preflight on src_fd before writing destination blocks.
+        pre = parse_gguf_header_fd(src_fd, total_size=src_st0.st_size, require_v3=True)
+        if pre["file_type"] not in expected_fts:
+            raise ArtifactValidationError(f"quantized GGUF general.file_type={pre['file_type']} does not match requested --quantize-type {quantize_type} (expected {sorted(expected_fts)})")
+        _validate_quantized_equivalence_and_types(u_hdr, pre["header"], quantize_type=quantize_type, q_file_type=int(pre["file_type"]))
+        # 3) Stream-copy src_fd -> parent-owned 0o600 tmp_fd under out_dir_fd.
+        tmp_fd = os.open(tmp_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=out_dir_fd)
+        created_tmp = True
+        os.lseek(src_fd, 0, os.SEEK_SET)
+        c_sha, c_b3, copied = hashlib.sha256(), blake3.blake3(), 0
+        while copied < src_st0.st_size:
+            ch = os.read(src_fd, min(1_048_576, src_st0.st_size - copied))
+            if not ch:
+                raise ArtifactValidationError("concurrent truncation while copying quantized.gguf")
+            _write_all_fd(tmp_fd, ch); c_sha.update(ch); c_b3.update(ch); copied += len(ch)
+        src_st1 = os.fstat(src_fd)
+        if os.read(src_fd, 1) != b"" or (src_st1.st_dev, src_st1.st_ino, src_st1.st_size, src_st1.st_mtime_ns) != (src_st0.st_dev, src_st0.st_ino, src_st0.st_size, src_st0.st_mtime_ns):
+            raise ArtifactValidationError("concurrent modification detected on quantized.gguf during copy")
+        os.close(src_fd); src_fd = -1
+        copy_sha256, copy_blake3 = c_sha.hexdigest(), c_b3.hexdigest()
+        # 4) Authoritative single-pass streaming validation & hashing on parent-owned tmp_fd.
+        tmp_st0 = os.fstat(tmp_fd)
+        if not stat.S_ISREG(tmp_st0.st_mode) or tmp_st0.st_nlink != 1 or tmp_st0.st_size != copied:
+            raise ArtifactValidationError("staging temp file identity invalid before validation")
+        val = validate_gguf_fd(tmp_fd, total_size=copied, require_v3=True, hash_digests=True, collect_header=True)
+        if val["sha256"] != copy_sha256 or val["blake3"] != copy_blake3:
+            raise ArtifactValidationError("quantized GGUF digest diverged between stream-copy and validation pass")
+        if val["file_type"] not in expected_fts:
+            raise ArtifactValidationError(f"quantized GGUF general.file_type={val['file_type']} does not match requested --quantize-type {quantize_type} (expected {sorted(expected_fts)})")
+        _validate_quantized_equivalence_and_types(u_hdr, val["header"], quantize_type=quantize_type, q_file_type=int(val["file_type"]))
+        tmp_st1 = os.fstat(tmp_fd)
+        if (tmp_st1.st_dev, tmp_st1.st_ino, tmp_st1.st_size, tmp_st1.st_mtime_ns) != (tmp_st0.st_dev, tmp_st0.st_ino, tmp_st0.st_size, tmp_st0.st_mtime_ns):
+            raise ArtifactValidationError("concurrent modification detected on staging temp file during validation")
+        os.fsync(tmp_fd); pub_st = os.fstat(tmp_fd); os.close(tmp_fd); tmp_fd = -1
+        # 5) Atomic publish via out_dir_fd + post-replace verification + rollback on failure.
+        try:
+            dst_st = os.lstat(leaf_name, dir_fd=out_dir_fd)
+        except FileNotFoundError:
+            dst_st = None
+        if dst_st is not None and (stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode) or dst_st.st_nlink > 1):
+            raise ArtifactValidationError(f"existing publication target {leaf_name!r} is a symlink, non-regular file, or hardlink")
+        os.replace(tmp_name, leaf_name, src_dir_fd=out_dir_fd, dst_dir_fd=out_dir_fd)
+        created_tmp, replaced_target = False, True
+        os.fsync(out_dir_fd)
+        vfd, vst = _open_regular_at_dir_fd(out_dir_fd, leaf_name, check_hardlink=True)
+        if (vst.st_dev, vst.st_ino, vst.st_size) != (pub_st.st_dev, pub_st.st_ino, copied):
+            raise ArtifactValidationError(f"published {leaf_name} failed post-replace inode verification")
+        os.close(vfd); vfd = -1; replaced_target = False
+        return {"byte_length": copied, "sha256": val["sha256"], "blake3": val["blake3"]}
+    except BaseException as exc:
+        for fd_c in (vfd, tmp_fd, src_fd):
+            if fd_c >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd_c)
+        if created_tmp:
+            try:
+                os.unlink(tmp_name, dir_fd=out_dir_fd)
+            except OSError as rb_exc:
+                exc.add_note(f"rollback unlink of {tmp_name!r} failed: {rb_exc}")
+        if replaced_target:
+            try:
+                os.unlink(leaf_name, dir_fd=out_dir_fd); os.fsync(out_dir_fd)
+            except OSError as rb_exc:
+                exc.add_note(f"rollback unlink of published {leaf_name!r} failed: {rb_exc}")
+        raise
 
 
 def _stream_merged_model(indexed: Sequence[AdapterIndex], sorted_w: Sequence[float], all_layers: Sequence[str], out_dir: Path, *, base_sha: str, method: str, density: float, drop_rate: float, merge_lambda: float, merge_seed_hex: str, base_gguf_path: Path | None, base_safetensors_path: Path | None, allow_dequant_merge: bool, quantize_type: str | None = None, llama_quantize_bin: Path | str | None = None, quantize_timeout_sec: float = DEFAULT_QUANTIZE_TIMEOUT_SEC) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
@@ -1439,19 +1544,34 @@ def _stream_merged_model(indexed: Sequence[AdapterIndex], sorted_w: Sequence[flo
         evaluate_spdx_no_denied_leaves(str(gg_h["metadata"].get("general.license", "")), category="first_party")
     else:
         assert resolved_qbin is not None
-        work_dir = Path(tempfile.mkdtemp(dir=str(out_dir_abs), prefix=".ck_quantize_")).resolve(strict=True)
+        out_dir_fd = _open_dir_chain_nofollow(out_dir_abs)
+        work_name = f".ck_quantize_{secrets.token_hex(12)}"
+        work_dir = out_dir_abs / work_name
+        work_fd = -1
+        work_id: tuple[int, int] | None = None
         primary_err: BaseException | None = None
         try:
+            os.mkdir(work_name, 0o700, dir_fd=out_dir_fd)
+            work_fd = os.open(work_name, _DIR_NOFOLLOW_FLAGS, dir_fd=out_dir_fd)
+            wst = os.fstat(work_fd)
+            if not stat.S_ISDIR(wst.st_mode):
+                raise ArtifactValidationError("quantization staging directory is not a directory")
+            work_id = (wst.st_dev, wst.st_ino)
             unquant_tmp = work_dir / "unquantized.gguf"
             unquant_dig = stream_write_gguf_v3(unquant_tmp, kv_out, gg_specs, gg_stream, alignment=32)
-            uq_sz = unquant_tmp.stat().st_size
-            uq_h = parse_gguf_header(read_regular_nofollow(unquant_tmp, max_bytes=min(uq_sz, 75_497_472)), require_v3=True, skip_large_arrays=True, total_size=uq_sz)
+            uq_fd, uq_st = _open_regular_at_dir_fd(work_fd, "unquantized.gguf", check_hardlink=True)
+            try:
+                uq_sz = uq_st.st_size
+                uq_h = parse_gguf_header_fd(uq_fd, total_size=uq_sz, require_v3=True)["header"]
+            finally:
+                os.close(uq_fd)
             allowed_gt = GGUF_FILE_TYPE_ALLOWED_TENSORS.get(uq_h["metadata"].get("general.file_type"))
             if allowed_gt is None or any(int(t["ggml_type"]) not in allowed_gt for t in uq_h["tensors"]):
                 raise ArtifactValidationError("merged unquantized GGUF tensor types violate general.file_type")
             evaluate_spdx_no_denied_leaves(str(uq_h["metadata"].get("general.license", "")), category="first_party")
             final_dig = _quantize_merged_gguf(
                 unquant_tmp, gg_out, work_dir,
+                work_fd=work_fd, out_dir_fd=out_dir_fd,
                 u_hdr=uq_h, unquant_size=uq_sz,
                 quantize_type=quantize_type, quantize_bin=resolved_qbin, timeout_sec=quantize_timeout_sec,
             )
@@ -1466,14 +1586,29 @@ def _stream_merged_model(indexed: Sequence[AdapterIndex], sorted_w: Sequence[flo
             primary_err = exc
             raise
         finally:
+            if work_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(work_fd)
             try:
-                if os.path.lexists(work_dir):
-                    _checked_remove_tree_nofollow(work_dir)
-            except OSError as cleanup_exc:
+                if work_id is not None:
+                    try:
+                        os.lstat(work_name, dir_fd=out_dir_fd)
+                        work_exists = True
+                    except FileNotFoundError:
+                        work_exists = False
+                    if work_exists:
+                        _checked_remove_tree_nofollow(
+                            work_dir, parent_dir_fd=out_dir_fd, leaf_name=work_name, expected_id=work_id
+                        )
+            except (OSError, ArtifactValidationError) as cleanup_exc:
                 if primary_err is None:
                     raise MergeConfigError(
                         f"failed to clean quantization staging directory {work_dir}: {cleanup_exc}"
                     ) from cleanup_exc
+                primary_err.add_note(f"staging cleanup also failed for {work_dir}: {cleanup_exc}")
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(out_dir_fd)
     if is_st:
         sts, mm_out = sorted(base_descs, key=lambda x: str(x["name"])), out_dir_abs / "merged_model.safetensors"
         outputs["merged_model.safetensors"] = stream_write_safetensors(mm_out, [(str(d["name"]), str(d["dtype"]), [int(x) for x in d["shape"]], int(d["n_bytes"])) for d in sts], ((str(d["name"]), str(d["dtype"]), [_merged_bytes(d, hf_to_gguf_base_weight_name(str(d["name"])), str(d["dtype"]))] if hf_to_gguf_base_weight_name(str(d["name"])) in adapted_set else stream_raw_slice(base_path, ds + int(d["begin"]), int(d["n_bytes"]))) for d in sts), metadata={"format": "pt", "license": "Apache-2.0", "base_model_sha256": base_sha, "merge_method": method})

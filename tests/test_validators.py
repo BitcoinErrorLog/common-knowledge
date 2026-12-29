@@ -141,9 +141,31 @@ def test_gguf_v3_file_type_compatibility_and_alignment_cases() -> None:
             [("blk.0.attn_q.weight", [256, 1], 10, 0)],
             b"\x00" * 80 + struct.pack("<HH", 0x3C00, 0xFC00),  # Q2_K finite d, -Inf dmin
         ),
+        # P2-4 parity: BOOL array with byte > 1, empty tensor name, INT32 general.file_type / general.alignment.
+        _gguf(kvs + [("flags", 9, struct.pack("<IQ", 7, 3) + b"\x00\x01\x02")], tensors, payload),
+        _gguf(kvs, [("", [32, 1], 2, 0)], b"\x00" * 18),
+        _gguf([("general.architecture", 8, _gguf_str("qwen3")), ("general.file_type", 5, struct.pack("<i", 2))], tensors, payload),
+        _gguf(kvs[:-1] + [("general.alignment", 5, struct.pack("<i", 32))], tensors, payload),
     ):
         with pytest.raises(ArtifactValidationError):
             validate_gguf_bytes(bad, require_v3=True)
+    # Valid BOOL array (only 0/1) passes bytes + FD + parse_gguf_header; byte 0x02 fails all three (incl. skip_large_arrays).
+    from ck_core.validators import validate_gguf_fd
+    from ck_runtime.tensor_io import parse_gguf_header
+    ok_bool_gg = _gguf(kvs + [("flags", 9, struct.pack("<IQ", 7, 300) + b"\x00\x01" * 150)], tensors, payload)
+    bad_bool_gg = _gguf(kvs + [("flags", 9, struct.pack("<IQ", 7, 300) + b"\x00" * 299 + b"\x02")], tensors, payload)
+    assert validate_gguf_bytes(ok_bool_gg, require_v3=True)["file_type"] == 2
+    assert parse_gguf_header(ok_bool_gg, require_v3=True, skip_large_arrays=True)["kv_types"]["flags"] == 9
+    for skip in (True, False):
+        with pytest.raises(ArtifactValidationError, match="bool"):
+            parse_gguf_header(bad_bool_gg, require_v3=True, skip_large_arrays=skip)
+    with pytest.raises(ArtifactValidationError, match="empty GGUF tensor name"):
+        parse_gguf_header(_gguf(kvs, [("", [32, 1], 2, 0)], b"\x00" * 18), require_v3=True)
+    import tempfile
+    with tempfile.TemporaryFile() as tf:
+        tf.write(bad_bool_gg); tf.flush()
+        with pytest.raises(ArtifactValidationError, match="bool"):
+            validate_gguf_fd(tf.fileno(), total_size=len(bad_bool_gg), require_v3=True)
     assert validate_gguf_bytes(_gguf(kvs, tensors, payload, version=2), require_v3=False)["version"] == 2
 
     # C2: Role-aware GGUF validation (all-Q6_K under MOSTLY_Q2_K rejected, Q6_K on attn_q rejected, realistic MOSTLY_Q4_K_M passes).

@@ -1522,49 +1522,91 @@ pub fn validate_artifact_file_with_role(
 mod quantized_finite_tests {
     use super::*;
 
+    /// Independent literal `ggml-common.h` byte-offset specs (NOT derived from production tables):
+    /// (name, ggml_type, optional file_type, blk_elems, blk_bytes, &[(offset, is_f32)]).
+    const LITERAL_GGML_LAYOUTS: &[(&str, u32, Option<u32>, u64, usize, &[(usize, bool)])] = &[
+        ("Q4_0", 2, Some(2), 32, 18, &[(0, false)]),
+        ("Q4_1", 3, Some(3), 32, 20, &[(0, false), (2, false)]),
+        ("Q5_0", 6, Some(8), 32, 22, &[(0, false)]),
+        ("Q5_1", 7, Some(9), 32, 24, &[(0, false), (2, false)]),
+        ("Q8_0", 8, Some(7), 32, 34, &[(0, false)]),
+        ("Q8_1", 9, None, 32, 36, &[(0, false), (2, false)]),
+        ("Q2_K", 10, Some(10), 256, 84, &[(80, false), (82, false)]),
+        ("Q3_K", 11, Some(12), 256, 110, &[(108, false)]),
+        ("Q4_K", 12, Some(15), 256, 144, &[(0, false), (2, false)]),
+        ("Q5_K", 13, Some(17), 256, 176, &[(0, false), (2, false)]),
+        ("Q6_K", 14, Some(18), 256, 210, &[(208, false)]),
+        ("Q8_K", 15, None, 256, 292, &[(0, true)]),
+        ("TQ1_0", 34, Some(36), 256, 54, &[(52, false)]),
+        ("TQ2_0", 35, Some(37), 256, 66, &[(64, false)]),
+    ];
+
+    fn mk_gguf(ft: u32, ggml_type: u32, blk_elems: u64, body: &[u8]) -> Vec<u8> {
+        let gs = |s: &str| [&(s.len() as u64).to_le_bytes()[..], s.as_bytes()].concat();
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&2u64.to_le_bytes());
+        out.extend([gs("general.architecture"), 8u32.to_le_bytes().to_vec(), gs("qwen3")].concat());
+        out.extend([gs("general.file_type"), 4u32.to_le_bytes().to_vec(), ft.to_le_bytes().to_vec()].concat());
+        out.extend(gs("blk.0.attn_q.weight"));
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(blk_elems * 2).to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&ggml_type.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.resize(out.len().div_ceil(32) * 32, 0);
+        out.extend_from_slice(body);
+        out
+    }
+
     #[test]
-    fn all_14_quantized_block_formats_reject_nan_and_inf_scales() {
-        const FORMATS: &[&str] = &[
-            "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q8_1", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
-            "Q8_K", "TQ1_0", "TQ2_0",
-        ];
-        for &name in FORMATS {
-            let (blk_b, fields) = ggml_quantized_float_fields(name).expect(name);
-            let mut valid_blk = vec![0u8; blk_b];
-            for &(off, is_f32) in fields {
+    fn all_14_quantized_block_formats_reject_nan_and_inf_scales_with_literal_offsets() {
+        let tmp = std::env::temp_dir().join(format!("ck_lit_q_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        for &(name, gt, ft_opt, blk_elems, blk_b, lit_fields) in LITERAL_GGML_LAYOUTS {
+            let (prod_b, prod_fields) = ggml_quantized_float_fields(name).expect(name);
+            assert_eq!((prod_b, prod_fields), (blk_b, lit_fields), "layout mismatch for {name}");
+            // Fill all non-scale payload bytes with 0xFF so any 1-byte offset drift false-fails.
+            let mut valid_blk = vec![0xFFu8; blk_b];
+            for &(off, is_f32) in lit_fields {
                 if is_f32 {
                     valid_blk[off..off + 4].copy_from_slice(&1.0f32.to_le_bytes());
                 } else {
                     valid_blk[off..off + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
                 }
             }
-            let mut two_blocks = valid_blk.clone();
-            two_blocks.extend_from_slice(&valid_blk);
-            assert!(check_quantized_finite(blk_b, fields, &two_blocks).is_ok());
-
-            for &(off, is_f32) in fields {
+            let two_blocks = [valid_blk.as_slice(), valid_blk.as_slice()].concat();
+            assert!(check_quantized_finite(prod_b, prod_fields, &two_blocks).is_ok(), "{name} valid 0xFF payload failed");
+            if let Some(ft) = ft_opt {
+                let good_gg = mk_gguf(ft, gt, blk_elems, &two_blocks);
+                assert!(validate_gguf_bytes(&good_gg, true, false).is_ok(), "{name} valid bytes failed");
+                let gp = tmp.join(format!("{name}_ok.gguf"));
+                std::fs::write(&gp, &good_gg).unwrap();
+                assert!(validate_gguf_file(&gp, true, false).is_ok(), "{name} valid file failed");
+            }
+            for &(off, is_f32) in lit_fields {
                 let bads: Vec<Vec<u8>> = if is_f32 {
-                    vec![
-                        f32::NAN.to_le_bytes().to_vec(),
-                        f32::NEG_INFINITY.to_le_bytes().to_vec(),
-                    ]
+                    vec![f32::INFINITY.to_le_bytes().to_vec(), f32::NEG_INFINITY.to_le_bytes().to_vec(), f32::NAN.to_le_bytes().to_vec()]
                 } else {
-                    vec![
-                        0x7E00u16.to_le_bytes().to_vec(),
-                        0xFC00u16.to_le_bytes().to_vec(),
-                    ]
+                    vec![0x7C00u16.to_le_bytes().to_vec(), 0xFC00u16.to_le_bytes().to_vec(), 0x7E00u16.to_le_bytes().to_vec()]
                 };
-                for pat in bads {
+                for (i, pat) in bads.iter().enumerate() {
                     let mut buf = two_blocks.clone();
-                    buf[blk_b + off..blk_b + off + pat.len()].copy_from_slice(&pat);
-                    assert!(
-                        check_quantized_finite(blk_b, fields, &buf).is_err(),
-                        "{name} off={off} failed to reject non-finite scale"
-                    );
+                    buf[blk_b + off..blk_b + off + pat.len()].copy_from_slice(pat);
+                    assert!(check_quantized_finite(prod_b, prod_fields, &buf).is_err(), "{name} off={off} pat={i}");
+                    if let Some(ft) = ft_opt {
+                        let bad_gg = mk_gguf(ft, gt, blk_elems, &buf);
+                        assert!(validate_gguf_bytes(&bad_gg, true, false).is_err(), "{name} bytes off={off}");
+                        let bp = tmp.join(format!("{name}_bad_{off}_{i}.gguf"));
+                        std::fs::write(&bp, &bad_gg).unwrap();
+                        assert!(validate_gguf_file(&bp, true, false).is_err(), "{name} file off={off}");
+                    }
                 }
             }
-            assert!(check_quantized_finite(blk_b, fields, &vec![0u8; blk_b - 1]).is_err());
+            assert!(check_quantized_finite(prod_b, prod_fields, &vec![0u8; blk_b - 1]).is_err());
         }
         assert!(ggml_quantized_float_fields("IQ4_XS").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

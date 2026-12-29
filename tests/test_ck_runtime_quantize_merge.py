@@ -3,59 +3,33 @@
 
 from __future__ import annotations
 
-import hashlib
-import itertools
-import json
-import os
-import signal
-import stat
-import struct
-import sys
-import time
+import hashlib, itertools, json, os, signal, stat, struct, sys, tempfile, time, tracemalloc
 from pathlib import Path
 from typing import Any
 
-import blake3
-import jsonschema
-import numpy as np
-import pytest
+import blake3, jsonschema, numpy as np, pytest
 
 from ck_core.cli import main as ck_main
 from ck_core.validators import (
-    ArtifactValidationError,
-    GGML_QUANTIZED_FLOAT_FIELDS,
-    GGUF_FILE_TYPE_ALLOWED_TENSORS,
-    _check_finite_floats,
-    _check_quantized_finite_scales,
-    validate_gguf_bytes,
+    ArtifactValidationError, GGML_QUANTIZED_FLOAT_FIELDS, GGUF_FILE_TYPE_ALLOWED_TENSORS,
+    _check_finite_floats, _check_quantized_finite_scales, parse_gguf_header_fd, validate_gguf_bytes, validate_gguf_fd,
 )
 from ck_runtime.merge import (
-    ALLOWED_QUANTIZE_TYPES,
-    MAX_CHAT_TEMPLATE_BYTES,
-    MAX_CONFIG_JSON_BYTES,
-    MAX_TOKENIZER_CONFIG_JSON_BYTES,
-    MERGE_MANIFEST_SCHEMA,
-    PURE_QUANTIZE_TYPES,
-    MergeConfigError,
-    _MERGE_VALIDATOR,
-    _checked_remove_tree_nofollow,
-    _safetensors_base_gguf_kv,
-    merge_adapters,
-    validate_merge_manifest,
+    ALLOWED_QUANTIZE_TYPES, MAX_CHAT_TEMPLATE_BYTES, MAX_CONFIG_JSON_BYTES, MAX_TOKENIZER_CONFIG_JSON_BYTES,
+    MERGE_MANIFEST_SCHEMA, PURE_QUANTIZE_TYPES, MergeConfigError, _MERGE_VALIDATOR,
+    _checked_remove_tree_nofollow, _open_dir_chain_nofollow, _safetensors_base_gguf_kv, merge_adapters, validate_merge_manifest,
 )
 from ck_runtime.tensor_io import (
-    GGUF_TYPE_STRING,
-    GGUF_TYPE_UINT32,
-    TensorData,
-    _check_finite_floats_fast,
-    read_regular_nofollow,
-    stream_write_gguf_v3,
-    stream_write_safetensors,
-    write_safetensors,
+    GGUF_TYPE_STRING, GGUF_TYPE_UINT32, MAX_EAGER_READ_BYTES, TensorData, _check_finite_floats_fast,
+    read_regular_nofollow, stream_write_gguf_v3, stream_write_safetensors, write_safetensors,
 )
 
 REPO_PYTHON = str((Path(__file__).resolve().parent.parent / "python").resolve())
 SEED_HEX = "11" * 32
+
+
+def _qmerge(ads: list[Path], out: Path, base_st: Path, qbin: Path | str, qtype: str = "Q4_0", **kw: Any) -> dict[str, Any]:
+    return merge_adapters(ads, out, method="linear", output_kind="merged-model", base_safetensors_path=base_st, quantize_type=qtype, llama_quantize_bin=qbin, **kw)
 
 
 def _make_base_safetensors(
@@ -376,143 +350,62 @@ def test_quantize_merge_relative_and_hyphen_out_dir_and_trusted_bin_lookup(
     _write_fake_quantizer(evil_dir / "ck-nonexistent-quantizer", _build_valid_quantizer_body())
     monkeypatch.setenv("PATH", f"{evil_dir}:{os.environ.get('PATH', '')}")
     with pytest.raises(MergeConfigError, match="trusted system directories"):
-        merge_adapters(
-            [ad1], tmp_path / "out_evil_path", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin="ck-nonexistent-quantizer",
-        )
-
-    # World-writable quantizer binary rejected.
-    ww_bin = _write_fake_quantizer(tmp_path / "ww-q", _build_valid_quantizer_body())
-    ww_bin.chmod(0o757)
+        _qmerge([ad1], tmp_path / "out_evil_path", base_st, "ck-nonexistent-quantizer")
+    ww_bin = _write_fake_quantizer(tmp_path / "ww-q", _build_valid_quantizer_body()); ww_bin.chmod(0o757)
     with pytest.raises(MergeConfigError, match="world-writable"):
-        merge_adapters(
-            [ad1], tmp_path / "out_ww", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=ww_bin,
-        )
+        _qmerge([ad1], tmp_path / "out_ww", base_st, ww_bin)
 
 
-def test_quantize_merge_cli_q8_0_from_base_gguf_and_mixed_q4_k(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_quantize_merge_cli_q8_0_from_base_gguf_and_mixed_q4_k(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     base_gg, base_sha = _make_base_q4_gguf(tmp_path)
     ad1 = _make_adapter(tmp_path, "ad_gg", base_sha, seed=7, d_out=4, d_in=256)
     log_path = tmp_path / "quant_log_cli.json"
     qbin = _write_fake_quantizer(tmp_path / "fake-llama-quantize", _build_valid_quantizer_body(log_path=log_path))
-
     out_q8 = tmp_path / "out_cli_q8"
-    rc = ck_main([
-        "merge", "--adapters", str(ad1), "--out", str(out_q8), "--method", "linear",
-        "--output-kind", "merged-model", "--base-gguf", str(base_gg), "--allow-dequant-merge",
-        "--quantize-type", "Q8_0", "--llama-quantize-bin", str(qbin),
-    ])
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["quantize_type"] == "Q8_0"
+    rc = ck_main(["merge", "--adapters", str(ad1), "--out", str(out_q8), "--method", "linear", "--output-kind", "merged-model", "--base-gguf", str(base_gg), "--allow-dequant-merge", "--quantize-type", "Q8_0", "--llama-quantize-bin", str(qbin)])
+    assert rc == 0 and json.loads(capsys.readouterr().out)["quantize_type"] == "Q8_0"
     assert validate_gguf_bytes((out_q8 / "model.gguf").read_bytes(), require_v3=True)["file_type"] == 7
-
-    # Mixed-K type must NOT pass --pure.
     out_q4k = tmp_path / "out_cli_q4k"
-    rec_k = merge_adapters(
-        [ad1], out_q4k, method="linear", output_kind="merged-model",
-        base_gguf_path=base_gg, allow_dequant_merge=True, quantize_type="Q4_K", llama_quantize_bin=qbin,
-    )
-    assert rec_k["quantize_type"] == "Q4_K"
-    assert json.loads(log_path.read_text(encoding="utf-8"))["pure"] is False
+    rec_k = merge_adapters([ad1], out_q4k, method="linear", output_kind="merged-model", base_gguf_path=base_gg, allow_dequant_merge=True, quantize_type="Q4_K", llama_quantize_bin=qbin)
+    assert rec_k["quantize_type"] == "Q4_K" and json.loads(log_path.read_text(encoding="utf-8"))["pure"] is False
     assert validate_gguf_bytes((out_q4k / "model.gguf").read_bytes(), require_v3=True)["file_type"] == 15
 
 
-def test_quantize_merge_nonzero_rc_sanitizes_stderr_and_kills_grandchildren(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def _assert_pid_reaped(pid_file: Path) -> None:
+    gpid, deadline, alive = int(pid_file.read_text(encoding="utf-8").strip()), time.monotonic() + 2.0, True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(gpid, 0); time.sleep(0.02)
+        except ProcessLookupError:
+            alive = False; break
+    if alive:
+        os.kill(gpid, signal.SIGKILL)
+    assert not alive, f"grandchild PID {gpid} survived process-group kill"
+
+
+def test_quantize_merge_nonzero_rc_sanitizes_stderr_and_kills_grandchildren(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     base_st, base_sha = _make_base_safetensors(tmp_path)
     ad1 = _make_adapter(tmp_path, "ad1", base_sha, seed=3)
-
-    # Child prints sensitive sentinel to stderr and exits 17 -> error message must NOT leak child stderr.
-    bad_bin = _write_fake_quantizer(
-        tmp_path / "fail-quantize",
-        "import sys\nprint('SECRET_CHILD_STDERR_LEAK', file=sys.stderr)\nsys.exit(17)",
-    )
+    bad_bin = _write_fake_quantizer(tmp_path / "fail-quantize", "import sys\nprint('SECRET_CHILD_STDERR_LEAK', file=sys.stderr)\nsys.exit(17)")
     out_dir = tmp_path / "out_fail_rc"
     with pytest.raises(MergeConfigError, match="exited with code 17") as exc_info:
-        merge_adapters(
-            [ad1], out_dir, method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=bad_bin,
-        )
+        _qmerge([ad1], out_dir, base_st, bad_bin)
     assert "SECRET_CHILD_STDERR_LEAK" not in str(exc_info.value)
-    assert not (out_dir / "model.gguf").exists()
-    assert not (out_dir / "merge_manifest.json").exists()
-    assert not list(out_dir.glob(".ck_quantize_*"))
-
-    rc = ck_main([
-        "merge", "--adapters", str(ad1), "--out", str(tmp_path / "out_cli_fail"),
-        "--method", "linear", "--output-kind", "merged-model", "--base-safetensors", str(base_st),
-        "--quantize-type", "Q4_0", "--llama-quantize-bin", str(bad_bin),
-    ])
-    assert rc == 2
+    assert not (out_dir / "model.gguf").exists() and not (out_dir / "merge_manifest.json").exists() and not list(out_dir.glob(".ck_quantize_*"))
+    rc = ck_main(["merge", "--adapters", str(ad1), "--out", str(tmp_path / "out_cli_fail"), "--method", "linear", "--output-kind", "merged-model", "--base-safetensors", str(base_st), "--quantize-type", "Q4_0", "--llama-quantize-bin", str(bad_bin)])
     err_out = capsys.readouterr().err
-    assert "exited with code 17" in err_out
-    assert "SECRET_CHILD_STDERR_LEAK" not in err_out
+    assert rc == 2 and "exited with code 17" in err_out and "SECRET_CHILD_STDERR_LEAK" not in err_out
 
-    # P1-3: Child forks a long-lived grandchild in its process group and times out -> grandchild MUST be killed.
     pid_file_to = tmp_path / "grand_timeout.pid"
-    fork_timeout_bin = _write_fake_quantizer(
-        tmp_path / "fork-timeout",
-        f"""
-import subprocess, sys, time
-from pathlib import Path
-gp = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-Path({str(pid_file_to)!r}).write_text(str(gp.pid), encoding="utf-8")
-time.sleep(60)
-""",
-    )
+    fork_timeout_bin = _write_fake_quantizer(tmp_path / "fork-timeout", f"import subprocess, sys, time\nfrom pathlib import Path\ngp = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\nPath({str(pid_file_to)!r}).write_text(str(gp.pid), encoding='utf-8')\ntime.sleep(60)\n")
     with pytest.raises(MergeConfigError, match="timed out"):
-        merge_adapters(
-            [ad1], tmp_path / "out_fork_to", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=fork_timeout_bin,
-            quantize_timeout_sec=0.4,
-        )
-    gpid_to = int(pid_file_to.read_text(encoding="utf-8").strip())
-    deadline = time.monotonic() + 2.0
-    alive = True
-    while time.monotonic() < deadline:
-        try:
-            os.kill(gpid_to, 0)
-            time.sleep(0.02)
-        except ProcessLookupError:
-            alive = False
-            break
-    if alive:
-        os.kill(gpid_to, signal.SIGKILL)
-    assert not alive, f"grandchild PID {gpid_to} survived timeout process-group kill"
+        _qmerge([ad1], tmp_path / "out_fork_to", base_st, fork_timeout_bin, quantize_timeout_sec=0.4)
+    _assert_pid_reaped(pid_file_to)
 
-    # P1-3: Child forks a grandchild and exits 0 normally -> grandchild MUST still be killed before publication.
     pid_file_ok = tmp_path / "grand_exit0.pid"
-    fork_ok_bin = _write_fake_quantizer(
-        tmp_path / "fork-ok",
-        f"""
-import subprocess, sys
-from pathlib import Path
-gp = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-Path({str(pid_file_ok)!r}).write_text(str(gp.pid), encoding="utf-8")
-""" + _build_valid_quantizer_body(),
-    )
-    merge_adapters(
-        [ad1], tmp_path / "out_fork_ok", method="linear", output_kind="merged-model",
-        base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=fork_ok_bin,
-    )
-    gpid_ok = int(pid_file_ok.read_text(encoding="utf-8").strip())
-    deadline = time.monotonic() + 2.0
-    alive_ok = True
-    while time.monotonic() < deadline:
-        try:
-            os.kill(gpid_ok, 0)
-            time.sleep(0.02)
-        except ProcessLookupError:
-            alive_ok = False
-            break
-    if alive_ok:
-        os.kill(gpid_ok, signal.SIGKILL)
-    assert not alive_ok, f"grandchild PID {gpid_ok} survived normal-exit process-group kill"
+    fork_ok_bin = _write_fake_quantizer(tmp_path / "fork-ok", f"import subprocess, sys\nfrom pathlib import Path\ngp = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\nPath({str(pid_file_ok)!r}).write_text(str(gp.pid), encoding='utf-8')\n" + _build_valid_quantizer_body())
+    _qmerge([ad1], tmp_path / "out_fork_ok", base_st, fork_ok_bin)
+    _assert_pid_reaped(pid_file_ok)
 
 
 def test_quantize_merge_rejects_fifo_sparse_bomb_symlink_corrupt_and_wrong_ft(tmp_path: Path) -> None:
@@ -520,74 +413,42 @@ def test_quantize_merge_rejects_fifo_sparse_bomb_symlink_corrupt_and_wrong_ft(tm
     ad1 = _make_adapter(tmp_path, "ad1", base_sha, seed=4)
 
     # P1-5: Rogue quantizer creates a POSIX FIFO at quantized.gguf -> must reject non-blocking (never hang!).
-    fifo_bin = _write_fake_quantizer(
-        tmp_path / "fifo-quantize",
-        "import os\nargs = [a for a in sys.argv[1:] if a != '--pure']\nos.mkfifo(args[1])",
-    )
+    fifo_bin = _write_fake_quantizer(tmp_path / "fifo-quantize", "import os\nargs = [a for a in sys.argv[1:] if a != '--pure']\nos.mkfifo(args[1])")
     t0 = time.monotonic()
     with pytest.raises(ArtifactValidationError, match="non-regular"):
-        merge_adapters(
-            [ad1], tmp_path / "out_fifo", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=fifo_bin,
-        )
-    assert time.monotonic() - t0 < 5.0
-    assert not (tmp_path / "out_fifo" / "model.gguf").exists()
+        _qmerge([ad1], tmp_path / "out_fifo", base_st, fifo_bin)
+    assert time.monotonic() - t0 < 5.0 and not (tmp_path / "out_fifo" / "model.gguf").exists()
 
     # P1-5: Rogue quantizer creates a huge sparse regular file exceeding unquant_size + 64 MiB -> rejected BEFORE read.
-    sparse_bin = _write_fake_quantizer(
-        tmp_path / "sparse-quantize",
-        "import os\nargs = [a for a in sys.argv[1:] if a != '--pure']\nwith open(args[1], 'wb') as f:\n    f.truncate(128 * 1024 * 1024)",
-    )
+    sparse_bin = _write_fake_quantizer(tmp_path / "sparse-quantize", "import os\nargs = [a for a in sys.argv[1:] if a != '--pure']\nwith open(args[1], 'wb') as f:\n    f.truncate(128 * 1024 * 1024)")
     with pytest.raises(ArtifactValidationError, match="exceeds cap"):
-        merge_adapters(
-            [ad1], tmp_path / "out_sparse", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=sparse_bin,
-        )
+        _qmerge([ad1], tmp_path / "out_sparse", base_st, sparse_bin)
     assert not (tmp_path / "out_sparse" / "model.gguf").exists()
 
     # Corrupt non-GGUF output.
-    corrupt_bin = _write_fake_quantizer(
-        tmp_path / "corrupt-quantize",
-        "from pathlib import Path\nargs = [a for a in sys.argv[1:] if a != '--pure']\nPath(args[1]).write_bytes(b'NOT_A_GGUF_FILE' * 8)",
-    )
+    corrupt_bin = _write_fake_quantizer(tmp_path / "corrupt-quantize", "from pathlib import Path\nargs = [a for a in sys.argv[1:] if a != '--pure']\nPath(args[1]).write_bytes(b'NOT_A_GGUF_FILE' * 8)")
     with pytest.raises(ArtifactValidationError):
-        merge_adapters(
-            [ad1], tmp_path / "out_corrupt", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=corrupt_bin,
-        )
+        _qmerge([ad1], tmp_path / "out_corrupt", base_st, corrupt_bin)
     assert not (tmp_path / "out_corrupt" / "model.gguf").exists()
 
     # Wrong general.file_type.
-    copy_f32_bin = _write_fake_quantizer(
-        tmp_path / "copy-f32-quantize",
-        "import shutil\nargs = [a for a in sys.argv[1:] if a != '--pure']\nshutil.copyfile(args[0], args[1])",
-    )
+    copy_f32_bin = _write_fake_quantizer(tmp_path / "copy-f32-quantize", "import shutil\nargs = [a for a in sys.argv[1:] if a != '--pure']\nshutil.copyfile(args[0], args[1])")
     with pytest.raises(ArtifactValidationError, match="general.file_type=0 does not match"):
-        merge_adapters(
-            [ad1], tmp_path / "out_wrong_ft", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=copy_f32_bin,
-        )
+        _qmerge([ad1], tmp_path / "out_wrong_ft", base_st, copy_f32_bin)
 
     # Symlink planted at output path.
     target = tmp_path / "external_target.gguf"
     target.write_bytes(b"placeholder")
-    symlink_bin = _write_fake_quantizer(
-        tmp_path / "symlink-quantize",
-        f"import os\nargs = [a for a in sys.argv[1:] if a != '--pure']\nos.symlink({str(target)!r}, args[1])",
-    )
+    symlink_bin = _write_fake_quantizer(tmp_path / "symlink-quantize", f"import os\nargs = [a for a in sys.argv[1:] if a != '--pure']\nos.symlink({str(target)!r}, args[1])")
     with pytest.raises(ArtifactValidationError, match="symlink rejected"):
-        merge_adapters(
-            [ad1], tmp_path / "out_symlink", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=symlink_bin,
-        )
+        _qmerge([ad1], tmp_path / "out_symlink", base_st, symlink_bin)
 
 
 def test_quantize_merge_rejects_kv_tensor_tampering_nan_scales_and_non_pure_2d_weights(tmp_path: Path) -> None:
     base_st, base_sha = _make_base_safetensors(tmp_path, include_embed=True, embed_rows=32, include_extra_proj=True)
     ad1 = _make_adapter(tmp_path, "ad1", base_sha, seed=9)
 
-    # P1-7: Mutated general.architecture, general.type, general.license, dropped/mutated ck.* provenance, extra KV.
-    kv_attacks = [
+    for label, mut, match in (
         ("arch", 'kv["general.architecture"] = (GGUF_TYPE_STRING, "attacker-arch")', "mutated invariant metadata"),
         ("type", 'kv["general.type"] = (GGUF_TYPE_STRING, "adapter")', "general.type must be 'model'"),
         ("lic", 'kv["general.license"] = (GGUF_TYPE_STRING, "GPL-3.0-only")', "general.license"),
@@ -595,136 +456,96 @@ def test_quantize_merge_rejects_kv_tensor_tampering_nan_scales_and_non_pure_2d_w
         ("extra_kv", 'kv["attacker.injected"] = (GGUF_TYPE_STRING, "pwn")', "metadata key set diverged"),
         ("mut_prov", 'kv["ck.merge_method"] = (GGUF_TYPE_STRING, "tampered")', "mutated invariant metadata"),
         ("bad_qver", 'kv["general.quantization_version"] = (GGUF_TYPE_STRING, "2")', "general.quantization_version"),
-    ]
-    for label, mut, match in kv_attacks:
+    ):
         qbin = _write_fake_quantizer(tmp_path / f"kv-{label}", _build_valid_quantizer_body(kv_mutator=mut))
         with pytest.raises(ArtifactValidationError, match=match):
-            merge_adapters(
-                [ad1], tmp_path / f"out_kv_{label}", method="linear", output_kind="merged-model",
-                base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=qbin,
-            )
+            _qmerge([ad1], tmp_path / f"out_kv_{label}", base_st, qbin)
         assert not (tmp_path / f"out_kv_{label}" / "model.gguf").exists()
 
-    # P1-7: Dropped tensor, reshaped tensor, arbitrarily reordered tensors.
-    tensor_attacks = [
+    for label, tmut, match in (
         ("drop", "specs.pop(); items.pop()", "tensor count"),
-        (
-            "reshape",
-            "specs[0] = (specs[0][0], [64, 16], specs[0][2], specs[0][3])",
-            "dims",
-        ),
-        (
-            "reorder",
-            "specs[0], specs[1] = specs[1], specs[0]; items[0], items[1] = items[1], items[0]",
-            "ordering diverged",
-        ),
-    ]
-    for label, tmut, match in tensor_attacks:
+        ("reshape", "specs[0] = (specs[0][0], [64, 16], specs[0][2], specs[0][3])", "dims"),
+        ("reorder", "specs[0], specs[1] = specs[1], specs[0]; items[0], items[1] = items[1], items[0]", "ordering diverged"),
+    ):
         qbin = _write_fake_quantizer(tmp_path / f"t-{label}", _build_valid_quantizer_body(tensor_mutator=tmut))
         with pytest.raises(ArtifactValidationError, match=match):
-            merge_adapters(
-                [ad1], tmp_path / f"out_t_{label}", method="linear", output_kind="merged-model",
-                base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=qbin,
-            )
+            _qmerge([ad1], tmp_path / f"out_t_{label}", base_st, qbin)
 
-    # P1-8: Quantizer emits a Q4_0 tensor with a NaN F16 block scale (0x7E00) -> rejected fail-closed!
-    nan_q4_mut = (
-        "for idx, (nm, chunks) in enumerate(items):\n"
-        "    if nm == 'blk.0.attn_q.weight':\n"
-        "        ba = bytearray(chunks[0])\n"
-        "        ba[0:2] = struct.pack('<H', 0x7E00)\n"
-        "        items[idx] = (nm, [bytes(ba)])\n"
-    )
-    nan_bin = _write_fake_quantizer(tmp_path / "nan-q4", _build_valid_quantizer_body(tensor_mutator=nan_q4_mut))
+    nan_q4_mut = "for idx, (nm, chunks) in enumerate(items):\n    if nm == 'blk.0.attn_q.weight':\n        ba = bytearray(chunks[0]); ba[0:2] = struct.pack('<H', 0x7E00); items[idx] = (nm, [bytes(ba)])\n"
     with pytest.raises(ArtifactValidationError, match="non-finite F16 scale"):
-        merge_adapters(
-            [ad1], tmp_path / "out_nan_q4", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=nan_bin,
-        )
+        _qmerge([ad1], tmp_path / "out_nan_q4", base_st, _write_fake_quantizer(tmp_path / "nan-q4", _build_valid_quantizer_body(tensor_mutator=nan_q4_mut)))
 
-    # P1-9: Rogue quantizer ignores --pure and leaves 2D token_embd.weight as F32 -> rejected fail-closed!
-    f32_emb_mut = (
-        "for idx, (nm, dm, gt, nb) in enumerate(specs):\n"
-        "    if nm == 'token_embd.weight':\n"
-        "        f32_b = struct.pack('<1024f', *([0.1] * 1024))\n"
-        "        specs[idx] = (nm, dm, 0, len(f32_b))\n"
-        "        items[idx] = (nm, [f32_b])\n"
-    )
+    f32_emb_mut = "for idx, (nm, dm, gt, nb) in enumerate(specs):\n    if nm == 'token_embd.weight':\n        f32_b = struct.pack('<1024f', *([0.1] * 1024)); specs[idx] = (nm, dm, 0, len(f32_b)); items[idx] = (nm, [f32_b])\n"
     non_pure_bin = _write_fake_quantizer(tmp_path / "non-pure", _build_valid_quantizer_body(tensor_mutator=f32_emb_mut))
     with pytest.raises(ArtifactValidationError, match="pure --quantize-type Q4_0 requires ggml_type=2"):
-        merge_adapters(
-            [ad1], tmp_path / "out_non_pure", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=non_pure_bin,
-        )
+        _qmerge([ad1], tmp_path / "out_non_pure", base_st, non_pure_bin)
 
-    # P1-9: K-quant profile (Q4_K_M) must also reject unquantized 2D F32 token_embd.weight.
     rng = np.random.default_rng(123)
     raw_k = write_safetensors({
         "model.layers.0.self_attn.q_proj.weight": TensorData("F32", (4, 256), rng.standard_normal((4, 256)).astype("<f4").tobytes()),
         "model.embed_tokens.weight": TensorData("F32", (4, 256), rng.standard_normal((4, 256)).astype("<f4").tobytes()),
         "model.norm.weight": TensorData("F32", (256,), np.ones((256,), dtype="<f4").tobytes()),
     })
-    base_k_path = tmp_path / "base_k.safetensors"
-    base_k_path.write_bytes(raw_k)
+    base_k_path = tmp_path / "base_k.safetensors"; base_k_path.write_bytes(raw_k)
     ad_k = _make_adapter(tmp_path, "ad_k", hashlib.sha256(raw_k).hexdigest(), seed=13, d_out=4, d_in=256)
     with pytest.raises(ArtifactValidationError, match="requires quantized ggml_type"):
-        merge_adapters(
-            [ad_k], tmp_path / "out_non_quant_k", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_k_path, quantize_type="Q4_K_M", llama_quantize_bin=non_pure_bin,
-        )
+        _qmerge([ad_k], tmp_path / "out_non_quant_k", base_k_path, non_pure_bin, qtype="Q4_K_M")
 
-    # P1-7: Mutated tokenizer.chat_template on a tokenizer-equipped base model is caught byte-for-byte.
-    tok_root = tmp_path / "tok_base"
-    tok_root.mkdir()
+    tok_root = tmp_path / "tok_base"; tok_root.mkdir()
     tok_st, tok_sha = _make_base_safetensors(tok_root, include_embed=True, embed_rows=4)
     (tok_root / "config.json").write_text(json.dumps({"model_type": "qwen3", "vocab_size": 4}), encoding="utf-8")
-    (tok_root / "tokenizer.json").write_text(
-        json.dumps({"model": {"vocab": {"a": 0, "b": 1}, "merges": []}, "added_tokens": [{"id": 2, "content": "<|im_start|>", "special": True}]}),
-        encoding="utf-8",
-    )
-    (tok_root / "tokenizer_config.json").write_text(
-        json.dumps({"chat_template": "{{ messages[0]['content'] }}"}), encoding="utf-8"
-    )
+    (tok_root / "tokenizer.json").write_text(json.dumps({"model": {"vocab": {"a": 0, "b": 1}, "merges": []}, "added_tokens": [{"id": 2, "content": "<|im_start|>", "special": True}]}), encoding="utf-8")
+    (tok_root / "tokenizer_config.json").write_text(json.dumps({"chat_template": "{{ messages[0]['content'] }}"}), encoding="utf-8")
     ad_tok = _make_adapter(tok_root, "ad_tok", tok_sha, seed=17)
-    tpl_mut_bin = _write_fake_quantizer(
-        tmp_path / "mut-tpl",
-        _build_valid_quantizer_body(kv_mutator='kv["tokenizer.chat_template"] = (GGUF_TYPE_STRING, "ATTACKER_TEMPLATE")'),
-    )
+    tpl_mut_bin = _write_fake_quantizer(tmp_path / "mut-tpl", _build_valid_quantizer_body(kv_mutator='kv["tokenizer.chat_template"] = (GGUF_TYPE_STRING, "ATTACKER_TEMPLATE")'))
     with pytest.raises(ArtifactValidationError, match="mutated invariant metadata key 'tokenizer.chat_template'"):
-        merge_adapters(
-            [ad_tok], tmp_path / "out_mut_tpl", method="linear", output_kind="merged-model",
-            base_safetensors_path=tok_st, quantize_type="Q4_0", llama_quantize_bin=tpl_mut_bin,
-        )
+        _qmerge([ad_tok], tmp_path / "out_mut_tpl", tok_st, tpl_mut_bin)
 
 
 def test_quantize_merge_checked_staging_cleanup_no_symlink_follow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # _checked_remove_tree_nofollow removes nested files/symlinks without touching external symlink targets.
-    ext = tmp_path / "external_keep.txt"
-    ext.write_text("keep", encoding="utf-8")
-    stage = tmp_path / "stage"
-    (stage / "sub").mkdir(parents=True)
-    (stage / "sub" / "link").symlink_to(ext)
+    ext = tmp_path / "external_keep.txt"; ext.write_text("keep", encoding="utf-8")
+    stage = tmp_path / "stage"; (stage / "sub").mkdir(parents=True); (stage / "sub" / "link").symlink_to(ext)
     _checked_remove_tree_nofollow(stage)
-    assert not stage.exists()
-    assert ext.read_text(encoding="utf-8") == "keep"
+    assert not stage.exists() and ext.read_text(encoding="utf-8") == "keep"
 
-    # Cleanup failure on otherwise successful merge must raise MergeConfigError (never silently ignored).
+    # P1-2: Symlinked ancestor rejected by _open_dir_chain_nofollow; TOCTOU expected_id swap rejected; 50-dir cleanup leaks 0 FDs.
+    real_dir = tmp_path / "real_dir"; real_dir.mkdir()
+    sym_dir = tmp_path / "sym_dir"; sym_dir.symlink_to(real_dir)
+    with pytest.raises(ArtifactValidationError, match="symlink or non-directory"):
+        _open_dir_chain_nofollow(sym_dir)
+    swap_dir = tmp_path / "swap_dir"; swap_dir.mkdir()
+    pfd = _open_dir_chain_nofollow(tmp_path)
+    try:
+        with pytest.raises(ArtifactValidationError, match="identity changed"):
+            _checked_remove_tree_nofollow(swap_dir, parent_dir_fd=pfd, leaf_name="swap_dir", expected_id=(0, 0))
+    finally:
+        os.close(pfd)
+    wide = tmp_path / "wide_50"
+    for i in range(50):
+        d = wide / f"d{i:02d}"; d.mkdir(parents=True); (d / "f.bin").write_bytes(b"x")
+    fd_dir = Path("/dev/fd") if Path("/dev/fd").is_dir() else Path("/proc/self/fd")
+    fds_before = len(os.listdir(fd_dir))
+    _checked_remove_tree_nofollow(wide)
+    assert not wide.exists() and len(os.listdir(fd_dir)) <= fds_before
+
+    # Cleanup failure on success raises MergeConfigError; alongside primary error attaches __notes__ without masking primary error (P2-2).
     base_st, base_sha = _make_base_safetensors(tmp_path)
     ad1 = _make_adapter(tmp_path, "ad1", base_sha, seed=19)
     qbin = _write_fake_quantizer(tmp_path / "ok-q", _build_valid_quantizer_body())
     import ck_runtime.merge as merge_mod
     real_rm = merge_mod._checked_remove_tree_nofollow
 
-    def _boom(p: Path) -> None:
-        real_rm(p)
+    def _boom(p: Path, *args: Any, **kwargs: Any) -> None:
+        real_rm(p, *args, **kwargs)
         raise PermissionError("simulated staging cleanup EACCES")
 
     monkeypatch.setattr(merge_mod, "_checked_remove_tree_nofollow", _boom)
     with pytest.raises(MergeConfigError, match="failed to clean quantization staging directory"):
-        merge_adapters(
-            [ad1], tmp_path / "out_cleanup_err", method="linear", output_kind="merged-model",
-            base_safetensors_path=base_st, quantize_type="Q4_0", llama_quantize_bin=qbin,
-        )
+        _qmerge([ad1], tmp_path / "out_cleanup_err", base_st, qbin)
+    fail_bin = _write_fake_quantizer(tmp_path / "fail-q", "import sys; sys.exit(9)")
+    with pytest.raises(MergeConfigError, match="exited with code 9") as exc_info:
+        _qmerge([ad1], tmp_path / "out_dual_err", base_st, fail_bin)
+    assert any("staging cleanup also failed" in n for n in getattr(exc_info.value, "__notes__", ()))
 
 
 @pytest.mark.parametrize("bad_qtype", ["", "q4_0", "F32", "BF16", "IQ4_XS", "IQ2_XXS", "--pure", "Q4_0;id"])
@@ -861,26 +682,11 @@ def test_safetensors_base_gguf_kv_strict_added_tokens_vocab_rows_and_caps(tmp_pa
         ({"model": {"vocab": {"a": 0}}, "added_tokens": [{"id": 2, "content": "", "special": True}]}, "non-empty string"),
         ({"model": {"vocab": {"a": 0}}, "added_tokens": [{"id": 2, "content": "<x>", "special": "false"}]}, "strict boolean"),
         ({"model": {"vocab": {"a": 0}}, "added_tokens": [{"id": 2, "content": "<x>", "special": 0}]}, "strict boolean"),
-        (
-            {"model": {"vocab": {"a": 0}}, "added_tokens": [{"id": 2, "content": "<first>", "special": True}, {"id": 2, "content": "<second>", "special": True}]},
-            "duplicate added_tokens id",
-        ),
-        (
-            {"model": {"vocab": {"a": 0, "b": 1}}, "added_tokens": [{"id": 1, "content": "<conflict>", "special": True}]},
-            "conflicts with vocab token",
-        ),
-        (
-            {"model": {"vocab": {"a": 0, "b": 1}}, "added_tokens": [{"id": 6, "content": "<oob>", "special": True}]},
-            "out of range for vocab_size 6",
-        ),
-        (
-            {"model": {"vocab": {"a": 0, "b": 0}}},
-            "duplicate token id",
-        ),
-        (
-            {"model": {"vocab": {"a": 0}}, "added_tokens": [{"id": 2_000_000, "content": "<boom>", "special": True}]},
-            "exceeds GGUF array cap",
-        ),
+        ({"model": {"vocab": {"a": 0}}, "added_tokens": [{"id": 2, "content": "<first>", "special": True}, {"id": 2, "content": "<second>", "special": True}]}, "duplicate added_tokens id"),
+        ({"model": {"vocab": {"a": 0, "b": 1}}, "added_tokens": [{"id": 1, "content": "<conflict>", "special": True}]}, "conflicts with vocab token"),
+        ({"model": {"vocab": {"a": 0, "b": 1}}, "added_tokens": [{"id": 6, "content": "<oob>", "special": True}]}, "out of range for vocab_size 6"),
+        ({"model": {"vocab": {"a": 0, "b": 0}}}, "duplicate token id"),
+        ({"model": {"vocab": {"a": 0}}, "added_tokens": [{"id": 2_000_000, "content": "<boom>", "special": True}]}, "exceeds GGUF array cap"),
     ]
     for bad_obj, match in bad_tokenizers:
         (tmp_path / "tokenizer.json").write_text(json.dumps(bad_obj), encoding="utf-8")
@@ -916,8 +722,6 @@ def test_safetensors_base_gguf_kv_strict_added_tokens_vocab_rows_and_caps(tmp_pa
     with pytest.raises(ArtifactValidationError, match="exceeds cap"):
         _safetensors_base_gguf_kv(base_st, hdr_with_emb)
 
-    # Oversized tokenizer.json rejected before JSON parsing.
-    (tmp_path / "config.json").write_text(json.dumps(valid_cfg), encoding="utf-8")
     import ck_runtime.merge as merge_mod
     orig_cap = merge_mod.MAX_TOKENIZER_JSON_BYTES
     try:
@@ -928,41 +732,164 @@ def test_safetensors_base_gguf_kv_strict_added_tokens_vocab_rows_and_caps(tmp_pa
     finally:
         merge_mod.MAX_TOKENIZER_JSON_BYTES = orig_cap
 
+    # Round 3 P1-1: fail-closed container, UINT32, float32, merges, token-ID, and standalone tokenizer_config checks.
+    (tmp_path / "config.json").write_text(json.dumps({**valid_cfg, "eos_token_id": [3, 2], "bos_token_id": 2}), encoding="utf-8")
+    (tmp_path / "tokenizer.json").write_text(json.dumps(valid_tok), encoding="utf-8")
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps(valid_tcfg), encoding="utf-8")
+    _, kv_tok_ids = _safetensors_base_gguf_kv(base_st, hdr_with_emb)
+    assert kv_tok_ids["tokenizer.ggml.eos_token_id"][1] == 3 and kv_tok_ids["tokenizer.ggml.bos_token_id"][1] == 2
+    for bad_cfg in (
+        {**valid_cfg, "model_type": 123}, {**valid_cfg, "model_type": "   "}, {**valid_cfg, "model_type": "qwen\x00"},
+        {**valid_cfg, "hidden_size": True}, {**valid_cfg, "hidden_size": -1}, {**valid_cfg, "hidden_size": 1 << 32},
+        {**valid_cfg, "rope_theta": "1e6"}, {**valid_cfg, "rope_theta": 1e300}, {**valid_cfg, "rms_norm_eps": 1e-300},
+        {**valid_cfg, "rms_norm_eps": 0.0}, {**valid_cfg, "eos_token_id": [1, "bad"]}, {**valid_cfg, "eos_token_id": []},
+        {**valid_cfg, "eos_token_id": 6}, {**valid_cfg, "bos_token_id": True},
+    ):
+        (tmp_path / "config.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+        with pytest.raises(ArtifactValidationError):
+            _safetensors_base_gguf_kv(base_st, hdr_with_emb)
+    (tmp_path / "config.json").write_text(json.dumps(valid_cfg), encoding="utf-8")
+    for bad_tok in (
+        {"model": "bad"}, {"model": {"vocab": {}}}, {"model": {"vocab": {"a": 0}, "merges": "bad"}},
+        {"model": {"vocab": {"a": 0}, "merges": [[1, 2]]}}, {"model": {"vocab": {"a": 0}, "merges": ["a\x00b"]}},
+        {"model": {"vocab": {"a": 0}, "merges": [""]}},
+    ):
+        (tmp_path / "tokenizer.json").write_text(json.dumps(bad_tok), encoding="utf-8")
+        with pytest.raises(ArtifactValidationError):
+            _safetensors_base_gguf_kv(base_st, hdr_with_emb)
+    # tokenizer_config.json MUST be validated even when tokenizer.json is absent, and cfg[k]=None cannot mask bad tcfg[k].
+    (tmp_path / "tokenizer.json").unlink()
+    (tmp_path / "config.json").write_text(json.dumps({**valid_cfg, "eos_token_id": None}), encoding="utf-8")
+    for bad_tcfg in ({"chat_template": "ok\x00bad"}, {"add_bos_token": "false"}, {"eos_token_id": -1}, {"eos_token_id": 99}):
+        (tmp_path / "tokenizer_config.json").write_text(json.dumps(bad_tcfg), encoding="utf-8")
+        with pytest.raises(ArtifactValidationError):
+            _safetensors_base_gguf_kv(base_st, hdr_with_emb)
 
-def test_quantized_block_finite_scales_all_14_formats_numpy_and_pure_python() -> None:
-    """P1-8: Every quantized block format rejects NaN/Inf on every scale/min field in both NumPy and pure-Python modes."""
-    for tname, (blk_bytes, fields) in GGML_QUANTIZED_FLOAT_FIELDS.items():
-        # Valid block (finite 1.0 in every float scale/min slot).
-        valid_blk = bytearray(blk_bytes)
-        for off, ftype in fields:
-            valid_blk[off : off + (4 if ftype == "F32" else 2)] = (
-                struct.pack("<f", 1.0) if ftype == "F32" else struct.pack("<H", 0x3C00)
-            )
-        valid_buf = bytes(valid_blk) * 3
-        _check_quantized_finite_scales(tname, memoryview(valid_buf), _force_pure_python=False)
-        _check_quantized_finite_scales(tname, memoryview(valid_buf), _force_pure_python=True)
 
-        # Inject NaN and -Inf into block #2 at every scale/min offset.
-        for off, ftype in fields:
-            bad_patterns = (
-                [struct.pack("<f", float("nan")), struct.pack("<f", float("-inf"))]
-                if ftype == "F32"
-                else [struct.pack("<H", 0x7E00), struct.pack("<H", 0xFC00)]
-            )
-            for pat in bad_patterns:
-                bad_buf = bytearray(valid_buf)
-                bad_buf[blk_bytes + off : blk_bytes + off + len(pat)] = pat
-                for force_py in (False, True):
+# Independent literal ggml-common.h layouts (NOT derived from GGML_QUANTIZED_FLOAT_FIELDS):
+# (name, ggml_type, optional file_type, blk_elems, blk_bytes, ((byte_offset, is_f32), ...))
+_LITERAL_GGML_LAYOUTS: tuple[tuple[str, int, int | None, int, int, tuple[tuple[int, bool], ...]], ...] = (
+    ("Q4_0", 2, 2, 32, 18, ((0, False),)), ("Q4_1", 3, 3, 32, 20, ((0, False), (2, False))),
+    ("Q5_0", 6, 8, 32, 22, ((0, False),)), ("Q5_1", 7, 9, 32, 24, ((0, False), (2, False))),
+    ("Q8_0", 8, 7, 32, 34, ((0, False),)), ("Q8_1", 9, None, 32, 36, ((0, False), (2, False))),
+    ("Q2_K", 10, 10, 256, 84, ((80, False), (82, False))), ("Q3_K", 11, 12, 256, 110, ((108, False),)),
+    ("Q4_K", 12, 15, 256, 144, ((0, False), (2, False))), ("Q5_K", 13, 17, 256, 176, ((0, False), (2, False))),
+    ("Q6_K", 14, 18, 256, 210, ((208, False),)), ("Q8_K", 15, None, 256, 292, ((0, True),)),
+    ("TQ1_0", 34, 36, 256, 54, ((52, False),)), ("TQ2_0", 35, 37, 256, 66, ((64, False),)),
+)
+
+
+def _mk_lit_gguf(ft: int, gt: int, blk_elems: int, body: bytes, path: Path) -> bytes:
+    kv = {"general.architecture": (GGUF_TYPE_STRING, "qwen3"), "general.type": (GGUF_TYPE_STRING, "model"), "general.file_type": (GGUF_TYPE_UINT32, ft), "general.license": (GGUF_TYPE_STRING, "Apache-2.0"), "general.alignment": (GGUF_TYPE_UINT32, 32)}
+    stream_write_gguf_v3(path, kv, [("blk.0.attn_q.weight", [blk_elems * 2, 1], gt, len(body))], [("blk.0.attn_q.weight", [body])], alignment=32)
+    return path.read_bytes()
+
+
+def test_quantized_block_finite_scales_all_14_formats_literal_offsets(tmp_path: Path) -> None:
+    """P3-1: Independent literal ggml-common.h offsets (0xFF payload passes; +Inf/-Inf/qNaN fail across bytes + FD + NumPy/pure-Python)."""
+    for name, gt, ft, be, bb, lit_fields in _LITERAL_GGML_LAYOUTS:
+        assert GGML_QUANTIZED_FLOAT_FIELDS[name] == (bb, tuple((o, "F32" if f32 else "F16") for o, f32 in lit_fields))
+        blk = bytearray([0xFF] * bb)
+        for off, is_f32 in lit_fields:
+            blk[off : off + (4 if is_f32 else 2)] = struct.pack("<f", 1.0) if is_f32 else struct.pack("<H", 0x3C00)
+        two = bytes(blk) * 2
+        for fp in (False, True):
+            _check_quantized_finite_scales(name, memoryview(two), _force_pure_python=fp)
+        if ft is not None:
+            gp = tmp_path / f"{name}_ok.gguf"
+            raw_ok = _mk_lit_gguf(ft, gt, be, two, gp)
+            assert validate_gguf_bytes(raw_ok, require_v3=True)["file_type"] == ft
+            with open(gp, "rb") as fh:
+                assert validate_gguf_fd(fh.fileno(), total_size=len(raw_ok), require_v3=True, hash_digests=True)["sha256"] == hashlib.sha256(raw_ok).hexdigest()
+        for off, is_f32 in lit_fields:
+            bads = [struct.pack("<f", v) for v in (float("inf"), float("-inf"), float("nan"))] if is_f32 else [struct.pack("<H", b) for b in (0x7C00, 0xFC00, 0x7E00)]
+            for idx, pat in enumerate(bads):
+                bad = bytearray(two); bad[bb + off : bb + off + len(pat)] = pat
+                for fp in (False, True):
                     with pytest.raises(ArtifactValidationError, match="non-finite"):
-                        _check_quantized_finite_scales(tname, memoryview(bad_buf), _force_pure_python=force_py)
-
-        # Unaligned buffer length fails closed.
+                        _check_quantized_finite_scales(name, memoryview(bad), _force_pure_python=fp)
+                if ft is not None:
+                    bp = tmp_path / f"{name}_bad_{off}_{idx}.gguf"
+                    raw_bad = _mk_lit_gguf(ft, gt, be, bytes(bad), bp)
+                    with pytest.raises(ArtifactValidationError, match="non-finite"):
+                        validate_gguf_bytes(raw_bad, require_v3=True)
+                    with open(bp, "rb") as fh:
+                        with pytest.raises(ArtifactValidationError, match="non-finite"):
+                            validate_gguf_fd(fh.fileno(), total_size=len(raw_bad), require_v3=True)
         with pytest.raises(ArtifactValidationError, match="not divisible"):
-            _check_quantized_finite_scales(tname, memoryview(b"\x00" * (blk_bytes - 1)))
-
-    # Unknown quantized type fails closed.
+            _check_quantized_finite_scales(name, memoryview(b"\x00" * (bb - 1)))
     with pytest.raises(ArtifactValidationError, match="unsupported quantized"):
         _check_quantized_finite_scales("IQ4_XS", memoryview(b"\x00" * 32))
+
+
+def test_streaming_gguf_fd_preflight_sparse_bomb_bounded_ram_and_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-3 & P2-1: zero-copy 2 GiB sparse bomb rejection, bounded-RAM streaming FD validation, digest-mismatch & post-replace rollback."""
+    # 1) Multi-chunk (8 MiB) streaming validate_gguf_fd: exact digests, kv_sha256, bounded tracemalloc peak, polyglot/NaN/EOF-growth rejection.
+    q4_blk = struct.pack("<H", 0x3C00) + (b"\x77" * 16)
+    n_blks = (8 * 1024 * 1024) // 18
+    body = q4_blk * n_blks
+    big_p = tmp_path / "stream_8m.gguf"
+    kv = {"general.architecture": (GGUF_TYPE_STRING, "qwen3"), "general.type": (GGUF_TYPE_STRING, "model"), "general.file_type": (GGUF_TYPE_UINT32, 2), "general.license": (GGUF_TYPE_STRING, "Apache-2.0"), "general.alignment": (GGUF_TYPE_UINT32, 32)}
+    exp_dig = stream_write_gguf_v3(big_p, kv, [("blk.0.attn_q.weight", [32, n_blks], 2, len(body))], [("blk.0.attn_q.weight", [body])], alignment=32)
+    sz = big_p.stat().st_size
+    tracemalloc.start()
+    try:
+        with open(big_p, "rb") as fh:
+            res = validate_gguf_fd(fh.fileno(), total_size=sz, require_v3=True, hash_digests=True, collect_header=True)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert res["sha256"] == exp_dig["sha256"] and res["blake3"] == exp_dig["blake3"] and peak < 6 * 1024 * 1024
+    assert res["header"]["kv_sha256"]["general.architecture"] == hashlib.sha256(struct.pack("<Q", 5) + b"qwen3").digest()
+    # Trailing ZIP EOCD in tail, mid-file NaN, and concurrent file growth all fail closed in validate_gguf_fd.
+    for mut_name, mut_fn in (
+        ("eocd", lambda b: b[:-4] + b"PK\x05\x06"),
+        ("nan", lambda b: b[: sz - 18] + struct.pack("<H", 0x7E00) + b[sz - 16 :]),
+    ):
+        mp = tmp_path / f"bad_{mut_name}.gguf"; mp.write_bytes(mut_fn(big_p.read_bytes()))
+        with open(mp, "rb") as fh, pytest.raises(ArtifactValidationError):
+            validate_gguf_fd(fh.fileno(), total_size=mp.stat().st_size, require_v3=True)
+    with open(big_p, "rb") as fh, pytest.raises(ArtifactValidationError):
+        validate_gguf_fd(fh.fileno(), total_size=sz - 1, require_v3=True)
+    # 2) Zero-copy 2 GiB sparse bomb fails preflight in < 0.5s with 0 bytes written to out_dir.
+    import ck_runtime.merge as merge_mod
+    base_st, base_sha = _make_base_safetensors(tmp_path)
+    ad1 = _make_adapter(tmp_path, "ad_s", base_sha, seed=29)
+    bomb_2g = _write_fake_quantizer(tmp_path / "bomb-2g", "args = [a for a in sys.argv[1:] if a != '--pure']\nwith open(args[1], 'wb') as f:\n    f.truncate(2 * 1024 * 1024 * 1024)")
+    monkeypatch.setattr(merge_mod, "MAX_QUANTIZED_GGUF_OVERHEAD_BYTES", 3 * 1024 * 1024 * 1024)
+    out_2g = tmp_path / "out_2g"
+    t0 = time.monotonic()
+    with pytest.raises(ArtifactValidationError, match="magic"):
+        _qmerge([ad1], out_2g, base_st, bomb_2g)
+    assert time.monotonic() - t0 < 0.5 and not list(out_2g.glob("*.tmp")) and not (out_2g / "model.gguf").exists()
+    # 3) Digest mismatch between stream-copy and validate_gguf_fd fails closed without publishing model.gguf.
+    ok_q = _write_fake_quantizer(tmp_path / "ok-q-s", _build_valid_quantizer_body())
+    real_vfd = merge_mod.validate_gguf_fd
+    def _bad_dig(*a: Any, **kw: Any) -> dict[str, Any]:
+        out = real_vfd(*a, **kw); out["sha256"] = "0" * 64; return out
+    monkeypatch.setattr(merge_mod, "validate_gguf_fd", _bad_dig)
+    with pytest.raises(ArtifactValidationError, match="digest diverged"):
+        _qmerge([ad1], tmp_path / "out_dig", base_st, ok_q)
+    assert not (tmp_path / "out_dig" / "model.gguf").exists()
+    monkeypatch.setattr(merge_mod, "validate_gguf_fd", real_vfd)
+    # 4) Post-replace fsync failure rolls back (unlinks) published model.gguf (P2-1).
+    real_fsync, fsync_calls = os.fsync, [0]
+    def _fail_dir_fsync(fd: int) -> None:
+        fsync_calls[0] += 1
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("simulated post-replace dir fsync EIO")
+        real_fsync(fd)
+    monkeypatch.setattr(os, "fsync", _fail_dir_fsync)
+    with pytest.raises(OSError, match="simulated post-replace dir fsync"):
+        _qmerge([ad1], tmp_path / "out_rb", base_st, ok_q)
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    assert not (tmp_path / "out_rb" / "model.gguf").exists()
+    # 5) read_regular_nofollow eager cap rejects > MAX_EAGER_READ_BYTES without reading.
+    huge_sp = tmp_path / "huge_sparse.bin"
+    with open(huge_sp, "wb") as fh:
+        fh.truncate(MAX_EAGER_READ_BYTES + 4096)
+    with pytest.raises(ArtifactValidationError, match="eager-read cap"):
+        read_regular_nofollow(huge_sp, max_bytes=MAX_EAGER_READ_BYTES + 8192, reject_if_exceeds=True)
 
 
 def test_check_finite_floats_fast_exhaustive_f16_bf16_and_streaming_writers(tmp_path: Path) -> None:

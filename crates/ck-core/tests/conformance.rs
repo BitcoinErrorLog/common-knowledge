@@ -527,27 +527,27 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let mut q4_nan = vec![0u8; 18];
-    q4_nan[..2].copy_from_slice(&0x7E00u16.to_le_bytes());
-    let mut q4_inf = vec![0u8; 18];
-    q4_inf[..2].copy_from_slice(&0xFC00u16.to_le_bytes());
-    let mut q41_nan_m = vec![0u8; 20];
-    q41_nan_m[..2].copy_from_slice(&0x3C00u16.to_le_bytes());
-    q41_nan_m[2..4].copy_from_slice(&0x7E01u16.to_le_bytes());
-    let mut q80_inf = vec![0u8; 34];
-    q80_inf[..2].copy_from_slice(&0x7C00u16.to_le_bytes());
-    let mut q4k_nan_dmin = vec![0u8; 144];
-    q4k_nan_dmin[..2].copy_from_slice(&0x3C00u16.to_le_bytes());
-    q4k_nan_dmin[2..4].copy_from_slice(&0x7E00u16.to_le_bytes());
-    let mut q6k_nan_d = vec![0u8; 210];
-    q6k_nan_d[208..210].copy_from_slice(&0x7E00u16.to_le_bytes());
-    let mut q2k_inf_dmin = vec![0u8; 84];
-    q2k_inf_dmin[80..82].copy_from_slice(&0x3C00u16.to_le_bytes());
-    q2k_inf_dmin[82..84].copy_from_slice(&0xFC00u16.to_le_bytes());
-    let mut tq1_nan = vec![0u8; 54];
-    tq1_nan[52..54].copy_from_slice(&0x7E00u16.to_le_bytes());
-    let mut tq2_inf = vec![0u8; 66];
-    tq2_inf[64..66].copy_from_slice(&0x7C00u16.to_le_bytes());
+    // Independent literal ggml-common.h quantized block checks (0xFF payload passes; NaN/Inf at exact offsets fails).
+    const LIT_Q: &[(u32, u32, u64, usize, &[usize])] = &[
+        (2, 2, 32, 18, &[0]), (3, 3, 32, 20, &[0, 2]), (8, 6, 32, 22, &[0]), (9, 7, 32, 24, &[0, 2]),
+        (7, 8, 32, 34, &[0]), (10, 10, 256, 84, &[80, 82]), (12, 11, 256, 110, &[108]),
+        (15, 12, 256, 144, &[0, 2]), (17, 13, 256, 176, &[0, 2]), (18, 14, 256, 210, &[208]),
+        (36, 34, 256, 54, &[52]), (37, 35, 256, 66, &[64]),
+    ];
+    for &(ft, gt, be, bb, offs) in LIT_Q {
+        let mut ok_blk = vec![0xFFu8; bb];
+        for &o in offs {
+            ok_blk[o..o + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+        }
+        assert!(vg(&gg(&kv(ft), &[("blk.0.w", &[be, 1], gt, 0)], &ok_blk)).is_ok());
+        for &o in offs {
+            for pat in [0x7C00u16, 0xFC00u16, 0x7E00u16] {
+                let mut bad_blk = ok_blk.clone();
+                bad_blk[o..o + 2].copy_from_slice(&pat.to_le_bytes());
+                assert!(vg(&gg(&kv(ft), &[("blk.0.w", &[be, 1], gt, 0)], &bad_blk)).is_err());
+            }
+        }
+    }
     for bad in [
         gg(&f32_kv, &[("wrap", &[1u64 << 62, 2], 0, 0)], &[]),
         gg(&q4_kv, &[("blk.0.w", &[256], 14, 0)], &[0; 210]),
@@ -557,15 +557,6 @@ fn pr5_p1_crypto_auth_and_validator_regressions() {
         gg(&q2k_kv, b_u1, &[0; 658]),
         gg(&q2k_kv, b_1d, &[0; 210]),
         gg(&q4_kv, &[("output.weight", &[2, 2], 0, 0)], &f4),
-        gg(&q4_kv, &[("blk.0.w", &[32, 1], 2, 0)], &q4_nan),
-        gg(&q4_kv, &[("blk.0.w", &[32, 1], 2, 0)], &q4_inf),
-        gg(&kv(3), &[("blk.0.w", &[32, 1], 3, 0)], &q41_nan_m),
-        gg(&kv(7), &[("blk.0.w", &[32, 1], 8, 0)], &q80_inf),
-        gg(&q4km_kv, &[("blk.0.w", &[256, 1], 12, 0)], &q4k_nan_dmin),
-        gg(&kv(18), &[("blk.0.w", &[256, 1], 14, 0)], &q6k_nan_d),
-        gg(&q2k_kv, &[("blk.0.w", &[256, 1], 10, 0)], &q2k_inf_dmin),
-        gg(&kv(36), &[("blk.0.w", &[256, 1], 34, 0)], &tq1_nan),
-        gg(&kv(37), &[("blk.0.w", &[256, 1], 35, 0)], &tq2_inf),
     ] {
         assert!(vg(&bad).is_err());
     }
