@@ -199,10 +199,10 @@ export function CliStudio() {
         <div className="cli-advanced" data-testid="quickstart-advanced">
           <div className="cli-advanced-head">
             <div>
-              <p className="eyebrow">Next step (GPU, P2P &amp; Pubky)</p>
-              <h3>Multi-GPU training, parity replay, and Pubky publishing</h3>
+              <p className="eyebrow">Local release workflows</p>
+              <h3>Merge adapters, serve offline, and publish mirrors</h3>
             </div>
-            <a className="text-link" href={GITHUB_VERIFY_URL}>Full Tier 2 guide in docs/VERIFY.md</a>
+            <a className="text-link" href={GITHUB_VERIFY_URL}>GPU parity replay &amp; research guide in docs/VERIFY.md</a>
           </div>
           <div className="cli-advanced-grid">
             {ADVANCED_WORKFLOWS.map((item) => (

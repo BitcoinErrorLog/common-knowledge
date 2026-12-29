@@ -41,7 +41,7 @@ async function assertCleanCopyAndLayout(page: Page) {
   expect(renderedText).not.toMatch(/\p{Extended_Pictographic}/u);
 
   const lower = renderedText.toLowerCase();
-  for (const banned of ["prototype", "pre-production", "experimental", "not audited", "early preview"]) {
+  for (const banned of ["prototype", "pre-production", "not audited", "early preview"]) {
     expect(lower).not.toContain(banned);
   }
 
@@ -51,7 +51,7 @@ async function assertCleanCopyAndLayout(page: Page) {
   expect(renderedText).not.toMatch(/\b[0-9a-f]{64}\b/i);
   expect(renderedText).not.toMatch(/\bkid\b/i);
   expect(renderedText).not.toMatch(/common-knowledge\.[a-z-]+\.v1/);
-  expect(renderedText).not.toMatch(/\b(?:OL\d+|Case [AC]|SCRUB-0\d|A-V4-NEG|C-0[1-7])\b/);
+  expect(renderedText).not.toMatch(/\b(?:Phase 0|Stage 2|Track C|Wave [1-3]|Ring [1-3]|OL\d+|BEP 52|BEP 19|Case [AC]|SCRUB-0\d|A-V4-NEG|C-0[1-7])\b/);
   expect(lower).not.toContain("mixup");
   expect(lower).not.toContain("open" + "ai");
 
@@ -95,11 +95,14 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   expect(headerAndHeroText).toContain("distributed");
   expect(headerAndHeroText).toContain("knowledge should be free");
   expect(headerAndHeroText).toContain("built together");
+  expect(headerAndHeroText).toContain("verifiable, forkable open models");
+  expect(headerAndHeroText).toContain("merged adapters");
+  expect(headerAndHeroText).toContain("sealed evaluations");
   expect(headerAndHeroText).not.toContain("pubky");
 
   // Verify Pubky and companion open primitives live cleanly in the lower architecture substrate.
   const archText = (await page.locator("#architecture").innerText()).toLowerCase();
-  for (const primitive of ["ed25519", "pubky", "mainline dht", "bep 52", "safetensors", "diloco", "two-container", "llama.cpp", "opencode"]) {
+  for (const primitive of ["ed25519", "pubky", "mainline dht", "bittorrent v2", "safetensors", "diloco", "two-container", "llama.cpp", "opencode", "experimental research track"]) {
     expect(archText).toContain(primitive);
   }
 
@@ -108,17 +111,27 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   await expect(page.locator('a[href="https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/VERIFY.md"]').first()).toBeVisible();
   await expect(page.locator("#proofs")).toContainText("Signed benchmarks");
   await expect(page.locator("#proofs")).toContainText("Measured runs and open manifests.");
+  await expect(page.locator("#proofs")).toContainText("experimental ck diloco WAN pretraining research track");
   await expect(page.locator("#proofs .proof-card")).toHaveCount(4);
-  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("27.46x");
-  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("Per sparse round");
-  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("32.1%");
-  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("four 24 GB");
-  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("32.0 vs 22.6");
-  await expect(page.getByTestId("proof-card-wan-pretraining")).toContainText("Stage 2 separate: 5.58 GiB");
+
+  const exp1Card = page.getByTestId("proof-card-wan-pretraining");
+  await expect(exp1Card.locator(".proof-metric")).toHaveText("32.1%");
+  await expect(exp1Card.locator(".proof-metric-label")).toContainText("Lower cumulative update traffic");
+  await expect(exp1Card.locator(".proof-metric-label")).toContainText("27.46x per sparse round");
+  const exp1Text = await exp1Card.innerText();
+  expect(exp1Text.indexOf("32.1%")).toBeGreaterThan(-1);
+  expect(exp1Text.indexOf("27.46x")).toBeGreaterThan(exp1Text.indexOf("32.1%"));
+  await expect(exp1Card).toContainText("500-step dense warmup");
+  await expect(exp1Card).toContainText("four 24 GB");
+  await expect(exp1Card).toContainText("32.0 vs 22.6");
+  await expect(exp1Card).toContainText("5.58 GiB");
+  await expect(exp1Card).toContainText("Byzantine-robust");
+
   await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("0.0");
   await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("10/11");
   await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("hard_fail");
-  await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("Stage 2 separate: step-560 kill & rejoin");
+  await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("kill -9");
+  await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("step-625 rejoin");
   await expect(page.getByTestId("proof-card-fail-closed-eval")).toContainText("320");
   await expect(page.getByTestId("proof-card-fail-closed-eval")).toContainText("21.64%");
   await expect(page.getByTestId("proof-card-fail-closed-eval")).toContainText("+27.62%");
@@ -145,11 +158,12 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   });
   expect(focusIndicator.outlineStyle !== "none" || focusIndicator.filter !== "none").toBe(true);
 
-  // Verify interactive runnable fresh-clone Quickstart tabs, keyboard nav, copy button, and Tier 2 workflow block.
+  // Verify interactive runnable fresh-clone Quickstart tabs, keyboard nav, copy button, and local release workflow cards.
   const commandCode = page.getByTestId("cli-command-code");
   await expect(commandCode).toContainText("git clone https://github.com/BitcoinErrorLog/common-knowledge.git");
+  await expect(commandCode).toContainText('"numpy>=1.26.0,<2.4"');
   for (const [tabLabel, expectedSnippet] of [
-    ["ck verify", "python3 -m ck_core.cli verify proofs/exp1-150m-wan/checkpoint_manifest.json"],
+    ["ck verify", "python3 -m ck_core.cli verify proofs/exp2-qwen3-coding-loop/release_record.json"],
     ["Proof suite", "pytest -q tests/test_published_proof_manifests.py"],
     ["License gate", "ci/check_purity.py --repo-root . --static-only"],
     ["ck fit", "python3 -m ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --ctx 4096"],
@@ -172,9 +186,15 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   await page.getByRole("button", { name: "Copy command" }).click();
   await expect(page.getByRole("button", { name: "Copied" })).toBeVisible();
 
+  const quickstartText = await page.locator("#quickstart").innerText();
+  expect(quickstartText).not.toContain("ck_core.cli parity verify");
+  expect(quickstartText).not.toContain("--min-transfer-mbps");
+
   const advancedBlock = page.getByTestId("quickstart-advanced");
-  await expect(advancedBlock).toContainText("Multi-GPU training, parity replay, and Pubky publishing");
-  await expect(advancedBlock).toContainText("--min-transfer-mbps 10.0");
+  await expect(advancedBlock).toContainText("Merge adapters, serve offline, and publish mirrors");
+  await expect(advancedBlock).toContainText("python3 -m ck_core.cli merge");
+  await expect(advancedBlock).toContainText("python3 -m ck_core.cli serve");
+  await expect(advancedBlock).toContainText("ck-p2p p2p pack");
   await expect(advancedBlock.locator('a[href="https://github.com/BitcoinErrorLog/common-knowledge/blob/main/docs/VERIFY.md"]')).toBeVisible();
 
   // Verify interactive Credible Exit mode toggle updates diagram and status copy.
@@ -429,6 +449,10 @@ test("prerendered HTML, AIO endpoints, SEO metadata, JSON-LD, and strict style-s
   const llmsText = await (await page.request.get("/llms.txt")).text();
   expect(llmsText).toContain("https://ck.tools/");
   expect(llmsText).toContain("Apache-2.0");
+  expect(llmsText).toContain("active experimental research track");
+  expect(llmsText.indexOf("32.1%")).toBeGreaterThan(-1);
+  expect(llmsText.indexOf("27.46x")).toBeGreaterThan(llmsText.indexOf("32.1%"));
+  expect(llmsText).not.toMatch(/\b(?:Phase 0|Stage 2|Track C|Wave [1-3]|Ring [1-3]|OL\d+|BEP 52|BEP 19)\b/);
   expect(llmsText).not.toContain("pkarr" + ".org");
   expect(llmsText).not.toMatch(/[\u2014\u2013\u2192]/);
 
@@ -510,10 +534,10 @@ async function assertCleanFaqCopyAndLayout(page: Page) {
   expect(renderedText).not.toContain("=>");
   expect(renderedText).not.toMatch(/\p{Extended_Pictographic}/u);
   expect(renderedText).not.toContain("pkarr" + ".org");
-  expect(renderedText).not.toMatch(/\b(?:OL\d+|Case [AC]|SCRUB-0\d|A-V4-NEG|C-0[1-7])\b/);
+  expect(renderedText).not.toMatch(/\b(?:Phase 0|Stage 2|Track C|Wave [1-3]|Ring [1-3]|OL\d+|BEP 52|BEP 19|Case [AC]|SCRUB-0\d|A-V4-NEG|C-0[1-7])\b/);
 
   const lower = renderedText.toLowerCase();
-  for (const banned of ["prototype", "pre-production", "experimental", "not audited", "early preview", "mixup", "open" + "ai"]) {
+  for (const banned of ["prototype", "pre-production", "not audited", "early preview", "mixup", "open" + "ai"]) {
     expect(lower).not.toContain(banned);
   }
 
@@ -559,6 +583,11 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
 
   const llmsFull = await (await page.request.get("/llms-full.txt")).text();
   expect(llmsFull).toContain("https://ck.tools/faq");
+  expect(llmsFull).toContain("active experimental research track");
+  expect(llmsFull.indexOf("32.1%")).toBeGreaterThan(-1);
+  expect(llmsFull.indexOf("27.46x")).toBeGreaterThan(llmsFull.indexOf("32.1%"));
+  expect(llmsFull).not.toMatch(/\b(?:Phase 0|Stage 2|Track C|Wave [1-3]|Ring [1-3]|OL\d+|BEP 52|BEP 19)\b/);
+  expect(llmsFull).not.toContain("ck_core.cli parity verify");
   expect(llmsFull).not.toContain("pkarr" + ".org");
   expect(llmsFull).not.toMatch(/[\u2014\u2013\u2192]/);
 
@@ -643,8 +672,13 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
   await page.getByTestId("faq-copy-how-do-i-discover-peers").click();
   await expect(page.getByTestId("faq-copy-how-do-i-discover-peers")).toContainText("Link copied");
 
-  await expect(page.getByTestId("faq-item-consumer-gpus-over-residential-internet")).toContainText("32.1%");
-  await expect(page.getByTestId("faq-item-consumer-gpus-over-residential-internet")).toContainText("four 24 GB");
+  const faqExp1 = page.getByTestId("faq-item-consumer-gpus-over-residential-internet");
+  const faqExp1Text = await faqExp1.innerText();
+  expect(faqExp1Text.indexOf("32.1%")).toBeGreaterThan(-1);
+  expect(faqExp1Text.indexOf("27.46x")).toBeGreaterThan(faqExp1Text.indexOf("32.1%"));
+  await expect(faqExp1).toContainText("experimental research track");
+  await expect(faqExp1).toContainText("four 24 GB");
+  await expect(faqExp1).toContainText("Byzantine-robust");
   await expect(page.getByTestId("faq-item-can-i-train-adapters-rag-post-training")).toContainText("21.64%");
   await expect(page.getByTestId("faq-item-can-i-train-adapters-rag-post-training")).toContainText("+27.62%");
   await expect(page.getByTestId("faq-item-what-happens-if-coordinator-disappears")).toContainText("834 KB");
@@ -659,7 +693,7 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
   // Verify 0.00px sticky-header scroll stability on /faq
   const headerSamples = await page.evaluate(async () => {
     const header = document.querySelector<HTMLElement>(".site-header")!;
-    const target = document.getElementById("what-is-three-ring-ol9-licensing")!;
+    const target = document.getElementById("what-is-three-tier-permissive-licensing")!;
     window.scrollTo({ top: Math.max(0, target.offsetTop - 24), behavior: "instant" });
     const rects: { top: number; height: number; left: number }[] = [];
     for (let i = 0; i < 36; i++) {
@@ -678,6 +712,12 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
   expect(Math.max(...lefts) - Math.min(...lefts)).toBeLessThanOrEqual(0.01);
   expect(tops[0]).toBeCloseTo(0, 2);
   expect(heights[0]).toBeCloseTo(69, 1);
+
+  if (MEDIA_DIR) {
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: path.join(MEDIA_DIR, `${MEDIA_PREFIX}-faq-desktop.png`), fullPage: true });
+  }
 
   expect(monitors.consoleErrors).toEqual([]);
   expect(monitors.pageErrors).toEqual([]);
@@ -746,6 +786,12 @@ test("client navigation transitions cleanly between / and /faq on desktop and 39
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/faq", { waitUntil: "networkidle" });
   await assertCleanFaqCopyAndLayout(page);
+
+  if (MEDIA_DIR) {
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: path.join(MEDIA_DIR, `${MEDIA_PREFIX}-faq-mobile.png`), fullPage: true });
+  }
 
   const mobileHeader = await page.evaluate(() => {
     const brand = document.querySelector<HTMLElement>(".brand-link")!.getBoundingClientRect();

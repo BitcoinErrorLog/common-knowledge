@@ -6,12 +6,12 @@ Every release, checkpoint, dataset manifest, reproduction attestation and discon
 
 **What signatures prove and what they do not prove:** Ed25519 signatures and BLAKE3 hashes prove tamper-evident authorship and artifact integrity. They confirm that a signed file has not been altered since the signing key produced it. Independent validation comes from you re-checking the artifacts offline or reproducing a run on your own hardware.
 
-Phase 0 benchmarks validate distributed training, fault recovery, fail-closed evaluation and offline fork mechanics at 150M-parameter and 4B-parameter scale. They are protocol engineering benchmarks, not frontier-scale pretraining proofs.
+These signed benchmarks validate verifiable release packaging, sealed two-container evaluation, four-node coordinator-disconnect recovery, and our active experimental `ck diloco` WAN pretraining research track at 4B-parameter and 150M-parameter scale. They are protocol and systems engineering benchmarks, not frontier-scale pretraining proofs.
 
 Verification is split into two tiers:
 
 - **Tier 1 (Instant Cold-Clone Verification):** Runs in under 30 seconds on any laptop with Python 3.12+, zero GPU, zero PyTorch, and zero external artifact downloads.
-- **Tier 2 (Full Checkpoint & 20-Step GPU Parity Replay / Joining a Slot):** Requires downloaded checkpoint bundles, `.tok16` dataset shards, live `BEP 52` + `BEP 19` locators, and a GPU for 150M 20-step continuation.
+- **Tier 2 (Full Checkpoint & 20-Step GPU Parity Replay / Experimental `ck diloco` Research Slot):** Requires downloaded checkpoint bundles, `.tok16` dataset shards, live BitTorrent v2 (`BEP 52`) + HTTPS web mirror (`BEP 19`) locators, and a GPU for 150M 20-step continuation.
 
 ---
 
@@ -47,7 +47,7 @@ PYTHONPATH=python pytest -q tests/test_published_proof_manifests.py
 This single command checks, with zero network access:
 
 1. All 10 signed v1 public records across Experiment 1 (`proofs/exp1-150m-wan/`) and Experiment 2 (`proofs/exp2-qwen3-coding-loop/`) against the 13 Draft 2020-12 JSON Schemas in `schemas/v1/`, strict Ed25519 verification, and cross-record BLAKE3 pin chains.
-2. Both CycloneDX 1.6 bills of materials, the Experiment 1 benchmark report (including the pre-fix Stage 2 vs. post-fix rerun separation, 20-step continuation trace, and tampered negative controls), and the Experiment 2 fail-closed release gate report.
+2. Both CycloneDX 1.6 bills of materials, the Experiment 1 benchmark report (including the earlier four-GPU churn run vs. follow-up 24 GB cloud rerun separation, 20-step continuation trace, and tampered negative controls), and the Experiment 2 fail-closed release gate report.
 3. All 7/7 signed disconnect-drill gate receipts (`proofs/track-c-credible-exit/bound_c01_receipt.json` through `bound_c07_receipt.json`), the full signed drill bundle (`track_c_bound_receipts.json`), the operator fork approval (`c06_observer_approval.json`), and all 24/24 signed verifier task receipts (`c07_task_receipts_canonical.json`).
 4. Negative tamper checks proving that flipping a single bit in a payload or signature causes verification to fail closed.
 
@@ -70,7 +70,7 @@ Expected output: `"passed": true` with all seven disconnect checks marked `true`
 
 ### 4. Run the permissive license, zero-pickle, placeholder-locator, and SBOM audit
 
-Common Knowledge enforces a three-ring open-source license boundary across every code file, dataset, and published model artifact (permissive licenses only, zero copyleft contamination, zero pickle files, and no RFC 2606 placeholder domains on newly created manifests):
+Common Knowledge enforces a three-tier permissive open-source license boundary across every code file, dataset, and published model artifact (permissive licenses only, zero copyleft contamination, zero pickle files, and no RFC 2606 placeholder domains on newly created manifests):
 
 ```bash
 PYTHONPATH=python python3 ci/check_purity.py --repo-root . --static-only
@@ -90,7 +90,9 @@ PYTHONPATH=python python3 -m ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --c
 
 ---
 
-## Tier 2: Full Checkpoint & 20-Step GPU Parity Replay (and Joining a Slot)
+## Tier 2: Full Checkpoint & 20-Step GPU Parity Replay (and Experimental `ck diloco` Research Track)
+
+`ck diloco` distributed WAN pretraining is an active experimental research track. Use the full `ck_core.cli parity verify` command below to independently replay a 150M checkpoint bundle on your own GPU and sign a `ReproductionAttestation`, or start an experimental worker against a known research coordinator. Controlled dense/sparse ablations and Byzantine-robust outer aggregation are next on the research roadmap before opening untrusted volunteer pretraining slots.
 
 ### Historical `mirror.example.org` placeholder note
 

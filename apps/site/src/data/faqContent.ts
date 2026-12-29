@@ -58,10 +58,10 @@ export const FAQ_ITEMS: FaqItem[] = [
     paragraphs: [
       "Start with a signed manifest. It identifies the files you need by content, so you can get them from a peer or an HTTPS mirror and check either copy against the same record.",
       "The `ck-dht` client joins the Mainline distributed hash table through public BitTorrent routers or community bootstrap nodes you configure. No single operator has to maintain a list of peers.",
-      "For a BitTorrent v2 bundle, the lookup uses the first 20 bytes of its `BEP 52` infohash. That finds potential sources. The full hash and Merkle proofs establish whether the bytes match.",
-      "Note on historical Phase 0 manifests: `proofs/exp1-150m-wan/checkpoint_manifest.json` retains its run-time `mirror.example.org` placeholder web-seed entry solely to preserve its original Ed25519 signature for offline verification (`ck_core.cli verify`), not as a live HTTPS mirror. Newly created manifests reject RFC 2606 placeholder domains by default, and live verification supplies real peer and mirror locations via `--bt-peer`, `--https-url` (`--https-mirror-url`), and `--bundle-dir` (`--checkpoint-dir`).",
+      "For a BitTorrent v2 bundle, the lookup uses the first 20 bytes of its v2 infohash. That finds potential sources. The full SHA-256 hash and 16 KiB Merkle proofs establish whether the bytes match.",
+      "Note on early signed proof manifests: `proofs/exp1-150m-wan/checkpoint_manifest.json` retains its run-time `mirror.example.org` placeholder web-seed entry solely to preserve its original Ed25519 signature for offline verification (`ck_core.cli verify`), not as a live HTTPS mirror. Newly created manifests reject RFC 2606 placeholder domains by default, and live verification supplies real peer and mirror locations via `--bt-peer`, `--https-url` (`--https-mirror-url`), and `--bundle-dir` (`--checkpoint-dir`).",
     ],
-    tags: ["BEP 5", "BEP 52", "BEP 19 WebSeeds", "get_peers", "announce_peer", "infohash_v2"],
+    tags: ["Mainline DHT", "BitTorrent v2", "HTTPS Web Mirrors", "get_peers", "announce_peer", "infohash_v2"],
   },
   {
     id: "how-do-peers-discover-projects",
@@ -79,10 +79,10 @@ export const FAQ_ITEMS: FaqItem[] = [
     category: "discovery-p2p",
     question: "Why combine BitTorrent v2 with HTTPS mirrors?",
     paragraphs: [
-      "A new or rarely used model may have very few peers. A `BEP 19` WebSeed can supply missing ranges from an ordinary HTTPS server. Popular bundles can draw on many independent seeders instead of one host.",
-      "BitTorrent v2 reuses the Mainline DHT that Pubky already uses. Its `BEP 52` Merkle trees cover each file in 16 KiB blocks. The same integrity checks apply regardless of the source.",
+      "A new or rarely used model may have very few peers. An HTTPS web mirror can supply missing byte ranges from an ordinary web server. Popular bundles can draw on many independent seeders instead of one host.",
+      "BitTorrent v2 reuses the Mainline DHT that Pubky already uses. Its Merkle trees cover each file in 16 KiB blocks. The same integrity checks apply regardless of the source.",
     ],
-    tags: ["BEP 52", "BEP 19", "In-Place Seeding", "Shared Mainline DHT"],
+    tags: ["BitTorrent v2", "HTTPS Web Mirrors", "In-Place Seeding", "Shared Mainline DHT"],
   },
   {
     id: "how-does-ck-use-pubky-and-pkarr",
@@ -93,7 +93,7 @@ export const FAQ_ITEMS: FaqItem[] = [
       "PKARR publishes a signed DNS packet over the Mainline DHT. The `_pubky` record points to the author’s homeserver. A client can verify the packet and then check the signatures on individual records.",
       "Public project, checkpoint and release records live under `/pub/common-knowledge/v1/`. Private settings such as spending limits live under `/priv/common-knowledge/v1/` and use client-side encryption. Large model files travel separately.",
     ],
-    tags: ["z-base-32", "BEP 44 PKARR", "PubkyTLS RFC 7250", ":rwe AES-256-GCM", "ck-fsm"],
+    tags: ["z-base-32", "PKARR", "PubkyTLS RFC 7250", ":rwe AES-256-GCM", "ck-fsm"],
     links: [{ label: "PKARR on GitHub", href: PKARR_GITHUB_URL }],
   },
   {
@@ -107,7 +107,7 @@ export const FAQ_ITEMS: FaqItem[] = [
       "In the seven-step offline disconnect drill across four severed hosts with kernel `nftables` blocking all upstream bytes, all 7/7 verbatim signed gate receipts and 24/24 verifier task receipts are committed in git for offline checking. Specifically, the full 7.75 GB (150M) checkpoint was recovered over P2P (10.05 GB total across 5 bundles) and executed an offline CPU forward pass, the automated 20-step offline CPU parity check and offline CPU training fork used a separate 834 KB drill checkpoint, and the full 150M model's 20-step continuation ran in a separate GPU harness.",
     ],
     tags: ["Credible Exit", "ForkRecord", "4-Slot Checkpoint", "7/7 Offline Receipts", "ck-fsm"],
-    links: [{ label: "Read Track C disconnect drill report", href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/track-c-credible-exit.md` }],
+    links: [{ label: "Read disconnect drill report", href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/track-c-credible-exit.md` }],
   },
   {
     id: "do-i-need-to-self-host-homeserver",
@@ -124,11 +124,11 @@ export const FAQ_ITEMS: FaqItem[] = [
     category: "distributed-training",
     question: "How can GPUs train together over asymmetrical home internet links?",
     paragraphs: [
-      "With `DiLoCo`, a worker takes many local training steps before sending an update. For example, a run can use 125 or 500 local steps per round rather than synchronizing at every step.",
-      "`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. In Experiment 1, `SparseLoCo k=128` delivered 27.46x wire compression per sparse round (rounds 5 and 6 after 4 dense warmup rounds, compressing 298.1 MB down to 10.86 MB per slot). Across all 6 rounds of that short 750-step run (4 dense + 2 sparse), cumulative update payload dropped from 1.79 GB to 1.21 GB per slot (32.1% less total update payload).",
-      "The two Experiment 1 runs are distinct: the post-fix rerun ran across four 24 GB traffic-shaped cloud GPUs (2 unthrottled + 2 Linux `tc`-shaped at 17.8 to 19.1 Mbps) with no forced mid-run worker departure, lowering sealed validation perplexity to 32.0 versus 22.6 for the single-GPU AdamW control (+41.6%, 8.35 GB checkpoint, 10/11 parity checks passing with 0.0 step-1 replay delta and `reproduction_attestation.json` recording `hard_fail` solely on the 0.05 running-EMA spike cap at step 765, +0.0727 while overall loss fell from 3.4585 to 3.4379). The earlier Stage 2 run (55.3 vs 22.6 perplexity, 7.75 GB checkpoint) separately verified the 5.58 GiB peak VRAM envelope on a 12 GiB consumer GPU and live mid-run worker departure and rejoin at steps 560 and 625.",
+      "Distributed WAN pretraining (`ck diloco`) is an active experimental research track alongside Common Knowledge's verifiable release, merge, sealed evaluation and local serving tools. With `DiLoCo`, a worker takes many local training steps before sending an update (for example, 125 or 500 local steps per round) rather than synchronizing at every step.",
+      "`SparseLoCo` reduces traffic further by sending selected coordinates and carrying the remaining error into later rounds. Across all 6 rounds of our 750-step 150M-parameter research run (4 dense warmup rounds plus 2 sparse rounds), cumulative update traffic dropped by 32.1% (1.21 GB vs 1.79 GB per slot). On the two sparse rounds after the 500-step dense warmup (rounds 5 and 6), `SparseLoCo k=128` delivered 27.46x per-round wire reduction (298.1 MB down to 10.86 MB per slot).",
+      "The two Experiment 1 runs are distinct: the follow-up rerun ran across four 24 GB traffic-shaped cloud GPUs (2 unthrottled + 2 Linux `tc`-shaped at 17.8 to 19.1 Mbps) with no forced mid-run worker departure, lowering sealed validation perplexity to 32.0 versus 22.6 for the single-GPU AdamW control (+41.6%, 8.35 GB checkpoint, 10/11 parity checks passing with 0.0 step-1 replay delta and `reproduction_attestation.json` recording `hard_fail` solely on the 0.05 running-EMA spike cap at step 765, +0.0727 while overall loss fell from 3.4585 to 3.4379). The earlier four-GPU churn run (55.3 vs 22.6 perplexity, 7.75 GB checkpoint) separately verified the 5.58 GiB peak VRAM envelope on a 12 GiB consumer GPU and live mid-round `kill -9` worker departure and rejoin at steps 560 and 625. Controlled dense/sparse ablations and Byzantine-robust outer aggregation are next on the research roadmap before opening untrusted volunteer pretraining slots.",
     ],
-    tags: ["DiLoCo", "SparseLoCo", "top-k + Error Feedback", "Traffic-Shaped Cloud GPUs"],
+    tags: ["Experimental Research", "DiLoCo", "SparseLoCo", "32.1% Lower Traffic", "Traffic-Shaped Cloud GPUs"],
     links: [{ label: "Read Experiment 1 report", href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-1-150m-wan.md` }],
   },
   {
@@ -146,7 +146,7 @@ export const FAQ_ITEMS: FaqItem[] = [
     category: "distributed-training",
     question: "Can I train domain-specific adapters, RAG corpora, or post-training stages as well as base models?",
     paragraphs: [
-      "Yes. Common Knowledge runs base pretraining (`ck diloco`), distributed or single-GPU SFT and preference post-training (`ck lora`), deterministic float64 CPU adapter merging (`ck merge` using `dare_ties` with minimum retained energy guardrails), verifiable `.tok16` datasets, bundled offline `BM25` knowledge packs (`ck bm25`), and deterministic `GGUF` packaging inside one signed provenance graph.",
+      "Yes. Today, Common Knowledge focuses on verifiable open model, merged-adapter, dataset and sealed-evaluation releases: distributed or single-GPU SFT and preference post-training (`ck lora`), deterministic float64 CPU adapter merging (`ck merge` using `dare_ties` with minimum retained energy guardrails), verifiable `.tok16` datasets, bundled offline `BM25` knowledge packs (`ck bm25`) and deterministic `GGUF` packaging inside one signed provenance graph, alongside the active experimental `ck diloco` WAN pretraining research track.",
       "Candidate LoRA adapters must prove statistically significant paired accuracy gains, non-regression on general tasks and bounded decode latency over `base + docs` on a 320-task paired holdout benchmark. In Experiment 2 (60 dev tasks and 260 sealed holdouts), the Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but dropped unmerged decode throughput by 21.64% (125.29 down to 98.18 tok/s), which is a +27.62% increase in time per token (7.981 to 10.186 ms/tok, above the 15% cap), so the fail-closed release gate refused adapter promotion and shipped a signed `documentation_bundle` `ReleaseRecord` with an offline 1,182-chunk BM25 retrieval pack instead.",
     ],
     tags: ["ck diloco", "ck lora", "ck merge", "BM25 Packs", "GGUF Packaging"],
@@ -167,21 +167,21 @@ export const FAQ_ITEMS: FaqItem[] = [
     category: "incentives-governance",
     question: "How do you check for poisoned updates or misleading scores?",
     paragraphs: [
-      "Training screens and release tests serve different purposes. A rotating canary probe during training can flag a harmful or corrupted update early, but it cannot establish that a model is ready to publish.",
+      "Training screens and release tests serve different purposes. A rotating canary probe during training can flag a harmful or corrupted update early, while Byzantine-robust outer aggregation is on the research roadmap for the experimental `ck diloco` track before opening untrusted volunteer pretraining slots.",
       "Before release, independent verifiers re-run candidate models on separate, sealed holdout tasks inside a two-container sandbox that isolates candidate code from reference answers. Each verifier signs its verdict in a `ReproductionAttestation`.",
     ],
     tags: ["Rotating Canary Probe", "Sealed Holdouts", "ck-verifier Sandbox", "ReproductionAttestation"],
   },
   {
-    id: "what-is-three-ring-ol9-licensing",
+    id: "what-is-three-tier-permissive-licensing",
     category: "licensing-security",
-    question: "What is the three-ring permissive open-source licensing boundary?",
+    question: "What is the three-tier permissive open-source licensing boundary?",
     paragraphs: [
-      "Ring 1 is the first-party work produced in this repository: code, specifications, trained weights and adapters use `Apache-2.0`.",
-      "Ring 2 covers third-party dependencies and datasets. They retain their own permissive licenses and attribution requirements. Automated CI checks SPDX identifiers, lockfiles and CycloneDX 1.6 software bills of materials against a 16-license code allowlist (including `CC0-1.0`, `Unlicense`, `MIT-0` and `BSD-1-Clause`) and a 12-license data allowlist so weak and strong copyleft (`MPL-2.0`, `GPL`, `LGPL`, `AGPL`), Business Source (`BUSL`), non-commercial and restrictive model licenses are blocked.",
-      "Ring 3 isolates optional vendor-specific GPU acceleration strictly out-of-tree behind `common-knowledge-accel-*` runtime boundaries. Default builds and recovery bundles never link or require proprietary plugins.",
+      "Tier 1 (Core & weights) is the first-party work produced in this repository: code, specifications, trained weights and adapters use `Apache-2.0`.",
+      "Tier 2 (Dependencies & data) covers third-party dependencies and datasets. They retain their own permissive licenses and attribution requirements. Automated CI checks SPDX identifiers, lockfiles and CycloneDX 1.6 software bills of materials against a 16-license code allowlist (including `CC0-1.0`, `Unlicense`, `MIT-0` and `BSD-1-Clause`) and a 12-license data allowlist so weak and strong copyleft (`MPL-2.0`, `GPL`, `LGPL`, `AGPL`), Business Source (`BUSL`), non-commercial and restrictive model licenses are blocked.",
+      "Tier 3 (Optional acceleration) isolates optional vendor-specific GPU acceleration strictly out-of-tree behind `common-knowledge-accel-*` runtime boundaries. Default builds and recovery bundles never link or require proprietary plugins.",
     ],
-    tags: ["Three-Ring License Gate", "Apache-2.0", "CycloneDX 1.6 SBOM", "Zero MPL-2.0 / GPL / BUSL / CC-BY-NC"],
+    tags: ["Three-Tier License Gate", "Apache-2.0", "CycloneDX 1.6 SBOM", "Zero MPL-2.0 / GPL / BUSL / CC-BY-NC"],
     links: [{ label: "Inspect ci/check_purity.py on GitHub", href: `${GITHUB_REPO_URL}/blob/main/ci/check_purity.py` }],
   },
   {
@@ -209,8 +209,8 @@ export const FAQ_ITEMS: FaqItem[] = [
     category: "local-runtime",
     question: "How do I run Common Knowledge models locally offline?",
     paragraphs: [
-      "Clone the repository and start offline with `PYTHONPATH=python python3 -m ck_core.cli verify proofs/exp1-150m-wan/checkpoint_manifest.json` and `PYTHONPATH=python python3 -m ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --ctx 4096` to verify signatures and check memory and disk headroom before downloading weights.",
-      "Once you have a verified publisher release and real peer or HTTPS mirror locators, fetch the bundle with `ck-p2p p2p fetch <descriptor.json> --store ./models`. With llama.cpp installed and the verified GGUF weights on disk, `ck serve --model qwen3-4b-q4_0.gguf --ctx 8192` starts a loopback endpoint for local clients such as OpenCode so you can work completely offline.",
+      "Clone the repository and start offline with `PYTHONPATH=python python3 -m ck_core.cli verify proofs/exp2-qwen3-coding-loop/release_record.json` and `PYTHONPATH=python python3 -m ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --ctx 4096` to verify signatures and check memory and disk headroom before downloading weights.",
+      "Once you have a verified publisher release and real peer or HTTPS web mirror locators, fetch the bundle with `ck-p2p p2p fetch <descriptor.json> --store ./models`. Merge LoRA adapters on CPU with `ck merge` if needed, and with llama.cpp installed and the verified GGUF weights on disk, run `ck serve --model qwen3-4b-q4_0.gguf --ctx 4096` to start a loopback endpoint for local clients such as OpenCode completely offline.",
     ],
     tags: ["ck fit", "ck-p2p", "ck serve", "ggml-org/llama.cpp", "Loopback Offline"],
   },
@@ -220,7 +220,7 @@ export const FAQ_ITEMS: FaqItem[] = [
     question: "What hardware do I need to run models, contribute compute, or verify a release?",
     paragraphs: [
       "Local inference and documentation-assisted coding with `Qwen3 4B Q4_0` run comfortably on Apple Silicon or a modest `6 GB`+ VRAM consumer GPU (`5.45 GiB` base or `5.58 GiB` with LoRA at `8192` context), while `ck merge` computes bit-reproducible float64 adapter merges on ordinary CPUs.",
-      "For collaborative pretraining (`ck diloco`) and LoRA fine-tuning (`ck lora`), everyday `12 GB` to `24 GB` consumer GPUs and unified-memory Apple Silicon workstations can join as soon as `ck fit` confirms memory headroom. Even a single-GPU verifier can execute full 20-step `ck parity` checks against a 4-slot distributed checkpoint by streaming one logical slot onto GPU at a time while holding inactive slots in host RAM.",
+      "For LoRA fine-tuning (`ck lora`) and the active experimental WAN pretraining research track (`ck diloco`), everyday `12 GB` to `24 GB` consumer GPUs and unified-memory Apple Silicon workstations can run local experiments as soon as `ck fit` confirms memory headroom. Even a single-GPU verifier can execute full 20-step `ck parity` checks against a 4-slot distributed checkpoint by streaming one logical slot onto GPU at a time while holding inactive slots in host RAM.",
     ],
     tags: ["Consumer GPUs", "Apple Silicon", "CPU Float64 Merge", "4-Slot Single-GPU Verify"],
   },
