@@ -195,6 +195,52 @@ pub fn validate_safetensors_bytes(data: &[u8]) -> Result<usize, ValidationError>
     validate_safetensors_stream(&mut cur, data.len() as u64, data)
 }
 
+fn ggml_quantized_float_fields(tname: &str) -> Option<(usize, &'static [(usize, bool)])> {
+    match tname {
+        "Q4_0" => Some((18, &[(0, false)])),
+        "Q4_1" => Some((20, &[(0, false), (2, false)])),
+        "Q5_0" => Some((22, &[(0, false)])),
+        "Q5_1" => Some((24, &[(0, false), (2, false)])),
+        "Q8_0" => Some((34, &[(0, false)])),
+        "Q8_1" => Some((36, &[(0, false), (2, false)])),
+        "Q2_K" => Some((84, &[(80, false), (82, false)])),
+        "Q3_K" => Some((110, &[(108, false)])),
+        "Q4_K" => Some((144, &[(0, false), (2, false)])),
+        "Q5_K" => Some((176, &[(0, false), (2, false)])),
+        "Q6_K" => Some((210, &[(208, false)])),
+        "Q8_K" => Some((292, &[(0, true)])),
+        "TQ1_0" => Some((54, &[(52, false)])),
+        "TQ2_0" => Some((66, &[(64, false)])),
+        _ => None,
+    }
+}
+
+fn check_quantized_finite(
+    blk_bytes: usize,
+    fields: &[(usize, bool)],
+    buf: &[u8],
+) -> Result<(), ValidationError> {
+    ensure(
+        blk_bytes > 0 && buf.len() % blk_bytes == 0,
+        "unaligned quantized GGUF tensor chunk",
+    )?;
+    for blk in buf.chunks_exact(blk_bytes) {
+        for &(off, is_f32) in fields {
+            if is_f32 {
+                let v = f32::from_le_bytes(blk[off..off + 4].try_into().unwrap());
+                ensure(v.is_finite(), "non-finite quantized GGUF F32 block scale")?;
+            } else {
+                let bits = u16::from_le_bytes([blk[off], blk[off + 1]]);
+                ensure(
+                    (bits & 0x7C00) != 0x7C00,
+                    "non-finite quantized GGUF F16 block scale",
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ggml_info(t: u32) -> Option<(&'static str, u64, u64)> {
     match t {
         0 => Some(("F32", 1, 4)),
@@ -838,6 +884,12 @@ fn validate_gguf_stream<R: Read + Seek>(
             stream_file_chunks(&mut file, dstart + s, e - s, step, |c| {
                 check_finite(tname, c)
             })?;
+        } else if let Some((blk_b, fields)) = ggml_quantized_float_fields(tname) {
+            stream_file_chunks(&mut file, dstart + s, e - s, blk_b, |c| {
+                check_quantized_finite(blk_b, fields, c)
+            })?;
+        } else if !matches!(tname, "I8" | "I16" | "I32" | "I64") {
+            return Err(verr("unsupported GGUF tensor type for finite check"));
         }
         cur = e;
     }
@@ -1463,5 +1515,56 @@ pub fn validate_artifact_file_with_role(
         _ => Err(verr(format!(
             "unsupported artifact extension for '{relative_path}'"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod quantized_finite_tests {
+    use super::*;
+
+    #[test]
+    fn all_14_quantized_block_formats_reject_nan_and_inf_scales() {
+        const FORMATS: &[&str] = &[
+            "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q8_1", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
+            "Q8_K", "TQ1_0", "TQ2_0",
+        ];
+        for &name in FORMATS {
+            let (blk_b, fields) = ggml_quantized_float_fields(name).expect(name);
+            let mut valid_blk = vec![0u8; blk_b];
+            for &(off, is_f32) in fields {
+                if is_f32 {
+                    valid_blk[off..off + 4].copy_from_slice(&1.0f32.to_le_bytes());
+                } else {
+                    valid_blk[off..off + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+                }
+            }
+            let mut two_blocks = valid_blk.clone();
+            two_blocks.extend_from_slice(&valid_blk);
+            assert!(check_quantized_finite(blk_b, fields, &two_blocks).is_ok());
+
+            for &(off, is_f32) in fields {
+                let bads: Vec<Vec<u8>> = if is_f32 {
+                    vec![
+                        f32::NAN.to_le_bytes().to_vec(),
+                        f32::NEG_INFINITY.to_le_bytes().to_vec(),
+                    ]
+                } else {
+                    vec![
+                        0x7E00u16.to_le_bytes().to_vec(),
+                        0xFC00u16.to_le_bytes().to_vec(),
+                    ]
+                };
+                for pat in bads {
+                    let mut buf = two_blocks.clone();
+                    buf[blk_b + off..blk_b + off + pat.len()].copy_from_slice(&pat);
+                    assert!(
+                        check_quantized_finite(blk_b, fields, &buf).is_err(),
+                        "{name} off={off} failed to reject non-finite scale"
+                    );
+                }
+            }
+            assert!(check_quantized_finite(blk_b, fields, &vec![0u8; blk_b - 1]).is_err());
+        }
+        assert!(ggml_quantized_float_fields("IQ4_XS").is_none());
     }
 }

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import io, json, math, os, pickletools, re, stat, struct
+import io, json, math, os, pickletools, re, stat, struct, sys
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -42,6 +42,26 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
     24: ("I8", 1, 1), 25: ("I16", 1, 2), 26: ("I32", 1, 4), 27: ("I64", 1, 8),
     28: ("F64", 1, 8), 30: ("BF16", 1, 2), 34: ("TQ1_0", 256, 54), 35: ("TQ2_0", 256, 66),
 }
+
+# Exact ggml-common.h byte layouts for floating-point scale/min fields inside every quantized block:
+# name -> (block_bytes, tuple of (byte_offset, "F16" | "F32")).
+GGML_QUANTIZED_FLOAT_FIELDS: dict[str, tuple[int, tuple[tuple[int, str], ...]]] = {
+    "Q4_0": (18, ((0, "F16"),)),
+    "Q4_1": (20, ((0, "F16"), (2, "F16"))),
+    "Q5_0": (22, ((0, "F16"),)),
+    "Q5_1": (24, ((0, "F16"), (2, "F16"))),
+    "Q8_0": (34, ((0, "F16"),)),
+    "Q8_1": (36, ((0, "F16"), (2, "F16"))),
+    "Q2_K": (84, ((80, "F16"), (82, "F16"))),
+    "Q3_K": (110, ((108, "F16"),)),
+    "Q4_K": (144, ((0, "F16"), (2, "F16"))),
+    "Q5_K": (176, ((0, "F16"), (2, "F16"))),
+    "Q6_K": (210, ((208, "F16"),)),
+    "Q8_K": (292, ((0, "F32"),)),
+    "TQ1_0": (54, ((52, "F16"),)),
+    "TQ2_0": (66, ((64, "F16"),)),
+}
+_GGML_PURE_INT_TYPES: frozenset[str] = frozenset({"I8", "I16", "I32", "I64"})
 
 # Allowed per-tensor ggml_type IDs for each llama.cpp general.file_type profile.
 GGUF_FILE_TYPE_ALLOWED_TENSORS: dict[int, frozenset[int]] = {
@@ -176,6 +196,53 @@ def _check_finite_floats(dtype: str, raw: memoryview) -> None:
     elif dtype == "F8_E4M3":
         if any((b & 0x7F) == 0x7F for b in raw):
             raise ArtifactValidationError("non-finite F8_E4M3 value (NaN or Inf) detected")
+
+
+_QUANT_FINITE_BLOCK_CHUNK = 65_536
+
+
+def _check_quantized_finite_scales(tname: str, raw: memoryview, *, _force_pure_python: bool = False) -> None:
+    spec = GGML_QUANTIZED_FLOAT_FIELDS.get(tname)
+    if spec is None:
+        raise ArtifactValidationError(f"unsupported quantized GGUF tensor type {tname!r} for finite-scale check")
+    blk_bytes, fields = spec
+    nbytes = len(raw)
+    if nbytes % blk_bytes != 0:
+        raise ArtifactValidationError(f"{tname} tensor length {nbytes} not divisible by block size {blk_bytes}")
+    if nbytes == 0:
+        return
+    # Use NumPy only if already imported so ck_core never pre-imports NumPy before ck_runtime BLAS clamping.
+    np_mod = None if _force_pure_python else sys.modules.get("numpy")
+    if np_mod is not None:
+        n_blocks = nbytes // blk_bytes
+        arr_u8 = np_mod.frombuffer(raw, dtype=np_mod.uint8).reshape(n_blocks, blk_bytes)
+        mask_f16 = np_mod.uint16(0x7C00)
+        for start in range(0, n_blocks, _QUANT_FINITE_BLOCK_CHUNK):
+            chunk = arr_u8[start : start + _QUANT_FINITE_BLOCK_CHUNK]
+            for off, ftype in fields:
+                if ftype == "F16":
+                    u16 = np_mod.ascontiguousarray(chunk[:, off : off + 2]).view("<u2")
+                    if bool(np_mod.any((u16 & mask_f16) == mask_f16)):
+                        raise ArtifactValidationError(f"non-finite F16 scale/min (NaN or Inf) detected in {tname} block")
+                elif ftype == "F32":
+                    f32 = np_mod.ascontiguousarray(chunk[:, off : off + 4]).view("<f4")
+                    if not bool(np_mod.all(np_mod.isfinite(f32))):
+                        raise ArtifactValidationError(f"non-finite F32 scale (NaN or Inf) detected in {tname} block")
+                else:
+                    raise ArtifactValidationError(f"unsupported scale field dtype {ftype!r} for {tname}")
+        return
+    for blk_off in range(0, nbytes, blk_bytes):
+        for off, ftype in fields:
+            if ftype == "F16":
+                bits = struct.unpack_from("<H", raw, blk_off + off)[0]
+                if (bits & 0x7C00) == 0x7C00:
+                    raise ArtifactValidationError(f"non-finite F16 scale/min (NaN or Inf) detected in {tname} block")
+            elif ftype == "F32":
+                val = struct.unpack_from("<f", raw, blk_off + off)[0]
+                if not math.isfinite(val):
+                    raise ArtifactValidationError(f"non-finite F32 scale (NaN or Inf) detected in {tname} block")
+            else:
+                raise ArtifactValidationError(f"unsupported scale field dtype {ftype!r} for {tname}")
 
 
 def validate_safetensors_bytes(
@@ -452,6 +519,10 @@ def validate_gguf_bytes(
             raise ArtifactValidationError(f"non-zero GGUF alignment padding before tensor {name!r}")
         if tname in {"F16", "BF16", "F32", "F64"}:
             _check_finite_floats(tname, data_region[start:end])
+        elif tname in GGML_QUANTIZED_FLOAT_FIELDS:
+            _check_quantized_finite_scales(tname, data_region[start:end])
+        elif tname not in _GGML_PURE_INT_TYPES:
+            raise ArtifactValidationError(f"unsupported GGUF tensor type {tname!r} for finite-value validation")
         cursor = end
 
     # Allow only exact unpadded tensor end OR exact next alignment boundary filled with 0x00.

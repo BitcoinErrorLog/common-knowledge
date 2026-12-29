@@ -8,6 +8,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 import blake3
 import numpy as np
 
@@ -18,27 +23,37 @@ from ck_core.validators import (
 )
 
 
+_FINITE_SCAN_SLICE_BYTES = 1_048_576
+
+
 def _check_finite_floats_fast(dtype: str, raw: memoryview) -> None:
+    nbytes = len(raw)
     if dtype == "F32":
-        if len(raw) % 4 != 0:
+        if nbytes % 4 != 0:
             raise ArtifactValidationError("F32 buffer length not divisible by 4")
-        if not bool(np.all(np.isfinite(np.frombuffer(raw, dtype="<f4")))):
-            raise ArtifactValidationError("non-finite F32 value (NaN or Inf) detected")
+        for off in range(0, nbytes, _FINITE_SCAN_SLICE_BYTES):
+            if not bool(np.all(np.isfinite(np.frombuffer(raw[off : off + _FINITE_SCAN_SLICE_BYTES], dtype="<f4")))):
+                raise ArtifactValidationError("non-finite F32 value (NaN or Inf) detected")
     elif dtype == "F64":
-        if len(raw) % 8 != 0:
+        if nbytes % 8 != 0:
             raise ArtifactValidationError("F64 buffer length not divisible by 8")
-        if not bool(np.all(np.isfinite(np.frombuffer(raw, dtype="<f8")))):
-            raise ArtifactValidationError("non-finite F64 value (NaN or Inf) detected")
+        for off in range(0, nbytes, _FINITE_SCAN_SLICE_BYTES):
+            if not bool(np.all(np.isfinite(np.frombuffer(raw[off : off + _FINITE_SCAN_SLICE_BYTES], dtype="<f8")))):
+                raise ArtifactValidationError("non-finite F64 value (NaN or Inf) detected")
     elif dtype == "F16":
-        if len(raw) % 2 != 0:
+        if nbytes % 2 != 0:
             raise ArtifactValidationError("F16 buffer length not divisible by 2")
-        if bool(np.any((np.frombuffer(raw, dtype="<u2") & np.uint16(0x7C00)) == np.uint16(0x7C00))):
-            raise ArtifactValidationError("non-finite F16 value (NaN or Inf) detected")
+        mask = np.uint16(0x7C00)
+        for off in range(0, nbytes, _FINITE_SCAN_SLICE_BYTES):
+            if bool(np.any((np.frombuffer(raw[off : off + _FINITE_SCAN_SLICE_BYTES], dtype="<u2") & mask) == mask)):
+                raise ArtifactValidationError("non-finite F16 value (NaN or Inf) detected")
     elif dtype == "BF16":
-        if len(raw) % 2 != 0:
+        if nbytes % 2 != 0:
             raise ArtifactValidationError("BF16 buffer length not divisible by 2")
-        if bool(np.any((np.frombuffer(raw, dtype="<u2") & np.uint16(0x7F80)) == np.uint16(0x7F80))):
-            raise ArtifactValidationError("non-finite BF16 value (NaN or Inf) detected")
+        mask = np.uint16(0x7F80)
+        for off in range(0, nbytes, _FINITE_SCAN_SLICE_BYTES):
+            if bool(np.any((np.frombuffer(raw[off : off + _FINITE_SCAN_SLICE_BYTES], dtype="<u2") & mask) == mask)):
+                raise ArtifactValidationError("non-finite BF16 value (NaN or Inf) detected")
     else:
         _check_finite_floats(dtype, raw)
 
@@ -109,21 +124,77 @@ def fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _open_regular_nofollow(path: Path, *, check_hardlink: bool = False) -> int:
+def _open_regular_nofollow(path: Path, *, check_hardlink: bool = False, max_bytes: int | None = None) -> int:
     assert_no_symlink_components(path, check_leaf_hardlink=check_hardlink)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, flags)
     except OSError as exc:
         raise ArtifactValidationError(f"cannot open {path}: {exc}") from exc
-    fst = os.fstat(fd)
-    if not stat.S_ISREG(fst.st_mode) or (check_hardlink and fst.st_nlink > 1):
-        os.close(fd); raise ArtifactValidationError(f"non-regular or hardlinked file rejected: {path}")
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (check_hardlink and fst.st_nlink > 1):
+            raise ArtifactValidationError(f"non-regular or hardlinked file rejected: {path}")
+        if max_bytes is not None:
+            if max_bytes < 0 or fst.st_size > max_bytes:
+                raise ArtifactValidationError(f"file {path} size {fst.st_size} exceeds cap {max_bytes}")
+        o_nonblock = getattr(os, "O_NONBLOCK", 0)
+        if fcntl is not None and o_nonblock:
+            cur_fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+            if cur_fl & o_nonblock:
+                fcntl.fcntl(fd, fcntl.F_SETFL, cur_fl & ~o_nonblock)
+    except Exception:
+        os.close(fd)
+        raise
     return fd
 
 
-def read_regular_nofollow(path: Path, *, max_bytes: int | None = None, check_hardlink: bool = False) -> bytes:
-    with os.fdopen(_open_regular_nofollow(path, check_hardlink=check_hardlink), "rb") as fh:
-        return fh.read() if max_bytes is None else fh.read(max_bytes)
+def read_regular_nofollow(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    check_hardlink: bool = False,
+    reject_if_exceeds: bool = False,
+) -> bytes:
+    if max_bytes is not None and max_bytes < 0:
+        raise ArtifactValidationError(f"invalid negative max_bytes {max_bytes}")
+    fd = _open_regular_nofollow(
+        path,
+        check_hardlink=check_hardlink,
+        max_bytes=(max_bytes if reject_if_exceeds else None),
+    )
+    with os.fdopen(fd, "rb") as fh:
+        st0 = os.fstat(fh.fileno())
+        if max_bytes is not None and not reject_if_exceeds:
+            return fh.read(max_bytes)
+        if reject_if_exceeds and max_bytes is not None:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                step = min(1_048_576, (max_bytes + 1) - total)
+                if step <= 0:
+                    raise ArtifactValidationError(f"file {path} exceeds cap {max_bytes}")
+                ch = fh.read(step)
+                if not ch:
+                    break
+                total += len(ch)
+                if total > max_bytes:
+                    raise ArtifactValidationError(f"file {path} exceeds cap {max_bytes}")
+                chunks.append(ch)
+            data = b"".join(chunks)
+        else:
+            data = fh.read()
+        st1 = os.fstat(fh.fileno())
+        if (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns) != (
+            st0.st_dev, st0.st_ino, st0.st_size, st0.st_mtime_ns
+        ) or len(data) != st0.st_size:
+            raise ArtifactValidationError(f"concurrent modification detected while reading {path}")
+        return data
 
 
 def stream_file_digests(path: Path, *, check_hardlink: bool = False) -> dict[str, Any]:
