@@ -571,3 +571,89 @@ def test_check_manifest_placeholder_locators_rejects_new_manifests_and_exempts_h
         encoding="utf-8",
     )
     assert check_manifest_placeholder_locators(tmp_path) == []
+
+
+def test_cyclonedx_shared_validator_adversarial_matrix() -> None:
+    """Verify full CycloneDX 1.6 adversarial parity across check_purity and checkpoint SBOM validators."""
+    import copy
+    from ck_core.spdx import validate_cyclonedx_license_entries
+    from ck_diloco.checkpoint import CheckpointError, validate_cyclonedx_sbom_bytes
+
+    base: dict[str, Any] = {
+        "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "serialNumber": "urn:uuid:11111111-2222-4333-8444-555555555555",
+        "metadata": {"component": {"type": "application", "name": "ck", "version": "0.1.0", "licenses": [{"expression": "Apache-2.0"}]}},
+        "components": [{"type": "library", "name": "dep", "version": "1.0.0", "purl": "pkg:cargo/dep@1.0.0", "licenses": [{"expression": "MIT"}], "hashes": [{"alg": "SHA-256", "content": "a" * 64}]}],
+    }
+
+    def _assert_both(doc: dict[str, Any], expect_ok: bool, label: str) -> None:
+        raw = json.dumps(doc).encode("utf-8")
+        purity_ok = validate_cyclonedx_sbom(doc) == []
+        try:
+            validate_cyclonedx_sbom_bytes(raw)
+            ckpt_ok = True
+        except CheckpointError:
+            ckpt_ok = False
+        assert purity_ok is expect_ok, f"check_purity mismatch for {label}"
+        assert ckpt_ok is expect_ok, f"checkpoint mismatch for {label}"
+
+    # Positive matrix (including metadata.licenses Apache-2.0, license.id, MIT-0/BSD-1-Clause, nested metadata.component.components, and published proofs)
+    _assert_both(base, True, "base")
+    ok_ml = copy.deepcopy(base); ok_ml["metadata"]["licenses"] = [{"expression": "Apache-2.0"}]
+    _assert_both(ok_ml, True, "metadata.licenses Apache-2.0")
+    ok_id = copy.deepcopy(base); ok_id["components"][0]["licenses"] = [{"license": {"id": "MIT"}}]
+    _assert_both(ok_id, True, "component license.id MIT")
+    ok_opt_a = copy.deepcopy(base); ok_opt_a["components"][0]["licenses"] = [{"expression": "MIT-0 OR BSD-1-Clause"}]
+    _assert_both(ok_opt_a, True, "component MIT-0 OR BSD-1-Clause")
+    ok_nested_meta = copy.deepcopy(base); ok_nested_meta["metadata"]["component"]["components"] = [copy.deepcopy(base["components"][0])]
+    _assert_both(ok_nested_meta, True, "metadata.component nested MIT")
+    assert validate_cyclonedx_license_entries([{"license": {"id": "MIT"}}], category="third_party_code") == (["MIT"], {"MIT"})
+    for proof_rel in ("proofs/exp1-150m-wan/cyclonedx-sbom.json", "proofs/exp2-qwen3-coding-loop/sbom.cdx.json"):
+        raw = (REPO_ROOT / proof_rel).read_bytes()
+        assert validate_cyclonedx_sbom(json.loads(raw)) == []
+        assert validate_cyclonedx_sbom_bytes(raw)[0] == "Apache-2.0"
+
+    # Negative matrix: top-level metadata.licenses
+    for bad_ml in (
+        [{"expression": "GPL-3.0-only"}],
+        [{"expression": "CC0-1.0 OR Apache-2.0"}],
+        [{"expression": "Apache-2.0 WITH LLVM-exception"}],
+        [{"license": {"id": "MIT"}}],
+        [{"license": {"name": "Proprietary"}}],
+        [], None, {}, "Apache-2.0",
+    ):
+        d = copy.deepcopy(base); d["metadata"]["licenses"] = bad_ml
+        _assert_both(d, False, f"metadata.licenses={bad_ml!r}")
+
+    # Negative matrix: dual-key expression+license and license.id+license.name smuggling
+    for label, mutator in (
+        ("comp dual expr+lic", lambda d: d["components"][0].__setitem__("licenses", [{"expression": "MIT", "license": {"id": "GPL-3.0-only"}}])),
+        ("meta.comp dual expr+lic", lambda d: d["metadata"]["component"].__setitem__("licenses", [{"expression": "Apache-2.0", "license": {"id": "GPL-3.0-only"}}])),
+        ("meta.lics dual expr+lic", lambda d: d["metadata"].__setitem__("licenses", [{"expression": "Apache-2.0", "license": {"id": "GPL-3.0-only"}}])),
+        ("comp dual id+name", lambda d: d["components"][0].__setitem__("licenses", [{"license": {"id": "MIT", "name": "GPL-3.0-only"}}])),
+        ("meta.comp dual id+name", lambda d: d["metadata"]["component"].__setitem__("licenses", [{"license": {"id": "Apache-2.0", "name": "Apache"}}])),
+        ("missing metadata", lambda d: d.pop("metadata")),
+        ("null metadata", lambda d: d.__setitem__("metadata", None)),
+        ("missing metadata.component", lambda d: d["metadata"].pop("component")),
+        ("null metadata.component", lambda d: d["metadata"].__setitem__("component", None)),
+        ("nested comp GPL", lambda d: d["components"][0].__setitem__("components", [{**copy.deepcopy(base["components"][0]), "licenses": [{"expression": "GPL-3.0-only"}]}])),
+        ("nested comp nvidia", lambda d: d["components"][0].__setitem__("components", [{**copy.deepcopy(base["components"][0]), "name": "nvidia-cublas"}])),
+        ("meta.comp nested GPL", lambda d: d["metadata"]["component"].__setitem__("components", [{**copy.deepcopy(base["components"][0]), "licenses": [{"expression": "GPL-3.0-only"}]}])),
+        ("nested components null", lambda d: d["components"][0].__setitem__("components", None)),
+        ("top comp nvidia", lambda d: d["components"][0].__setitem__("name", "nvidia-cublas")),
+        ("top comp group com.nvidia", lambda d: d["components"][0].__setitem__("group", "com.nvidia")),
+        ("top comp group null", lambda d: d["components"][0].__setitem__("group", None)),
+        ("top comp purl oci/nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/nvidia/base@1.0")),
+        ("top comp purl colon nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:generic/foo:nvidia@1.0")),
+        ("top comp purl encoded qvac", lambda d: d["components"][0].__setitem__("purl", "pkg:npm/%40qvac/fabric@1.0.0")),
+    ):
+        d = copy.deepcopy(base)
+        mutator(d)
+        _assert_both(d, False, label)
+
+    # Depth > 32 fails closed without recursion blowup
+    deep = copy.deepcopy(base["components"][0])
+    for idx in range(34):
+        deep = {**copy.deepcopy(base["components"][0]), "name": f"lvl-{idx}", "components": [deep]}
+    d_deep = copy.deepcopy(base); d_deep["components"] = [deep]
+    _assert_both(d_deep, False, "depth > 32")

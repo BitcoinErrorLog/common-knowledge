@@ -756,6 +756,20 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
         Some("sbom_cyclonedx"),
     )
     .unwrap();
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    for rel in [
+        "proofs/exp1-150m-wan/cyclonedx-sbom.json",
+        "proofs/exp2-qwen3-coding-loop/sbom.cdx.json",
+    ] {
+        let p = repo_root.join(rel);
+        let len = fs::metadata(&p).unwrap().len();
+        ck_core::validators::validate_artifact_file_with_role(&p, rel, len, Some("sbom_cyclonedx"))
+            .unwrap_or_else(|e| panic!("published proof SBOM '{rel}' must validate: {e}"));
+    }
 
     let bad_sboms: &[(&str, &[u8])] = &[
         (
@@ -825,6 +839,58 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
         (
             "dual_expr_and_lic.json",
             br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"smuggled","licenses":[{"expression":"MIT","license":{"id":"GPL-3.0-only"}}]}]}"#,
+        ),
+        (
+            "dual_lic_id_and_name.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"smuggled-name","licenses":[{"license":{"id":"MIT","name":"GPL-3.0-only"}}]}]}"#,
+        ),
+        (
+            "meta_null.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":null,"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_lics_null.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":null},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_lics_empty.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":[]},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_lics_obj.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":{}},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_lics_cc0_or_apache.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":[{"expression":"CC0-1.0 OR Apache-2.0"}]},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_lics_with_llvm.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":[{"expression":"Apache-2.0 WITH LLVM-exception"}]},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_lics_mit.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"licenses":[{"license":{"id":"MIT"}}]},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "meta_comp_null.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":null},"components":[{"name":"ok","licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "comp_group_null.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"ok","group":null,"licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "comp_purl_null.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"ok","purl":null,"licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "comp_nested_null.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"ok","components":null,"licenses":[{"expression":"MIT"}]}]}"#,
+        ),
+        (
+            "purl_colon_nvidia.json",
+            br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"helper","purl":"pkg:generic/foo:nvidia@1.0","licenses":[{"expression":"MIT"}]}]}"#,
         ),
         (
             "group_nvidia.json",

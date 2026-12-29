@@ -143,3 +143,19 @@ def test_third_party_spdx_16_and_simulated_numpy_2_6_pep639(tmp_path: Path, monk
     monkeypatch.setattr(ckpt_mod.importlib_metadata, "distribution", lambda n: bad_dist if canonicalize_pep503(n) == "numpy" else real_dist(n))
     with pytest.raises(ckpt_mod.CheckpointError):
         ckpt_mod._default_cyclonedx_sbom()
+
+    # Cross-check checkpoint validate_cyclonedx_sbom_bytes against metadata.licenses, dual-key smuggling, and Ring-3 group bans.
+    base_sbom = {
+        "bomFormat": "CycloneDX", "specVersion": "1.6",
+        "metadata": {"component": {"type": "application", "name": "ck", "version": "0.1.0", "licenses": [{"expression": "Apache-2.0"}]}},
+        "components": [{"type": "library", "name": "dep", "version": "1.0.0", "purl": "pkg:pypi/dep@1.0.0", "licenses": [{"expression": "MIT"}], "hashes": [{"alg": "SHA-256", "content": "a" * 64}]}],
+    }
+    for bad_sbom in (
+        {**base_sbom, "metadata": {**base_sbom["metadata"], "licenses": [{"expression": "GPL-3.0-only"}]}},
+        {**base_sbom, "metadata": {**base_sbom["metadata"], "licenses": None}},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "licenses": [{"expression": "MIT", "license": {"id": "GPL-3.0-only"}}]}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "licenses": [{"license": {"id": "MIT", "name": "GPL-3.0-only"}}]}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "group": "com.nvidia"}]},
+    ):
+        with pytest.raises(ckpt_mod.CheckpointError):
+            ckpt_mod.validate_cyclonedx_sbom_bytes(json.dumps(bad_sbom).encode("utf-8"))

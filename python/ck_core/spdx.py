@@ -3,14 +3,16 @@
 
 from __future__ import annotations
 
-import re
+import re, urllib.parse
 from dataclasses import dataclass
-from typing import Literal
+from datetime import datetime
+from typing import Any, Literal
 
 from ck_core.constants import (
-    ALLOWED_SPDX_WITH_PAIRS, DATASET_AND_BASE_WEIGHTS_SPDX, FIRST_PARTY_SPDX,
-    HARD_DENIED_SPDX_EXACT, HARD_DENIED_SPDX_PREFIXES, PUBLIC_DOMAIN_PROVENANCE,
-    PUBLIC_DOMAIN_SPDX, THIRD_PARTY_CODE_SPDX,
+    ALLOWED_SPDX_WITH_PAIRS, BANNED_PACKAGE_EXACT, BANNED_PACKAGE_PREFIXES,
+    DATASET_AND_BASE_WEIGHTS_SPDX, FIRST_PARTY_SPDX, HARD_DENIED_SPDX_EXACT,
+    HARD_DENIED_SPDX_PREFIXES, PUBLIC_DOMAIN_PROVENANCE, PUBLIC_DOMAIN_SPDX,
+    THIRD_PARTY_CODE_SPDX,
 )
 
 MAX_SPDX_BYTES, MAX_SPDX_TOKENS, MAX_SPDX_DEPTH = 4096, 256, 32
@@ -274,6 +276,267 @@ def evaluate_spdx_no_denied_leaves(expr: str, category: LicenseCategory = "third
     ast = _Parser(_tokenize(expr)).parse()
     leaves = _assert_ast_all_leaves_allowed(ast, category)
     return evaluate_spdx_with_leaves(expr, category=category, public_domain_provenance=public_domain_provenance)[0], leaves
+
+
+CYCLONEDX_COMPONENT_TYPES: frozenset[str] = frozenset({
+    "application", "framework", "library", "container", "platform", "operating-system",
+    "device", "device-driver", "firmware", "file", "machine-learning-model", "data",
+})
+MAX_CDX_DEPTH = 32
+MAX_CDX_TOTAL_COMPONENTS = 65_536
+_CDX_UUID_URN_RE = re.compile(r"\Aurn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+_CDX_ISO8601_Z_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+_CDX_PURL_RE = re.compile(r"\Apkg:[a-z][a-z0-9.+-]*/(?:[^/@?#]+/)?[^/@?#]+@[^?#\s]+\Z")
+_CDX_HEX_LOWER_RE = re.compile(r"\A[0-9a-f]+\Z")
+_CDX_HASH_LEN_BY_ALG: dict[str, int] = {"SHA-256": 64, "SHA-384": 96, "SHA-512": 128}
+_CDX_RING3_EXACT_SEGMENTS: frozenset[str] = frozenset({"nvidia", "cuda", "pynvml"})
+_CDX_RING3_PREFIXES: tuple[str, ...] = (
+    "nvidia-", "nvidia_", "cuda-", "cuda_", "cudnn", "cublas", "nccl",
+    "tensorrt", "nvml", "pynvml", "cu11", "cu12", "triton-", "com.nvidia", "com-nvidia",
+)
+_CDX_SEG_SPLIT_RE = re.compile(r"[/@?#:]+")
+
+
+def _matches_forbidden_token(raw: str) -> bool:
+    low = raw.strip().lower()
+    if not low:
+        return False
+    norm = canonicalize_pep503(low)
+    return (
+        norm in BANNED_PACKAGE_EXACT
+        or any(norm.startswith(p) for p in BANNED_PACKAGE_PREFIXES)
+        or any(low.startswith(p) for p in BANNED_PACKAGE_PREFIXES)
+        or low in _CDX_RING3_EXACT_SEGMENTS
+        or norm in _CDX_RING3_EXACT_SEGMENTS
+        or any(low.startswith(p) for p in _CDX_RING3_PREFIXES)
+    )
+
+
+def is_forbidden_ring3_component(raw: str) -> bool:
+    """Return True when raw name, group, or purl matches Ring 3 vendor bans or OL9 banned packages."""
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    stripped = raw.strip()
+    unquoted = urllib.parse.unquote(stripped)
+    for variant in (stripped, unquoted) if unquoted != stripped else (stripped,):
+        if _matches_forbidden_token(variant):
+            return True
+        for seg in _CDX_SEG_SPLIT_RE.split(variant):
+            if seg and _matches_forbidden_token(seg):
+                return True
+    return False
+
+
+def extract_cyclonedx_license_expression(entry: Any) -> str:
+    """Extract canonical SPDX string from a CycloneDX 1.6 license entry, rejecting dual-key and license.name smuggling."""
+    if not isinstance(entry, dict):
+        raise SpdxError("CycloneDX license entry must be an object")
+    has_expr = "expression" in entry
+    has_lic = "license" in entry
+    if has_expr and has_lic:
+        raise SpdxError("CycloneDX license entry cannot specify both 'expression' and 'license'")
+    if has_expr:
+        expr = entry["expression"]
+        if not isinstance(expr, str) or not expr.strip():
+            raise SpdxError("CycloneDX license 'expression' must be a non-empty string")
+        return expr
+    if has_lic:
+        lic = entry["license"]
+        if not isinstance(lic, dict):
+            raise SpdxError("CycloneDX 'license' field must be an object")
+        if "name" in lic:
+            raise SpdxError("CycloneDX 'license.name' is disallowed (use canonical SPDX 'license.id' or 'expression')")
+        lic_id = lic.get("id")
+        if not isinstance(lic_id, str) or not lic_id.strip():
+            raise SpdxError("CycloneDX 'license.id' must be a non-empty SPDX string")
+        return lic_id
+    raise SpdxError("CycloneDX license entry must specify canonical SPDX 'expression' or 'license.id'")
+
+
+def _collect_cyclonedx_license_entries(
+    entries: Any,
+    *,
+    category: LicenseCategory,
+    label: str,
+    errors: list[str],
+    out_chosen_exprs: list[str],
+    out_chosen_leaves: set[str],
+) -> None:
+    if not isinstance(entries, list) or not entries:
+        errors.append(f"[sbom] {label}: missing or invalid non-empty 'licenses' array")
+        return
+    for entry in entries:
+        try:
+            expr = extract_cyclonedx_license_expression(entry)
+            evaluate_spdx_no_denied_leaves(expr, category=category)
+            chosen_expr, chosen_leaves = evaluate_spdx_with_leaves(expr, category=category)
+            out_chosen_exprs.append(chosen_expr)
+            out_chosen_leaves.update(chosen_leaves)
+        except SpdxError as exc:
+            errors.append(f"[sbom] {label}: failed OL9 {category} license gate ({exc})")
+
+
+def validate_cyclonedx_license_entries(
+    entries: Any,
+    *,
+    category: LicenseCategory,
+    label: str = "licenses",
+) -> tuple[list[str], set[str]]:
+    """Validate a CycloneDX 1.6 licenses array under strict all-leaf OL9 rules, returning (chosen_exprs, chosen_leaves)."""
+    errors: list[str] = []
+    chosen_exprs: list[str] = []
+    chosen_leaves: set[str] = set()
+    _collect_cyclonedx_license_entries(
+        entries,
+        category=category,
+        label=label,
+        errors=errors,
+        out_chosen_exprs=chosen_exprs,
+        out_chosen_leaves=chosen_leaves,
+    )
+    if errors:
+        raise SpdxError(errors[0])
+    return chosen_exprs, chosen_leaves
+
+
+def validate_cyclonedx_sbom_document(
+    sbom: Any,
+    *,
+    category: LicenseCategory = "third_party_code",
+    allow_empty_components: bool = False,
+    require_version_field: bool = False,
+    require_serial_number: bool = False,
+    require_component_type: bool = False,
+    require_sha256_hash: bool = False,
+    reject_all_zero_hashes: bool = False,
+) -> tuple[list[str], set[str], set[str]]:
+    """Shared CycloneDX 1.6 OL9 validator returning (errors, first_party_chosen_leaves, third_party_chosen_leaves)."""
+    errors: list[str] = []
+    fp_leaves: set[str] = set()
+    tp_leaves: set[str] = set()
+    if not isinstance(sbom, dict):
+        return ["[sbom] root must be a JSON object"], fp_leaves, tp_leaves
+    if sbom.get("bomFormat") != "CycloneDX" or sbom.get("specVersion") != "1.6":
+        errors.append("[sbom] bomFormat must be 'CycloneDX' and specVersion '1.6'")
+    if require_version_field or "version" in sbom:
+        ver_val = sbom.get("version")
+        if not isinstance(ver_val, int) or isinstance(ver_val, bool) or ver_val < 1:
+            errors.append("[sbom] 'version' must be integer >= 1")
+    if require_serial_number or "serialNumber" in sbom:
+        sn = sbom.get("serialNumber")
+        if not isinstance(sn, str) or not _CDX_UUID_URN_RE.match(sn):
+            errors.append("[sbom] 'serialNumber' must match urn:uuid:<uuid>")
+
+    total_components = 0
+
+    def _walk_component(
+        comp: Any,
+        label: str,
+        cat: LicenseCategory,
+        child_cat: LicenseCategory,
+        require_purl_hash: bool,
+        depth: int,
+    ) -> None:
+        nonlocal total_components
+        total_components += 1
+        if depth > MAX_CDX_DEPTH or total_components > MAX_CDX_TOTAL_COMPONENTS or not isinstance(comp, dict):
+            errors.append(f"[sbom] {label}: invalid component object, depth, or component count cap")
+            return
+        if require_component_type or "type" in comp:
+            if comp.get("type") not in CYCLONEDX_COMPONENT_TYPES:
+                errors.append(f"[sbom] {label}: invalid CycloneDX 1.6 type {comp.get('type')!r}")
+        name, ver = comp.get("name"), comp.get("version")
+        if not isinstance(name, str) or not name.strip():
+            errors.append(f"[sbom] {label}: missing non-empty 'name'")
+            disp = label
+        else:
+            disp = name
+            if is_forbidden_ring3_component(name):
+                errors.append(f"[sbom] banned package in SBOM: {name}=={ver}")
+        if not isinstance(ver, str) or not ver.strip():
+            errors.append(f"[sbom] {disp}: missing non-empty 'version'")
+        if "group" in comp:
+            grp = comp["group"]
+            if not isinstance(grp, str):
+                errors.append(f"[sbom] {disp}: 'group' must be a string")
+            elif is_forbidden_ring3_component(grp):
+                errors.append(f"[sbom] banned package group in SBOM: {grp!r} ({disp})")
+        if require_purl_hash or "purl" in comp:
+            purl = comp.get("purl")
+            if not isinstance(purl, str) or not _CDX_PURL_RE.match(purl):
+                errors.append(f"[sbom] {disp}=={ver}: missing or invalid 'purl'")
+            elif is_forbidden_ring3_component(purl):
+                errors.append(f"[sbom] banned package in SBOM purl: {purl!r}")
+        if require_purl_hash or "hashes" in comp:
+            hashes = comp.get("hashes")
+            if not isinstance(hashes, list) or not hashes:
+                errors.append(f"[sbom] {disp}=={ver}: missing required 'hashes'")
+            else:
+                has_sha256 = False
+                for h in hashes:
+                    alg, content = (h.get("alg"), h.get("content")) if isinstance(h, dict) else (None, None)
+                    exp_len = _CDX_HASH_LEN_BY_ALG.get(alg) if isinstance(alg, str) else None
+                    bad_zero = reject_all_zero_hashes and isinstance(content, str) and all(c == "0" for c in content)
+                    if not exp_len or not isinstance(content, str) or len(content) != exp_len or not _CDX_HEX_LOWER_RE.match(content) or bad_zero:
+                        errors.append(f"[sbom] {disp}=={ver}: malformed hash entry {h!r}")
+                    elif alg == "SHA-256":
+                        has_sha256 = True
+                if require_sha256_hash and not has_sha256:
+                    errors.append(f"[sbom] {disp}=={ver}: missing SHA-256 hash")
+        target_leaves = fp_leaves if cat == "first_party" else tp_leaves
+        _collect_cyclonedx_license_entries(
+            comp.get("licenses"),
+            category=cat,
+            label=f"{disp}=={ver}",
+            errors=errors,
+            out_chosen_exprs=[],
+            out_chosen_leaves=target_leaves,
+        )
+        if "components" in comp:
+            nested = comp["components"]
+            if not isinstance(nested, list):
+                errors.append(f"[sbom] {disp}: nested 'components' must be an array")
+            else:
+                for idx, ch in enumerate(nested):
+                    _walk_component(ch, f"{label}.components[{idx}]", child_cat, child_cat, True, depth + 1)
+
+    md = sbom.get("metadata")
+    if not isinstance(md, dict):
+        errors.append("[sbom] missing or invalid 'metadata' object")
+    else:
+        if "timestamp" in md:
+            ts = md["timestamp"]
+            try:
+                if not isinstance(ts, str) or not _CDX_ISO8601_Z_RE.match(ts):
+                    raise ValueError("bad format")
+                datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                errors.append("[sbom] metadata.timestamp must be valid ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ)")
+        if "licenses" in md:
+            _collect_cyclonedx_license_entries(
+                md["licenses"],
+                category="first_party",
+                label="metadata.licenses",
+                errors=errors,
+                out_chosen_exprs=[],
+                out_chosen_leaves=fp_leaves,
+            )
+        mc = md.get("component")
+        if not isinstance(mc, dict):
+            errors.append("[sbom] missing or invalid 'metadata.component'")
+        else:
+            _walk_component(mc, "metadata.component", "first_party", category, False, 0)
+
+    comps = sbom.get("components")
+    if not isinstance(comps, list):
+        errors.append("[sbom] 'components' must be an array")
+    else:
+        if not comps and not allow_empty_components:
+            errors.append("[sbom] 'components' must not be empty")
+        for idx, comp in enumerate(comps):
+            _walk_component(comp, f"components[{idx}]", category, category, True, 0)
+
+    return errors, fp_leaves, tp_leaves
 
 def resolve_python_dist_spdx(dist: object, pkg_name: str) -> str:
     """Fail-closed SPDX resolver across License-Expression, legacy License, and all License :: classifiers."""

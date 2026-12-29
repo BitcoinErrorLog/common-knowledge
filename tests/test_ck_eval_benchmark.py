@@ -294,3 +294,61 @@ def test_latency_overhead_vs_throughput_drop_math_and_fail_closed(tmp_path: Path
     arms_neg["latency"] = {"arm1_tokens_per_sec": 125.291, "arm2_tokens_per_sec": -1.0}
     with pytest.raises(EvalGateError, match="invalid latency telemetry"):
         evaluate_ol10_gate(suite, arms_neg, expected_pool_seals=seal_env, trusted_seal_pubkeys={SEAL_PUBKEY}, trusted_verifier_pubkeys={VERIFIER_PUBKEY}, review_hours=12.0)
+
+
+def test_validate_real_sbom_adversarial_matrix() -> None:
+    """Verify _validate_real_sbom enforces shared CycloneDX 1.6 Ring 1/2/3 rules without bypasses."""
+    from ck_eval.benchmark import _validate_real_sbom
+
+    base: dict[str, Any] = {
+        "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "serialNumber": "urn:uuid:11111111-2222-4333-8444-555555555555",
+        "metadata": {"component": {"type": "application", "name": "ck-docs", "version": "0.1.0", "licenses": [{"expression": "Apache-2.0"}]}},
+        "components": [{"type": "library", "name": "blake3", "version": "1.0.12", "purl": "pkg:pypi/blake3@1.0.12", "licenses": [{"expression": "MIT"}], "hashes": [{"alg": "SHA-256", "content": "a" * 64}]}],
+    }
+
+    # Positive cases + published Exp 2 SBOM
+    _validate_real_sbom(json.dumps(base).encode("utf-8"))
+    ok_ml = copy.deepcopy(base); ok_ml["metadata"]["licenses"] = [{"expression": "Apache-2.0"}]
+    _validate_real_sbom(json.dumps(ok_ml).encode("utf-8"))
+    ok_id = copy.deepcopy(base); ok_id["components"][0]["licenses"] = [{"license": {"id": "MIT"}}]
+    _validate_real_sbom(json.dumps(ok_id).encode("utf-8"))
+    _validate_real_sbom((REPO_ROOT / "proofs/exp2-qwen3-coding-loop/sbom.cdx.json").read_bytes())
+
+    # Negative cases
+    bad_docs: list[tuple[str, dict[str, Any]]] = []
+    for bad_ml in (
+        [{"expression": "GPL-3.0-only"}],
+        [{"expression": "CC0-1.0 OR Apache-2.0"}],
+        [{"expression": "Apache-2.0 WITH LLVM-exception"}],
+        [{"license": {"id": "MIT"}}],
+        [{"license": {"name": "Proprietary"}}],
+        [], None, {},
+    ):
+        d = copy.deepcopy(base); d["metadata"]["licenses"] = bad_ml
+        bad_docs.append((f"metadata.licenses={bad_ml!r}", d))
+
+    for label, fn in (
+        ("missing metadata", lambda d: d.pop("metadata")),
+        ("null metadata", lambda d: d.__setitem__("metadata", None)),
+        ("missing metadata.component", lambda d: d["metadata"].pop("component")),
+        ("null metadata.component", lambda d: d["metadata"].__setitem__("component", None)),
+        ("dual expr+lic comp", lambda d: d["components"][0].__setitem__("licenses", [{"expression": "MIT", "license": {"id": "GPL-3.0-only"}}])),
+        ("dual expr+lic meta.comp", lambda d: d["metadata"]["component"].__setitem__("licenses", [{"expression": "Apache-2.0", "license": {"id": "GPL-3.0-only"}}])),
+        ("dual id+name comp", lambda d: d["components"][0].__setitem__("licenses", [{"license": {"id": "MIT", "name": "GPL-3.0-only"}}])),
+        ("nested comp GPL", lambda d: d["components"][0].__setitem__("components", [{**copy.deepcopy(base["components"][0]), "licenses": [{"expression": "GPL-3.0-only"}]}])),
+        ("nested comp nvidia", lambda d: d["components"][0].__setitem__("components", [{**copy.deepcopy(base["components"][0]), "name": "nvidia-cublas"}])),
+        ("meta.comp nested GPL", lambda d: d["metadata"]["component"].__setitem__("components", [{**copy.deepcopy(base["components"][0]), "licenses": [{"expression": "GPL-3.0-only"}]}])),
+        ("nested components null", lambda d: d["components"][0].__setitem__("components", None)),
+        ("top comp nvidia", lambda d: d["components"][0].__setitem__("name", "nvidia-cublas")),
+        ("top comp group com.nvidia", lambda d: d["components"][0].__setitem__("group", "com.nvidia")),
+        ("top comp purl oci/nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/nvidia/base@1.0")),
+    ):
+        d = copy.deepcopy(base)
+        fn(d)
+        bad_docs.append((label, d))
+
+    for label, doc in bad_docs:
+        with pytest.raises(EvalGateError, match="."):
+            _validate_real_sbom(json.dumps(doc).encode("utf-8"))
+            pytest.fail(f"_validate_real_sbom must reject {label}")

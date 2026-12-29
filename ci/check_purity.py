@@ -23,7 +23,7 @@ from ck_core.constants import (  # noqa: E402
 )
 from ck_core.spdx import (  # noqa: E402
     CLASSIFIER_TO_SPDX, LicenseCategory, SpdxError, canonicalize_pep503, eval_pep508_requirement,
-    evaluate_spdx, evaluate_spdx_no_denied_leaves, evaluate_spdx_with_leaves, resolve_python_dist_spdx,
+    evaluate_spdx_no_denied_leaves, resolve_python_dist_spdx, validate_cyclonedx_sbom_document,
 )
 
 UNTRACKED_PRUNE_DIRS = frozenset({".git", "target", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build"})
@@ -48,16 +48,12 @@ FFI_LOADERS = frozenset({
     "ctypes.pydll.LoadLibrary", "ctypes.util.find_library",
 })
 DYNAMIC_IMPORTERS = frozenset({"__import__", "builtins.__import__", "importlib.import_module"})
-CYCLONEDX_TYPES = frozenset({"application", "framework", "library", "container", "platform", "operating-system", "device", "device-driver", "firmware", "file", "machine-learning-model", "data"})
 BINARY_PICKLE_MAGICS = (b"\x80\x02", b"\x80\x03", b"\x80\x04", b"\x80\x05")
 DISGUISED_BIN_MAGICS = (b"\x7fELF", b"MZ", b"\x00asm", b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00", b"\x28\xb5\x2f\xfd")
 DANGEROUS_PICKLE_OPS = frozenset({"GLOBAL", "STACK_GLOBAL", "INST", "OBJ", "NEWOBJ", "NEWOBJ_EX", "REDUCE", "BUILD"})
 OVERRIDE_KEYS = frozenset({"ecosystem", "name", "version", "spdx", "sha256", "artifact_filename", "copying_commit", "reason"})
-HASH_LEN_BY_ALG = {"SHA-256": 64, "SHA-384": 96, "SHA-512": 128}
 SPDX_LINE_RE, SPDX_INLINE_RE = re.compile(r"^\s*(?:#|//|/\*|\*|<!--)?\s*SPDX-License-Identifier:\s*(.+)$"), re.compile(r"`SPDX-License-Identifier:\s*([^`]+)`")
 HEX64_RE, HEX40_RE = re.compile(r"\A[0-9a-f]{64}\Z"), re.compile(r"\A[0-9a-f]{40}\Z")
-UUID_URN_RE, ISO8601_Z_RE = re.compile(r"\Aurn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"), re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
-PURL_RE = re.compile(r"\Apkg:[a-z][a-z0-9.+-]*/(?:[^/@?#]+/)?[^/@?#]+@[^?#\s]+\Z")
 MULTILINE_DLOPEN_RE = re.compile(r"\b(?:dlopen|dlsym|dlmopen|LoadLibrary[AW]?|LoadLibraryEx[AW]?|libloading::Library::new)\s*\(([^;]{0,300})\)", re.DOTALL)
 RUST_LINK_RE = re.compile(r"#\s*\[\s*link\s*\(([^]]{0,300})\)\s*\]", re.DOTALL)
 JS_IMPORT_RE = re.compile(r"""\b(?:(?:import|export)\s*(?:[^;"'\n]{0,160}?)\bfrom\s*|import\s*|import\s*\(\s*|require\s*\(\s*)["']([^"']+)["']""", re.DOTALL)
@@ -1239,85 +1235,15 @@ def check_lockfiles_and_node(
     return extra_components, errors
 
 
-def _validate_sbom_comp(comp: Any, label: str, cat: LicenseCategory, child_cat: LicenseCategory, errors: list[str], require_purl_hash: bool, depth: int = 0) -> None:
-    if depth > 32 or not isinstance(comp, dict):
-        errors.append(f"[sbom] {label}: invalid component object or depth")
-        return
-    if comp.get("type") not in CYCLONEDX_TYPES:
-        errors.append(f"[sbom] {label}: invalid CycloneDX 1.6 type {comp.get('type')!r}")
-    name, ver = comp.get("name"), comp.get("version")
-    if not isinstance(name, str) or not name.strip():
-        errors.append(f"[sbom] {label}: missing non-empty 'name'")
-        name = label
-    if not isinstance(ver, str) or not ver.strip():
-        errors.append(f"[sbom] {name}: missing non-empty 'version'")
-    if is_banned_package_name(name):
-        errors.append(f"[sbom] banned package in SBOM: {name}=={ver}")
-    if require_purl_hash:
-        purl = comp.get("purl")
-        if not isinstance(purl, str) or not PURL_RE.match(purl):
-            errors.append(f"[sbom] {name}=={ver}: missing or invalid 'purl'")
-        hashes = comp.get("hashes")
-        if not isinstance(hashes, list) or not hashes:
-            errors.append(f"[sbom] {name}=={ver}: missing required 'hashes'")
-        else:
-            for h in hashes:
-                alg, content = (h.get("alg"), h.get("content")) if isinstance(h, dict) else (None, None)
-                exp_len = HASH_LEN_BY_ALG.get(str(alg))
-                if not exp_len or not isinstance(content, str) or len(content) != exp_len or not re.match(r"\A[0-9a-f]+\Z", content):
-                    errors.append(f"[sbom] {name}=={ver}: malformed hash entry {h!r}")
-    lics = comp.get("licenses")
-    if not isinstance(lics, list) or not lics:
-        errors.append(f"[sbom] {name}=={ver}: missing 'licenses'")
-    else:
-        for entry in lics:
-            expr = None
-            if isinstance(entry, dict):
-                expr = entry.get("expression") if isinstance(entry.get("expression"), str) else (
-                    entry["license"].get("id") if isinstance(entry.get("license"), dict) and isinstance(entry["license"].get("id"), str) else None
-                )
-            if not expr:
-                errors.append(f"[sbom] {name}=={ver}: missing canonical SPDX id/expression")
-                continue
-            try:
-                evaluate_spdx_no_denied_leaves(expr, category=cat)
-            except SpdxError as exc:
-                errors.append(f"[sbom] {name}=={ver}: {exc}")
-    nested = comp.get("components")
-    if nested is not None and not isinstance(nested, list):
-        errors.append(f"[sbom] {name}: nested 'components' must be an array")
-    for idx, ch in enumerate(nested) if isinstance(nested, list) else ():
-        _validate_sbom_comp(ch, f"{label}.components[{idx}]", child_cat, child_cat, errors, True, depth + 1)
-
-
 def validate_cyclonedx_sbom(sbom: dict[str, Any], category: LicenseCategory = "third_party_code", allow_empty_components: bool = False) -> list[str]:
-    errors: list[str] = []
-    if not isinstance(sbom, dict):
-        return ["[sbom] root must be a JSON object"]
-    if sbom.get("bomFormat") != "CycloneDX" or sbom.get("specVersion") != "1.6":
-        errors.append("[sbom] bomFormat must be 'CycloneDX' and specVersion '1.6'")
-    if not isinstance(sbom.get("version"), int) or isinstance(sbom.get("version"), bool) or sbom["version"] < 1:
-        errors.append("[sbom] 'version' must be integer >= 1")
-    if not isinstance(sbom.get("serialNumber"), str) or not UUID_URN_RE.match(sbom["serialNumber"]):
-        errors.append("[sbom] 'serialNumber' must match urn:uuid:<uuid>")
-    md = sbom.get("metadata")
-    if not isinstance(md, dict) or not isinstance(md.get("component"), dict):
-        errors.append("[sbom] missing or invalid 'metadata.component'")
-    else:
-        if "timestamp" in md:
-            try:
-                assert isinstance(md["timestamp"], str) and ISO8601_Z_RE.match(md["timestamp"])
-                datetime.strptime(md["timestamp"], "%Y-%m-%dT%H:%M:%SZ")
-            except (AssertionError, ValueError):
-                errors.append("[sbom] metadata.timestamp must be valid ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ)")
-        _validate_sbom_comp(md["component"], "metadata.component", "first_party", category, errors, False)
-    comps = sbom.get("components")
-    if not isinstance(comps, list):
-        return errors + ["[sbom] 'components' must be an array"]
-    if not comps and not allow_empty_components:
-        errors.append("[sbom] 'components' must not be empty")
-    for idx, comp in enumerate(comps):
-        _validate_sbom_comp(comp, f"components[{idx}]", category, category, errors, True)
+    errors, _, _ = validate_cyclonedx_sbom_document(
+        sbom,
+        category=category,
+        allow_empty_components=allow_empty_components,
+        require_version_field=True,
+        require_serial_number=True,
+        require_component_type=True,
+    )
     return errors
 
 
