@@ -11,7 +11,7 @@ Code-verified engineering reference grounding **Common Knowledge** (`BitcoinErro
 | --- | --- | --- | --- |
 | `pubky/pkarr` | `ff0ee2e` (`main`) | `pkarr` `9.0.0`, `pkarr-relay` `0.6.4` | Active; uses `ed25519-dalek` v3, `mainline` v8, `simple-dns`, `rustls` RFC 7250 RPK |
 | `pubky/mainline` | `f362949` (`main`) | `mainline` `8.0.1` | Active; single-actor UDP KRPC DHT supporting BEP 5, BEP 42, and BEP 44 |
-| `pubky/pubky-homeserver` | `a6ec75b4` (local `/workspace`) | `pubky`, `pubky-common`, `pubky-homeserver`, `pubky-testnet`, `@synonymdev/pubky` `0.20.0` | Workspace on `main` (ahead of `0.18.0` tag; includes parent/child grants, `pkarr` v9) |
+| `pubky/pubky-homeserver` | `a6ec75b4` (`main`) | `pubky`, `pubky-common`, `pubky-homeserver`, `pubky-testnet`, `@synonymdev/pubky` `0.20.0` | Audited on `main` (ahead of `0.18.0` tag; includes parent/child grants, `pkarr` v9) |
 | `pubky/pubky-social-specs` | `7682986` (`main`) | `pubky-social-specs` `1.0.0` | Merged v1 rewrite (`/pub/social/v1/`, `/priv/social/v1/`); supersedes `pubky-app-specs` `0.8.1` |
 | `pubky/pubky-market-specs` | `5a3e943` (`main`) | `pubky-market-specs` `0.3.0` | Defines EdDSA compact JWS attestations and `pubky-priv-aead/v1` encrypted `/priv/` format |
 | `pubky/pubky-indexer` | `75c7afc` (`main`) | `@synonymdev/pubky-indexer` `0.3.0` | Client-side homeserver crawler, BLAKE3 hash verifier, AES-256-GCM saved index v8 |

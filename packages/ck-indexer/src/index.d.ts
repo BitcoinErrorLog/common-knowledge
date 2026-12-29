@@ -168,6 +168,7 @@ export function validateSchema(instance: unknown, schema: Record<string, unknown
 export function validateRecordSchema(record: Record<string, unknown>, registry?: Map<string, Record<string, unknown>>): void;
 export function evaluateSpdx(expr: string, category?: LicenseCategory, publicDomainProvenance?: string | null): string;
 export function evaluateSpdxWithLeaves(expr: string, category?: LicenseCategory, publicDomainProvenance?: string | null): { chosen: string; leaves: Set<string> };
+export function evaluateSpdxNoDeniedLeaves(expr: string, category?: LicenseCategory, publicDomainProvenance?: string | null): { chosen: string; leaves: Set<string> };
 export function evaluateCatalogLicense(expr: string): string;
 export function validateRecordSpdx(record: Record<string, unknown>): void;
 export function computeBlake3Etag(bytes: Uint8Array | string): string;

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """3-party E2E: loopback TLS Pubky homeserver fixture (or external CK_3PARTY_HOMESERVER_*_URL) + 3 ck-dht nodes + mTLS DiLoCo + Node indexer + Rust ck-p2p/ck-fsm quorum + ck-verifier subprocess."""
 from __future__ import annotations
-import base64, dataclasses, hashlib, json, os, select, socket, struct, subprocess, sys, time
+import base64, dataclasses, hashlib, json, os, select, shutil, socket, struct, subprocess, sys, time
 from pathlib import Path
 from typing import Any
 import blake3, pytest
@@ -19,11 +19,20 @@ EMIT_VERDICT_SCRIPT = REPO_ROOT / "containers" / "ck-verifier" / "emit_verdict.p
 COMMIT_40, BASE_US, NOW_US = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678", 1_797_768_000_000_000, 1_797_768_600_000_000
 CE_BASE = {"checkpoint_cadence_sec": 3600, "grace_window_sec": 1800, "hardware_parity_profile": "heterogeneous_accel", "max_20step_max_abs_loss_delta": 0.04, "max_20step_max_rel_loss_delta": 0.01, "max_20step_mean_abs_loss_delta": 0.02, "max_20step_mean_rel_loss_delta": 0.005, "max_manifest_staleness_sec": 3600, "max_step1_abs_loss_delta": 0.01, "max_step1_rel_loss_delta": 0.002, "min_independent_mirrors_k": 3, "min_wot_attestations_m": 2}
 REQ_ROLES = ["model_weights", "outer_optimizer_state", "inner_optimizer_state", "error_feedback_residuals", "data_stream_cursor", "rng_state", "source_file", "sbom_cyclonedx", "license_text", "attribution_notice", "records_bundle"]
+def _is_ci_strict() -> bool:
+    return os.environ.get("CK_CI_STRICT", "").strip().lower() in {"1", "true", "yes"}
 def _rust_bin(name: str) -> Path:
     tdir = Path(os.environ.get("CARGO_TARGET_DIR", str(REPO_ROOT / "target")))
     for sub in ("debug", "release"):
         if (c := tdir / sub / name).is_file(): return c
-    pytest.fail(f"missing Rust binary {name} under {tdir}")
+    msg = f"missing Rust binary {name!r} under {tdir}; run 'cargo build --workspace --locked' (set CK_CI_STRICT=1 to fail closed)"
+    if _is_ci_strict(): pytest.fail(msg)
+    pytest.skip(msg)
+def _node_bin() -> str:
+    if (node := shutil.which("node")) is not None: return node
+    msg = "missing 'node' binary on PATH; install Node 22+ to run ck-indexer E2E (set CK_CI_STRICT=1 to fail closed)"
+    if _is_ci_strict(): pytest.fail(msg)
+    pytest.skip(msg)
 def _free_udp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s: s.bind(("127.0.0.1", 0)); return int(s.getsockname()[1])
 def _stop_proc(p: subprocess.Popen[Any] | None) -> None:
@@ -90,7 +99,7 @@ class _NodeIndexerSession:
             '      } catch (e) { res.rejected++; res.errors.push(String(e?.message ?? e)); } } }'
             '  Object.assign(res, { recordUris: [...st.records.keys()].sort(), follows: st.follows.size, pendingRemaining: st.pending.size, replayedAccepted: st.pendingStats.replayedAccepted }); process.stdout.write(JSON.stringify(res) + "\\n");}')
         env = dict(os.environ, **({"NODE_EXTRA_CA_CERTS": str(ca_pem)} if ca_pem is not None else {}))
-        self._proc = subprocess.Popen(["node", "--input-type=module", "-e", script], cwd=str(REPO_ROOT), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self._proc = subprocess.Popen([_node_bin(), "--input-type=module", "-e", script], cwd=str(REPO_ROOT), env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     def crawl(self, hs_specs: list[dict[str, Any]], now_us: int, timeout_sec: float = 20.0) -> dict[str, Any]:
         assert self._proc.stdin and self._proc.stdout
         self._proc.stdin.write(json.dumps({"homeservers": hs_specs, "nowUs": now_us}) + "\n"); self._proc.stdin.flush()
@@ -106,6 +115,7 @@ def _loc_pair(m: dict[str, Any]) -> tuple[str, str]: return (next(l["infohash_v2
 def test_three_party_full_lifecycle_partition_and_sticky_fork_recovery(tmp_path: Path) -> None:
     ext1, ext2 = optional_external_homeserver_urls()
     assert (ext1 is None) == (ext2 is None), "Configure both or neither CK_3PARTY_HOMESERVER_*_URL"
+    _node_bin()
     ck_p2p, ck_fsm, pki = _rust_bin("ck-p2p"), _rust_bin("ck-fsm"), build_ephemeral_pki(tmp_path / "pki")
     local_seed, p1_seed, p2_seed, w0_seed, w1_seed, v1_seed, v2_seed, v3_seed, coord2_seed = [bytes([b] * 32) for b in (0x44, 0x11, 0x22, 0x31, 0x32, 0x51, 0x52, 0x53, 0x54)]
     local_pk, p1_pk, p2_pk, w0_pk, w1_pk, v1_pk, v2_pk, v3_pk, coord2_pk = [pubkey_z32_from_seed(s) for s in (local_seed, p1_seed, p2_seed, w0_seed, w1_seed, v1_seed, v2_seed, v3_seed, coord2_seed)]
@@ -259,6 +269,7 @@ def test_three_party_full_lifecycle_partition_and_sticky_fork_recovery(tmp_path:
                 try: h.stop()
                 except Exception: pass
 def test_three_party_fails_closed_on_tampered_etag_and_forged_verdict(tmp_path: Path) -> None:
+    _node_bin()
     pki, seed = build_ephemeral_pki(tmp_path / "pki_neg"), bytes([0x66] * 32)
     hs = PubkyTestHomeserver(pubkey_z32_from_seed(seed), pki["srv_cert"], pki["srv_key"])
     try:

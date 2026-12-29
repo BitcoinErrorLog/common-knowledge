@@ -22,7 +22,7 @@ import blake3, jsonschema, numpy as np
 
 from ck_core.constants import BANNED_ARTIFACT_EXTENSIONS
 from ck_core.jcs import loads_strict_ijson
-from ck_core.spdx import validate_spdx_expression
+from ck_core.spdx import evaluate_spdx_no_denied_leaves
 from ck_core.validators import ArtifactValidationError, GGUF_FILE_TYPE_ALLOWED_TENSORS, reject_banned_magic_and_polyglots, validate_gguf_bytes, validate_safetensors_bytes
 from ck_runtime.lora import LoraGateError, export_lora_to_gguf, parse_strict_adapter_config
 from ck_runtime.tensor_io import (GGUF_TYPE_ARRAY, GGUF_TYPE_FLOAT32, GGUF_TYPE_STRING, GGUF_TYPE_UINT32, RawGgufBytes, TensorData, _GGML_TO_ST, _ST_TO_GGML, assert_no_symlink_components, atomic_write_bytes, canonical_adapter_sha256, canonical_layer_base_from_lora_name, dequant_q4_0_bytes, file_digests, gguf_to_peft_lora_name, hf_to_gguf_base_weight_name, parse_gguf_header, parse_safetensors_header_prefix, read_gguf_tensor_slice, read_regular_nofollow, read_safetensors_tensor_slice, stream_file_digests, stream_raw_slice, stream_write_gguf_v3, stream_write_safetensors, write_safetensors)
@@ -802,7 +802,7 @@ def _stream_merged_model(indexed: Sequence[AdapterIndex], sorted_w: Sequence[flo
     allowed_gt = GGUF_FILE_TYPE_ALLOWED_TENSORS.get(gg_h["metadata"].get("general.file_type"))
     if allowed_gt is None or any(int(t["ggml_type"]) not in allowed_gt for t in gg_h["tensors"]):
         raise ArtifactValidationError("merged model.gguf tensor types violate general.file_type")
-    validate_spdx_expression(str(gg_h["metadata"].get("general.license", "")))
+    evaluate_spdx_no_denied_leaves(str(gg_h["metadata"].get("general.license", "")), category="first_party")
     if is_st:
         sts, mm_out = sorted(base_descs, key=lambda x: str(x["name"])), out_dir / "merged_model.safetensors"
         outputs["merged_model.safetensors"] = stream_write_safetensors(mm_out, [(str(d["name"]), str(d["dtype"]), [int(x) for x in d["shape"]], int(d["n_bytes"])) for d in sts], ((str(d["name"]), str(d["dtype"]), [_merged_bytes(d, hf_to_gguf_base_weight_name(str(d["name"])), str(d["dtype"]))] if hf_to_gguf_base_weight_name(str(d["name"])) in adapted_set else stream_raw_slice(base_path, ds + int(d["begin"]), int(d["n_bytes"]))) for d in sts), metadata={"format": "pt", "license": "Apache-2.0", "base_model_sha256": base_sha, "merge_method": method})

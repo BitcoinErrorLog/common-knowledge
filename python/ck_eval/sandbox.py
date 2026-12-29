@@ -16,7 +16,7 @@ from ck_core.crypto import (
     ed25519_pubkey_from_seed, ed25519_sign, ed25519_verify_strict, z32_decode, z32_encode,
 )
 from ck_core.jcs import JsonContractError, canonicalize_jcs, loads_strict_ijson
-from ck_core.spdx import SpdxError, evaluate_spdx
+from ck_core.spdx import SpdxError, evaluate_spdx_no_denied_leaves
 from ck_runtime import scrub as _canonical_scrub
 
 CANONICAL_SCRUB_ENGINE = _canonical_scrub.scrub_text
@@ -1059,7 +1059,7 @@ def evaluate_synthetic_batch(
         if eid in contradicting_ids:
             q_rows.append({"example_id": eid, "task_spec_id": spec_id, "reason": "case_c_conflict", "contradicting_ids": contradicting_ids[eid], "positive_tags_ignored": pos_tags})
             _log(eid, spec_id, "quarantined", "case_c_conflict"); continue
-        try: evaluate_spdx(str(sub.get("license_spdx", "")), category="third_party_code")
+        try: evaluate_spdx_no_denied_leaves(str(sub.get("license_spdx", "")), category="third_party_code")
         except SpdxError as exc: _log(eid, spec_id, "rejected", "spdx_reject", detail=str(exc)); continue
         if not _COMMIT_SHA_RE.match(str(sub.get("origin_commit_sha", ""))):
             _log(eid, spec_id, "rejected", "spdx_reject", detail="missing 40-hex origin_commit_sha"); continue

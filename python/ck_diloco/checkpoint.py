@@ -20,8 +20,8 @@ from ck_core.crypto import CryptoContractError, record_canonical_blake3, verify_
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import _sha256_merkle_root, build_checkpoint_path, compute_bundle_merkle_blake3, step_bucket, validate_relative_path
 from ck_core.spdx import (
-    SpdxError, _Parser, _ast_has_denied_leaf, _eval_candidates, _tokenize,
-    canonicalize_pep503, evaluate_spdx_no_denied_leaves, evaluate_spdx_with_leaves,
+    SpdxError, canonicalize_pep503, evaluate_spdx_no_denied_leaves,
+    validate_cyclonedx_sbom_document,
 )
 from ck_core.validators import ArtifactValidationError, MAX_SOURCE_FILE_BYTES, MAX_SOURCE_TREE_BYTES, MAX_SOURCE_TREE_FILES, MAX_TENSOR_NUMEL, SAFETENSORS_DTYPE_BYTES, _max_json_depth, reject_banned_magic_and_polyglots, validate_safetensors_bytes, validate_unpacked_source_tree
 from ck_diloco.codec import CodecValidationError, _check_bf16_bytes_finite, decode_safetensors_dict, encode_safetensors_dict, pack_f32_bytes, unpack_f32_bytes
@@ -30,9 +30,6 @@ from ck_diloco.records import assert_no_symlink_components, build_bep52_v2_info_
 _PKG_DIR = Path(__file__).resolve().parent
 _CK_DILOCO_MODULES = ("__init__.py", "checkpoint.py", "cli.py", "codec.py", "daemon.py", "parity.py", "records.py", "runner.py", "sparseloco.py", "spdx_gate.py", "transport.py")
 RING1_CHECKPOINT_ROLES: frozenset[str] = frozenset({"model_weights", "outer_optimizer_state", "inner_optimizer_state", "error_feedback_residuals", "data_stream_cursor", "rng_state", "lora_adapter", "config", "source_file", "sbom_cyclonedx", "license_text", "records_bundle"})
-_SBOM_PURL_RE = re.compile(r"\Apkg:[a-z][a-z0-9.+-]*/(?:[^/@?#]+/)?([^/@?#]+)@[^?#\s]+\Z")
-_SBOM_HASH_LENS = {"SHA-256": 64, "SHA-384": 96, "SHA-512": 128}
-_HEX_LOWER_RE = re.compile(r"\A[0-9a-f]+\Z")
 DEFAULT_MAX_CKPT_FILE_BYTES, DEFAULT_MAX_TENSOR_BYTES, DEFAULT_MAX_MATERIALIZE_BYTES = 16_777_216, 2_147_483_648, 67_108_864
 _FLOAT_DTYPES, _ZERO32, _HEX64_RE = frozenset({"F32", "BF16", "F16", "F64", "F8_E5M2", "F8_E4M3"}), b"\x00" * 32, re.compile(r"\A[0-9a-f]{64}\Z")
 
@@ -513,79 +510,21 @@ def _default_cyclonedx_sbom() -> bytes:
     return json.dumps({"$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json", "bomFormat": "CycloneDX", "specVersion": "1.6", "serialNumber": f"urn:uuid:{uuid.UUID(bytes=seed[:16], version=4)}", "version": 1, "metadata": {"component": {"type": "application", "name": "common-knowledge", "version": "0.1.0", "licenses": [{"expression": "Apache-2.0"}]}}, "components": comps}, indent=2, sort_keys=True).encode("utf-8") + b"\n"
 
 
-def _is_banned_pkg_name(raw_name: str) -> bool:
-    norm = canonicalize_pep503(raw_name)
-    return norm in BANNED_PACKAGE_EXACT or any(norm.startswith(p) for p in BANNED_PACKAGE_PREFIXES)
-
-
 def _eval_dataset_spdx_leaves(expr: Any, *, public_domain_provenance: str | None = None, require_pd_provenance: bool = False) -> frozenset[str]:
     if not isinstance(expr, str) or not expr.strip():
         raise CheckpointError("dataset/base-weights SPDX expression must be a non-empty string")
     try:
-        ast = _Parser(_tokenize(expr)).parse()
-        if _ast_has_denied_leaf(ast):
-            raise CheckpointError(f"dataset/base-weights SPDX expression {expr!r} contains hard-denied license leaf")
         if require_pd_provenance:
-            _, leaves = evaluate_spdx_with_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=public_domain_provenance)
+            _, leaves = evaluate_spdx_no_denied_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=public_domain_provenance)
         else:
-            cands = _eval_candidates(ast, "dataset_and_base_weights")
-            if not cands:
-                raise CheckpointError(f"dataset/base-weights SPDX expression {expr!r} failed OL9 allowlist")
-            leaves = cands[0][1]
+            try:
+                _, leaves = evaluate_spdx_no_denied_leaves(expr, category="dataset_and_base_weights", public_domain_provenance=None)
+            except SpdxError:
+                _, leaves = evaluate_spdx_no_denied_leaves(expr, category="dataset_and_base_weights", public_domain_provenance="us_gov_work")
     except SpdxError as exc:
         raise CheckpointError(f"forbidden or invalid dataset/base-weights SPDX {expr!r}: {exc}") from exc
     if not leaves or not leaves.issubset(DATASET_AND_BASE_WEIGHTS_SPDX):
         raise CheckpointError(f"dataset/base-weights SPDX leaves {sorted(leaves)!r} outside OL9 allowlist")
-    return leaves
-
-
-def _extract_sbom_component_leaves(comp: Any, *, category: str, require_purl_hash: bool, depth: int = 0) -> set[str]:
-    if depth > 32 or not isinstance(comp, dict):
-        raise CheckpointError("malformed or over-nested CycloneDX component")
-    name, ver = comp.get("name"), comp.get("version")
-    if not isinstance(name, str) or not name.strip() or not isinstance(ver, str) or not ver.strip():
-        raise CheckpointError("CycloneDX component missing non-empty name or version")
-    if _is_banned_pkg_name(name):
-        raise CheckpointError(f"banned package {name!r} present in CycloneDX SBOM")
-    if require_purl_hash:
-        purl, hashes = comp.get("purl"), comp.get("hashes")
-        m = _SBOM_PURL_RE.match(purl) if isinstance(purl, str) else None
-        if m is None or _is_banned_pkg_name(m.group(1)):
-            raise CheckpointError(f"invalid or banned CycloneDX component purl: {purl!r}")
-        if not isinstance(hashes, list) or not hashes:
-            raise CheckpointError(f"CycloneDX component {name!r} missing hashes")
-        for h in hashes:
-            exp_len, content = (_SBOM_HASH_LENS.get(str(h.get("alg"))), h.get("content")) if isinstance(h, dict) else (None, None)
-            if not exp_len or not isinstance(content, str) or len(content) != exp_len or not _HEX_LOWER_RE.match(content) or all(c == "0" for c in content):
-                raise CheckpointError(f"CycloneDX component {name!r} has invalid hash entry")
-    lics = comp.get("licenses")
-    if not isinstance(lics, list) or not lics:
-        raise CheckpointError(f"CycloneDX component {name!r} missing SPDX licenses")
-    leaves: set[str] = set()
-    for entry in lics:
-        expr = (
-            entry.get("expression")
-            if isinstance(entry, dict) and isinstance(entry.get("expression"), str)
-            else (
-                entry["license"].get("id")
-                if isinstance(entry, dict) and isinstance(entry.get("license"), dict) and isinstance(entry["license"].get("id"), str)
-                else None
-            )
-        )
-        if not expr or not expr.strip():
-            raise CheckpointError(f"CycloneDX component {name!r} contains empty or non-SPDX license entry")
-        try:
-            evaluate_spdx_no_denied_leaves(expr, category=category)  # type: ignore[arg-type]
-            _, chosen = evaluate_spdx_with_leaves(expr, category=category)  # type: ignore[arg-type]
-        except SpdxError as exc:
-            raise CheckpointError(f"CycloneDX component {name!r} failed OL9 {category} license gate ({expr!r}): {exc}") from exc
-        leaves.update(chosen)
-    nested = comp.get("components")
-    if nested is not None:
-        if not isinstance(nested, list):
-            raise CheckpointError(f"CycloneDX component {name!r} nested components must be a list")
-        for child in nested:
-            leaves.update(_extract_sbom_component_leaves(child, category="third_party_code", require_purl_hash=True, depth=depth + 1))
     return leaves
 
 
@@ -595,20 +534,16 @@ def validate_cyclonedx_sbom_bytes(sbom_raw: bytes) -> tuple[str, list[str]]:
         sbom = loads_strict_ijson(sbom_raw)
     except Exception as exc:
         raise CheckpointError(f"invalid CycloneDX SBOM JSON: {exc}") from exc
-    if not isinstance(sbom, dict) or sbom.get("bomFormat") != "CycloneDX" or sbom.get("specVersion") != "1.6":
-        raise CheckpointError("SBOM must be CycloneDX 1.6")
-    md = sbom.get("metadata")
-    if not isinstance(md, dict):
-        raise CheckpointError("CycloneDX SBOM missing metadata object")
-    fp_leaves = _extract_sbom_component_leaves(md.get("component"), category="first_party", require_purl_hash=False)
+    errors, fp_leaves, tp_leaves = validate_cyclonedx_sbom_document(
+        sbom,
+        category="third_party_code",
+        allow_empty_components=False,
+        reject_all_zero_hashes=True,
+    )
+    if errors:
+        raise CheckpointError(errors[0])
     if fp_leaves != {"Apache-2.0"}:
-        raise CheckpointError(f"CycloneDX metadata.component must satisfy Ring 1 Apache-2.0 (got {sorted(fp_leaves)!r})")
-    comps = sbom.get("components")
-    if not isinstance(comps, list) or not comps:
-        raise CheckpointError("CycloneDX SBOM must declare non-empty third-party components")
-    tp_leaves: set[str] = set()
-    for comp in comps:
-        tp_leaves.update(_extract_sbom_component_leaves(comp, category="third_party_code", require_purl_hash=True))
+        raise CheckpointError(f"CycloneDX metadata must satisfy Ring 1 Apache-2.0 (got {sorted(fp_leaves)!r})")
     if not tp_leaves or not tp_leaves.issubset(THIRD_PARTY_CODE_SPDX):
         raise CheckpointError(f"derived third_party_code_spdx_set invalid: {sorted(tp_leaves)!r}")
     return "Apache-2.0", sorted(tp_leaves)

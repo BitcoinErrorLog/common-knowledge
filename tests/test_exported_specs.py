@@ -38,6 +38,26 @@ def test_all_exported_specs_exist_with_spdx_headers_ol15_and_reconciled_constant
     assert "298,119,168 B" in harnesses and "596,238,336 B" in harnesses
     assert SPDX_HTML_HEADER in notices and "Copyright" in notices and "<year>" not in notices
 
+    # Internal review notes must never be shipped in the public repository.
+    removed_spec = REPO_ROOT / "docs/spec/ck-nexus-proposal-review.md"
+    assert not removed_spec.exists() and not removed_spec.is_symlink()
+    assert "docs/spec/ck-nexus-proposal-review.md" not in EXPORTED_DOCS
+
+    spec_index = REPO_ROOT / "docs/spec/README.md"
+    assert spec_index.is_file() and not spec_index.is_symlink()
+    index_txt = spec_index.read_text(encoding="utf-8")
+    assert SPDX_HTML_HEADER in index_txt.splitlines()[:10]
+    for public_spec in (
+        "common-knowledge-v1.md",
+        "common-knowledge-v1.1.md",
+        "common-knowledge-runtime-p2p.md",
+        "core-wire-profile-v1.md",
+        "phase-0-harnesses.md",
+        "pubky-pkarr-architecture-grounding.md",
+    ):
+        assert f"({public_spec})" in index_txt
+        assert (REPO_ROOT / "docs/spec" / public_spec).is_file()
+
 
 def test_exported_specs_pass_links_formatting_and_optional_store_sync() -> None:
     assert verify_exported_repo(REPO_ROOT) == []

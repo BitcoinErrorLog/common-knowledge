@@ -13,7 +13,7 @@ from ck_core.crypto import CryptoContractError, record_canonical_blake3 as _b3, 
 from ck_core.jcs import JsonContractError, canonicalize_jcs as _cjcs, loads_strict_ijson as _lj
 from ck_core.key_lifecycle import KeyAuthorityGraph, KeyLifecycleError, build_key_authority_graph as _bgraph, verify_dataset_role_profile as _vrole, verify_key_delegation_record as _vdel, verify_key_rotation_record as _vrot
 from ck_core.paths import PathContractError, compute_bundle_merkle_blake3 as _merkle, compute_dataset_id as _dsid, compute_dataset_urn as _dsurn, validate_relative_path as _vrel
-from ck_core.spdx import SpdxError, evaluate_spdx as _espdx, evaluate_spdx_with_leaves as _elvs
+from ck_core.spdx import SpdxError, evaluate_spdx_no_denied_leaves as _espdx_strict
 from ck_core.validators import ArtifactValidationError, reject_banned_magic_and_polyglots as _rmagic, validate_gguf_bytes as _vgguf, validate_safetensors_bytes as _vst, validate_tok16_bytes as _vtok
 DEFAULT_MAX_VERIFY_BYTES, DEFAULT_MAX_BUNDLE_BYTES, _SVP, _SVE, _SVD, _SVC, _SVK, _SVA, _SVR, _SVF, _SVKR, _SVKD = (128 * 1024 * 1024, 16 * 1024 * 1024, *(f"common-knowledge.{x}" for x in ("project.v1", "experiment.v1", "dataset.v1", "checkpoint.v1", "contribution.v1", "attestation.v1", "release.v1", "fork.v1", "key-rotation.v1.1", "key-delegation.v1.1")))
 _MSV, _TGS, _ATTR, _SYS, _PF, _PK, _TRAINED = frozenset({_SVD, _SVC, _SVR}), (_SVC, _SVR), frozenset({"CC-BY-3.0", "CC-BY-4.0", "ODC-By-1.0"}), frozenset({Path("/tmp"), Path("/var"), Path("/etc")}), frozenset({"records_bundle.jsonl", "proof_pack_manifest.json"}), frozenset({"schema_version", "record_count", "records_bundle_sha256", "records_bundle_blake3", "verification_order", "target_records", "artifact_digests", "key_lifecycle_summary"}), frozenset({"base_model", "fine_tuned_model", "lora_adapter", "quantized_gguf"})
@@ -25,10 +25,10 @@ class VerifyRuntimeError(OSError): pass
 def _req(c: bool, m: str) -> None:
     if not c: raise VerifyValidationError(m)
 def _dbw(lic: str, pd: str | None = None) -> None:
-    try: _espdx(lic, category="dataset_and_base_weights", public_domain_provenance=pd)
+    try: _espdx_strict(lic, category="dataset_and_base_weights", public_domain_provenance=pd)
     except SpdxError:
         if pd is not None: raise
-        _espdx(lic, category="dataset_and_base_weights", public_domain_provenance="us_gov_work")
+        _espdx_strict(lic, category="dataset_and_base_weights", public_domain_provenance="us_gov_work")
 def _osc(l: str, fn: Any, *a: Any, **kw: Any) -> Any:
     try: return fn(*a, **kw)
     except OSError as e: raise _oserr(e, l) from e
@@ -101,16 +101,16 @@ def validate_record_spdx_any(r: Mapping[str, Any]) -> None:
     sv = r.get("schema_version")
     try:
         if sv in {_SVKR, _SVKD, _SVA}: return
-        if sv == _SVP: pol = r["license_policy"]; _espdx(r["code_repository"]["first_party_license_spdx"], category="first_party"); _espdx(pol["first_party_code_and_weights_spdx"], category="first_party"); [_espdx(x, category="third_party_code") for x in pol["third_party_code_spdx"]]; [_dbw(x) for x in pol["dataset_and_base_weights_spdx"]]
-        elif sv == _SVE: _espdx(r["license_spdx"], category="first_party"); _espdx(r["code_pin"]["first_party_license_spdx"], category="first_party"); _dbw(r["model_architecture"]["base_model_license_spdx"])
+        if sv == _SVP: pol = r["license_policy"]; _espdx_strict(r["code_repository"]["first_party_license_spdx"], category="first_party"); _espdx_strict(pol["first_party_code_and_weights_spdx"], category="first_party"); [_espdx_strict(x, category="third_party_code") for x in pol["third_party_code_spdx"]]; [_dbw(x) for x in pol["dataset_and_base_weights_spdx"]]
+        elif sv == _SVE: _espdx_strict(r["license_spdx"], category="first_party"); _espdx_strict(r["code_pin"]["first_party_license_spdx"], category="first_party"); _dbw(r["model_architecture"]["base_model_license_spdx"])
         elif sv == _SVD:
             _dbw(r["aggregate_license_spdx"]); _dbw(r["tokenizer"]["license_spdx"])
             for sh in r["shards"]:
                 pv = sh["provenance"]; pd, ex, lvs = pv.get("public_domain_provenance"), pv.get("license_expression"), pv.get("license_spdx_leaves")
-                if ex is not None or lvs is not None: _req(isinstance(ex, str) and isinstance(lvs, list) and lvs == sorted(set(lvs)) and pv["license_spdx"] in lvs and ex == " AND ".join(lvs), "bad conjunctive shard"); _, ps = _elvs(ex, category="dataset_and_base_weights", public_domain_provenance=pd); _req(ps == frozenset(lvs) and (not (ps & _ATTR) or (isinstance(pv.get("attribution_file_path"), str) and isinstance(pv.get("copyright_notice"), str))) and (not (ps & _PD) or pd is not None), "bad shard notice")
-                else: _espdx(pv["license_spdx"], category="dataset_and_base_weights", public_domain_provenance=pd)
-        elif sv in _TGS: _espdx(r["license_spdx"], category="first_party"); [_dbw(e["license_spdx"]) for e in r["files" if sv == _SVC else "artifacts"]]
-        elif sv in {_SVK, _SVF}: _espdx(r["license_spdx"], category="first_party")
+                if ex is not None or lvs is not None: _req(isinstance(ex, str) and isinstance(lvs, list) and lvs == sorted(set(lvs)) and pv["license_spdx"] in lvs and ex == " AND ".join(lvs), "bad conjunctive shard"); _, ps = _espdx_strict(ex, category="dataset_and_base_weights", public_domain_provenance=pd); _req(ps == frozenset(lvs) and (not (ps & _ATTR) or (isinstance(pv.get("attribution_file_path"), str) and isinstance(pv.get("copyright_notice"), str))) and (not (ps & _PD) or pd is not None), "bad shard notice")
+                else: _espdx_strict(pv["license_spdx"], category="dataset_and_base_weights", public_domain_provenance=pd)
+        elif sv in _TGS: _espdx_strict(r["license_spdx"], category="first_party"); [_dbw(e["license_spdx"]) for e in r["files" if sv == _SVC else "artifacts"]]
+        elif sv in {_SVK, _SVF}: _espdx_strict(r["license_spdx"], category="first_party")
         else: raise VerifyValidationError(f"unsupported schema {sv!r}")
     except (SpdxError, KeyError, TypeError) as e: raise VerifyValidationError(f"OL9 SPDX: {e}") from e
 def verify_single_record_object(record: Mapping[str, Any], *, expected_pubkey: str | None = None, expected_storage_path: str | None = None, now_unix_us: int | None = None, authority_graph: KeyAuthorityGraph | None = None, schemas_root: Path | None = None) -> dict[str, Any]:

@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
-import base64, hashlib, json, os, re, shutil, struct, subprocess, zipfile
+import base64, hashlib, importlib.metadata as importlib_metadata, json, os, re, shutil, struct, subprocess, zipfile
 from pathlib import Path
 
 import pytest
 
+import ci.check_purity as check_purity_mod
 from ci.binary_scan import parse_macho_dependencies, parse_pe_dependencies, scan_binary_artifact
 from ci.check_purity import (
     check_banned_artifact_files, check_lockfiles_and_node, check_ring1_headers,
@@ -17,9 +18,40 @@ from ci.check_purity import (
 )
 from ck_core.cli import main as ck_cli_main
 from ck_core.constants import DATASET_AND_BASE_WEIGHTS_SPDX, PUBLIC_DOMAIN_PROVENANCE, THIRD_PARTY_CODE_SPDX
-from ck_core.spdx import SpdxError, canonicalize_pep503, evaluate_spdx
+from ck_core.spdx import SpdxError, canonicalize_pep503, evaluate_spdx, evaluate_spdx_no_denied_leaves, resolve_python_dist_spdx
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _is_ci_strict() -> bool:
+    return os.environ.get("CK_CI_STRICT", "").strip().lower() in {"1", "true", "yes"}
+
+
+def _require_node_or_skip() -> str:
+    if (node_bin := shutil.which("node")) is not None:
+        return node_bin
+    msg = "'node' binary not found on PATH; install Node 22+ to run Node check-spdx.mjs parity (set CK_CI_STRICT=1 to fail closed)"
+    if _is_ci_strict():
+        pytest.fail(msg)
+    pytest.skip(msg)
+
+
+def _make_simulated_pep639_dist(root: Path, name: str, version: str, license_expr: str) -> importlib_metadata.PathDistribution:
+    pkg_dir = root / name.replace("-", "_")
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    init_file = pkg_dir / "__init__.py"
+    init_file.write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    dist_info = root / f"{name.replace('-', '_')}-{version}.dist-info"
+    dist_info.mkdir(parents=True, exist_ok=True)
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.4\nName: {name}\nVersion: {version}\nLicense-Expression: {license_expr}\n",
+        encoding="utf-8",
+    )
+    (dist_info / "RECORD").write_text(
+        f"{name.replace('-', '_')}/__init__.py,,\n{dist_info.name}/METADATA,,\n{dist_info.name}/RECORD,,\n",
+        encoding="utf-8",
+    )
+    return importlib_metadata.PathDistribution(dist_info)
 
 
 def _synth_macho64(dylib_path: bytes, fat: bool = False) -> bytes:
@@ -43,30 +75,145 @@ def _synth_pe64(dll_name: bytes, extra_utf16: bytes = b"") -> bytes:
 
 
 def test_a8_selected_branch_spdx_provenance_and_cli_parity() -> None:
-    ds, tp = "dataset_and_base_weights", "third_party_code"
-    assert (len(THIRD_PARTY_CODE_SPDX), len(DATASET_AND_BASE_WEIGHTS_SPDX), len(PUBLIC_DOMAIN_PROVENANCE)) == (12, 12, 4)
+    ds, tp, fp = "dataset_and_base_weights", "third_party_code", "first_party"
+    assert (len(THIRD_PARTY_CODE_SPDX), len(DATASET_AND_BASE_WEIGHTS_SPDX), len(PUBLIC_DOMAIN_PROVENANCE)) == (16, 12, 4)
+    assert {"CC0-1.0", "Unlicense", "MIT-0", "BSD-1-Clause"}.issubset(set(THIRD_PARTY_CODE_SPDX))
     for expr, cat, prov, exp in (
         ("MIT OR CC0-1.0", ds, None, "MIT"), ("CC0-1.0 OR MIT", ds, None, "MIT"),
         ("(CC0-1.0 OR Apache-2.0) AND MIT", ds, None, "(Apache-2.0 AND MIT)"),
         ("GPL-3.0-only OR CC0-1.0", ds, "cc0_dedication", "CC0-1.0"),
         ("Apache-2.0 WITH LLVM-exception", tp, None, "Apache-2.0 WITH LLVM-exception"), ("BSL-1.0", tp, None, "BSL-1.0"),
+        ("CC0-1.0", tp, None, "CC0-1.0"), ("Unlicense", tp, None, "Unlicense"),
+        ("MIT-0", tp, None, "MIT-0"), ("BSD-1-Clause", tp, None, "BSD-1-Clause"),
+        ("BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0", tp, None, "((((BSD-3-Clause AND 0BSD) AND MIT) AND Zlib) AND CC0-1.0)"),
     ):
         assert evaluate_spdx(expr, cat, prov) == exp
+    assert evaluate_spdx_no_denied_leaves("BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0", tp)[1] == frozenset({"BSD-3-Clause", "0BSD", "MIT", "Zlib", "CC0-1.0"})
+    assert evaluate_spdx_no_denied_leaves("CC0-1.0 OR MIT-0 OR Apache-2.0", tp)[1] == frozenset({"CC0-1.0", "MIT-0", "Apache-2.0"})
+    assert evaluate_spdx_no_denied_leaves("MIT OR Apache-2.0 OR BSD-1-Clause", tp)[1] == frozenset({"MIT", "Apache-2.0", "BSD-1-Clause"})
+    assert evaluate_spdx_no_denied_leaves("CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception", tp)[1] == frozenset({"CC0-1.0", "Apache-2.0"})
+    for bad_nd, bad_cat in (
+        ("MPL-2.0", tp), ("BSD-3-Clause OR MPL-2.0", tp), ("BSD-3-Clause AND MPL-2.0", tp),
+        ("MIT OR GPL-3.0-only", tp), ("MIT OR MPL-2.0", tp), ("MIT OR CC-BY-4.0", tp),
+        ("MIT OR DocumentRef-Evil", tp), ("MIT OR Apache-2.0+", tp),
+        ("MIT OR Apache-2.0 WITH LicenseRef-Evil", tp), ("MIT OR Apache-2.0 WITH GPL-3.0-only", tp),
+        ("MIT OR CC0-1.0 WITH LLVM-exception", tp), ("CC0-1.0 OR AGPL-3.0-only", tp),
+        ("CC0-1.0 OR Apache-2.0", fp), ("Unlicense OR Apache-2.0", fp),
+        ("Apache-2.0 OR Apache-2.0 WITH LicenseRef-Evil", fp), ("Apache-2.0 WITH LLVM-exception", fp),
+        ("MIT OR GPL-3.0-only", ds), ("MIT OR MPL-2.0", ds),
+        ("MIT OR Apache-2.0 WITH LicenseRef-Evil", ds), ("CC0-1.0 OR AGPL-3.0-only", ds),
+    ):
+        with pytest.raises(SpdxError):
+            evaluate_spdx_no_denied_leaves(bad_nd, bad_cat)
+    # SBOM validator rejects disallowed OR leaves in both metadata.component (Ring 1) and components[] (Ring 2A).
+    for meta_lic, comp_lic in (
+        ("CC0-1.0 OR Apache-2.0", "MIT"),
+        ("Unlicense OR Apache-2.0", "MIT"),
+        ("Apache-2.0 OR Apache-2.0 WITH LicenseRef-Evil", "MIT"),
+        ("Apache-2.0 WITH LLVM-exception", "MIT"),
+        ("Apache-2.0", "MIT OR GPL-3.0-only"),
+        ("Apache-2.0", "MIT OR MPL-2.0"),
+        ("Apache-2.0", "MIT OR CC-BY-4.0"),
+        ("Apache-2.0", "MIT OR DocumentRef-Evil"),
+        ("Apache-2.0", "MIT OR Apache-2.0+"),
+        ("Apache-2.0", "MIT OR Apache-2.0 WITH LicenseRef-Evil"),
+        ("Apache-2.0", "CC0-1.0 OR AGPL-3.0-only"),
+    ):
+        bad_sbom = {
+            "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+            "serialNumber": "urn:uuid:11111111-2222-4333-8444-555555555555",
+            "metadata": {"component": {"type": "application", "name": "ck", "version": "0.1.0", "licenses": [{"expression": meta_lic}]}},
+            "components": [{"type": "library", "name": "dep", "version": "1.0.0", "purl": "pkg:cargo/dep@1.0.0", "licenses": [{"expression": comp_lic}], "hashes": [{"alg": "SHA-256", "content": "a" * 64}]}],
+        }
+        assert validate_cyclonedx_sbom(bad_sbom), f"SBOM must reject meta={meta_lic!r} comp={comp_lic!r}"
     for bad in (
         ("GPL-3.0-only OR CC0-1.0", ds, None), ("CC0-1.0 AND MIT", ds, None), ("CC0-1.0", ds, "pdm_1_0"),
         ("PDM-1.0", ds, "cc0_dedication"), ("Apache-2.0", ds, "cc0_dedication"), ("CC0-1.0", tp, "cc0_dedication"),
         ("CC0-1.0 WITH LLVM-exception", ds, "cc0_dedication"), ("MIT\u00a0OR\u00a0GPL-3.0-only", tp, None),
         ("(" * 33 + "MIT" + ")" * 33, tp, None), ("BUSL-1.1", tp, None), ("MPL-2.0", tp, None),
+        ("BSD-3-Clause AND MPL-2.0", tp, None),
     ):
         with pytest.raises(SpdxError):
             evaluate_spdx(*bad)
     assert validate_dataset_record_licenses(["CC0-1.0", "Apache-2.0"], "cc0_dedication") == []
     assert validate_dataset_record_licenses(["Apache-2.0"], "cc0_dedication")
+    assert ck_cli_main(["spdx-check", "CC0-1.0", "--category", tp]) == 0
+    assert ck_cli_main(["spdx-check", "Unlicense", "--category", tp]) == 0
     assert ck_cli_main(["spdx-check", "CC0-1.0", "--category", ds]) == 2
     assert ck_cli_main(["spdx-check", "CC0-1.0", "--category", ds, "--provenance", "cc0_dedication"]) == 0
-    if shutil.which("cargo"):
-        assert subprocess.run(["cargo", "run", "-q", "--locked", "--", "spdx-check", "CC0-1.0", "--category", ds], cwd=REPO_ROOT, capture_output=True).returncode != 0
-        assert subprocess.run(["cargo", "run", "-q", "--locked", "--", "spdx-check", "CC0-1.0", "--category", ds, "--provenance", "cc0_dedication"], cwd=REPO_ROOT, capture_output=True).returncode == 0
+
+
+def test_a8_rust_ck_core_spdx_cli_parity() -> None:
+    ds, tp = "dataset_and_base_weights", "third_party_code"
+    tdir = Path(os.environ.get("CARGO_TARGET_DIR", str(REPO_ROOT / "target")))
+    ck_core_bin = next((c for sub in ("debug", "release") if (c := tdir / sub / "ck-core").is_file()), None)
+    if ck_core_bin is not None:
+        base_cmd = [str(ck_core_bin)]
+    elif _is_ci_strict():
+        if shutil.which("cargo") is None:
+            pytest.fail("CK_CI_STRICT=1 set but neither built ck-core binary nor 'cargo' is available")
+        base_cmd = ["cargo", "run", "-q", "--locked", "--"]
+    else:
+        pytest.skip(f"Rust binary 'ck-core' not built under {tdir}; run 'cargo build --workspace --locked' (set CK_CI_STRICT=1 to fail closed)")
+    assert subprocess.run([*base_cmd, "spdx-check", "CC0-1.0", "--category", tp], cwd=REPO_ROOT, capture_output=True).returncode == 0
+    assert subprocess.run([*base_cmd, "spdx-check", "Unlicense", "--category", tp], cwd=REPO_ROOT, capture_output=True).returncode == 0
+    assert subprocess.run([*base_cmd, "spdx-check", "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0", "--category", tp], cwd=REPO_ROOT, capture_output=True).returncode == 0
+    assert subprocess.run([*base_cmd, "spdx-check", "MPL-2.0", "--category", tp], cwd=REPO_ROOT, capture_output=True).returncode != 0
+    assert subprocess.run([*base_cmd, "spdx-check", "CC0-1.0", "--category", ds], cwd=REPO_ROOT, capture_output=True).returncode != 0
+    assert subprocess.run([*base_cmd, "spdx-check", "CC0-1.0", "--category", ds, "--provenance", "cc0_dedication"], cwd=REPO_ROOT, capture_output=True).returncode == 0
+
+
+def test_numpy_2_6_pep639_cc0_passes_purity_and_checkpoint_sbom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulated numpy 2.6 PEP 639 Metadata-Version 2.4 with CC0-1.0 passes purity and checkpoint SBOM; MPL-2.0 fails closed."""
+    from ck_diloco import checkpoint as ckpt_mod
+
+    np_expr = "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+    sim_numpy = _make_simulated_pep639_dist(tmp_path / "site_ok", "numpy", "2.6.0", np_expr)
+    assert resolve_python_dist_spdx(sim_numpy, "numpy") == np_expr
+
+    mini_repo = tmp_path / "mini_repo"
+    mini_repo.mkdir()
+    (mini_repo / "pyproject.toml").write_text('[project]\nname = "ck-demo"\nversion = "0.1.0"\nlicense = "Apache-2.0"\ndependencies = ["numpy>=2.6.0"]\n', encoding="utf-8")
+    real_dist_fn = importlib_metadata.distribution
+    monkeypatch.setattr(
+        check_purity_mod.importlib_metadata,
+        "distribution",
+        lambda name: sim_numpy if canonicalize_pep503(name) == "numpy" else real_dist_fn(name),
+    )
+    comps, errs, _ = check_purity_mod._collect_python_components(mini_repo, {}, static_only=False)
+    assert errs == [] and len(comps) == 1
+    assert comps[0]["name"] == "numpy" and comps[0]["version"] == "2.6.0"
+    assert comps[0]["licenses"] == [{"expression": np_expr}]
+    assert validate_cyclonedx_sbom(generate_cyclonedx_sbom(comps)) == []
+
+    monkeypatch.setattr(
+        ckpt_mod.importlib_metadata,
+        "distribution",
+        lambda name: sim_numpy if canonicalize_pep503(name) == "numpy" else real_dist_fn(name),
+    )
+    sbom_bytes = ckpt_mod._default_cyclonedx_sbom()
+    fp_spdx, tp_leaves = ckpt_mod.validate_cyclonedx_sbom_bytes(sbom_bytes)
+    assert fp_spdx == "Apache-2.0"
+    assert {"BSD-3-Clause", "0BSD", "MIT", "Zlib", "CC0-1.0"}.issubset(set(tp_leaves))
+
+    for bad_idx, bad_expr in enumerate(("MPL-2.0", "BSD-3-Clause OR MPL-2.0")):
+        bad_numpy = _make_simulated_pep639_dist(tmp_path / f"site_bad_{bad_idx}", "numpy", "2.6.0", bad_expr)
+        with pytest.raises(SpdxError):
+            resolve_python_dist_spdx(bad_numpy, "numpy")
+        monkeypatch.setattr(
+            check_purity_mod.importlib_metadata,
+            "distribution",
+            lambda name, _d=bad_numpy: _d if canonicalize_pep503(name) == "numpy" else real_dist_fn(name),
+        )
+        _, bad_errs, _ = check_purity_mod._collect_python_components(mini_repo, {}, static_only=False)
+        assert bad_errs, f"purity must reject {bad_expr}"
+        monkeypatch.setattr(
+            ckpt_mod.importlib_metadata,
+            "distribution",
+            lambda name, _d=bad_numpy: _d if canonicalize_pep503(name) == "numpy" else real_dist_fn(name),
+        )
+        with pytest.raises(ckpt_mod.CheckpointError):
+            ckpt_mod._default_cyclonedx_sbom()
 
 
 def test_a1_a2_python_ast_bypasses_blocked() -> None:
@@ -301,8 +448,7 @@ def test_pnpm_adversarial_yaml_probes_fail_closed_in_python_and_node(tmp_path: P
 
     _, py_errs = check_lockfiles_and_node(tmp_path, {}, static_only=False)
     assert py_errs, f"Python check_purity bypassed on {probe_name}"
-    node_bin = shutil.which("node")
-    assert node_bin is not None
+    node_bin = _require_node_or_skip()
     env = {**os.environ, "CK_SPDX_REPO_ROOT": str(tmp_path), "CK_SPDX_SITE_ROOT": str(site_dir)}
     proc = subprocess.run([node_bin, str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode != 0, f"Node check-spdx.mjs bypassed on {probe_name}"
@@ -356,8 +502,9 @@ def test_pnpm_v9_scoped_purl_virtual_store_and_optional_cross_os(tmp_path: Path)
     otxt = "\n".join(opt_fail)
     for needle in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/same-host", "@scope/uncovered", "@scope/no-sri", "@scope/bad-hash", "@scope/gpl-aix"):
         assert needle in otxt
+    node_bin = _require_node_or_skip()
     env = {**os.environ, "CK_SPDX_REPO_ROOT": str(tmp_path), "CK_SPDX_SITE_ROOT": str(site_dir)}
-    proc = subprocess.run([shutil.which("node"), str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run([node_bin, str(REPO_ROOT / "apps/site/scripts/check-spdx.mjs")], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode != 0 and all(n in proc.stderr for n in ("nvidia-cublas-cu12", "@scope/non-opt", "@scope/same-host", "@scope/uncovered", "@scope/bad-hash", "@scope/gpl-aix"))
 
 
@@ -366,7 +513,20 @@ def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:
     uses = re.findall(r"uses:\s*(\S+)", ci_txt)
     assert uses and all(re.search(r"@[0-9a-f]{40}$", u) for u in uses)
     assert "persist-credentials: false" in ci_txt and "--require-hashes" in ci_txt and "cargo fmt --all -- --check" in ci_txt
+    assert 'CK_CI_STRICT: "1"' in ci_txt
     assert check_runtime_loaded_modules() == []
+
+    ok_static, errors_static, _ = run_purity_gate(REPO_ROOT, static_only=True)
+    assert ok_static, f"Repository failed static OL9 purity gate: {errors_static}"
+
+    strict = _is_ci_strict()
+    has_pnpm = (REPO_ROOT / "node_modules" / ".pnpm").is_dir()
+    has_cargo = shutil.which("cargo") is not None
+    if not strict and (not has_pnpm or not has_cargo):
+        pytest.skip(
+            f"Installed workspace artifacts missing (node_modules/.pnpm={has_pnpm}, cargo={has_cargo}); "
+            "run 'pnpm install --frozen-lockfile' and ensure cargo is on PATH (set CK_CI_STRICT=1 to fail closed)"
+        )
 
     sbom_path = tmp_path / "repo.cdx.json"
     ok, errors, sbom = run_purity_gate(REPO_ROOT, scan_binaries=True, emit_sbom=sbom_path)
@@ -411,3 +571,122 @@ def test_check_manifest_placeholder_locators_rejects_new_manifests_and_exempts_h
         encoding="utf-8",
     )
     assert check_manifest_placeholder_locators(tmp_path) == []
+
+
+def test_cyclonedx_shared_validator_adversarial_matrix() -> None:
+    """Verify full CycloneDX 1.6 adversarial parity across check_purity and checkpoint SBOM validators."""
+    import copy
+    from ck_core.spdx import validate_cyclonedx_license_entries
+    from ck_diloco.checkpoint import CheckpointError, validate_cyclonedx_sbom_bytes
+
+    base: dict[str, Any] = {
+        "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "serialNumber": "urn:uuid:11111111-2222-4333-8444-555555555555",
+        "metadata": {"component": {"type": "application", "name": "ck", "version": "0.1.0", "licenses": [{"expression": "Apache-2.0"}]}},
+        "components": [{"type": "library", "name": "dep", "version": "1.0.0", "purl": "pkg:cargo/dep@1.0.0", "licenses": [{"expression": "MIT"}], "hashes": [{"alg": "SHA-256", "content": "a" * 64}]}],
+    }
+
+    def _assert_both(doc: dict[str, Any], expect_ok: bool, label: str) -> None:
+        raw = json.dumps(doc).encode("utf-8")
+        purity_ok = validate_cyclonedx_sbom(doc) == []
+        try:
+            validate_cyclonedx_sbom_bytes(raw)
+            ckpt_ok = True
+        except CheckpointError:
+            ckpt_ok = False
+        assert purity_ok is expect_ok, f"check_purity mismatch for {label}"
+        assert ckpt_ok is expect_ok, f"checkpoint mismatch for {label}"
+
+    # Positive matrix (including metadata.licenses Apache-2.0, license.id, MIT-0/BSD-1-Clause, nested metadata.component.components, and published proofs)
+    _assert_both(base, True, "base")
+    ok_ml = copy.deepcopy(base); ok_ml["metadata"]["licenses"] = [{"expression": "Apache-2.0"}]
+    _assert_both(ok_ml, True, "metadata.licenses Apache-2.0")
+    ok_id = copy.deepcopy(base); ok_id["components"][0]["licenses"] = [{"license": {"id": "MIT"}}]
+    _assert_both(ok_id, True, "component license.id MIT")
+    ok_opt_a = copy.deepcopy(base); ok_opt_a["components"][0]["licenses"] = [{"expression": "MIT-0 OR BSD-1-Clause"}]
+    _assert_both(ok_opt_a, True, "component MIT-0 OR BSD-1-Clause")
+    ok_nested_meta = copy.deepcopy(base); ok_nested_meta["metadata"]["component"]["components"] = [copy.deepcopy(base["components"][0])]
+    _assert_both(ok_nested_meta, True, "metadata.component nested MIT")
+    ok_purl_qs = copy.deepcopy(base); ok_purl_qs["components"][0]["purl"] = "pkg:pypi/dep@1.0.0?arch=amd64#sub/mod"
+    _assert_both(ok_purl_qs, True, "benign purl with qualifiers and subpath")
+    ok_scoped_npm = copy.deepcopy(base); ok_scoped_npm["components"][0]["purl"] = "pkg:npm/%40types/node@20.0.0"
+    _assert_both(ok_scoped_npm, True, "benign scoped npm purl")
+    assert validate_cyclonedx_license_entries([{"license": {"id": "MIT"}}], category="third_party_code") == (["MIT"], {"MIT"})
+    for proof_rel in ("proofs/exp1-150m-wan/cyclonedx-sbom.json", "proofs/exp2-qwen3-coding-loop/sbom.cdx.json"):
+        raw = (REPO_ROOT / proof_rel).read_bytes()
+        assert validate_cyclonedx_sbom(json.loads(raw)) == []
+        assert validate_cyclonedx_sbom_bytes(raw)[0] == "Apache-2.0"
+
+    # Negative matrix: top-level metadata.licenses
+    for bad_ml in (
+        [{"expression": "GPL-3.0-only"}],
+        [{"expression": "CC0-1.0 OR Apache-2.0"}],
+        [{"expression": "Apache-2.0 WITH LLVM-exception"}],
+        [{"license": {"id": "MIT"}}],
+        [{"license": {"name": "Proprietary"}}],
+        [], None, {}, "Apache-2.0",
+    ):
+        d = copy.deepcopy(base); d["metadata"]["licenses"] = bad_ml
+        _assert_both(d, False, f"metadata.licenses={bad_ml!r}")
+
+    # Negative matrix: dual-key expression+license and license.id+license.name smuggling
+    for label, mutator in (
+        ("comp dual expr+lic", lambda d: d["components"][0].__setitem__("licenses", [{"expression": "MIT", "license": {"id": "GPL-3.0-only"}}])),
+        ("meta.comp dual expr+lic", lambda d: d["metadata"]["component"].__setitem__("licenses", [{"expression": "Apache-2.0", "license": {"id": "GPL-3.0-only"}}])),
+        ("meta.lics dual expr+lic", lambda d: d["metadata"].__setitem__("licenses", [{"expression": "Apache-2.0", "license": {"id": "GPL-3.0-only"}}])),
+        ("comp dual id+name", lambda d: d["components"][0].__setitem__("licenses", [{"license": {"id": "MIT", "name": "GPL-3.0-only"}}])),
+        ("meta.comp dual id+name", lambda d: d["metadata"]["component"].__setitem__("licenses", [{"license": {"id": "Apache-2.0", "name": "Apache"}}])),
+        ("missing metadata", lambda d: d.pop("metadata")),
+        ("null metadata", lambda d: d.__setitem__("metadata", None)),
+        ("missing metadata.component", lambda d: d["metadata"].pop("component")),
+        ("null metadata.component", lambda d: d["metadata"].__setitem__("component", None)),
+        ("nested comp GPL", lambda d: d["components"][0].__setitem__("components", [{**copy.deepcopy(base["components"][0]), "licenses": [{"expression": "GPL-3.0-only"}]}])),
+        ("nested comp nvidia", lambda d: d["components"][0].__setitem__("components", [{**copy.deepcopy(base["components"][0]), "name": "nvidia-cublas"}])),
+        ("meta.comp nested GPL", lambda d: d["metadata"]["component"].__setitem__("components", [{**copy.deepcopy(base["components"][0]), "licenses": [{"expression": "GPL-3.0-only"}]}])),
+        ("nested components null", lambda d: d["components"][0].__setitem__("components", None)),
+        ("top comp nvidia", lambda d: d["components"][0].__setitem__("name", "nvidia-cublas")),
+        ("top comp group com.nvidia", lambda d: d["components"][0].__setitem__("group", "com.nvidia")),
+        ("top comp group null", lambda d: d["components"][0].__setitem__("group", None)),
+        ("top comp purl oci/nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/nvidia/base@1.0")),
+        ("top comp purl colon nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:generic/foo:nvidia@1.0")),
+        ("top comp purl encoded qvac", lambda d: d["components"][0].__setitem__("purl", "pkg:npm/%40qvac/fabric@1.0.0")),
+        ("single-encoded purl nvidia-cublas", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/%6Evidia-cublas@1.0")),
+        ("single-encoded purl oci nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/%6e%76%69%64%69%61/base@1.0")),
+        ("double-encoded purl nvidia-cublas", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/%256Evidia-cublas@1.0")),
+        ("double-encoded purl cuda", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/%2563%2575%2564%2561@1.0")),
+        ("double-encoded purl oci nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/%256e%2576%2569%2564%2569%2561/base@1.0")),
+        ("triple-encoded purl oci nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/%25256E%252576%252569%252564%252569%252561/base@1.0")),
+        ("double-encoded name nvidia", lambda d: d["components"][0].__setitem__("name", "%256Evidia-cublas")),
+        ("double-encoded group com.nvidia", lambda d: d["components"][0].__setitem__("group", "%2563%256f%256d%252e%256e%2576%2569%2564%2569%2561")),
+        ("encoded delimiter purl", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/foo%2Fnvidia-cublas@1.0")),
+        ("double-encoded delimiter purl", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/foo%252Fnvidia-cublas@1.0")),
+        ("over-encoded 6x purl mit", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/%25252525256dit@1.0")),
+        ("over-encoded 6x name mit", lambda d: d["components"][0].__setitem__("name", "%25252525256dit")),
+        ("malformed percent purl truncated", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/foo%2@1.0")),
+        ("malformed percent purl non-hex", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/foo%GG@1.0")),
+        ("malformed percent purl bad utf8", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/foo%FF@1.0")),
+        ("malformed percent name", lambda d: d["components"][0].__setitem__("name", "foo%2")),
+        ("malformed percent group", lambda d: d["components"][0].__setitem__("group", "foo%GG")),
+        ("encoded NUL in purl", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/foo%00bar@1.0")),
+        ("raw NUL in name", lambda d: d["components"][0].__setitem__("name", "dep\x00")),
+        ("whitespace-padded nvidia-cublas", lambda d: d["components"][0].__setitem__("name", " nvidia-cublas ")),
+        ("whitespace-padded mkl", lambda d: d["components"][0].__setitem__("name", " mkl ")),
+        ("whitespace-padded tqdm", lambda d: d["components"][0].__setitem__("name", " tqdm ")),
+        ("whitespace-padded certifi", lambda d: d["components"][0].__setitem__("name", " certifi ")),
+        ("pep503 underscore nvidia_cublas", lambda d: d["components"][0].__setitem__("name", "nvidia_cublas")),
+        ("pep503 dot nvidia.cublas", lambda d: d["components"][0].__setitem__("name", "nvidia.cublas")),
+        ("pep503 dot cuda.runtime", lambda d: d["components"][0].__setitem__("name", "cuda.runtime")),
+        ("qualifier banned nvidia-cublas", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/helper@1.0?vendor=nvidia-cublas")),
+        ("qualifier double-encoded cuda", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/helper@1.0?extra=%2563%2575%2564%2561")),
+        ("subpath banned nvidia_cublas", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/helper@1.0#vendor/nvidia_cublas/lib")),
+    ):
+        d = copy.deepcopy(base)
+        mutator(d)
+        _assert_both(d, False, label)
+
+    # Depth > 32 fails closed without recursion blowup
+    deep = copy.deepcopy(base["components"][0])
+    for idx in range(34):
+        deep = {**copy.deepcopy(base["components"][0]), "name": f"lvl-{idx}", "components": [deep]}
+    d_deep = copy.deepcopy(base); d_deep["components"] = [deep]
+    _assert_both(d_deep, False, "depth > 32")

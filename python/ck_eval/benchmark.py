@@ -22,7 +22,7 @@ from ck_core.paths import (
     CROCKFORD_ALPHABET, PathContractError, build_attestation_path, build_release_path,
     compute_bep52_merkle, compute_bundle_merkle_blake3, day_bucket, validate_relative_path,
 )
-from ck_core.spdx import SpdxError, evaluate_spdx
+from ck_core.spdx import SpdxError, evaluate_spdx_no_denied_leaves, validate_cyclonedx_sbom_document
 from ck_eval.mcnemar import MIN_BOOTSTRAP_DRAWS, cluster_bootstrap_ci, exact_mcnemar_test
 from ck_eval.sandbox import SandboxSecurityError, derive_sandbox_receipt_outcome, open_regular_nofollow, verify_sandbox_receipt, write_regular_nofollow
 
@@ -40,8 +40,6 @@ PUBKY_REPO_FAMILIES: frozenset[str] = frozenset({
 })
 PRE_CUTOFF_PUBKY_REPOS: frozenset[str] = frozenset({"pubky/pubky-homeserver", "pubky/pubky-social-specs"})
 _ISO_DATE_RE, _HEX64_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z"), re.compile(r"\A[0-9a-f]{64}\Z")
-_UUID_URN_RE = re.compile(r"\Aurn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
-_PURL_RE = re.compile(r"\Apkg:[a-z][a-z0-9.+-]*/(?:[^/@?#]+/)?[^/@?#]+@[^?#\s]+\Z")
 _REQUIRED_DOC_ROLES: frozenset[str] = frozenset({"documentation_bundle", "retrieval_index", "eval_bundle", "sbom_cyclonedx", "license_text", "attribution_notice"})
 _POOL_SEAL_KEYS: frozenset[str] = frozenset({"schema_version", "suite_id", "pool_b_seal_blake3", "pool_c_seal_blake3", "frozen_at", "signer_pubkey", "sig"})
 _SIG_ENVELOPE_KEYS: frozenset[str] = frozenset({"alg", "signer", "canonicalization", "canonical_storage_path", "payload_blake3", "sig"})
@@ -143,7 +141,7 @@ def _validate_task_common(task: Mapping[str, Any], seen_ids: set[str], pool_name
     seen_ids.add(tid)
     if not isinstance(fam, str) or not fam.strip() or not isinstance(spdx, str) or not spdx.strip():
         raise SuiteManifestError(f"{pool_name} task {tid!r}: missing repo_family_id or license_spdx")
-    try: evaluate_spdx(spdx, category="third_party_code")
+    try: evaluate_spdx_no_denied_leaves(spdx, category="third_party_code")
     except SpdxError as exc: raise SuiteManifestError(f"{pool_name} task {tid!r}: OL9 license rejected ({exc})") from exc
     if require_oracle_sha and (not isinstance(task.get("oracle_manifest_sha256"), str) or not _HEX64_RE.match(task["oracle_manifest_sha256"]) or task["oracle_manifest_sha256"] == "0" * 64):
         raise SuiteManifestError(f"{pool_name} task {tid!r}: missing non-zero 64-hex oracle_manifest_sha256")
@@ -277,20 +275,18 @@ def _verify_arm_receipts(
 def _validate_real_sbom(raw: bytes) -> None:
     try: bom = loads_strict_ijson(raw)
     except Exception as exc: raise EvalGateError(f"invalid sbom_cyclonedx JSON: {exc}") from exc
-    if not isinstance(bom, dict) or bom.get("bomFormat") != "CycloneDX" or bom.get("specVersion") != "1.6" or not isinstance(bom.get("serialNumber"), str) or not _UUID_URN_RE.match(bom["serialNumber"]):
-        raise EvalGateError("sbom_cyclonedx requires CycloneDX 1.6 with urn:uuid serialNumber")
-    comps = bom.get("components")
-    if not isinstance(comps, list) or not comps: raise EvalGateError("sbom_cyclonedx requires non-empty components[]")
-    for c in comps:
-        if not isinstance(c, dict) or not isinstance(c.get("purl"), str) or not _PURL_RE.match(c["purl"]): raise EvalGateError("sbom component missing valid purl")
-        if not isinstance(c.get("hashes"), list) or not any(isinstance(h, dict) and h.get("alg") == "SHA-256" and _HEX64_RE.match(str(h.get("content", ""))) for h in c["hashes"]):
-            raise EvalGateError(f"sbom component {c.get('name')!r} missing SHA-256 hash")
-        if not isinstance(c.get("licenses"), list) or not c["licenses"]: raise EvalGateError("sbom component missing licenses")
-        for le in c["licenses"]:
-            expr = le.get("expression") if isinstance(le, dict) else None
-            if not isinstance(expr, str): raise EvalGateError("sbom license requires SPDX expression")
-            try: evaluate_spdx(expr, category="third_party_code")
-            except SpdxError as exc: raise EvalGateError(f"sbom license rejected under OL9: {exc}") from exc
+    errors, fp_leaves, tp_leaves = validate_cyclonedx_sbom_document(
+        bom,
+        category="third_party_code",
+        allow_empty_components=False,
+        require_serial_number=True,
+        require_sha256_hash=True,
+        reject_all_zero_hashes=True,
+    )
+    if errors:
+        raise EvalGateError(errors[0])
+    if fp_leaves != {"Apache-2.0"} or not tp_leaves:
+        raise EvalGateError("sbom_cyclonedx missing valid Ring 1 or Ring 2 SPDX licenses")
 
 
 def _hash_real_bundle_artifacts(bundle_dir: Path, artifact_specs: Sequence[Mapping[str, Any]], ledger_payload: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -302,7 +298,7 @@ def _hash_real_bundle_artifacts(bundle_dir: Path, artifact_specs: Sequence[Mappi
         role, rel, fmt, spdx = str(spec["role"]), str(spec["relative_path"]), str(spec["format"]), str(spec.get("license_spdx", ""))
         try: validate_relative_path(rel, safe_only=True)
         except PathContractError as exc: raise EvalGateError(f"unsafe bundle artifact relative_path {rel!r}: {exc}") from exc
-        try: evaluate_spdx(spdx, category="dataset_and_base_weights")
+        try: evaluate_spdx_no_denied_leaves(spdx, category="dataset_and_base_weights")
         except SpdxError as exc: raise EvalGateError(f"artifact {rel!r} license_spdx rejected under OL9: {exc}") from exc
         fpath = bundle_dir / rel
         if not fpath.resolve().is_relative_to(root_res): raise EvalGateError(f"artifact path escapes bundle_dir: {rel!r}")

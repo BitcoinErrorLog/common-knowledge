@@ -23,7 +23,7 @@ Every artifact in the repository and every published dataset or model release mu
 
 - **Ring 1 (First-party code, schemas and trained weights):** 100% `Apache-2.0` across all Rust, TypeScript and Python packages, with mandatory SPDX headers.
 - **Ring 2 (Consumed third-party code dependencies and open datasets):**
-  - *Third-party code dependencies:* Strictly limited to the 12-license allowlist (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `Unicode-3.0`, `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl`). Weak and strong copyleft (`MPL-2.0` / `MPL-*`, `GPL-*`, `LGPL-*`, `AGPL-*`, `SSPL-*`, `EPL-*`, `CDDL-*`), Business Source (`BUSL-*`), `CC-BY-NC-*`, and public-domain-only dedications (`CC0-1.0`, `Unlicense`) are excluded from third-party code dependencies by CI.
+  - *Third-party code dependencies:* Strictly limited to the 16-license allowlist (`Apache-2.0`, `MIT`, `MIT-0`, `BSD-1-Clause`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `0BSD`, `Zlib`, `Unicode-3.0`, `BSL-1.0`, `PostgreSQL`, `PSF-2.0`, `curl`, `CC0-1.0`, `Unlicense`). Weak and strong copyleft (`MPL-2.0` / `MPL-*`, `GPL-*`, `LGPL-*`, `AGPL-*`, `SSPL-*`, `EPL-*`, `CDDL-*`), Business Source (`BUSL-*`), and `CC-BY-NC-*` licenses are excluded from third-party code dependencies by CI.
   - *Open training/evaluation datasets and base weights:* Strictly limited to the 12-license allowlist (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `0BSD`, `Unlicense`, `CC0-1.0`, `PDM-1.0`, `CC-BY-3.0`, `CC-BY-4.0`, `ODC-By-1.0`, `CDLA-Permissive-2.0`), with attribution sidecars and verified public-domain provenance where required. Non-commercial (`CC-BY-NC-*`), ShareAlike (`CC-BY-SA-*`), no-derivatives (`CC-BY-ND-*`), proprietary datasets and restrictive model licenses are blocked before tokenization or publishing.
 - **Ring 3 (Out-of-tree optional hardware acceleration):** Optional vendor GPU drivers and plugins stay strictly out-of-tree behind `common-knowledge-accel-*` runtime boundaries and are never linked into core artifacts or recovery bundles.
 
@@ -79,7 +79,7 @@ Every command below runs out of the box on a fresh clone with zero pre-existing 
 # 1. Clone and install lightweight Python verification dependencies
 git clone https://github.com/BitcoinErrorLog/common-knowledge.git && cd common-knowledge
 python3 -m venv .venv && . .venv/bin/activate
-pip install pytest blake3 cryptography jsonschema numpy ijson
+pip install pytest blake3 cryptography jsonschema "numpy>=1.26.0,<2.4" ijson
 
 # 2. Verify signed Experiment 1 & Experiment 2 manifests via the CLI
 PYTHONPATH=python python3 -m ck_core.cli verify proofs/exp1-150m-wan/checkpoint_manifest.json
@@ -98,11 +98,14 @@ PYTHONPATH=python python3 -m ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --c
 
 ### Full Multi-Runtime Test Suite (Python, Rust, Node 22, Site)
 
+Build the pnpm workspace and Rust binaries first for complete cross-runtime coverage (running `PYTHONPATH=python pytest -q tests/` on a cold Python-only clone skips optional Rust/pnpm binary checks unless `CK_CI_STRICT=1` is set):
+
 ```bash
-PYTHONPATH=python pytest -q tests/
+pnpm install --frozen-lockfile
 cargo test --workspace --locked
+PYTHONPATH=python pytest -q tests/
 npm --prefix packages/ck-indexer test
-pnpm install --frozen-lockfile && npm --prefix apps/site run build
+npm --prefix apps/site run build
 ```
 
 ### Multi-GPU Training, P2P Parity Replay, and Pubky Publishing

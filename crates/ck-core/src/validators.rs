@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::jcs::{canonicalize_jcs, parse_strict_ijson, JsonValue};
 use crate::paths::validate_relative_path;
-use crate::spdx::{validate_spdx_expression, LicenseCategory};
+use crate::spdx::{evaluate_spdx_no_denied_leaves, LicenseCategory};
 use crate::SAFETENSORS_HEADER_HARD_CAP;
 
 pub const MAX_SOURCE_FILE_BYTES: usize = 1_048_576;
@@ -733,7 +733,7 @@ fn validate_gguf_stream<R: Read + Seek>(
         let GVal::Str(s) = lic else {
             return Err(verr("general.license not string"));
         };
-        validate_spdx_expression(s, LicenseCategory::DatasetAndBaseWeights)
+        evaluate_spdx_no_denied_leaves(s, LicenseCategory::DatasetAndBaseWeights)
             .map_err(|e| verr(e.message))?;
     }
     let align = match kv.get("general.alignment") {
@@ -928,28 +928,225 @@ pub fn validate_parquet_file(path: &Path) -> Result<(), ValidationError> {
 
 const MAX_CDX_DEPTH: usize = 32;
 const MAX_CDX_TOTAL_COMPONENTS: usize = 65_536;
+const MAX_PERCENT_DECODE_ROUNDS: usize = 4;
+
+const BANNED_RING3_EXACT: &[&str] = &[
+    "tqdm",
+    "certifi",
+    "pynvml",
+    "nvidia-ml-py",
+    "mkl",
+    "mkl-service",
+    "intel-openmp",
+    "forgather",
+    "mergekit",
+    "torf",
+    "mktorrent",
+    "crowdgpt",
+    "hypercore",
+    "hyperswarm",
+    "hyperdrive",
+    "hyperblobs",
+    "hyperbee",
+    "hyperdb",
+    "autobase",
+    "corestore",
+    "hyperdht",
+    "bare",
+    "pear",
+    "rocksdb-native",
+    "udx-native",
+    "sodium-native",
+    "zeroconf",
+    "anthropic",
+    "openai",
+    "nvidia",
+    "cuda",
+];
+
+const BANNED_RING3_PREFIXES: &[&str] = &[
+    "nvidia-",
+    "nvidia_",
+    "cupy-",
+    "@qvac/",
+    "qvac",
+    "intel-mkl",
+    "mkl-",
+    "cuda-",
+    "cuda_",
+    "cudnn",
+    "cublas",
+    "nccl",
+    "tensorrt",
+    "nvml",
+    "pynvml",
+    "cu11",
+    "cu12",
+    "triton-",
+    "com.nvidia",
+    "com-nvidia",
+];
+
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(char::is_control)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once_strict(s: &str) -> Result<String, ()> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(());
+            }
+            let hi = hex_nibble(bytes[i + 1]).ok_or(())?;
+            let lo = hex_nibble(bytes[i + 2]).ok_or(())?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn decode_percent_variants_strict(raw: &str) -> Result<Vec<String>, ()> {
+    if has_control_chars(raw) {
+        return Err(());
+    }
+    let mut variants = vec![raw.to_string()];
+    let mut cur = raw.to_string();
+    for _ in 0..MAX_PERCENT_DECODE_ROUNDS {
+        if !cur.contains('%') {
+            return Ok(variants);
+        }
+        let nxt = percent_decode_once_strict(&cur)?;
+        if has_control_chars(&nxt) {
+            return Err(());
+        }
+        if nxt == cur {
+            return Ok(variants);
+        }
+        variants.push(nxt.clone());
+        cur = nxt;
+    }
+    if cur.contains('%') {
+        return Err(());
+    }
+    Ok(variants)
+}
+
+fn collapse_pep503_runs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_sep = false;
+    for ch in s.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !prev_sep {
+                out.push('-');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch);
+            prev_sep = false;
+        }
+    }
+    out
+}
+
+fn canonicalize_pep503(name: &str) -> String {
+    let s = name.trim().to_lowercase();
+    if s.starts_with('@') {
+        if let Some((scope, pkg)) = s.split_once('/') {
+            return format!("{scope}/{}", collapse_pep503_runs(pkg));
+        }
+    }
+    collapse_pep503_runs(&s)
+}
+
+fn is_valid_cyclonedx_purl(purl: &str) -> bool {
+    if purl.is_empty() || has_control_chars(purl) || purl.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some(mut rest) = purl.strip_prefix("pkg:") else {
+        return false;
+    };
+    if let Some((before, subpath)) = rest.split_once('#') {
+        if subpath.is_empty() {
+            return false;
+        }
+        rest = before;
+    }
+    if let Some((before, qualifiers)) = rest.split_once('?') {
+        if qualifiers.is_empty() {
+            return false;
+        }
+        rest = before;
+    }
+    let Some((ptype, after_type)) = rest.split_once('/') else {
+        return false;
+    };
+    let mut ptype_bytes = ptype.bytes();
+    let Some(first) = ptype_bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase()
+        || !ptype_bytes.all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-')
+        })
+    {
+        return false;
+    }
+    let Some((path_part, version)) = after_type.split_once('@') else {
+        return false;
+    };
+    if path_part.is_empty() || version.is_empty() || path_part.split('/').any(str::is_empty) {
+        return false;
+    }
+    decode_percent_variants_strict(purl).is_ok()
+}
+
+fn matches_forbidden_token(raw: &str) -> bool {
+    let low = raw.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let norm = canonicalize_pep503(&low);
+    BANNED_RING3_EXACT.contains(&low.as_str())
+        || BANNED_RING3_EXACT.contains(&norm.as_str())
+        || BANNED_RING3_PREFIXES
+            .iter()
+            .any(|p| low.starts_with(p) || norm.starts_with(p))
+}
 
 fn is_forbidden_ring3_component(s: &str) -> bool {
-    let low = s.to_ascii_lowercase();
-    const EXACT_SEGMENTS: &[&str] = &["nvidia", "cuda", "pynvml"];
-    const PREFIXES: &[&str] = &[
-        "nvidia-",
-        "nvidia_",
-        "cuda-",
-        "cuda_",
-        "cudnn",
-        "cublas",
-        "nccl",
-        "tensorrt",
-        "nvml",
-        "pynvml",
-        "cu11",
-        "cu12",
-        "triton-",
-        "com.nvidia",
-    ];
-    low.split(['/', '@', '?', '#'])
-        .any(|seg| EXACT_SEGMENTS.contains(&seg) || PREFIXES.iter().any(|p| seg.starts_with(p)))
+    if s.trim().is_empty() {
+        return has_control_chars(s);
+    }
+    let Ok(variants) = decode_percent_variants_strict(s) else {
+        return true;
+    };
+    for variant in &variants {
+        if matches_forbidden_token(variant) {
+            return true;
+        }
+        for seg in variant.split(['/', '@', '?', '#', ':', '=', '&']) {
+            if !seg.is_empty() && matches_forbidden_token(seg) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn validate_cdx_license_entries(
@@ -969,13 +1166,17 @@ fn validate_cdx_license_entries(
             "CycloneDX license entry cannot specify both expression and license",
         )?;
         if let Some(expr) = entry.get("expression").and_then(JsonValue::as_str) {
-            validate_spdx_expression(expr, category).map_err(|e| verr(e.message))?;
+            evaluate_spdx_no_denied_leaves(expr, category).map_err(|e| verr(e.message))?;
         } else if let Some(lic) = entry.get("license").filter(|v| v.as_object().is_some()) {
+            ensure(
+                lic.get("name").is_none(),
+                "CycloneDX license object cannot specify license.name",
+            )?;
             let id = some_or(
                 lic.get("id").and_then(JsonValue::as_str),
                 "CycloneDX license entry requires SPDX license.id or expression",
             )?;
-            validate_spdx_expression(id, category).map_err(|e| verr(e.message))?;
+            evaluate_spdx_no_denied_leaves(id, category).map_err(|e| verr(e.message))?;
         } else {
             return Err(verr(
                 "CycloneDX license entry must specify SPDX expression or license.id",
@@ -987,6 +1188,8 @@ fn validate_cdx_license_entries(
 
 fn validate_cdx_component(
     comp: &JsonValue,
+    category: LicenseCategory,
+    child_category: LicenseCategory,
     depth: usize,
     total: &mut usize,
 ) -> Result<(), ValidationError> {
@@ -1003,14 +1206,23 @@ fn validate_cdx_component(
     let name = some_or(
         comp.get("name")
             .and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty()),
+            .filter(|s| !s.trim().is_empty()),
         "CycloneDX component missing non-empty name",
     )?;
     ensure(
         !is_forbidden_ring3_component(name),
         "CycloneDX component rejected by OL9 Ring 3 vendor ban",
     )?;
-    if let Some(group_val) = comp.get("group").filter(|v| !matches!(v, JsonValue::Null)) {
+    if let Some(ver_val) = comp.get("version") {
+        let ver = some_or(
+            ver_val
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && !has_control_chars(s)),
+            "CycloneDX component version must be non-empty string without control chars",
+        )?;
+        let _ = ver;
+    }
+    if let Some(group_val) = comp.get("group") {
         let group = some_or(
             group_val.as_str(),
             "CycloneDX component group must be string",
@@ -1020,8 +1232,12 @@ fn validate_cdx_component(
             "CycloneDX component group rejected by OL9 Ring 3 vendor ban",
         )?;
     }
-    if let Some(purl_val) = comp.get("purl").filter(|v| !matches!(v, JsonValue::Null)) {
+    if let Some(purl_val) = comp.get("purl") {
         let purl = some_or(purl_val.as_str(), "CycloneDX component purl must be string")?;
+        ensure(
+            is_valid_cyclonedx_purl(purl),
+            "CycloneDX component purl invalid or contains malformed percent-escape",
+        )?;
         ensure(
             !is_forbidden_ring3_component(purl),
             "CycloneDX component purl rejected by OL9 Ring 3 vendor ban",
@@ -1031,17 +1247,14 @@ fn validate_cdx_component(
         comp.get("licenses").and_then(JsonValue::as_array),
         "CycloneDX component missing licenses array",
     )?;
-    validate_cdx_license_entries(lics, LicenseCategory::ThirdPartyCode)?;
-    if let Some(children_val) = comp
-        .get("components")
-        .filter(|v| !matches!(v, JsonValue::Null))
-    {
+    validate_cdx_license_entries(lics, category)?;
+    if let Some(children_val) = comp.get("components") {
         let children = some_or(
             children_val.as_array(),
             "CycloneDX nested components must be array",
         )?;
         for child in children {
-            validate_cdx_component(child, depth + 1, total)?;
+            validate_cdx_component(child, child_category, child_category, depth + 1, total)?;
         }
     }
     Ok(())
@@ -1061,31 +1274,32 @@ pub fn validate_cyclonedx_sbom_json(val: &JsonValue) -> Result<(), ValidationErr
         "CycloneDX SBOM requires specVersion == '1.6'",
     )?;
     let mut total = 0usize;
-    if let Some(meta_val) = val
-        .get("metadata")
-        .filter(|v| !matches!(v, JsonValue::Null))
-    {
-        ensure(
-            meta_val.as_object().is_some(),
-            "CycloneDX metadata must be object",
+    let meta_val = some_or(
+        val.get("metadata"),
+        "CycloneDX SBOM requires metadata object",
+    )?;
+    ensure(
+        meta_val.as_object().is_some(),
+        "CycloneDX metadata must be object",
+    )?;
+    if let Some(meta_lics_val) = meta_val.get("licenses") {
+        let meta_lics = some_or(
+            meta_lics_val.as_array(),
+            "CycloneDX metadata.licenses must be array",
         )?;
-        if let Some(meta_lics_val) = meta_val
-            .get("licenses")
-            .filter(|v| !matches!(v, JsonValue::Null))
-        {
-            let meta_lics = some_or(
-                meta_lics_val.as_array(),
-                "CycloneDX metadata.licenses must be array",
-            )?;
-            validate_cdx_license_entries(meta_lics, LicenseCategory::ThirdPartyCode)?;
-        }
-        if let Some(meta_comp) = meta_val
-            .get("component")
-            .filter(|v| !matches!(v, JsonValue::Null))
-        {
-            validate_cdx_component(meta_comp, 0, &mut total)?;
-        }
+        validate_cdx_license_entries(meta_lics, LicenseCategory::FirstParty)?;
     }
+    let meta_comp = some_or(
+        meta_val.get("component"),
+        "CycloneDX SBOM requires metadata.component object",
+    )?;
+    validate_cdx_component(
+        meta_comp,
+        LicenseCategory::FirstParty,
+        LicenseCategory::ThirdPartyCode,
+        0,
+        &mut total,
+    )?;
     let components = some_or(
         val.get("components").and_then(JsonValue::as_array),
         "CycloneDX SBOM requires components array",
@@ -1095,7 +1309,13 @@ pub fn validate_cyclonedx_sbom_json(val: &JsonValue) -> Result<(), ValidationErr
         "CycloneDX SBOM components must contain 1..=65,536 entries",
     )?;
     for comp in components {
-        validate_cdx_component(comp, 0, &mut total)?;
+        validate_cdx_component(
+            comp,
+            LicenseCategory::ThirdPartyCode,
+            LicenseCategory::ThirdPartyCode,
+            0,
+            &mut total,
+        )?;
     }
     Ok(())
 }

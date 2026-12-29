@@ -10,7 +10,7 @@ from typing import Any, Sequence
 from ck_core.constants import BANNED_ARTIFACT_EXTENSIONS, SAFETENSORS_HEADER_HARD_CAP
 from ck_core.jcs import JsonContractError, loads_strict_ijson
 from ck_core.paths import PathContractError, check_bundle_path_collisions, validate_relative_path
-from ck_core.spdx import SpdxError, validate_spdx_expression
+from ck_core.spdx import SpdxError, evaluate_spdx_no_denied_leaves
 
 MAX_SOURCE_FILE_BYTES, MAX_SOURCE_TREE_BYTES, MAX_SOURCE_TREE_FILES = 1_048_576, 16_777_216, 4_096
 MAX_GGUF_METADATA_BYTES, MAX_TENSOR_NUMEL = 67_108_864, 1 << 62
@@ -365,7 +365,7 @@ def validate_gguf_bytes(
         if not isinstance(lic, str):
             raise ArtifactValidationError("GGUF general.license must be a string")
         try:
-            validate_spdx_expression(lic, category="dataset_and_base_weights")
+            evaluate_spdx_no_denied_leaves(lic, category="dataset_and_base_weights")
         except SpdxError as exc:
             raise ArtifactValidationError(f"GGUF general.license rejected under OL9: {exc}") from exc
 

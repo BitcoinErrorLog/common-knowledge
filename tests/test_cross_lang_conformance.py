@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared cross-language v1 conformance runner consuming tests/conformance/v1_conformance_pack.json."""
 from __future__ import annotations
-import base64, hashlib, json
+import base64, hashlib, importlib.metadata as importlib_metadata, json
 from pathlib import Path
 from typing import Any
 import blake3, pytest
+from ck_core.constants import THIRD_PARTY_CODE_SPDX
 from ck_core.contract_gen import build_schema_registry, make_ecma_validator
 from ck_core.crypto import CryptoContractError, RECORD_SIG_DOMAIN, decode_canonical_ed25519_sig, ed25519_verify_strict, record_canonical_blake3, verify_fetched_public_record, verify_publisher_authorization, z32_decode
 from ck_core.jcs import canonicalize_jcs
 from ck_core.paths import PathContractError, day_bucket, parse_canonical_storage_path, step_bucket, validate_relative_path
-from ck_core.spdx import SpdxError, evaluate_spdx
+from ck_core.spdx import SpdxError, canonicalize_pep503, evaluate_spdx, evaluate_spdx_no_denied_leaves, resolve_python_dist_spdx
 from ck_core.validators import ArtifactValidationError, MAX_SOURCE_FILE_BYTES, validate_gguf_bytes, validate_jinja_template_bytes, validate_safetensors_bytes, validate_tok16_bytes
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACK_PATH = REPO_ROOT / "tests" / "conformance" / "v1_conformance_pack.json"
@@ -90,3 +91,99 @@ def test_adversarial_records_and_binary_artifacts_fail_closed() -> None:
         else:
             with pytest.raises(ArtifactValidationError): _chk(bv, raw)
     with pytest.raises(ArtifactValidationError): validate_jinja_template_bytes(b"a" * (MAX_SOURCE_FILE_BYTES + 1))
+
+
+def test_third_party_spdx_16_and_simulated_numpy_2_6_pep639(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ck_diloco import checkpoint as ckpt_mod
+
+    assert len(THIRD_PARTY_CODE_SPDX) == 16 and {"CC0-1.0", "Unlicense", "MIT-0", "BSD-1-Clause"}.issubset(set(THIRD_PARTY_CODE_SPDX))
+    common_schema = json.loads((REPO_ROOT / "schemas" / "v1" / "common-knowledge.common.v1.schema.json").read_text(encoding="utf-8"))
+    project_schema = json.loads((REPO_ROOT / "schemas" / "v1" / "common-knowledge.project.v1.schema.json").read_text(encoding="utf-8"))
+    assert common_schema["$defs"]["ThirdPartyCodeSpdx"]["enum"] == list(THIRD_PARTY_CODE_SPDX)
+    assert project_schema["properties"]["license_policy"]["properties"]["third_party_code_spdx"]["maxItems"] == 16
+
+    np_expr = "BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0"
+    assert evaluate_spdx("CC0-1.0", "third_party_code") == "CC0-1.0"
+    assert evaluate_spdx("Unlicense", "third_party_code") == "Unlicense"
+    assert evaluate_spdx_no_denied_leaves(np_expr, "third_party_code")[1] == frozenset({"BSD-3-Clause", "0BSD", "MIT", "Zlib", "CC0-1.0"})
+    assert evaluate_spdx_no_denied_leaves("CC0-1.0 OR MIT-0 OR Apache-2.0", "third_party_code")[1] == frozenset({"CC0-1.0", "MIT-0", "Apache-2.0"})
+    assert evaluate_spdx_no_denied_leaves("MIT OR Apache-2.0 OR BSD-1-Clause", "third_party_code")[1] == frozenset({"MIT", "Apache-2.0", "BSD-1-Clause"})
+    for bad, cat in (
+        ("MPL-2.0", "third_party_code"), ("BSD-3-Clause OR MPL-2.0", "third_party_code"),
+        ("MIT OR GPL-3.0-only", "third_party_code"), ("MIT OR CC-BY-4.0", "third_party_code"),
+        ("MIT OR DocumentRef-Evil", "third_party_code"), ("MIT OR Apache-2.0+", "third_party_code"),
+        ("MIT OR Apache-2.0 WITH LicenseRef-Evil", "third_party_code"),
+        ("CC0-1.0 OR AGPL-3.0-only", "third_party_code"),
+        ("CC0-1.0 OR Apache-2.0", "first_party"), ("Unlicense OR Apache-2.0", "first_party"),
+        ("Apache-2.0 OR Apache-2.0 WITH LicenseRef-Evil", "first_party"),
+    ):
+        with pytest.raises(SpdxError):
+            evaluate_spdx_no_denied_leaves(bad, cat)
+
+    def _mk_dist(sub: str, expr: str) -> importlib_metadata.PathDistribution:
+        base = tmp_path / sub
+        (base / "numpy").mkdir(parents=True, exist_ok=True)
+        (base / "numpy" / "__init__.py").write_text('__version__ = "2.6.0"\n', encoding="utf-8")
+        di = base / "numpy-2.6.0.dist-info"
+        di.mkdir(parents=True, exist_ok=True)
+        (di / "METADATA").write_text(f"Metadata-Version: 2.4\nName: numpy\nVersion: 2.6.0\nLicense-Expression: {expr}\n", encoding="utf-8")
+        (di / "RECORD").write_text("numpy/__init__.py,,\nnumpy-2.6.0.dist-info/METADATA,,\nnumpy-2.6.0.dist-info/RECORD,,\n", encoding="utf-8")
+        return importlib_metadata.PathDistribution(di)
+
+    ok_dist = _mk_dist("ok", np_expr)
+    assert resolve_python_dist_spdx(ok_dist, "numpy") == np_expr
+    real_dist = importlib_metadata.distribution
+    monkeypatch.setattr(ckpt_mod.importlib_metadata, "distribution", lambda n: ok_dist if canonicalize_pep503(n) == "numpy" else real_dist(n))
+    fp_spdx, tp_leaves = ckpt_mod.validate_cyclonedx_sbom_bytes(ckpt_mod._default_cyclonedx_sbom())
+    assert fp_spdx == "Apache-2.0" and "CC0-1.0" in tp_leaves
+
+    bad_dist = _mk_dist("bad", "BSD-3-Clause OR MPL-2.0")
+    with pytest.raises(SpdxError):
+        resolve_python_dist_spdx(bad_dist, "numpy")
+    monkeypatch.setattr(ckpt_mod.importlib_metadata, "distribution", lambda n: bad_dist if canonicalize_pep503(n) == "numpy" else real_dist(n))
+    with pytest.raises(ckpt_mod.CheckpointError):
+        ckpt_mod._default_cyclonedx_sbom()
+
+    # Cross-check checkpoint validate_cyclonedx_sbom_bytes against metadata.licenses, dual-key smuggling, and Ring-3 canonicalization.
+    base_sbom = {
+        "bomFormat": "CycloneDX", "specVersion": "1.6",
+        "metadata": {"component": {"type": "application", "name": "ck", "version": "0.1.0", "licenses": [{"expression": "Apache-2.0"}]}},
+        "components": [{"type": "library", "name": "dep", "version": "1.0.0", "purl": "pkg:pypi/dep@1.0.0", "licenses": [{"expression": "MIT"}], "hashes": [{"alg": "SHA-256", "content": "a" * 64}]}],
+    }
+    for bad_sbom in (
+        {**base_sbom, "metadata": {**base_sbom["metadata"], "licenses": [{"expression": "GPL-3.0-only"}]}},
+        {**base_sbom, "metadata": {**base_sbom["metadata"], "licenses": None}},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "licenses": [{"expression": "MIT", "license": {"id": "GPL-3.0-only"}}]}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "licenses": [{"license": {"id": "MIT", "name": "GPL-3.0-only"}}]}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "group": "com.nvidia"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/%6Evidia-cublas@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/%256Evidia-cublas@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/%2563%2575%2564%2561@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:oci/%256e%2576%2569%2564%2569%2561/base@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:oci/foo%2Fnvidia-cublas@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/%25252525256dit@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/foo%2@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/foo%GG@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": "foo%2"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": " nvidia-cublas "}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": " mkl "}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": " tqdm "}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": " certifi "}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": "nvidia_cublas"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": "nvidia.cublas"}]},
+    ):
+        with pytest.raises(ckpt_mod.CheckpointError):
+            ckpt_mod.validate_cyclonedx_sbom_bytes(json.dumps(bad_sbom).encode("utf-8"))
+
+    # Verify exact Python <-> Rust Ring-3 banned exact/prefix table parity (zero drift).
+    import re as _re
+    from ck_core.constants import BANNED_PACKAGE_EXACT, BANNED_PACKAGE_PREFIXES
+    from ck_core.spdx import _CDX_RING3_EXACT_SEGMENTS, _CDX_RING3_PREFIXES
+    rs_src = (REPO_ROOT / "crates" / "ck-core" / "src" / "validators.rs").read_text(encoding="utf-8")
+    rs_exact_m = _re.search(r"const BANNED_RING3_EXACT:\s*&\[&str\]\s*=\s*&\[(.*?)\];", rs_src, _re.S)
+    rs_pref_m = _re.search(r"const BANNED_RING3_PREFIXES:\s*&\[&str\]\s*=\s*&\[(.*?)\];", rs_src, _re.S)
+    assert rs_exact_m and rs_pref_m
+    rs_exact = set(_re.findall(r'"([^"]+)"', rs_exact_m.group(1)))
+    rs_prefs = set(_re.findall(r'"([^"]+)"', rs_pref_m.group(1)))
+    assert rs_exact == (set(BANNED_PACKAGE_EXACT) | set(_CDX_RING3_EXACT_SEGMENTS))
+    assert rs_prefs == (set(BANNED_PACKAGE_PREFIXES) | set(_CDX_RING3_PREFIXES))

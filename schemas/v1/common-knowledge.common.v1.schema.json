@@ -115,6 +115,8 @@
       "enum": [
         "Apache-2.0",
         "MIT",
+        "MIT-0",
+        "BSD-1-Clause",
         "BSD-2-Clause",
         "BSD-3-Clause",
         "ISC",
@@ -124,7 +126,9 @@
         "BSL-1.0",
         "PostgreSQL",
         "PSF-2.0",
-        "curl"
+        "curl",
+        "CC0-1.0",
+        "Unlicense"
       ]
     },
     "DatasetAndBaseWeightsSpdx": {

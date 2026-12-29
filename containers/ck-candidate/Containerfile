@@ -46,7 +46,7 @@ RUN set -eu; apk add --no-cache ca-certificates lld python3; \
     printf '%s\n' \
       'import datetime, hashlib, json, os, re, shutil, stat, uuid' \
       'from pathlib import Path' \
-      'allow = {"Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl", "Apache-2.0 WITH LLVM-exception", "Unlicense", "CC0-1.0"}' \
+      'allow = {"Apache-2.0", "MIT", "MIT-0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD", "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl", "Apache-2.0 WITH LLVM-exception", "Unlicense", "CC0-1.0"}' \
       'def ok(e):' \
       '    if not isinstance(e, str) or not e or e != e.strip() or "  " in e or not re.fullmatch(r"[A-Za-z0-9.+ ()-]+", e): return False' \
       '    toks = re.findall(r"\(|\)|[A-Za-z0-9.+-]+", e)' \

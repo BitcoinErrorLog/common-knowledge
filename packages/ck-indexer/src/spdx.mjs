@@ -4,8 +4,9 @@
 export const MAX_SPDX_BYTES = 4096, MAX_SPDX_TOKENS = 256, MAX_SPDX_DEPTH = 32;
 export const FIRST_PARTY_SPDX = Object.freeze(["Apache-2.0"]);
 export const THIRD_PARTY_CODE_SPDX = Object.freeze([
-  "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD",
+  "Apache-2.0", "MIT", "MIT-0", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause", "ISC", "0BSD",
   "Zlib", "Unicode-3.0", "BSL-1.0", "PostgreSQL", "PSF-2.0", "curl",
+  "CC0-1.0", "Unlicense",
 ]);
 export const DATASET_AND_BASE_WEIGHTS_SPDX = Object.freeze([
   "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "0BSD", "Unlicense",
@@ -81,24 +82,46 @@ function parseSpdx(tokens) {
 
 const isDenied = (id) => { const low = id.toLowerCase(); return DENIED_EXACT.has(low) || DENIED_PREFIXES.some((p) => low.startsWith(p)); };
 
-function evalCandidates(node, allowset) {
+function evalCandidates(node, allowset, category) {
   if (node.k === "SIMPLE") {
     if (isDenied(node.license) || !allowset.has(node.license)) return [];
     const leaves = new Set([node.license]);
-    if (node.exception !== null) return ALLOWED_WITH.has(`${node.license}|${node.exception}`) ? [[`${node.license} WITH ${node.exception}`, leaves]] : [];
+    if (node.exception !== null) {
+      if (category === "first_party" || !ALLOWED_WITH.has(`${node.license}|${node.exception}`)) return [];
+      return [[`${node.license} WITH ${node.exception}`, leaves]];
+    }
     return [[node.license, leaves]];
   }
   if (node.k === "AND") {
+    const lc = evalCandidates(node.l, allowset, category);
+    const rc = evalCandidates(node.r, allowset, category);
     const out = [];
-    for (const [ls, ll] of evalCandidates(node.l, allowset)) {
-      for (const [rs, rl] of evalCandidates(node.r, allowset)) {
-        if (out.length >= 64) break;
+    outer: for (const [ls, ll] of lc) {
+      for (const [rs, rl] of rc) {
+        if (out.length >= 64) break outer;
         out.push([`(${ls} AND ${rs})`, new Set([...ll, ...rl])]);
       }
     }
     return out;
   }
-  return [...evalCandidates(node.l, allowset), ...evalCandidates(node.r, allowset)].slice(0, 64);
+  return [...evalCandidates(node.l, allowset, category), ...evalCandidates(node.r, allowset, category)].slice(0, 64);
+}
+
+function assertAstAllLeavesAllowed(node, allowset, category, out) {
+  if (node.k === "SIMPLE") {
+    assertX(!isDenied(node.license), `SPDX expression contains hard-denied license leaf '${node.license}'`);
+    assertX(allowset.has(node.license), `SPDX leaf '${node.license}' is outside OL9 ${category} allowlist`);
+    if (node.exception !== null) {
+      assertX(
+        category !== "first_party" && ALLOWED_WITH.has(`${node.license}|${node.exception}`),
+        `SPDX WITH pair '${node.license} WITH ${node.exception}' is not allowed for OL9 ${category}`,
+      );
+    }
+    out.add(node.license);
+    return;
+  }
+  assertAstAllLeavesAllowed(node.l, allowset, category, out);
+  assertAstAllLeavesAllowed(node.r, allowset, category, out);
 }
 
 function checkProvenance(leaves, category, prov) {
@@ -118,7 +141,7 @@ export function evaluateSpdxWithLeaves(expr, category = "third_party_code", publ
   if (publicDomainProvenance != null) {
     assertX(category === "dataset_and_base_weights" && PUBLIC_DOMAIN_PROVENANCE.has(publicDomainProvenance), "invalid public_domain_provenance or category");
   }
-  const cands = evalCandidates(parseSpdx(tokenize(expr)), allowset);
+  const cands = evalCandidates(parseSpdx(tokenize(expr)), allowset, category);
   assertX(cands.length > 0, "no branch satisfied OL9 allowlist");
   let lastErr = "no branch satisfied provenance rules";
   for (const [chosen, leaves] of cands) {
@@ -129,18 +152,34 @@ export function evaluateSpdxWithLeaves(expr, category = "third_party_code", publ
   throw new SpdxError(lastErr);
 }
 
+export function evaluateSpdxNoDeniedLeaves(expr, category = "third_party_code", publicDomainProvenance = null) {
+  const allowset = ALLOWLISTS[category];
+  assertX(Boolean(allowset), `unknown OL9 category '${category}'`);
+  if (publicDomainProvenance != null) {
+    assertX(category === "dataset_and_base_weights" && PUBLIC_DOMAIN_PROVENANCE.has(publicDomainProvenance), "invalid public_domain_provenance or category");
+  }
+  const ast = parseSpdx(tokenize(expr));
+  const leaves = new Set();
+  assertAstAllLeavesAllowed(ast, allowset, category, leaves);
+  const { chosen } = evaluateSpdxWithLeaves(expr, category, publicDomainProvenance);
+  return { chosen, leaves };
+}
+
 export function evaluateSpdx(expr, category = "third_party_code", publicDomainProvenance = null) {
   return evaluateSpdxWithLeaves(expr, category, publicDomainProvenance).chosen;
 }
 
-const evalDsSummary = (expr) => { try { return evaluateSpdx(expr, "dataset_and_base_weights", null); } catch { return evaluateSpdx(expr, "dataset_and_base_weights", "us_gov_work"); } };
+const evalDsSummary = (expr) => {
+  try { return evaluateSpdxNoDeniedLeaves(expr, "dataset_and_base_weights", null).chosen; }
+  catch { return evaluateSpdxNoDeniedLeaves(expr, "dataset_and_base_weights", "us_gov_work").chosen; }
+};
 export function evaluateCatalogLicense(expr) { assertX(typeof expr === "string", "catalog_license must be a string"); return evalDsSummary(expr); }
 const checkList = (arr, label, fn) => { assertX(Array.isArray(arr) && arr.length > 0, `missing or empty SPDX list '${label}'`); for (const x of arr) fn(x); };
 
 function checkClosure(cl) {
   assertX(cl && typeof cl === "object" && !Array.isArray(cl), "missing transitive_license_closure");
-  evaluateSpdx(cl.first_party_spdx, "first_party", null);
-  checkList(cl.third_party_code_spdx_set, "third_party_code_spdx_set", (x) => evaluateSpdx(x, "third_party_code", null));
+  evaluateSpdxNoDeniedLeaves(cl.first_party_spdx, "first_party", null);
+  checkList(cl.third_party_code_spdx_set, "third_party_code_spdx_set", (x) => evaluateSpdxNoDeniedLeaves(x, "third_party_code", null));
   checkList(cl.dataset_and_base_weights_spdx_set, "dataset_and_base_weights_spdx_set", evalDsSummary);
 }
 
@@ -168,18 +207,18 @@ export function validateRecordSpdx(rec) {
   assertX(rec && typeof rec === "object" && !Array.isArray(rec), "record must be an object");
   switch (rec.schema_version) {
     case "common-knowledge.project.v1": {
-      evaluateSpdx(rec.code_repository?.first_party_license_spdx, "first_party", null);
+      evaluateSpdxNoDeniedLeaves(rec.code_repository?.first_party_license_spdx, "first_party", null);
       const pol = rec.license_policy;
       assertX(pol && typeof pol === "object" && !Array.isArray(pol), "ProjectRecord missing license_policy");
       assertX(pol.allow_non_commercial === false && pol.allow_pickle === false && pol.ring3_accel_plugin_isolated === true, "ProjectRecord license_policy violates OL9 boolean gates");
-      evaluateSpdx(pol.first_party_code_and_weights_spdx, "first_party", null);
-      checkList(pol.third_party_code_spdx, "license_policy.third_party_code_spdx", (x) => evaluateSpdx(x, "third_party_code", null));
+      evaluateSpdxNoDeniedLeaves(pol.first_party_code_and_weights_spdx, "first_party", null);
+      checkList(pol.third_party_code_spdx, "license_policy.third_party_code_spdx", (x) => evaluateSpdxNoDeniedLeaves(x, "third_party_code", null));
       checkList(pol.dataset_and_base_weights_spdx, "license_policy.dataset_and_base_weights_spdx", evalDsSummary);
       return;
     }
     case "common-knowledge.experiment.v1":
-      evaluateSpdx(rec.license_spdx, "first_party", null);
-      evaluateSpdx(rec.code_pin?.first_party_license_spdx, "first_party", null);
+      evaluateSpdxNoDeniedLeaves(rec.license_spdx, "first_party", null);
+      evaluateSpdxNoDeniedLeaves(rec.code_pin?.first_party_license_spdx, "first_party", null);
       evalDsSummary(rec.model_architecture?.base_model_license_spdx);
       return;
     case "common-knowledge.dataset.v1":
@@ -197,32 +236,32 @@ export function validateRecordSpdx(rec) {
           assertX(typeof expr === "string" && Array.isArray(leaves) && leaves.length > 0 && leaves.every((x) => typeof x === "string"), "DatasetManifest shard requires both license_expression and non-empty string license_spdx_leaves");
           for (let i = 1; i < leaves.length; i++) assertX(leaves[i - 1] < leaves[i], "DatasetManifest shard license_spdx_leaves must be strictly sorted with no duplicates");
           assertX(expr === leaves.join(" AND ") && leaves.includes(pv.license_spdx), "DatasetManifest shard license_expression must equal canonical sorted AND join of license_spdx_leaves containing license_spdx");
-          const { leaves: parsed } = evaluateSpdxWithLeaves(expr, "dataset_and_base_weights", pd);
+          const { leaves: parsed } = evaluateSpdxNoDeniedLeaves(expr, "dataset_and_base_weights", pd);
           assertX(parsed.size === leaves.length && leaves.every((x) => parsed.has(x)), "DatasetManifest shard license_spdx_leaves inconsistent with parsed expression");
           const needsAttr = leaves.some((x) => x === "CC-BY-3.0" || x === "CC-BY-4.0" || x === "ODC-By-1.0");
           const needsPd = leaves.some((x) => PUBLIC_DOMAIN_SPDX.has(x));
           if (needsAttr) assertX(typeof pv.attribution_file_path === "string" && typeof pv.copyright_notice === "string", "DatasetManifest conjunctive attribution shard missing attribution fields");
           if (needsPd) assertX(pd != null, "DatasetManifest conjunctive PD shard missing public_domain_provenance");
         } else {
-          evaluateSpdx(pv.license_spdx, "dataset_and_base_weights", pd);
+          evaluateSpdxNoDeniedLeaves(pv.license_spdx, "dataset_and_base_weights", pd);
         }
       }
       return;
     case "common-knowledge.checkpoint.v1":
-      evaluateSpdx(rec.license_spdx, "first_party", null);
+      evaluateSpdxNoDeniedLeaves(rec.license_spdx, "first_party", null);
       checkClosure(rec.transitive_license_closure);
       assertX(Array.isArray(rec.files) && rec.files.length > 0, "CheckpointManifest files must be non-empty");
       for (const f of rec.files) evalDsSummary(f?.license_spdx);
       return;
     case "common-knowledge.release.v1":
-      evaluateSpdx(rec.license_spdx, "first_party", null);
+      evaluateSpdxNoDeniedLeaves(rec.license_spdx, "first_party", null);
       assertX(Array.isArray(rec.artifacts) && rec.artifacts.length > 0, "ReleaseRecord artifacts must be non-empty");
       for (const a of rec.artifacts) evalDsSummary(a?.license_spdx);
       if (rec.transitive_license_closure != null) checkClosure(rec.transitive_license_closure);
       return;
     case "common-knowledge.contribution.v1":
     case "common-knowledge.fork.v1":
-      evaluateSpdx(rec.license_spdx, "first_party", null);
+      evaluateSpdxNoDeniedLeaves(rec.license_spdx, "first_party", null);
       return;
     case "common-knowledge.attestation.v1":
       validateAttestationSemantics(rec);
