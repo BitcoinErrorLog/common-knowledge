@@ -351,6 +351,19 @@ def test_quantize_merge_checked_staging_cleanup_deep_tree_and_error_fd_leaks(tmp
             os.close(pfd_e)
         _checked_remove_tree_nofollow(err_root)
 
+    # Round 5 P3: _open_dir_chain_nofollow closes nxt on os.fstat failure (0 leaked FDs).
+    fstat_dir, real_fstat, fs_calls, fds_fs = _mk_deep(tmp_path / "fstat_err", depth=4), os.fstat, [0], len(os.listdir(fd_dir))
+    def _inj_fstat(fdi: int) -> os.stat_result:
+        fs_calls[0] += 1
+        if fs_calls[0] == 3: raise OSError("injected fstat EIO")
+        return real_fstat(fdi)
+    monkeypatch.setattr(os, "fstat", _inj_fstat)
+    try:
+        with pytest.raises(OSError, match="injected fstat EIO"): _open_dir_chain_nofollow(fstat_dir / "n00" / "n01")
+    finally: monkeypatch.setattr(os, "fstat", real_fstat)
+    assert len(os.listdir(fd_dir)) <= fds_fs
+    _checked_remove_tree_nofollow(fstat_dir)
+
     base_st, base_sha = _make_base_safetensors(tmp_path)
     ad1 = _make_adapter(tmp_path, "ad1", base_sha, seed=19)
     qbin = _write_fake_quantizer(tmp_path / "ok-q", _build_valid_quantizer_body())
@@ -361,6 +374,7 @@ def test_quantize_merge_checked_staging_cleanup_deep_tree_and_error_fd_leaks(tmp
     monkeypatch.setattr(merge_mod, "_checked_remove_tree_nofollow", _boom)
     with pytest.raises(MergeConfigError, match="failed to clean quantization staging directory"):
         _qmerge([ad1], tmp_path / "out_cleanup_err", base_st, qbin)
+    assert not (tmp_path / "out_cleanup_err" / "model.gguf").exists()
     fail_bin = _write_fake_quantizer(tmp_path / "fail-q", "import sys; sys.exit(9)")
     fds_dual = len(os.listdir(fd_dir))
     with pytest.raises(MergeConfigError, match="exited with code 9") as exc_info:
@@ -705,6 +719,46 @@ def test_pinned_base_and_adapter_fd_rejects_pathname_swap_and_inplace_mutation(t
         merge_adapters([ad_mut], out_ad_mut, method="linear", output_kind="merged-model", base_safetensors_path=base_a)
     monkeypatch.setattr(merge_mod, "_compute_layer_delta_np", real_delta)
     assert not (out_ad_mut / "model.gguf").exists() and not (out_ad_mut / "merge_manifest.json").exists()
+
+
+def test_adapter_gguf_race_no_clobber_and_bundle_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round 5 P1+P2: adapter export_lora_to_gguf uses exclusive no_clobber link; mid-bundle failures roll back only our inodes."""
+    import ck_runtime.merge as merge_mod
+    base_st, base_sha = _make_base_safetensors(tmp_path, seed=47)
+    ad1, real_export = _make_adapter(tmp_path, "ad_r5", base_sha, seed=51), merge_mod.export_lora_to_gguf
+    # 1) P1+P2: Plant model.gguf before export_lora_to_gguf publishes -> EEXIST, planted bytes+inode preserved, prior outputs rolled back.
+    race_dir, planted_id = tmp_path / "out_adapter_race", []
+    def _plant_gguf(inp: Path, out_p: Path, **kw: Any) -> dict[str, Any]:
+        out_p.write_bytes(b"PLANTED_ADAPTER_GGUF"); st = os.lstat(out_p); planted_id.append((st.st_dev, st.st_ino))
+        return real_export(inp, out_p, **kw)
+    monkeypatch.setattr(merge_mod, "export_lora_to_gguf", _plant_gguf)
+    with pytest.raises(ArtifactValidationError, match="refusing to overwrite existing output target"):
+        merge_adapters([ad1], race_dir, method="linear", output_kind="adapter")
+    monkeypatch.setattr(merge_mod, "export_lora_to_gguf", real_export)
+    cur_st = os.lstat(race_dir / "model.gguf")
+    assert (race_dir / "model.gguf").read_bytes() == b"PLANTED_ADAPTER_GGUF" and (cur_st.st_dev, cur_st.st_ino) == planted_id[0]
+    assert not any((race_dir / fn).exists() for fn in ("adapter_model.safetensors", "adapter_config.json", "merge_manifest.json")) and not list(race_dir.glob("*.tmp"))
+    # 2) P2: Manifest failure rolls back our inodes while preserving a foreign-swapped inode.
+    rb_dir, foreign_id = tmp_path / "out_bundle_rb", []
+    def _swap_cfg_and_plant_manifest(inp: Path, out_p: Path, **kw: Any) -> dict[str, Any]:
+        res = real_export(inp, out_p, **kw)
+        (rb_dir / "f.tmp").write_bytes(b"FOREIGN_CFG"); os.replace(rb_dir / "f.tmp", rb_dir / "adapter_config.json")
+        fst = os.lstat(rb_dir / "adapter_config.json"); foreign_id.append((fst.st_dev, fst.st_ino))
+        (rb_dir / "merge_manifest.json").write_bytes(b"PRE_MANIFEST"); return res
+    monkeypatch.setattr(merge_mod, "export_lora_to_gguf", _swap_cfg_and_plant_manifest)
+    with pytest.raises(ArtifactValidationError, match="refusing to overwrite existing output target") as exc_rb:
+        merge_adapters([ad1], rb_dir, method="linear", output_kind="adapter")
+    monkeypatch.setattr(merge_mod, "export_lora_to_gguf", real_export)
+    fst_a = os.lstat(rb_dir / "adapter_config.json")
+    assert (rb_dir / "adapter_config.json").read_bytes() == b"FOREIGN_CFG" and (fst_a.st_dev, fst_a.st_ino) == foreign_id[0] and (rb_dir / "merge_manifest.json").read_bytes() == b"PRE_MANIFEST"
+    assert not (rb_dir / "adapter_model.safetensors").exists() and not (rb_dir / "model.gguf").exists() and any("inode changed" in n for n in getattr(exc_rb.value, "__notes__", ()))
+    # 3) P2: Merged-model failure on merged_model.safetensors rolls back earlier model.gguf.
+    mm_dir, real_sws = tmp_path / "out_mm_rb", merge_mod.stream_write_safetensors
+    monkeypatch.setattr(merge_mod, "stream_write_safetensors", lambda p, *a, **kw: (p.write_bytes(b"PRE_MERGED_ST"), real_sws(p, *a, **kw))[1])
+    with pytest.raises(ArtifactValidationError, match="refusing to overwrite existing output target"):
+        merge_adapters([ad1], mm_dir, method="linear", output_kind="merged-model", base_safetensors_path=base_st)
+    monkeypatch.setattr(merge_mod, "stream_write_safetensors", real_sws)
+    assert (mm_dir / "merged_model.safetensors").read_bytes() == b"PRE_MERGED_ST" and not (mm_dir / "model.gguf").exists() and not (mm_dir / "merge_manifest.json").exists()
 
 
 def test_check_finite_floats_fast_exhaustive_f16_bf16_and_streaming_writers(tmp_path: Path) -> None:

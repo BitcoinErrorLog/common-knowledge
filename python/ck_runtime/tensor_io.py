@@ -150,11 +150,17 @@ def _open_dir_chain_nofollow(path: Path) -> int:
                         os.close(priv_fd)
                 else:
                     raise ArtifactValidationError(f"symlink or non-directory component rejected at {seg!r} in {path}: {exc}") from exc
-            if not stat.S_ISDIR(os.fstat(nxt).st_mode):
-                os.close(nxt); raise ArtifactValidationError(f"non-directory component rejected at {seg!r} in {path}")
-            os.close(fd); fd = nxt
+            try:
+                if not stat.S_ISDIR(os.fstat(nxt).st_mode):
+                    raise ArtifactValidationError(f"non-directory component rejected at {seg!r} in {path}")
+                old_fd, fd = fd, nxt
+            except BaseException:
+                with contextlib.suppress(OSError): os.close(nxt)
+                raise
+            with contextlib.suppress(OSError): os.close(old_fd)
     except BaseException:
-        os.close(fd); raise
+        with contextlib.suppress(OSError): os.close(fd)
+        raise
     return fd
 
 
@@ -307,7 +313,7 @@ def stream_raw_slice(path: Path, offset: int, n_bytes: int, chunk_size: int = 1_
         os.close(fd)
 
 
-def publish_exclusive_at_dir_fd(out_dir_fd: int, tmp_name: str, leaf_name: str, pub_st: os.stat_result) -> None:
+def publish_exclusive_at_dir_fd(out_dir_fd: int, tmp_name: str, leaf_name: str, pub_st: os.stat_result, *, published: list[tuple[str, int, int]] | None = None) -> tuple[int, int]:
     linked = unlinked_tmp = False
     vfd = -1
     try:
@@ -323,6 +329,10 @@ def publish_exclusive_at_dir_fd(out_dir_fd: int, tmp_name: str, leaf_name: str, 
         if (vst.st_dev, vst.st_ino, vst.st_size) != (pub_st.st_dev, pub_st.st_ino, pub_st.st_size):
             raise ArtifactValidationError(f"published {leaf_name!r} failed post-link inode verification")
         os.close(vfd); vfd = -1; linked = False
+        ident = (pub_st.st_dev, pub_st.st_ino)
+        if published is not None:
+            published.append((leaf_name, ident[0], ident[1]))
+        return ident
     except BaseException as exc:
         if vfd >= 0:
             with contextlib.suppress(OSError):
@@ -335,22 +345,37 @@ def publish_exclusive_at_dir_fd(out_dir_fd: int, tmp_name: str, leaf_name: str, 
             except OSError as rb_exc:
                 exc.add_note(f"rollback unlink of {tmp_name!r} failed: {rb_exc}")
         if linked:
-            try:
-                cur_st = os.lstat(leaf_name, dir_fd=out_dir_fd)
-                if (cur_st.st_dev, cur_st.st_ino) == (pub_st.st_dev, pub_st.st_ino):
-                    os.unlink(leaf_name, dir_fd=out_dir_fd); os.fsync(out_dir_fd)
-                else:
-                    exc.add_note(f"rollback skipped unlink of {leaf_name!r}: inode changed")
-            except FileNotFoundError:
-                pass
-            except OSError as rb_exc:
-                exc.add_note(f"rollback unlink of published {leaf_name!r} failed: {rb_exc}")
+            rollback_published_at_dir_fd(out_dir_fd, [(leaf_name, pub_st.st_dev, pub_st.st_ino)], exc)
         raise
 
 
-def _atomic_stream_write(out_path: Path, header_bytes: bytes, body_writer: Callable[[Callable[[bytes], None]], None], *, no_clobber: bool = False, pre_publish_check: Callable[[], None] | None = None) -> dict[str, Any]:
-    assert_no_symlink_components(out_path, check_leaf_hardlink=True)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+def rollback_published_at_dir_fd(out_dir_fd: int, published: Sequence[tuple[str, int, int]], exc: BaseException) -> None:
+    unlinked_any = False
+    for leaf_name, dev, ino in reversed(published):
+        try:
+            cur_st = os.lstat(leaf_name, dir_fd=out_dir_fd)
+            if (cur_st.st_dev, cur_st.st_ino) == (dev, ino):
+                os.unlink(leaf_name, dir_fd=out_dir_fd); unlinked_any = True
+            else:
+                exc.add_note(f"rollback skipped unlink of {leaf_name!r}: inode changed")
+        except FileNotFoundError:
+            pass
+        except OSError as rb_exc:
+            exc.add_note(f"rollback unlink of published {leaf_name!r} failed: {rb_exc}")
+    if unlinked_any:
+        try: os.fsync(out_dir_fd)
+        except OSError as rb_exc: exc.add_note(f"rollback fsync failed: {rb_exc}")
+
+
+def _atomic_stream_write(out_path: Path, header_bytes: bytes, body_writer: Callable[[Callable[[bytes], None]], None], *, no_clobber: bool = False, dir_fd: int | None = None, pre_publish_check: Callable[[], None] | None = None, published: list[tuple[str, int, int]] | None = None) -> dict[str, Any]:
+    if dir_fd is not None and not no_clobber:
+        raise ArtifactValidationError("dir_fd requires no_clobber=True")
+    leaf = out_path.name
+    if not leaf or "/" in leaf or "\\" in leaf or leaf in {".", ".."}:
+        raise ArtifactValidationError(f"invalid output filename {leaf!r}")
+    if dir_fd is None:
+        assert_no_symlink_components(out_path, check_leaf_hardlink=True)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
     h256, hb3, total = hashlib.sha256(), blake3.blake3(), [0]
     def _write_fd(fd_in: int) -> os.stat_result:
         try:
@@ -364,7 +389,10 @@ def _atomic_stream_write(out_path: Path, header_bytes: bytes, body_writer: Calla
             _emit(header_bytes); body_writer(_emit); fh.flush(); os.fsync(fh.fileno())
             return os.fstat(fh.fileno())
     if no_clobber:
-        dfd, tmp_name, created_tmp = _open_dir_chain_nofollow(out_path.parent.resolve(strict=True)), f".{out_path.name}.{secrets.token_hex(12)}.tmp", False
+        owns_dfd = dir_fd is None
+        dfd = _open_dir_chain_nofollow(out_path.parent.resolve(strict=True)) if owns_dfd else dir_fd
+        assert dfd is not None
+        tmp_name, created_tmp = f".{leaf}.{secrets.token_hex(12)}.tmp", False
         try:
             tfd = os.open(tmp_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=dfd)
             created_tmp = True
@@ -372,7 +400,7 @@ def _atomic_stream_write(out_path: Path, header_bytes: bytes, body_writer: Calla
             if pre_publish_check is not None:
                 pre_publish_check()
             created_tmp = False
-            publish_exclusive_at_dir_fd(dfd, tmp_name, out_path.name, pub_st)
+            publish_exclusive_at_dir_fd(dfd, tmp_name, leaf, pub_st, published=published)
             return {"byte_length": total[0], "sha256": h256.hexdigest(), "blake3": hb3.hexdigest()}
         except BaseException as exc:
             if created_tmp:
@@ -380,8 +408,9 @@ def _atomic_stream_write(out_path: Path, header_bytes: bytes, body_writer: Calla
                 except OSError as rb_exc: exc.add_note(f"rollback unlink of {tmp_name!r} failed: {rb_exc}")
             raise
         finally:
-            with contextlib.suppress(OSError): os.close(dfd)
-    fd, tmp = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp")
+            if owns_dfd:
+                with contextlib.suppress(OSError): os.close(dfd)
+    fd, tmp = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{leaf}.", suffix=".tmp")
     try:
         _write_fd(fd)
         if pre_publish_check is not None:
@@ -394,8 +423,8 @@ def _atomic_stream_write(out_path: Path, header_bytes: bytes, body_writer: Calla
         raise
 
 
-def atomic_write_bytes(path: Path, data: bytes, *, no_clobber: bool = False, pre_publish_check: Callable[[], None] | None = None) -> None:
-    _atomic_stream_write(path, data, lambda _emit: None, no_clobber=no_clobber, pre_publish_check=pre_publish_check)
+def atomic_write_bytes(path: Path, data: bytes, *, no_clobber: bool = False, dir_fd: int | None = None, pre_publish_check: Callable[[], None] | None = None, published: list[tuple[str, int, int]] | None = None) -> None:
+    _atomic_stream_write(path, data, lambda _emit: None, no_clobber=no_clobber, dir_fd=dir_fd, pre_publish_check=pre_publish_check, published=published)
 
 
 def f32_to_bf16_u16(value: float) -> int:
@@ -534,7 +563,7 @@ def write_safetensors(tensors: Mapping[str, TensorData], metadata: Mapping[str, 
     return out
 
 
-def stream_write_safetensors(out_path: Path, specs: Sequence[tuple[str, str, Sequence[int], int]], payload_iter: Iterable[tuple[str, str, Iterable[bytes]]], metadata: Mapping[str, str] | None = None, *, no_clobber: bool = False, pre_publish_check: Callable[[], None] | None = None) -> dict[str, Any]:
+def stream_write_safetensors(out_path: Path, specs: Sequence[tuple[str, str, Sequence[int], int]], payload_iter: Iterable[tuple[str, str, Iterable[bytes]]], metadata: Mapping[str, str] | None = None, *, no_clobber: bool = False, dir_fd: int | None = None, pre_publish_check: Callable[[], None] | None = None, published: list[tuple[str, int, int]] | None = None) -> dict[str, Any]:
     header: dict[str, Any] = {"__metadata__": {str(k): str(metadata[k]) for k in sorted(metadata)}} if metadata else {}
     off, smap = 0, {}
     for nm, dt, shp, nb in specs:
@@ -558,7 +587,7 @@ def stream_write_safetensors(out_path: Path, specs: Sequence[tuple[str, str, Seq
             seen += 1
         if seen != len(specs):
             raise ArtifactValidationError("streaming safetensors tensor count mismatch")
-    return _atomic_stream_write(out_path, struct.pack("<Q", len(hraw)) + hraw, _body, no_clobber=no_clobber, pre_publish_check=pre_publish_check)
+    return _atomic_stream_write(out_path, struct.pack("<Q", len(hraw)) + hraw, _body, no_clobber=no_clobber, dir_fd=dir_fd, pre_publish_check=pre_publish_check, published=published)
 
 
 class _PrefixReader:
@@ -719,7 +748,7 @@ def write_gguf_v3(kv: Mapping[str, tuple[int, Any]], tensors: Mapping[str, tuple
     return raw
 
 
-def stream_write_gguf_v3(out_path: Path, kv: Mapping[str, tuple[int, Any]], specs: Sequence[tuple[str, Sequence[int], int, int]], payload_iter: Iterable[tuple[str, Iterable[bytes]]], *, alignment: int = 32, no_clobber: bool = False, pre_publish_check: Callable[[], None] | None = None) -> dict[str, Any]:
+def stream_write_gguf_v3(out_path: Path, kv: Mapping[str, tuple[int, Any]], specs: Sequence[tuple[str, Sequence[int], int, int]], payload_iter: Iterable[tuple[str, Iterable[bytes]]], *, alignment: int = 32, no_clobber: bool = False, dir_fd: int | None = None, pre_publish_check: Callable[[], None] | None = None, published: list[tuple[str, int, int]] | None = None) -> dict[str, Any]:
     hdr, lay = _build_gguf_header_bytes(kv, specs, alignment)
     def _body(emit: Callable[[bytes], None]) -> None:
         seen = 0
@@ -737,7 +766,7 @@ def stream_write_gguf_v3(out_path: Path, kv: Mapping[str, tuple[int, Any]], spec
             seen += 1
         if seen != len(specs):
             raise ArtifactValidationError("streaming GGUF tensor count mismatch")
-    return _atomic_stream_write(out_path, hdr, _body, no_clobber=no_clobber, pre_publish_check=pre_publish_check)
+    return _atomic_stream_write(out_path, hdr, _body, no_clobber=no_clobber, dir_fd=dir_fd, pre_publish_check=pre_publish_check, published=published)
 
 
 def read_gguf_tensor_slice_fd(fd: int, desc: Mapping[str, Any], data_start: int) -> TensorData:
