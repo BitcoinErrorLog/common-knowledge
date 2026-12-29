@@ -9,12 +9,38 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 import blake3
+import numpy as np
 
 from ck_core.jcs import JsonContractError, loads_strict_ijson
 from ck_core.validators import (
     ArtifactValidationError, GGML_TYPES, GGUF_SCALAR_SIZES, MAX_GGUF_METADATA_BYTES, MAX_TENSOR_NUMEL,
     SAFETENSORS_DTYPE_BYTES, _check_finite_floats, _max_json_depth, validate_gguf_bytes, validate_safetensors_bytes,
 )
+
+
+def _check_finite_floats_fast(dtype: str, raw: memoryview) -> None:
+    if dtype == "F32":
+        if len(raw) % 4 != 0:
+            raise ArtifactValidationError("F32 buffer length not divisible by 4")
+        if not bool(np.all(np.isfinite(np.frombuffer(raw, dtype="<f4")))):
+            raise ArtifactValidationError("non-finite F32 value (NaN or Inf) detected")
+    elif dtype == "F64":
+        if len(raw) % 8 != 0:
+            raise ArtifactValidationError("F64 buffer length not divisible by 8")
+        if not bool(np.all(np.isfinite(np.frombuffer(raw, dtype="<f8")))):
+            raise ArtifactValidationError("non-finite F64 value (NaN or Inf) detected")
+    elif dtype == "F16":
+        if len(raw) % 2 != 0:
+            raise ArtifactValidationError("F16 buffer length not divisible by 2")
+        if bool(np.any((np.frombuffer(raw, dtype="<u2") & np.uint16(0x7C00)) == np.uint16(0x7C00))):
+            raise ArtifactValidationError("non-finite F16 value (NaN or Inf) detected")
+    elif dtype == "BF16":
+        if len(raw) % 2 != 0:
+            raise ArtifactValidationError("BF16 buffer length not divisible by 2")
+        if bool(np.any((np.frombuffer(raw, dtype="<u2") & np.uint16(0x7F80)) == np.uint16(0x7F80))):
+            raise ArtifactValidationError("non-finite BF16 value (NaN or Inf) detected")
+    else:
+        _check_finite_floats(dtype, raw)
 
 GGUF_TYPE_UINT8, GGUF_TYPE_INT8, GGUF_TYPE_UINT16, GGUF_TYPE_INT16 = 0, 1, 2, 3
 GGUF_TYPE_UINT32, GGUF_TYPE_INT32, GGUF_TYPE_FLOAT32, GGUF_TYPE_BOOL = 4, 5, 6, 7
@@ -289,7 +315,7 @@ def stream_write_safetensors(out_path: Path, specs: Sequence[tuple[str, str, Seq
             w = 0
             for ch in chunks:
                 if dt in _FLOAT_DTYPES:
-                    _check_finite_floats(dt, memoryview(ch))
+                    _check_finite_floats_fast(dt, memoryview(ch))
                 emit(ch); w += len(ch)
             if w != enb:
                 raise ArtifactValidationError(f"byte length mismatch streaming {nm!r}: {w} != {enb}")
@@ -462,7 +488,7 @@ def stream_write_gguf_v3(out_path: Path, kv: Mapping[str, tuple[int, Any]], spec
             dt, w = _GGML_TO_ST.get(gt), 0
             for ch in chunks:
                 if dt in _FLOAT_DTYPES:
-                    _check_finite_floats(dt, memoryview(ch))
+                    _check_finite_floats_fast(dt, memoryview(ch))
                 emit(ch); w += len(ch)
             if w != enb:
                 raise ArtifactValidationError(f"byte length mismatch streaming GGUF {nm!r}: {w} != {enb}")
@@ -503,7 +529,7 @@ def canonical_adapter_sha256(kind: str, tensor_file: Path, data_start: int, laye
     for _, shp, d in entries:
         td = rfn(tensor_file, d, data_start)
         td = tensor_from_floats(tensor_to_f64_list(td), shp, "F32") if td.dtype != "F32" else td
-        _check_finite_floats("F32", memoryview(td.data)); h.update(td.data)
+        _check_finite_floats_fast("F32", memoryview(td.data)); h.update(td.data)
     return h.hexdigest()
 
 
