@@ -607,6 +607,10 @@ def test_cyclonedx_shared_validator_adversarial_matrix() -> None:
     _assert_both(ok_opt_a, True, "component MIT-0 OR BSD-1-Clause")
     ok_nested_meta = copy.deepcopy(base); ok_nested_meta["metadata"]["component"]["components"] = [copy.deepcopy(base["components"][0])]
     _assert_both(ok_nested_meta, True, "metadata.component nested MIT")
+    ok_purl_qs = copy.deepcopy(base); ok_purl_qs["components"][0]["purl"] = "pkg:pypi/dep@1.0.0?arch=amd64#sub/mod"
+    _assert_both(ok_purl_qs, True, "benign purl with qualifiers and subpath")
+    ok_scoped_npm = copy.deepcopy(base); ok_scoped_npm["components"][0]["purl"] = "pkg:npm/%40types/node@20.0.0"
+    _assert_both(ok_scoped_npm, True, "benign scoped npm purl")
     assert validate_cyclonedx_license_entries([{"license": {"id": "MIT"}}], category="third_party_code") == (["MIT"], {"MIT"})
     for proof_rel in ("proofs/exp1-150m-wan/cyclonedx-sbom.json", "proofs/exp2-qwen3-coding-loop/sbom.cdx.json"):
         raw = (REPO_ROOT / proof_rel).read_bytes()
@@ -646,6 +650,35 @@ def test_cyclonedx_shared_validator_adversarial_matrix() -> None:
         ("top comp purl oci/nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/nvidia/base@1.0")),
         ("top comp purl colon nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:generic/foo:nvidia@1.0")),
         ("top comp purl encoded qvac", lambda d: d["components"][0].__setitem__("purl", "pkg:npm/%40qvac/fabric@1.0.0")),
+        ("single-encoded purl nvidia-cublas", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/%6Evidia-cublas@1.0")),
+        ("single-encoded purl oci nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/%6e%76%69%64%69%61/base@1.0")),
+        ("double-encoded purl nvidia-cublas", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/%256Evidia-cublas@1.0")),
+        ("double-encoded purl cuda", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/%2563%2575%2564%2561@1.0")),
+        ("double-encoded purl oci nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/%256e%2576%2569%2564%2569%2561/base@1.0")),
+        ("triple-encoded purl oci nvidia", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/%25256E%252576%252569%252564%252569%252561/base@1.0")),
+        ("double-encoded name nvidia", lambda d: d["components"][0].__setitem__("name", "%256Evidia-cublas")),
+        ("double-encoded group com.nvidia", lambda d: d["components"][0].__setitem__("group", "%2563%256f%256d%252e%256e%2576%2569%2564%2569%2561")),
+        ("encoded delimiter purl", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/foo%2Fnvidia-cublas@1.0")),
+        ("double-encoded delimiter purl", lambda d: d["components"][0].__setitem__("purl", "pkg:oci/foo%252Fnvidia-cublas@1.0")),
+        ("over-encoded 6x purl mit", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/%25252525256dit@1.0")),
+        ("over-encoded 6x name mit", lambda d: d["components"][0].__setitem__("name", "%25252525256dit")),
+        ("malformed percent purl truncated", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/foo%2@1.0")),
+        ("malformed percent purl non-hex", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/foo%GG@1.0")),
+        ("malformed percent purl bad utf8", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/foo%FF@1.0")),
+        ("malformed percent name", lambda d: d["components"][0].__setitem__("name", "foo%2")),
+        ("malformed percent group", lambda d: d["components"][0].__setitem__("group", "foo%GG")),
+        ("encoded NUL in purl", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/foo%00bar@1.0")),
+        ("raw NUL in name", lambda d: d["components"][0].__setitem__("name", "dep\x00")),
+        ("whitespace-padded nvidia-cublas", lambda d: d["components"][0].__setitem__("name", " nvidia-cublas ")),
+        ("whitespace-padded mkl", lambda d: d["components"][0].__setitem__("name", " mkl ")),
+        ("whitespace-padded tqdm", lambda d: d["components"][0].__setitem__("name", " tqdm ")),
+        ("whitespace-padded certifi", lambda d: d["components"][0].__setitem__("name", " certifi ")),
+        ("pep503 underscore nvidia_cublas", lambda d: d["components"][0].__setitem__("name", "nvidia_cublas")),
+        ("pep503 dot nvidia.cublas", lambda d: d["components"][0].__setitem__("name", "nvidia.cublas")),
+        ("pep503 dot cuda.runtime", lambda d: d["components"][0].__setitem__("name", "cuda.runtime")),
+        ("qualifier banned nvidia-cublas", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/helper@1.0?vendor=nvidia-cublas")),
+        ("qualifier double-encoded cuda", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/helper@1.0?extra=%2563%2575%2564%2561")),
+        ("subpath banned nvidia_cublas", lambda d: d["components"][0].__setitem__("purl", "pkg:pypi/helper@1.0#vendor/nvidia_cublas/lib")),
     ):
         d = copy.deepcopy(base)
         mutator(d)

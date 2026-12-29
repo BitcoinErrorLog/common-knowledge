@@ -144,7 +144,7 @@ def test_third_party_spdx_16_and_simulated_numpy_2_6_pep639(tmp_path: Path, monk
     with pytest.raises(ckpt_mod.CheckpointError):
         ckpt_mod._default_cyclonedx_sbom()
 
-    # Cross-check checkpoint validate_cyclonedx_sbom_bytes against metadata.licenses, dual-key smuggling, and Ring-3 group bans.
+    # Cross-check checkpoint validate_cyclonedx_sbom_bytes against metadata.licenses, dual-key smuggling, and Ring-3 canonicalization.
     base_sbom = {
         "bomFormat": "CycloneDX", "specVersion": "1.6",
         "metadata": {"component": {"type": "application", "name": "ck", "version": "0.1.0", "licenses": [{"expression": "Apache-2.0"}]}},
@@ -156,6 +156,34 @@ def test_third_party_spdx_16_and_simulated_numpy_2_6_pep639(tmp_path: Path, monk
         {**base_sbom, "components": [{**base_sbom["components"][0], "licenses": [{"expression": "MIT", "license": {"id": "GPL-3.0-only"}}]}]},
         {**base_sbom, "components": [{**base_sbom["components"][0], "licenses": [{"license": {"id": "MIT", "name": "GPL-3.0-only"}}]}]},
         {**base_sbom, "components": [{**base_sbom["components"][0], "group": "com.nvidia"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/%6Evidia-cublas@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/%256Evidia-cublas@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/%2563%2575%2564%2561@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:oci/%256e%2576%2569%2564%2569%2561/base@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:oci/foo%2Fnvidia-cublas@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/%25252525256dit@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/foo%2@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "purl": "pkg:pypi/foo%GG@1.0"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": "foo%2"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": " nvidia-cublas "}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": " mkl "}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": " tqdm "}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": " certifi "}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": "nvidia_cublas"}]},
+        {**base_sbom, "components": [{**base_sbom["components"][0], "name": "nvidia.cublas"}]},
     ):
         with pytest.raises(ckpt_mod.CheckpointError):
             ckpt_mod.validate_cyclonedx_sbom_bytes(json.dumps(bad_sbom).encode("utf-8"))
+
+    # Verify exact Python <-> Rust Ring-3 banned exact/prefix table parity (zero drift).
+    import re as _re
+    from ck_core.constants import BANNED_PACKAGE_EXACT, BANNED_PACKAGE_PREFIXES
+    from ck_core.spdx import _CDX_RING3_EXACT_SEGMENTS, _CDX_RING3_PREFIXES
+    rs_src = (REPO_ROOT / "crates" / "ck-core" / "src" / "validators.rs").read_text(encoding="utf-8")
+    rs_exact_m = _re.search(r"const BANNED_RING3_EXACT:\s*&\[&str\]\s*=\s*&\[(.*?)\];", rs_src, _re.S)
+    rs_pref_m = _re.search(r"const BANNED_RING3_PREFIXES:\s*&\[&str\]\s*=\s*&\[(.*?)\];", rs_src, _re.S)
+    assert rs_exact_m and rs_pref_m
+    rs_exact = set(_re.findall(r'"([^"]+)"', rs_exact_m.group(1)))
+    rs_prefs = set(_re.findall(r'"([^"]+)"', rs_pref_m.group(1)))
+    assert rs_exact == (set(BANNED_PACKAGE_EXACT) | set(_CDX_RING3_EXACT_SEGMENTS))
+    assert rs_prefs == (set(BANNED_PACKAGE_PREFIXES) | set(_CDX_RING3_PREFIXES))

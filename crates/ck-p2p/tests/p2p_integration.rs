@@ -1936,7 +1936,7 @@ fn round2_bt_parity_ssrf_deadlines_persistent_resume_wire_budget_and_sbom() {
 
     // R2-15: ck-p2p role-aware CycloneDX 1.6 SBOM validation rejects GPL-3.0-only!
     let sbom_dir = tdir("r2_sbom");
-    let gpl_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"bad-pkg","licenses":[{"expression":"GPL-3.0-only"}]}]}"#;
+    let gpl_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":{"name":"ck-app","licenses":[{"expression":"Apache-2.0"}]}},"components":[{"name":"bad-pkg","licenses":[{"expression":"GPL-3.0-only"}]}]}"#;
     let gpl_path = sbom_dir.join("sbom.json");
     fs::write(&gpl_path, gpl_sbom).unwrap();
     let gpl_entry = BundleFileEntry {
@@ -1950,7 +1950,7 @@ fn round2_bt_parity_ssrf_deadlines_persistent_resume_wire_budget_and_sbom() {
     };
     assert!(verify_artifact_file_streaming(&gpl_path, &gpl_entry).is_err());
 
-    let ok_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","components":[{"name":"good-pkg","licenses":[{"expression":"Apache-2.0"}]}]}"#;
+    let ok_sbom = br#"{"bomFormat":"CycloneDX","specVersion":"1.6","metadata":{"component":{"name":"ck-app","licenses":[{"expression":"Apache-2.0"}]}},"components":[{"name":"good-pkg","licenses":[{"expression":"Apache-2.0"}]}]}"#;
     let ok_path = sbom_dir.join("ok.json");
     fs::write(&ok_path, ok_sbom).unwrap();
     let ok_entry = BundleFileEntry {

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import re, urllib.parse
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
@@ -284,9 +284,9 @@ CYCLONEDX_COMPONENT_TYPES: frozenset[str] = frozenset({
 })
 MAX_CDX_DEPTH = 32
 MAX_CDX_TOTAL_COMPONENTS = 65_536
+MAX_PERCENT_DECODE_ROUNDS = 4
 _CDX_UUID_URN_RE = re.compile(r"\Aurn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 _CDX_ISO8601_Z_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
-_CDX_PURL_RE = re.compile(r"\Apkg:[a-z][a-z0-9.+-]*/(?:[^/@?#]+/)?[^/@?#]+@[^?#\s]+\Z")
 _CDX_HEX_LOWER_RE = re.compile(r"\A[0-9a-f]+\Z")
 _CDX_HASH_LEN_BY_ALG: dict[str, int] = {"SHA-256": 64, "SHA-384": 96, "SHA-512": 128}
 _CDX_RING3_EXACT_SEGMENTS: frozenset[str] = frozenset({"nvidia", "cuda", "pynvml"})
@@ -294,7 +294,95 @@ _CDX_RING3_PREFIXES: tuple[str, ...] = (
     "nvidia-", "nvidia_", "cuda-", "cuda_", "cudnn", "cublas", "nccl",
     "tensorrt", "nvml", "pynvml", "cu11", "cu12", "triton-", "com.nvidia", "com-nvidia",
 )
-_CDX_SEG_SPLIT_RE = re.compile(r"[/@?#:]+")
+_CDX_SEG_SPLIT_RE = re.compile(r"[/@?#:&=]+")
+
+
+def _has_control_chars(s: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in s)
+
+
+def _is_ascii_hex(b: int) -> bool:
+    return (0x30 <= b <= 0x39) or (0x41 <= b <= 0x46) or (0x61 <= b <= 0x66)
+
+
+def _percent_decode_once_strict(s: str) -> str:
+    raw = s.encode("utf-8")
+    out = bytearray()
+    i, n = 0, len(raw)
+    while i < n:
+        b = raw[i]
+        if b == 0x25:
+            if i + 2 >= n:
+                raise ValueError("truncated percent-escape")
+            if not (_is_ascii_hex(raw[i + 1]) and _is_ascii_hex(raw[i + 2])):
+                raise ValueError("malformed percent-escape")
+            out.append(int(raw[i + 1 : i + 3], 16))
+            i += 3
+        else:
+            out.append(b)
+            i += 1
+    try:
+        return out.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError("percent-decoded bytes are not valid UTF-8") from exc
+
+
+def _decode_percent_variants_strict(raw: str) -> list[str]:
+    if _has_control_chars(raw):
+        raise ValueError("control character disallowed")
+    variants: list[str] = [raw]
+    cur = raw
+    for _ in range(MAX_PERCENT_DECODE_ROUNDS):
+        if "%" not in cur:
+            return variants
+        nxt = _percent_decode_once_strict(cur)
+        if _has_control_chars(nxt):
+            raise ValueError("decoded control character disallowed")
+        if nxt == cur:
+            return variants
+        variants.append(nxt)
+        cur = nxt
+    if "%" in cur:
+        raise ValueError(f"percent-decoding did not converge within {MAX_PERCENT_DECODE_ROUNDS} rounds")
+    return variants
+
+
+def is_valid_cyclonedx_purl(purl: str) -> bool:
+    """Return True when purl satisfies Package URL syntax with valid bounded percent-escapes."""
+    if not isinstance(purl, str) or not purl:
+        return False
+    if _has_control_chars(purl) or any(ch.isspace() for ch in purl):
+        return False
+    if not purl.startswith("pkg:"):
+        return False
+    rest = purl[4:]
+    if "#" in rest:
+        rest, subpath = rest.split("#", 1)
+        if not subpath:
+            return False
+    if "?" in rest:
+        rest, qualifiers = rest.split("?", 1)
+        if not qualifiers:
+            return False
+    if "/" not in rest:
+        return False
+    ptype, after_type = rest.split("/", 1)
+    if (
+        not ptype
+        or not ("a" <= ptype[0] <= "z")
+        or any(not (("a" <= ch <= "z") or ("0" <= ch <= "9") or ch in ".+-") for ch in ptype[1:])
+    ):
+        return False
+    if "@" not in after_type:
+        return False
+    path_part, version = after_type.split("@", 1)
+    if not path_part or not version or any(not seg for seg in path_part.split("/")):
+        return False
+    try:
+        _decode_percent_variants_strict(purl)
+    except ValueError:
+        return False
+    return True
 
 
 def _matches_forbidden_token(raw: str) -> bool:
@@ -303,22 +391,26 @@ def _matches_forbidden_token(raw: str) -> bool:
         return False
     norm = canonicalize_pep503(low)
     return (
-        norm in BANNED_PACKAGE_EXACT
-        or any(norm.startswith(p) for p in BANNED_PACKAGE_PREFIXES)
-        or any(low.startswith(p) for p in BANNED_PACKAGE_PREFIXES)
+        low in BANNED_PACKAGE_EXACT
+        or norm in BANNED_PACKAGE_EXACT
         or low in _CDX_RING3_EXACT_SEGMENTS
         or norm in _CDX_RING3_EXACT_SEGMENTS
-        or any(low.startswith(p) for p in _CDX_RING3_PREFIXES)
+        or any(low.startswith(p) or norm.startswith(p) for p in BANNED_PACKAGE_PREFIXES)
+        or any(low.startswith(p) or norm.startswith(p) for p in _CDX_RING3_PREFIXES)
     )
 
 
 def is_forbidden_ring3_component(raw: str) -> bool:
-    """Return True when raw name, group, or purl matches Ring 3 vendor bans or OL9 banned packages."""
-    if not isinstance(raw, str) or not raw.strip():
-        return False
-    stripped = raw.strip()
-    unquoted = urllib.parse.unquote(stripped)
-    for variant in (stripped, unquoted) if unquoted != stripped else (stripped,):
+    """Return True when raw name, group, or purl matches Ring 3 vendor bans, OL9 banned packages, or invalid/over-encoded escapes."""
+    if not isinstance(raw, str):
+        return True
+    if not raw.strip():
+        return _has_control_chars(raw)
+    try:
+        variants = _decode_percent_variants_strict(raw)
+    except ValueError:
+        return True
+    for variant in variants:
         if _matches_forbidden_token(variant):
             return True
         for seg in _CDX_SEG_SPLIT_RE.split(variant):
@@ -453,7 +545,7 @@ def validate_cyclonedx_sbom_document(
             disp = name
             if is_forbidden_ring3_component(name):
                 errors.append(f"[sbom] banned package in SBOM: {name}=={ver}")
-        if not isinstance(ver, str) or not ver.strip():
+        if not isinstance(ver, str) or not ver.strip() or _has_control_chars(ver):
             errors.append(f"[sbom] {disp}: missing non-empty 'version'")
         if "group" in comp:
             grp = comp["group"]
@@ -463,7 +555,7 @@ def validate_cyclonedx_sbom_document(
                 errors.append(f"[sbom] banned package group in SBOM: {grp!r} ({disp})")
         if require_purl_hash or "purl" in comp:
             purl = comp.get("purl")
-            if not isinstance(purl, str) or not _CDX_PURL_RE.match(purl):
+            if not isinstance(purl, str) or not is_valid_cyclonedx_purl(purl):
                 errors.append(f"[sbom] {disp}=={ver}: missing or invalid 'purl'")
             elif is_forbidden_ring3_component(purl):
                 errors.append(f"[sbom] banned package in SBOM purl: {purl!r}")
