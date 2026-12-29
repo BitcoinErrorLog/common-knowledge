@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
-import io, json, math, os, pickletools, re, stat, struct
+from collections import deque
+import hashlib, io, json, math, os, pickletools, re, stat, struct, sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
+
+import blake3
 
 from ck_core.constants import BANNED_ARTIFACT_EXTENSIONS, SAFETENSORS_HEADER_HARD_CAP
 from ck_core.jcs import JsonContractError, loads_strict_ijson
@@ -42,6 +45,26 @@ GGML_TYPES: dict[int, tuple[str, int, int]] = {
     24: ("I8", 1, 1), 25: ("I16", 1, 2), 26: ("I32", 1, 4), 27: ("I64", 1, 8),
     28: ("F64", 1, 8), 30: ("BF16", 1, 2), 34: ("TQ1_0", 256, 54), 35: ("TQ2_0", 256, 66),
 }
+
+# Exact ggml-common.h byte layouts for floating-point scale/min fields inside every quantized block:
+# name -> (block_bytes, tuple of (byte_offset, "F16" | "F32")).
+GGML_QUANTIZED_FLOAT_FIELDS: dict[str, tuple[int, tuple[tuple[int, str], ...]]] = {
+    "Q4_0": (18, ((0, "F16"),)),
+    "Q4_1": (20, ((0, "F16"), (2, "F16"))),
+    "Q5_0": (22, ((0, "F16"),)),
+    "Q5_1": (24, ((0, "F16"), (2, "F16"))),
+    "Q8_0": (34, ((0, "F16"),)),
+    "Q8_1": (36, ((0, "F16"), (2, "F16"))),
+    "Q2_K": (84, ((80, "F16"), (82, "F16"))),
+    "Q3_K": (110, ((108, "F16"),)),
+    "Q4_K": (144, ((0, "F16"), (2, "F16"))),
+    "Q5_K": (176, ((0, "F16"), (2, "F16"))),
+    "Q6_K": (210, ((208, "F16"),)),
+    "Q8_K": (292, ((0, "F32"),)),
+    "TQ1_0": (54, ((52, "F16"),)),
+    "TQ2_0": (66, ((64, "F16"),)),
+}
+_GGML_PURE_INT_TYPES: frozenset[str] = frozenset({"I8", "I16", "I32", "I64"})
 
 # Allowed per-tensor ggml_type IDs for each llama.cpp general.file_type profile.
 GGUF_FILE_TYPE_ALLOWED_TENSORS: dict[int, frozenset[int]] = {
@@ -118,17 +141,22 @@ def _is_executable_ascii_pickle(data: bytes) -> bool:
     return saw_stop and has_exec
 
 
+def reject_banned_magic_and_polyglots_head_tail(head: bytes, tail: bytes) -> None:
+    """Reject banned pickle, archive, executable magic prefixes on head and ZIP EOCD on tail."""
+    for magic, label in BANNED_MAGIC_PREFIXES:
+        if head.startswith(magic):
+            raise ArtifactValidationError(f"rejected banned magic header ({label})")
+    if _is_executable_ascii_pickle(head):
+        raise ArtifactValidationError("rejected executable protocol-0/1 Python pickle stream")
+    if len(head) >= 262 and head[257:262] == b"ustar":
+        raise ArtifactValidationError("rejected TAR archive (ustar signature at offset 257)")
+    if b"PK\x05\x06" in tail[-65_557:]:
+        raise ArtifactValidationError("rejected trailing ZIP EOCD polyglot marker")
+
+
 def reject_banned_magic_and_polyglots(data: bytes) -> None:
     """Reject banned pickle, archive, executable magic prefixes and trailing ZIP EOCD polyglots."""
-    for magic, label in BANNED_MAGIC_PREFIXES:
-        if data.startswith(magic):
-            raise ArtifactValidationError(f"rejected banned magic header ({label})")
-    if _is_executable_ascii_pickle(data):
-        raise ArtifactValidationError("rejected executable protocol-0/1 Python pickle stream")
-    if len(data) >= 262 and data[257:262] == b"ustar":
-        raise ArtifactValidationError("rejected TAR archive (ustar signature at offset 257)")
-    if b"PK\x05\x06" in data[max(0, len(data) - 65_557) :]:
-        raise ArtifactValidationError("rejected trailing ZIP EOCD polyglot marker")
+    reject_banned_magic_and_polyglots_head_tail(data[:65_537], data[max(0, len(data) - 65_557) :])
 
 
 def _max_json_depth(obj: Any, limit: int = 4) -> int:
@@ -153,29 +181,88 @@ def _max_json_depth(obj: Any, limit: int = 4) -> int:
     return best
 
 
-def _check_finite_floats(dtype: str, raw: memoryview) -> None:
-    if dtype == "F32":
-        for (val,) in struct.iter_unpack("<f", raw):
+_FLOAT_ELEM_WIDTH: dict[str, int] = {"F32": 4, "F64": 8, "F16": 2, "BF16": 2, "F8_E5M2": 1, "F8_E4M3": 1}
+_FLOAT_EXP_MASK: dict[str, tuple[str, int]] = {"F16": ("<u2", 0x7C00), "BF16": ("<u2", 0x7F80), "F8_E5M2": ("u1", 0x7C), "F8_E4M3": ("u1", 0x7F)}
+
+
+def _check_finite_floats(dtype: str, raw: memoryview, *, _force_pure_python: bool = False) -> None:
+    nbytes = len(raw)
+    if nbytes == 0 or dtype not in _FLOAT_ELEM_WIDTH:
+        return
+    width = _FLOAT_ELEM_WIDTH[dtype]
+    if nbytes % width != 0:
+        raise ArtifactValidationError(f"{dtype} buffer length not divisible by {width}")
+    np_mod = None if _force_pure_python else sys.modules.get("numpy")
+    if np_mod is not None:
+        if dtype in ("F32", "F64"):
+            if not bool(np_mod.all(np_mod.isfinite(np_mod.frombuffer(raw, dtype="<f4" if dtype == "F32" else "<f8")))):
+                raise ArtifactValidationError(f"non-finite {dtype} value (NaN or Inf) detected")
+        else:
+            np_dt, mask = _FLOAT_EXP_MASK[dtype]
+            m = np_mod.uint16(mask) if width == 2 else np_mod.uint8(mask)
+            if bool(np_mod.any((np_mod.frombuffer(raw, dtype=np_dt) & m) == m)):
+                raise ArtifactValidationError(f"non-finite {dtype} value (NaN or Inf) detected")
+        return
+    if dtype in ("F32", "F64"):
+        for (val,) in struct.iter_unpack("<f" if dtype == "F32" else "<d", raw):
             if not math.isfinite(val):
-                raise ArtifactValidationError("non-finite F32 value (NaN or Inf) detected")
-    elif dtype == "F64":
-        for (val,) in struct.iter_unpack("<d", raw):
-            if not math.isfinite(val):
-                raise ArtifactValidationError("non-finite F64 value (NaN or Inf) detected")
-    elif dtype == "F16":
+                raise ArtifactValidationError(f"non-finite {dtype} value (NaN or Inf) detected")
+    elif dtype in ("F16", "BF16"):
+        mask = _FLOAT_EXP_MASK[dtype][1]
         for (bits,) in struct.iter_unpack("<H", raw):
-            if (bits & 0x7C00) == 0x7C00:
-                raise ArtifactValidationError("non-finite F16 value (NaN or Inf) detected")
-    elif dtype == "BF16":
-        for (bits,) in struct.iter_unpack("<H", raw):
-            if (bits & 0x7F80) == 0x7F80:
-                raise ArtifactValidationError("non-finite BF16 value (NaN or Inf) detected")
-    elif dtype == "F8_E5M2":
-        if any((b & 0x7C) == 0x7C for b in raw):
-            raise ArtifactValidationError("non-finite F8_E5M2 value (NaN or Inf) detected")
-    elif dtype == "F8_E4M3":
-        if any((b & 0x7F) == 0x7F for b in raw):
-            raise ArtifactValidationError("non-finite F8_E4M3 value (NaN or Inf) detected")
+            if (bits & mask) == mask:
+                raise ArtifactValidationError(f"non-finite {dtype} value (NaN or Inf) detected")
+    else:
+        mask = _FLOAT_EXP_MASK[dtype][1]
+        if any((b & mask) == mask for b in raw):
+            raise ArtifactValidationError(f"non-finite {dtype} value (NaN or Inf) detected")
+
+
+_QUANT_FINITE_BLOCK_CHUNK = 65_536
+
+
+def _check_quantized_finite_scales(tname: str, raw: memoryview, *, _force_pure_python: bool = False) -> None:
+    spec = GGML_QUANTIZED_FLOAT_FIELDS.get(tname)
+    if spec is None:
+        raise ArtifactValidationError(f"unsupported quantized GGUF tensor type {tname!r} for finite-scale check")
+    blk_bytes, fields = spec
+    nbytes = len(raw)
+    if nbytes % blk_bytes != 0:
+        raise ArtifactValidationError(f"{tname} tensor length {nbytes} not divisible by block size {blk_bytes}")
+    if nbytes == 0:
+        return
+    # Use NumPy only if already imported so ck_core never pre-imports NumPy before ck_runtime BLAS clamping.
+    np_mod = None if _force_pure_python else sys.modules.get("numpy")
+    if np_mod is not None:
+        n_blocks = nbytes // blk_bytes
+        arr_u8 = np_mod.frombuffer(raw, dtype=np_mod.uint8).reshape(n_blocks, blk_bytes)
+        mask_f16 = np_mod.uint16(0x7C00)
+        for start in range(0, n_blocks, _QUANT_FINITE_BLOCK_CHUNK):
+            chunk = arr_u8[start : start + _QUANT_FINITE_BLOCK_CHUNK]
+            for off, ftype in fields:
+                if ftype == "F16":
+                    u16 = np_mod.ascontiguousarray(chunk[:, off : off + 2]).view("<u2")
+                    if bool(np_mod.any((u16 & mask_f16) == mask_f16)):
+                        raise ArtifactValidationError(f"non-finite F16 scale/min (NaN or Inf) detected in {tname} block")
+                elif ftype == "F32":
+                    f32 = np_mod.ascontiguousarray(chunk[:, off : off + 4]).view("<f4")
+                    if not bool(np_mod.all(np_mod.isfinite(f32))):
+                        raise ArtifactValidationError(f"non-finite F32 scale (NaN or Inf) detected in {tname} block")
+                else:
+                    raise ArtifactValidationError(f"unsupported scale field dtype {ftype!r} for {tname}")
+        return
+    for blk_off in range(0, nbytes, blk_bytes):
+        for off, ftype in fields:
+            if ftype == "F16":
+                bits = struct.unpack_from("<H", raw, blk_off + off)[0]
+                if (bits & 0x7C00) == 0x7C00:
+                    raise ArtifactValidationError(f"non-finite F16 scale/min (NaN or Inf) detected in {tname} block")
+            elif ftype == "F32":
+                val = struct.unpack_from("<f", raw, blk_off + off)[0]
+                if not math.isfinite(val):
+                    raise ArtifactValidationError(f"non-finite F32 scale (NaN or Inf) detected in {tname} block")
+            else:
+                raise ArtifactValidationError(f"unsupported scale field dtype {ftype!r} for {tname}")
 
 
 def validate_safetensors_bytes(
@@ -258,18 +345,23 @@ def validate_safetensors_bytes(
     return {"tensor_count": tensor_count, "header_bytes": header_len, "data_bytes": data_len}
 
 
-class _BinReader:
-    def __init__(self, data: bytes) -> None:
-        self.data = data
-        self.pos = 0
-        self.bound = len(data)
+_GGUF_STREAM_CHUNK = 1_048_576
+
+
+class _GgufReaderBase:
+    pos: int
+    bound: int
+    _kv_hasher: Any
 
     def take(self, n: int) -> bytes:
-        if n < 0 or self.pos + n > self.bound:
-            raise ArtifactValidationError("unexpected EOF or metadata budget exceeded while parsing GGUF")
-        chunk = self.data[self.pos : self.pos + n]
-        self.pos += n
-        return chunk
+        raise NotImplementedError
+
+    def begin_kv_hash(self) -> None:
+        self._kv_hasher = hashlib.sha256()
+
+    def end_kv_hash(self) -> bytes:
+        h, self._kv_hasher = self._kv_hasher, None
+        return h.digest()
 
     def u32(self) -> int:
         return int(struct.unpack("<I", self.take(4))[0])
@@ -281,14 +373,127 @@ class _BinReader:
         length = self.u64()
         if length > 1_048_576:
             raise ArtifactValidationError(f"GGUF string length {length} exceeds 1,048,576 B")
-        raw = self.take(length)
         try:
-            return raw.decode("utf-8", errors="strict")
+            return self.take(length).decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise ArtifactValidationError(f"invalid UTF-8 in GGUF string: {exc}") from exc
 
+    def stream_skip(self, n: int, *, check_bool: bool = False, check_zero: bool = False, err_msg: str = "non-zero GGUF alignment padding") -> None:
+        rem = n
+        while rem > 0:
+            tk = min(rem, _GGUF_STREAM_CHUNK)
+            ch = self.take(tk)
+            if check_bool and (ch.count(0) + ch.count(1) != tk):
+                raise ArtifactValidationError("invalid GGUF bool byte in array")
+            if check_zero and (ch.count(0) != tk):
+                raise ArtifactValidationError(err_msg)
+            rem -= tk
 
-def _read_gguf_value(reader: _BinReader, vtype: int, depth: int = 0) -> Any:
+
+class _BinReader(_GgufReaderBase):
+    def __init__(self, data: bytes) -> None:
+        self.data, self.pos, self.bound, self._kv_hasher = data, 0, len(data), None
+
+    def take(self, n: int) -> bytes:
+        if n < 0 or self.pos + n > self.bound:
+            raise ArtifactValidationError("unexpected EOF or metadata budget exceeded while parsing GGUF")
+        chunk = self.data[self.pos : self.pos + n]
+        self.pos += n
+        if self._kv_hasher is not None:
+            self._kv_hasher.update(chunk)
+        return chunk
+
+    def stream_tensor(self, n_bytes: int, step: int, check_fn: Callable[[memoryview], None]) -> None:
+        if n_bytes < 0 or self.pos + n_bytes > self.bound:
+            raise ArtifactValidationError("unexpected EOF while validating GGUF tensor")
+        mv = memoryview(self.data)[self.pos : self.pos + n_bytes]
+        self.pos += n_bytes
+        check_fn(mv)
+
+
+class _StreamingFdReader(_GgufReaderBase):
+    """Single-pass forward-only GGUF FD reader (<= 1 MiB chunks, zero backward seeks)."""
+
+    def __init__(self, fd: int, total_size: int, *, hash_digests: bool = False) -> None:
+        if total_size < 0:
+            raise ArtifactValidationError(f"invalid GGUF total_size {total_size}")
+        self.fd, self.total_size, self.pos, self.bound = fd, total_size, 0, total_size
+        self._fd_pos, self._rbuf, self._rpos, self._kv_hasher = 0, b"", 0, None
+        self.h256 = hashlib.sha256() if hash_digests else None
+        self.hb3 = blake3.blake3() if hash_digests else None
+        self._head, self._tail_dq, self._tail_len = bytearray(), deque(), 0
+        os.lseek(fd, 0, os.SEEK_SET)
+
+    def _feed(self, ch: bytes) -> None:
+        if self.h256 is not None:
+            self.h256.update(ch); self.hb3.update(ch)
+        if self._kv_hasher is not None:
+            self._kv_hasher.update(ch)
+        if len(self._head) < 65_537:
+            self._head.extend(ch[: 65_537 - len(self._head)])
+        if len(ch) >= 65_557:
+            self._tail_dq.clear(); self._tail_dq.append(ch[-65_557:]); self._tail_len = 65_557
+        elif ch:
+            self._tail_dq.append(ch); self._tail_len += len(ch)
+            while self._tail_len - len(self._tail_dq[0]) >= 65_557:
+                self._tail_len -= len(self._tail_dq.popleft())
+
+    def take(self, n: int) -> bytes:
+        if n < 0 or self.pos + n > self.bound:
+            raise ArtifactValidationError("unexpected EOF or metadata budget exceeded while parsing GGUF")
+        if n == 0:
+            return b""
+        avail = len(self._rbuf) - self._rpos
+        if n <= avail:
+            out = self._rbuf[self._rpos : self._rpos + n]
+            self._rpos += n; self.pos += n; self._feed(out)
+            return out
+        parts, need = ([self._rbuf[self._rpos :]] if avail > 0 else []), n - avail
+        self._rbuf, self._rpos = b"", 0
+        if need < 65_536:
+            buf = bytearray()
+            while len(buf) < need:
+                want = min(65_536, self.total_size - self._fd_pos)
+                ch = os.read(self.fd, want) if want > 0 else b""
+                if not ch:
+                    raise ArtifactValidationError("unexpected EOF while streaming GGUF")
+                self._fd_pos += len(ch); buf.extend(ch)
+            parts.append(bytes(buf[:need]))
+            if len(buf) > need:
+                self._rbuf, self._rpos = bytes(buf[need:]), 0
+        else:
+            while need > 0:
+                ch = os.read(self.fd, min(need, _GGUF_STREAM_CHUNK))
+                if not ch:
+                    raise ArtifactValidationError("unexpected EOF while streaming GGUF")
+                self._fd_pos += len(ch); parts.append(ch); need -= len(ch)
+        out = parts[0] if len(parts) == 1 else b"".join(parts)
+        self.pos += n; self._feed(out)
+        return out
+
+    def stream_tensor(self, n_bytes: int, step: int, check_fn: Callable[[memoryview], None]) -> None:
+        if n_bytes == 0:
+            return
+        if n_bytes % step != 0:
+            raise ArtifactValidationError(f"GGUF tensor byte length {n_bytes} not divisible by {step}")
+        block_chunk, rem = max(step, (_GGUF_STREAM_CHUNK // step) * step), n_bytes
+        while rem > 0:
+            tk = min(rem, block_chunk)
+            check_fn(memoryview(self.take(tk)))
+            rem -= tk
+
+    def head_bytes(self) -> bytes:
+        return bytes(self._head)
+
+    def tail_bytes(self) -> bytes:
+        return b"".join(self._tail_dq)[-65_557:]
+
+    def assert_eof(self) -> None:
+        if self.pos != self.total_size or self._rpos != len(self._rbuf) or self._fd_pos != self.total_size or os.read(self.fd, 1) != b"":
+            raise ArtifactValidationError("GGUF file size changed or trailing bytes past expected EOF")
+
+
+def _read_gguf_value(reader: _GgufReaderBase, vtype: int, depth: int = 0) -> Any:
     if depth > 4:
         raise ArtifactValidationError("GGUF nested array depth exceeded")
     if vtype == 8:
@@ -298,10 +503,12 @@ def _read_gguf_value(reader: _BinReader, vtype: int, depth: int = 0) -> Any:
         if count > 1_048_576:
             raise ArtifactValidationError(f"GGUF array length {count} exceeds 1,048,576")
         if elem_type in GGUF_SCALAR_SIZES:
-            reader.take(count * GGUF_SCALAR_SIZES[elem_type])
-            return f"<array[{count}]>"
+            reader.stream_skip(count * GGUF_SCALAR_SIZES[elem_type], check_bool=(elem_type == 7))
+            return None
         if elem_type in {8, 9}:
-            return [_read_gguf_value(reader, elem_type, depth + 1) for _ in range(count)]
+            for _ in range(count):
+                _read_gguf_value(reader, elem_type, depth + 1)
+            return None
         raise ArtifactValidationError(f"unknown GGUF array element type {elem_type}")
     if vtype not in GGUF_SCALAR_SIZES:
         raise ArtifactValidationError(f"unknown GGUF KV value type {vtype}")
@@ -319,18 +526,22 @@ def _read_gguf_value(reader: _BinReader, vtype: int, depth: int = 0) -> Any:
     return raw
 
 
-def validate_gguf_bytes(
-    data: bytes,
+def _validate_gguf_core(
+    reader: _BinReader | _StreamingFdReader,
+    *,
+    total_size: int,
     require_v3: bool = True,
-    pure_training_profile: bool = False,
+    pure_training_only: bool = False,
+    collect_header: bool = False,
+    header_only: bool = False,
 ) -> dict[str, Any]:
-    """Validate GGUF binary structure, general.file_type compatibility, incremental metadata cap, and alignment."""
-    reject_banned_magic_and_polyglots(data)
-    if len(data) < 24:
+    if total_size < 24:
         raise ArtifactValidationError("GGUF file shorter than 24-byte header")
-
-    reader = _BinReader(data)
-    if reader.take(4) != b"GGUF":
+    magic = reader.take(4)
+    if magic != b"GGUF":
+        for banned, label in BANNED_MAGIC_PREFIXES:
+            if magic.startswith(banned[: len(magic)]) and len(banned) <= 4:
+                raise ArtifactValidationError(f"rejected banned magic header ({label})")
         raise ArtifactValidationError("invalid GGUF magic bytes (expected b'GGUF')")
     version = reader.u32()
     if version != 3 and (require_v3 or version != 2):
@@ -340,29 +551,40 @@ def validate_gguf_bytes(
     if tensor_count > 65_536 or kv_count > 65_536:
         raise ArtifactValidationError("GGUF tensor_count or metadata_kv_count exceeds 65,536")
 
-    # Enforce 64 MiB metadata cap incrementally BEFORE any string/array allocation.
     kv_start = reader.pos
-    reader.bound = min(len(data), kv_start + MAX_GGUF_METADATA_BYTES)
+    reader.bound = min(total_size, kv_start + MAX_GGUF_METADATA_BYTES)
     kv: dict[str, Any] = {}
+    kv_types: dict[str, int] = {}
+    kv_sha256: dict[str, bytes] = {}
     for _ in range(kv_count):
         key = reader.string()
-        if key in kv:
+        if key in kv_types:
             raise ArtifactValidationError(f"duplicate GGUF metadata key: {key!r}")
-        kv[key] = _read_gguf_value(reader, reader.u32())
-    reader.bound = len(data)
+        vtype = reader.u32()
+        kv_types[key] = vtype
+        if collect_header:
+            reader.begin_kv_hash()
+        kv[key] = _read_gguf_value(reader, vtype)
+        if collect_header:
+            kv_sha256[key] = reader.end_kv_hash()
 
     arch = kv.get("general.architecture")
-    if not isinstance(arch, str) or not arch:
+    if kv_types.get("general.architecture") != 8 or not isinstance(arch, str) or not arch:
         raise ArtifactValidationError("GGUF missing required string key 'general.architecture'")
 
     file_type = kv.get("general.file_type")
-    if not isinstance(file_type, int) or isinstance(file_type, bool) or file_type not in GGUF_FILE_TYPE_ALLOWED_TENSORS:
+    if (
+        kv_types.get("general.file_type") not in (4, 10)
+        or not isinstance(file_type, int)
+        or isinstance(file_type, bool)
+        or file_type not in GGUF_FILE_TYPE_ALLOWED_TENSORS
+    ):
         raise ArtifactValidationError(f"GGUF missing or unsupported 'general.file_type': {file_type!r}")
     allowed_ggml = GGUF_FILE_TYPE_ALLOWED_TENSORS[file_type]
 
-    if "general.license" in kv:
+    if "general.license" in kv_types:
         lic = kv["general.license"]
-        if not isinstance(lic, str):
+        if kv_types["general.license"] != 8 or not isinstance(lic, str):
             raise ArtifactValidationError("GGUF general.license must be a string")
         try:
             evaluate_spdx_no_denied_leaves(lic, category="dataset_and_base_weights")
@@ -370,17 +592,28 @@ def validate_gguf_bytes(
             raise ArtifactValidationError(f"GGUF general.license rejected under OL9: {exc}") from exc
 
     alignment = kv.get("general.alignment", 32)
-    if not isinstance(alignment, int) or isinstance(alignment, bool) or alignment < 32 or alignment > 4096 or (alignment & (alignment - 1)) != 0:
+    if (
+        ("general.alignment" in kv_types and kv_types["general.alignment"] not in (4, 10))
+        or not isinstance(alignment, int)
+        or isinstance(alignment, bool)
+        or alignment < 32
+        or alignment > 4096
+        or (alignment & (alignment - 1)) != 0
+    ):
         raise ArtifactValidationError(f"invalid GGUF general.alignment {alignment!r}")
 
     seen_tensors: set[str] = set()
-    tensor_descs: list[tuple[int, int, str, str]] = []
+    tensor_descs: list[tuple[int, int, str, str, int]] = []
+    hdr_tensors: list[dict[str, Any]] = []
     primary_ggml = GGUF_FILE_TYPE_PRIMARY_GGML[file_type]
     is_mixed_k = file_type in _GGUF_MIXED_K_FILE_TYPES
     weight_2d_total = 0
     weight_2d_primary = 0
+    total_tensor_bytes = 0
     for _ in range(tensor_count):
         name = reader.string()
+        if not name:
+            raise ArtifactValidationError("empty GGUF tensor name rejected")
         if name in seen_tensors:
             raise ArtifactValidationError(f"duplicate GGUF tensor name: {name!r}")
         seen_tensors.add(name)
@@ -401,7 +634,7 @@ def validate_gguf_bytes(
             raise ArtifactValidationError(f"unknown GGUF ggml_type {ggml_type} for {name!r}")
         if ggml_type not in allowed_ggml:
             raise ArtifactValidationError(f"GGUF tensor {name!r} ggml_type={ggml_type} incompatible with general.file_type={file_type}")
-        if pure_training_profile and ggml_type not in PURE_TRAINING_GGML_TYPES:
+        if pure_training_only and ggml_type not in PURE_TRAINING_GGML_TYPES:
             raise ArtifactValidationError(f"GGUF tensor {name!r} ggml_type={ggml_type} disallowed in pure-training profile")
 
         low_name = name.lower()
@@ -417,7 +650,7 @@ def validate_gguf_bytes(
             elif is_mixed_k:
                 if not any(s in _GGUF_FALLBACK_ROLES for s in segs):
                     raise ArtifactValidationError(f"GGUF fallback ggml_type={ggml_type} disallowed on core weight {name!r} under file_type={file_type}")
-            elif not (not pure_training_profile and ggml_type in _GGUF_UNQUANT_TYPES and any(s in {"token_embd", "output"} for s in segs)):
+            elif not (not pure_training_only and ggml_type in _GGUF_UNQUANT_TYPES and any(s in {"token_embd", "output"} for s in segs)):
                 raise ArtifactValidationError(f"GGUF pure profile file_type={file_type} requires primary ggml_type={primary_ggml} on weight {name!r}")
 
         offset = reader.u64()
@@ -430,36 +663,94 @@ def validate_gguf_bytes(
         for d in dims[1:]:
             n_rows *= d
         n_bytes = (dims[0] // blk_elems) * blk_bytes * n_rows
-        tensor_descs.append((offset, offset + n_bytes, tname, name))
+        total_tensor_bytes += n_bytes
+        tensor_descs.append((offset, offset + n_bytes, tname, name, blk_bytes))
+        if collect_header:
+            hdr_tensors.append({"name": name, "dims": dims, "ggml_type": ggml_type, "ggml_type_name": tname, "offset": offset, "n_bytes": n_bytes})
 
     if is_mixed_k and weight_2d_total > 0 and weight_2d_primary * 2 < weight_2d_total:
         raise ArtifactValidationError(f"GGUF file_type={file_type} requires >=50% primary ggml_type={primary_ggml} ({weight_2d_primary}/{weight_2d_total})")
     if (weight_2d_total > 0 or (tensor_count > 0 and primary_ggml not in _GGUF_UNQUANT_TYPES)) and weight_2d_primary == 0:
         raise ArtifactValidationError(f"GGUF file_type={file_type} requires at least one primary ggml_type={primary_ggml} core weight tensor")
 
-    data_start = ((reader.pos + alignment - 1) // alignment) * alignment
-    if data_start > len(data) or any(b != 0 for b in data[reader.pos : data_start]):
+    reader.bound = total_size
+    header_end = reader.pos
+    data_start = ((header_end + alignment - 1) // alignment) * alignment
+    if data_start > total_size:
         raise ArtifactValidationError("GGUF header alignment padding past EOF or non-zero")
+    reader.stream_skip(data_start - header_end, check_zero=True, err_msg="GGUF header alignment padding past EOF or non-zero")
 
-    data_region = memoryview(data)[data_start:]
-    data_len = len(data_region)
+    data_len = total_size - data_start
     tensor_descs.sort(key=lambda item: (item[0], item[1]))
     cursor = 0
-    for start, end, tname, name in tensor_descs:
+    for start, end, tname, name, blk_bytes in tensor_descs:
         if start < cursor or end > data_len:
             raise ArtifactValidationError(f"GGUF tensor {name!r} overlaps or exceeds EOF")
-        if any(b != 0 for b in data_region[cursor:start]):
-            raise ArtifactValidationError(f"non-zero GGUF alignment padding before tensor {name!r}")
-        if tname in {"F16", "BF16", "F32", "F64"}:
-            _check_finite_floats(tname, data_region[start:end])
+        if not header_only:
+            if start > cursor:
+                reader.stream_skip(start - cursor, check_zero=True, err_msg=f"non-zero GGUF alignment padding before tensor {name!r}")
+            if tname in {"F16", "BF16", "F32", "F64"}:
+                reader.stream_tensor(end - start, blk_bytes, lambda mv, _t=tname: _check_finite_floats(_t, mv))
+            elif tname in GGML_QUANTIZED_FLOAT_FIELDS:
+                reader.stream_tensor(end - start, blk_bytes, lambda mv, _t=tname: _check_quantized_finite_scales(_t, mv))
+            elif tname in _GGML_PURE_INT_TYPES:
+                reader.stream_skip(end - start)
+            else:
+                raise ArtifactValidationError(f"unsupported GGUF tensor type {tname!r} for finite-value validation")
         cursor = end
 
     # Allow only exact unpadded tensor end OR exact next alignment boundary filled with 0x00.
     aligned_end = ((cursor + alignment - 1) // alignment) * alignment
-    if data_len not in (cursor, aligned_end) or any(b != 0 for b in data_region[cursor:data_len]):
+    if data_len not in (cursor, aligned_end):
         raise ArtifactValidationError("GGUF trailing bytes violate exact zero-padded alignment")
+    if not header_only and data_len > cursor:
+        reader.stream_skip(data_len - cursor, check_zero=True, err_msg="GGUF trailing bytes violate exact zero-padded alignment")
 
-    return {"version": version, "architecture": arch, "file_type": file_type, "alignment": alignment, "kv_count": kv_count, "tensor_count": tensor_count}
+    out: dict[str, Any] = {"version": version, "architecture": arch, "file_type": file_type, "alignment": alignment, "kv_count": kv_count, "tensor_count": tensor_count}
+    if collect_header:
+        out["header"] = {"version": version, "kv_count": kv_count, "tensor_count": tensor_count, "alignment": alignment, "metadata": kv, "kv_types": kv_types, "kv_sha256": kv_sha256, "tensors": hdr_tensors, "header_end_offset": header_end, "data_start_offset": data_start, "total_tensor_bytes": total_tensor_bytes}
+    return out
+
+
+def validate_gguf_bytes(data: bytes, require_v3: bool = True, pure_training_profile: bool = False) -> dict[str, Any]:
+    """Validate GGUF binary structure, general.file_type compatibility, incremental metadata cap, and alignment."""
+    reject_banned_magic_and_polyglots(data)
+    return _validate_gguf_core(_BinReader(data), total_size=len(data), require_v3=require_v3, pure_training_only=pure_training_profile)
+
+
+def _read_fd_window(fd: int, offset: int, length: int) -> bytes:
+    if length <= 0:
+        return b""
+    os.lseek(fd, offset, os.SEEK_SET)
+    parts, rem = [], length
+    while rem > 0:
+        ch = os.read(fd, min(rem, 65_536))
+        if not ch:
+            raise ArtifactValidationError("unexpected EOF reading GGUF preflight window")
+        parts.append(ch); rem -= len(ch)
+    return parts[0] if len(parts) == 1 else b"".join(parts)
+
+
+def parse_gguf_header_fd(fd: int, *, total_size: int, require_v3: bool = True, pure_training_only: bool = False) -> dict[str, Any]:
+    """Zero-copy GGUF header + head/tail polyglot + exact size preflight over an open FD."""
+    if total_size < 24:
+        raise ArtifactValidationError("GGUF file shorter than 24-byte header")
+    head = _read_fd_window(fd, 0, min(total_size, 65_537))
+    tail = head if total_size <= 65_537 else _read_fd_window(fd, max(0, total_size - 65_557), min(total_size, 65_557))
+    reject_banned_magic_and_polyglots_head_tail(head, tail)
+    return _validate_gguf_core(_StreamingFdReader(fd, total_size), total_size=total_size, require_v3=require_v3, pure_training_only=pure_training_only, collect_header=True, header_only=True)
+
+
+def validate_gguf_fd(fd: int, *, total_size: int, require_v3: bool = True, pure_training_only: bool = False, hash_digests: bool = False, collect_header: bool = False) -> dict[str, Any]:
+    """Single-pass forward-only streaming GGUF validator over an open FD (O(1 MiB) RAM)."""
+    reader = _StreamingFdReader(fd, total_size, hash_digests=hash_digests)
+    out = _validate_gguf_core(reader, total_size=total_size, require_v3=require_v3, pure_training_only=pure_training_only, collect_header=collect_header)
+    reader.assert_eof()
+    reject_banned_magic_and_polyglots_head_tail(reader.head_bytes(), reader.tail_bytes())
+    if hash_digests:
+        assert reader.h256 is not None and reader.hb3 is not None
+        out.update({"byte_length": total_size, "sha256": reader.h256.hexdigest(), "blake3": reader.hb3.hexdigest()})
+    return out
 
 
 def validate_tok16_bytes(

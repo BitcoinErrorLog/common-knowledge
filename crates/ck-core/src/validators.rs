@@ -195,6 +195,52 @@ pub fn validate_safetensors_bytes(data: &[u8]) -> Result<usize, ValidationError>
     validate_safetensors_stream(&mut cur, data.len() as u64, data)
 }
 
+fn ggml_quantized_float_fields(tname: &str) -> Option<(usize, &'static [(usize, bool)])> {
+    match tname {
+        "Q4_0" => Some((18, &[(0, false)])),
+        "Q4_1" => Some((20, &[(0, false), (2, false)])),
+        "Q5_0" => Some((22, &[(0, false)])),
+        "Q5_1" => Some((24, &[(0, false), (2, false)])),
+        "Q8_0" => Some((34, &[(0, false)])),
+        "Q8_1" => Some((36, &[(0, false), (2, false)])),
+        "Q2_K" => Some((84, &[(80, false), (82, false)])),
+        "Q3_K" => Some((110, &[(108, false)])),
+        "Q4_K" => Some((144, &[(0, false), (2, false)])),
+        "Q5_K" => Some((176, &[(0, false), (2, false)])),
+        "Q6_K" => Some((210, &[(208, false)])),
+        "Q8_K" => Some((292, &[(0, true)])),
+        "TQ1_0" => Some((54, &[(52, false)])),
+        "TQ2_0" => Some((66, &[(64, false)])),
+        _ => None,
+    }
+}
+
+fn check_quantized_finite(
+    blk_bytes: usize,
+    fields: &[(usize, bool)],
+    buf: &[u8],
+) -> Result<(), ValidationError> {
+    ensure(
+        blk_bytes > 0 && buf.len() % blk_bytes == 0,
+        "unaligned quantized GGUF tensor chunk",
+    )?;
+    for blk in buf.chunks_exact(blk_bytes) {
+        for &(off, is_f32) in fields {
+            if is_f32 {
+                let v = f32::from_le_bytes(blk[off..off + 4].try_into().unwrap());
+                ensure(v.is_finite(), "non-finite quantized GGUF F32 block scale")?;
+            } else {
+                let bits = u16::from_le_bytes([blk[off], blk[off + 1]]);
+                ensure(
+                    (bits & 0x7C00) != 0x7C00,
+                    "non-finite quantized GGUF F16 block scale",
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ggml_info(t: u32) -> Option<(&'static str, u64, u64)> {
     match t {
         0 => Some(("F32", 1, 4)),
@@ -629,8 +675,11 @@ impl<R: Read + Seek> StreamGgufReader<R> {
         Ok(u64::from_le_bytes(b))
     }
     fn string(&mut self) -> Result<String, ValidationError> {
-        let len = to_usize(self.u64()?, "str_len")?;
+        let len_u64 = self.u64()?;
+        let len = to_usize(len_u64, "str_len")?;
         ensure(len <= 1_048_576, "GGUF string > 1 MiB")?;
+        let end = some_or(self.pos()?.checked_add(len_u64), "GGUF overflow")?;
+        ensure(end <= self.bound, "GGUF EOF or metadata cap")?;
         let mut b = vec![0u8; len];
         self.read_exact_bounded(&mut b)?;
         String::from_utf8(b).map_err(|_| verr("bad UTF-8"))
@@ -719,7 +768,6 @@ fn validate_gguf_stream<R: Read + Seek>(
         let vt = r.u32()?;
         kv.insert(key, r.read_val(vt, 0)?);
     }
-    r.bound = tot;
 
     let has_arch = matches!(kv.get("general.architecture"), Some(GVal::Str(s)) if !s.is_empty());
     ensure(has_arch, "no architecture")?;
@@ -817,6 +865,7 @@ fn validate_gguf_stream<R: Read + Seek>(
         !needs_primary || w2d_primary > 0,
         "GGUF needs >=1 primary core weight",
     )?;
+    r.bound = tot;
     let pos = r.pos()?;
     let dstart = some_or(pos.div_ceil(align).checked_mul(align), "dstart overflow")?;
     ensure(dstart <= tot, "bad GGUF header pad")?;
@@ -838,6 +887,12 @@ fn validate_gguf_stream<R: Read + Seek>(
             stream_file_chunks(&mut file, dstart + s, e - s, step, |c| {
                 check_finite(tname, c)
             })?;
+        } else if let Some((blk_b, fields)) = ggml_quantized_float_fields(tname) {
+            stream_file_chunks(&mut file, dstart + s, e - s, blk_b, |c| {
+                check_quantized_finite(blk_b, fields, c)
+            })?;
+        } else if !matches!(tname, "I8" | "I16" | "I32" | "I64") {
+            return Err(verr("unsupported GGUF tensor type for finite check"));
         }
         cur = e;
     }
@@ -1463,5 +1518,136 @@ pub fn validate_artifact_file_with_role(
         _ => Err(verr(format!(
             "unsupported artifact extension for '{relative_path}'"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod quantized_finite_tests {
+    use super::*;
+
+    type LiteralGgmlLayout<'a> = (&'a str, u32, Option<u32>, u64, usize, &'a [(usize, bool)]);
+
+    /// Independent literal `ggml-common.h` byte-offset specs (NOT derived from production tables):
+    /// (name, ggml_type, optional file_type, blk_elems, blk_bytes, &[(offset, is_f32)]).
+    const LITERAL_GGML_LAYOUTS: &[LiteralGgmlLayout<'static>] = &[
+        ("Q4_0", 2, Some(2), 32, 18, &[(0, false)]),
+        ("Q4_1", 3, Some(3), 32, 20, &[(0, false), (2, false)]),
+        ("Q5_0", 6, Some(8), 32, 22, &[(0, false)]),
+        ("Q5_1", 7, Some(9), 32, 24, &[(0, false), (2, false)]),
+        ("Q8_0", 8, Some(7), 32, 34, &[(0, false)]),
+        ("Q8_1", 9, None, 32, 36, &[(0, false), (2, false)]),
+        ("Q2_K", 10, Some(10), 256, 84, &[(80, false), (82, false)]),
+        ("Q3_K", 11, Some(12), 256, 110, &[(108, false)]),
+        ("Q4_K", 12, Some(15), 256, 144, &[(0, false), (2, false)]),
+        ("Q5_K", 13, Some(17), 256, 176, &[(0, false), (2, false)]),
+        ("Q6_K", 14, Some(18), 256, 210, &[(208, false)]),
+        ("Q8_K", 15, None, 256, 292, &[(0, true)]),
+        ("TQ1_0", 34, Some(36), 256, 54, &[(52, false)]),
+        ("TQ2_0", 35, Some(37), 256, 66, &[(64, false)]),
+    ];
+
+    fn push_gs(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn mk_hdr(n_tensors: u64, ft: u32) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&n_tensors.to_le_bytes());
+        out.extend_from_slice(&2u64.to_le_bytes());
+        push_gs(&mut out, "general.architecture");
+        out.extend_from_slice(&8u32.to_le_bytes());
+        push_gs(&mut out, "qwen3");
+        push_gs(&mut out, "general.file_type");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&ft.to_le_bytes());
+        out
+    }
+
+    fn mk_gguf(ft: u32, ggml_type: u32, blk_elems: u64, body: &[u8]) -> Vec<u8> {
+        let mut out = mk_hdr(1, ft);
+        push_gs(&mut out, "blk.0.attn_q.weight");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(blk_elems * 2).to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&ggml_type.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.resize(out.len().div_ceil(32) * 32, 0);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn all_14_quantized_block_formats_reject_nan_and_inf_scales_with_literal_offsets() {
+        let tmp = std::env::temp_dir().join(format!("ck_lit_q_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        for &(name, gt, ft_opt, blk_elems, blk_b, lit_fields) in LITERAL_GGML_LAYOUTS {
+            let (prod_b, prod_fields) = ggml_quantized_float_fields(name).expect(name);
+            assert_eq!((prod_b, prod_fields), (blk_b, lit_fields), "{name}");
+            // Fill all non-scale payload bytes with 0xFF so any 1-byte offset drift false-fails.
+            let mut valid_blk = vec![0xFFu8; blk_b];
+            for &(off, is_f32) in lit_fields {
+                if is_f32 {
+                    valid_blk[off..off + 4].copy_from_slice(&1.0f32.to_le_bytes());
+                } else {
+                    valid_blk[off..off + 2].copy_from_slice(&0x3C00u16.to_le_bytes());
+                }
+            }
+            let two_blocks = [valid_blk.as_slice(), valid_blk.as_slice()].concat();
+            assert!(check_quantized_finite(prod_b, prod_fields, &two_blocks).is_ok());
+            if let Some(ft) = ft_opt {
+                let good_gg = mk_gguf(ft, gt, blk_elems, &two_blocks);
+                assert!(validate_gguf_bytes(&good_gg, true, false).is_ok());
+                let gp = tmp.join(format!("{name}_ok.gguf"));
+                std::fs::write(&gp, &good_gg).unwrap();
+                assert!(validate_gguf_file(&gp, true, false).is_ok());
+            }
+            let bad_f32 = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+            let bad_f16 = [0x7C00u16, 0xFC00u16, 0x7E00u16];
+            for &(off, is_f32) in lit_fields {
+                let bads: Vec<Vec<u8>> = if is_f32 {
+                    bad_f32.iter().map(|v| v.to_le_bytes().to_vec()).collect()
+                } else {
+                    bad_f16.iter().map(|v| v.to_le_bytes().to_vec()).collect()
+                };
+                for (i, pat) in bads.iter().enumerate() {
+                    let mut buf = two_blocks.clone();
+                    buf[blk_b + off..blk_b + off + pat.len()].copy_from_slice(pat);
+                    assert!(check_quantized_finite(prod_b, prod_fields, &buf).is_err());
+                    if let Some(ft) = ft_opt {
+                        let bad_gg = mk_gguf(ft, gt, blk_elems, &buf);
+                        assert!(validate_gguf_bytes(&bad_gg, true, false).is_err());
+                        let bp = tmp.join(format!("{name}_bad_{off}_{i}.gguf"));
+                        std::fs::write(&bp, &bad_gg).unwrap();
+                        assert!(validate_gguf_file(&bp, true, false).is_err());
+                    }
+                }
+            }
+            assert!(check_quantized_finite(prod_b, prod_fields, &vec![0u8; blk_b - 1]).is_err());
+        }
+        assert!(ggml_quantized_float_fields("IQ4_XS").is_none());
+        let sp = tmp.join("sparse_tdesc_bomb.gguf");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&sp).unwrap();
+            f.write_all(&mk_hdr(65, 2)).unwrap();
+            for i in 0..65u32 {
+                let pfx = format!("t{i:02}");
+                f.write_all(&1_048_576u64.to_le_bytes()).unwrap();
+                f.write_all(pfx.as_bytes()).unwrap();
+                let skip = 1_048_576 - (pfx.len() as i64);
+                f.seek(SeekFrom::Current(skip)).unwrap();
+                f.write_all(&1u32.to_le_bytes()).unwrap();
+                f.write_all(&32u64.to_le_bytes()).unwrap();
+                f.write_all(&2u32.to_le_bytes()).unwrap();
+                f.write_all(&(u64::from(i) * 32).to_le_bytes()).unwrap();
+            }
+            let end_pos = f.stream_position().unwrap();
+            f.set_len(end_pos.div_ceil(32) * 32 + 65 * 32).unwrap();
+        }
+        let err = validate_gguf_file(&sp, true, false).unwrap_err();
+        assert!(err.0.contains("metadata cap"), "unexpected err: {}", err.0);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

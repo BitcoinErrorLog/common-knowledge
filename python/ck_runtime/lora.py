@@ -6,7 +6,7 @@ from __future__ import annotations
 import hashlib, ipaddress, json, math, os, random, re, secrets, shutil, struct, subprocess, tempfile, unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import blake3, jsonschema
 
@@ -447,7 +447,7 @@ def _validate_optimizer_state_tensors(opt_kind: str, opt_tensors: Mapping[str, T
             _check_step_tensor(sm["step"], global_step, f"{cp}.step")
 
 
-def export_lora_to_gguf(input_adapter: Path, out_gguf_path: Path, *, base_gguf_path: Path | None = None, architecture: str = "qwen3", base_model_sha256: str | None = None) -> dict[str, Any]:
+def export_lora_to_gguf(input_adapter: Path, out_gguf_path: Path, *, base_gguf_path: Path | None = None, architecture: str = "qwen3", base_model_sha256: str | None = None, no_clobber: bool = False, dir_fd: int | None = None, pre_publish_check: Callable[[], None] | None = None, published: list[tuple[str, int, int]] | None = None) -> dict[str, Any]:
     try:
         assert_no_symlink_components(input_adapter)
     except ArtifactValidationError as exc:
@@ -484,7 +484,7 @@ def export_lora_to_gguf(input_adapter: Path, out_gguf_path: Path, *, base_gguf_p
         kv["ck.base_model_sha256"] = (GGUF_TYPE_STRING, base_model_sha256)
     raw = write_gguf_v3(kv, gguf_t, alignment=32)
     val = validate_gguf_bytes(raw, require_v3=True)
-    atomic_write_bytes(out_gguf_path, raw)
+    atomic_write_bytes(out_gguf_path, raw, no_clobber=no_clobber, dir_fd=dir_fd, pre_publish_check=pre_publish_check, published=published)
     return {"output_path": str(out_gguf_path), "tensor_count": val["tensor_count"], "effective_alpha": eff_a, "use_rslora": rsl, **file_digests(raw)}
 
 

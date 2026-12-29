@@ -3,18 +3,59 @@
 
 from __future__ import annotations
 
-import hashlib, json, math, os, re, stat, struct, sys, tempfile
+import contextlib, errno, hashlib, json, math, os, re, secrets, stat, struct, sys, tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 import blake3
+import numpy as np
 
 from ck_core.jcs import JsonContractError, loads_strict_ijson
 from ck_core.validators import (
     ArtifactValidationError, GGML_TYPES, GGUF_SCALAR_SIZES, MAX_GGUF_METADATA_BYTES, MAX_TENSOR_NUMEL,
     SAFETENSORS_DTYPE_BYTES, _check_finite_floats, _max_json_depth, validate_gguf_bytes, validate_safetensors_bytes,
 )
+
+
+_FINITE_SCAN_SLICE_BYTES = 1_048_576
+
+
+def _check_finite_floats_fast(dtype: str, raw: memoryview) -> None:
+    nbytes = len(raw)
+    if dtype == "F32":
+        if nbytes % 4 != 0:
+            raise ArtifactValidationError("F32 buffer length not divisible by 4")
+        for off in range(0, nbytes, _FINITE_SCAN_SLICE_BYTES):
+            if not bool(np.all(np.isfinite(np.frombuffer(raw[off : off + _FINITE_SCAN_SLICE_BYTES], dtype="<f4")))):
+                raise ArtifactValidationError("non-finite F32 value (NaN or Inf) detected")
+    elif dtype == "F64":
+        if nbytes % 8 != 0:
+            raise ArtifactValidationError("F64 buffer length not divisible by 8")
+        for off in range(0, nbytes, _FINITE_SCAN_SLICE_BYTES):
+            if not bool(np.all(np.isfinite(np.frombuffer(raw[off : off + _FINITE_SCAN_SLICE_BYTES], dtype="<f8")))):
+                raise ArtifactValidationError("non-finite F64 value (NaN or Inf) detected")
+    elif dtype == "F16":
+        if nbytes % 2 != 0:
+            raise ArtifactValidationError("F16 buffer length not divisible by 2")
+        mask = np.uint16(0x7C00)
+        for off in range(0, nbytes, _FINITE_SCAN_SLICE_BYTES):
+            if bool(np.any((np.frombuffer(raw[off : off + _FINITE_SCAN_SLICE_BYTES], dtype="<u2") & mask) == mask)):
+                raise ArtifactValidationError("non-finite F16 value (NaN or Inf) detected")
+    elif dtype == "BF16":
+        if nbytes % 2 != 0:
+            raise ArtifactValidationError("BF16 buffer length not divisible by 2")
+        mask = np.uint16(0x7F80)
+        for off in range(0, nbytes, _FINITE_SCAN_SLICE_BYTES):
+            if bool(np.any((np.frombuffer(raw[off : off + _FINITE_SCAN_SLICE_BYTES], dtype="<u2") & mask) == mask)):
+                raise ArtifactValidationError("non-finite BF16 value (NaN or Inf) detected")
+    else:
+        _check_finite_floats(dtype, raw)
 
 GGUF_TYPE_UINT8, GGUF_TYPE_INT8, GGUF_TYPE_UINT16, GGUF_TYPE_INT16 = 0, 1, 2, 3
 GGUF_TYPE_UINT32, GGUF_TYPE_INT32, GGUF_TYPE_FLOAT32, GGUF_TYPE_BOOL = 4, 5, 6, 7
@@ -83,61 +124,307 @@ def fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _open_regular_nofollow(path: Path, *, check_hardlink: bool = False) -> int:
-    assert_no_symlink_components(path, check_leaf_hardlink=check_hardlink)
+_DIR_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+_REG_NOFOLLOW_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open_dir_chain_nofollow(path: Path) -> int:
+    if ".." in path.parts:
+        raise ArtifactValidationError(f"parent traversal rejected in directory path: {path}")
+    parts = Path(os.path.abspath(path)).parts
+    if not parts or parts[0] != os.sep:
+        raise ArtifactValidationError(f"expected absolute directory path: {path}")
+    fd = os.open(os.sep, _DIR_NOFOLLOW_FLAGS)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError as exc:
-        raise ArtifactValidationError(f"cannot open {path}: {exc}") from exc
-    fst = os.fstat(fd)
-    if not stat.S_ISREG(fst.st_mode) or (check_hardlink and fst.st_nlink > 1):
-        os.close(fd); raise ArtifactValidationError(f"non-regular or hardlinked file rejected: {path}")
+        for idx, seg in enumerate(parts[1:], 1):
+            try:
+                nxt = os.open(seg, _DIR_NOFOLLOW_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                if sys.platform == "darwin" and idx == 1 and seg in {"tmp", "var", "etc"} and exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    if os.readlink(f"/{seg}") not in {f"private/{seg}", f"/private/{seg}"}:
+                        raise ArtifactValidationError(f"symlink rejected: /{seg}") from exc
+                    priv_fd = os.open("private", _DIR_NOFOLLOW_FLAGS, dir_fd=fd)
+                    try:
+                        nxt = os.open(seg, _DIR_NOFOLLOW_FLAGS, dir_fd=priv_fd)
+                    finally:
+                        os.close(priv_fd)
+                else:
+                    raise ArtifactValidationError(f"symlink or non-directory component rejected at {seg!r} in {path}: {exc}") from exc
+            try:
+                if not stat.S_ISDIR(os.fstat(nxt).st_mode):
+                    raise ArtifactValidationError(f"non-directory component rejected at {seg!r} in {path}")
+                old_fd, fd = fd, nxt
+            except BaseException:
+                with contextlib.suppress(OSError): os.close(nxt)
+                raise
+            with contextlib.suppress(OSError): os.close(old_fd)
+    except BaseException:
+        with contextlib.suppress(OSError): os.close(fd)
+        raise
     return fd
 
 
-def read_regular_nofollow(path: Path, *, max_bytes: int | None = None, check_hardlink: bool = False) -> bytes:
-    with os.fdopen(_open_regular_nofollow(path, check_hardlink=check_hardlink), "rb") as fh:
-        return fh.read() if max_bytes is None else fh.read(max_bytes)
+def _finalize_regular_fd(fd: int, label: Any, *, max_bytes: int | None = None, check_hardlink: bool = True) -> tuple[int, os.stat_result]:
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (check_hardlink and fst.st_nlink > 1):
+            raise ArtifactValidationError(f"non-regular or hardlinked file rejected: {label}")
+        if max_bytes is not None and (max_bytes < 0 or fst.st_size > max_bytes):
+            raise ArtifactValidationError(f"file {label} size {fst.st_size} exceeds cap {max_bytes}")
+        o_nb = getattr(os, "O_NONBLOCK", 0)
+        if fcntl is not None and o_nb and ((fl := fcntl.fcntl(fd, fcntl.F_GETFL)) & o_nb):
+            fcntl.fcntl(fd, fcntl.F_SETFL, fl & ~o_nb)
+    except BaseException:
+        os.close(fd); raise
+    return fd, fst
+
+
+def _open_regular_at_dir_fd(dir_fd: int, name: str, *, max_bytes: int | None = None, check_hardlink: bool = True) -> tuple[int, os.stat_result]:
+    if not name or "/" in name or "\\" in name or name in {".", ".."}:
+        raise ArtifactValidationError(f"invalid leaf filename {name!r}")
+    try:
+        fd = os.open(name, _REG_NOFOLLOW_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        raise ArtifactValidationError(f"{'symlink rejected' if exc.errno == errno.ELOOP else 'cannot open without following symlinks'}: {name!r}: {exc}") from exc
+    return _finalize_regular_fd(fd, repr(name), max_bytes=max_bytes, check_hardlink=check_hardlink)
+
+
+def _open_regular_nofollow(path: Path, *, check_hardlink: bool = False, max_bytes: int | None = None) -> int:
+    assert_no_symlink_components(path, check_leaf_hardlink=check_hardlink)
+    try:
+        fd = os.open(path, _REG_NOFOLLOW_FLAGS)
+    except OSError as exc:
+        raise ArtifactValidationError(f"cannot open {path}: {exc}") from exc
+    return _finalize_regular_fd(fd, path, max_bytes=max_bytes, check_hardlink=check_hardlink)[0]
+
+
+MAX_EAGER_READ_BYTES = 134_217_728
+
+
+def read_regular_nofollow(
+    path: Path,
+    *,
+    max_bytes: int | None = None,
+    check_hardlink: bool = False,
+    reject_if_exceeds: bool = False,
+) -> bytes:
+    if max_bytes is not None and max_bytes < 0:
+        raise ArtifactValidationError(f"invalid negative max_bytes {max_bytes}")
+    fd = _open_regular_nofollow(
+        path,
+        check_hardlink=check_hardlink,
+        max_bytes=(max_bytes if reject_if_exceeds else None),
+    )
+    with os.fdopen(fd, "rb") as fh:
+        st0 = os.fstat(fh.fileno())
+        if max_bytes is not None and not reject_if_exceeds:
+            return fh.read(max_bytes)
+        if reject_if_exceeds and st0.st_size > MAX_EAGER_READ_BYTES:
+            raise ArtifactValidationError(
+                f"file {path} size {st0.st_size} exceeds eager-read cap {MAX_EAGER_READ_BYTES}; use a streaming FD path"
+            )
+        if reject_if_exceeds and max_bytes is not None:
+            data = fh.read(min(st0.st_size, max_bytes) + 1)
+            if len(data) > max_bytes:
+                raise ArtifactValidationError(f"file {path} exceeds cap {max_bytes}")
+        else:
+            data = fh.read()
+        st1 = os.fstat(fh.fileno())
+        if (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns) != (
+            st0.st_dev, st0.st_ino, st0.st_size, st0.st_mtime_ns
+        ) or len(data) != st0.st_size:
+            raise ArtifactValidationError(f"concurrent modification detected while reading {path}")
+        return data
+
+
+def fd_stat_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def pread_exact(fd: int, offset: int, n_bytes: int, label: str = "fd") -> bytes:
+    if offset < 0 or n_bytes < 0:
+        raise ArtifactValidationError(f"invalid pread bounds ({offset}, {n_bytes}) on {label}")
+    if n_bytes == 0:
+        return b""
+    parts, cur, rem = [], offset, n_bytes
+    while rem > 0:
+        ch = os.pread(fd, min(rem, 1_048_576), cur)
+        if not ch:
+            raise ArtifactValidationError(f"unexpected EOF reading {label} at offset {cur}")
+        parts.append(ch); cur += len(ch); rem -= len(ch)
+    return parts[0] if len(parts) == 1 else b"".join(parts)
+
+
+def stream_fd_raw_slice(fd: int, offset: int, n_bytes: int, chunk_size: int = 1_048_576) -> Iterator[bytes]:
+    if offset < 0 or n_bytes < 0:
+        raise ArtifactValidationError(f"invalid slice bounds ({offset}, {n_bytes})")
+    cur, rem = offset, n_bytes
+    while rem > 0:
+        ch = os.pread(fd, min(rem, chunk_size), cur)
+        if not ch:
+            raise ArtifactValidationError(f"unexpected EOF streaming fd at offset {cur}")
+        yield ch; cur += len(ch); rem -= len(ch)
+
+
+def stream_fd_digests(fd: int) -> dict[str, Any]:
+    h256, hb3, pos = hashlib.sha256(), blake3.blake3(), 0
+    while ch := os.pread(fd, 1_048_576, pos):
+        h256.update(ch); hb3.update(ch); pos += len(ch)
+    return {"byte_length": pos, "sha256": h256.hexdigest(), "blake3": hb3.hexdigest()}
+
+
+def verify_pinned_fd(
+    fd: int,
+    st0: os.stat_result,
+    *,
+    path: Path | None = None,
+    expected_sha256: str | None = None,
+    check_hardlink: bool = True,
+    label: str = "input",
+) -> None:
+    st1 = os.fstat(fd)
+    if not stat.S_ISREG(st1.st_mode) or (check_hardlink and st1.st_nlink != 1) or fd_stat_key(st1) != fd_stat_key(st0):
+        raise ArtifactValidationError(f"concurrent modification detected on pinned {label} fd")
+    if path is not None:
+        try:
+            pst = os.lstat(path)
+        except OSError as exc:
+            raise ArtifactValidationError(f"pinned {label} pathname vanished or inaccessible: {exc}") from exc
+        if (pst.st_dev, pst.st_ino) != (st0.st_dev, st0.st_ino):
+            raise ArtifactValidationError(f"concurrent pathname swap detected on pinned {label}")
+    if expected_sha256 is not None:
+        if stream_fd_digests(fd)["sha256"] != expected_sha256 or fd_stat_key(os.fstat(fd)) != fd_stat_key(st0):
+            raise ArtifactValidationError(f"pinned {label} digest changed during merge")
 
 
 def stream_file_digests(path: Path, *, check_hardlink: bool = False) -> dict[str, Any]:
-    h256, hb3, total = hashlib.sha256(), blake3.blake3(), 0
-    with os.fdopen(_open_regular_nofollow(path, check_hardlink=check_hardlink), "rb") as fh:
-        while ch := fh.read(1_048_576):
-            h256.update(ch); hb3.update(ch); total += len(ch)
-    return {"byte_length": total, "sha256": h256.hexdigest(), "blake3": hb3.hexdigest()}
+    fd = _open_regular_nofollow(path, check_hardlink=check_hardlink)
+    try:
+        return stream_fd_digests(fd)
+    finally:
+        os.close(fd)
 
 
 def stream_raw_slice(path: Path, offset: int, n_bytes: int, chunk_size: int = 1_048_576) -> Iterator[bytes]:
-    with os.fdopen(_open_regular_nofollow(path), "rb") as fh:
-        fh.seek(offset, os.SEEK_SET); rem = n_bytes
-        while rem > 0:
-            ch = fh.read(min(rem, chunk_size))
-            if not ch:
-                raise ArtifactValidationError(f"unexpected EOF streaming {path}")
-            yield ch; rem -= len(ch)
-
-
-def _atomic_stream_write(out_path: Path, header_bytes: bytes, body_writer: Callable[[Callable[[bytes], None]], None]) -> dict[str, Any]:
-    assert_no_symlink_components(out_path, check_leaf_hardlink=True)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp")
-    h256, hb3, total = hashlib.sha256(), blake3.blake3(), [0]
+    fd = _open_regular_nofollow(path)
     try:
-        with os.fdopen(fd, "wb") as fh:
-            def _emit(buf: bytes) -> None:
-                fh.write(buf); h256.update(buf); hb3.update(buf); total[0] += len(buf)
-            _emit(header_bytes); body_writer(_emit); fh.flush(); os.fsync(fh.fileno())
-        os.replace(tmp, out_path); fsync_dir(out_path.parent)
-        return {"byte_length": total[0], "sha256": h256.hexdigest(), "blake3": hb3.hexdigest()}
-    except Exception:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        yield from stream_fd_raw_slice(fd, offset, n_bytes, chunk_size=chunk_size)
+    finally:
+        os.close(fd)
+
+
+def publish_exclusive_at_dir_fd(out_dir_fd: int, tmp_name: str, leaf_name: str, pub_st: os.stat_result, *, published: list[tuple[str, int, int]] | None = None) -> tuple[int, int]:
+    linked = unlinked_tmp = False
+    vfd = -1
+    try:
+        try:
+            os.link(tmp_name, leaf_name, src_dir_fd=out_dir_fd, dst_dir_fd=out_dir_fd, follow_symlinks=False)
+        except FileExistsError as exc:
+            raise ArtifactValidationError(f"refusing to overwrite existing output target {leaf_name!r}") from exc
+        linked = True
+        os.unlink(tmp_name, dir_fd=out_dir_fd)
+        unlinked_tmp = True
+        os.fsync(out_dir_fd)
+        vfd, vst = _open_regular_at_dir_fd(out_dir_fd, leaf_name, check_hardlink=True)
+        if (vst.st_dev, vst.st_ino, vst.st_size) != (pub_st.st_dev, pub_st.st_ino, pub_st.st_size):
+            raise ArtifactValidationError(f"published {leaf_name!r} failed post-link inode verification")
+        os.close(vfd); vfd = -1; linked = False
+        ident = (pub_st.st_dev, pub_st.st_ino)
+        if published is not None:
+            published.append((leaf_name, ident[0], ident[1]))
+        return ident
+    except BaseException as exc:
+        if vfd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(vfd)
+        if not unlinked_tmp:
+            try:
+                os.unlink(tmp_name, dir_fd=out_dir_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as rb_exc:
+                exc.add_note(f"rollback unlink of {tmp_name!r} failed: {rb_exc}")
+        if linked:
+            rollback_published_at_dir_fd(out_dir_fd, [(leaf_name, pub_st.st_dev, pub_st.st_ino)], exc)
         raise
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
-    _atomic_stream_write(path, data, lambda _emit: None)
+def rollback_published_at_dir_fd(out_dir_fd: int, published: Sequence[tuple[str, int, int]], exc: BaseException) -> None:
+    unlinked_any = False
+    for leaf_name, dev, ino in reversed(published):
+        try:
+            cur_st = os.lstat(leaf_name, dir_fd=out_dir_fd)
+            if (cur_st.st_dev, cur_st.st_ino) == (dev, ino):
+                os.unlink(leaf_name, dir_fd=out_dir_fd); unlinked_any = True
+            else:
+                exc.add_note(f"rollback skipped unlink of {leaf_name!r}: inode changed")
+        except FileNotFoundError:
+            pass
+        except OSError as rb_exc:
+            exc.add_note(f"rollback unlink of published {leaf_name!r} failed: {rb_exc}")
+    if unlinked_any:
+        try: os.fsync(out_dir_fd)
+        except OSError as rb_exc: exc.add_note(f"rollback fsync failed: {rb_exc}")
+
+
+def _atomic_stream_write(out_path: Path, header_bytes: bytes, body_writer: Callable[[Callable[[bytes], None]], None], *, no_clobber: bool = False, dir_fd: int | None = None, pre_publish_check: Callable[[], None] | None = None, published: list[tuple[str, int, int]] | None = None) -> dict[str, Any]:
+    if dir_fd is not None and not no_clobber:
+        raise ArtifactValidationError("dir_fd requires no_clobber=True")
+    leaf = out_path.name
+    if not leaf or "/" in leaf or "\\" in leaf or leaf in {".", ".."}:
+        raise ArtifactValidationError(f"invalid output filename {leaf!r}")
+    if dir_fd is None:
+        assert_no_symlink_components(out_path, check_leaf_hardlink=True)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    h256, hb3, total = hashlib.sha256(), blake3.blake3(), [0]
+    def _write_fd(fd_in: int) -> os.stat_result:
+        try:
+            fh = os.fdopen(fd_in, "wb")
+        except BaseException:
+            with contextlib.suppress(OSError): os.close(fd_in)
+            raise
+        with fh:
+            def _emit(buf: bytes) -> None:
+                fh.write(buf); h256.update(buf); hb3.update(buf); total[0] += len(buf)
+            _emit(header_bytes); body_writer(_emit); fh.flush(); os.fsync(fh.fileno())
+            return os.fstat(fh.fileno())
+    if no_clobber:
+        owns_dfd = dir_fd is None
+        dfd = _open_dir_chain_nofollow(out_path.parent.resolve(strict=True)) if owns_dfd else dir_fd
+        assert dfd is not None
+        tmp_name, created_tmp = f".{leaf}.{secrets.token_hex(12)}.tmp", False
+        try:
+            tfd = os.open(tmp_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=dfd)
+            created_tmp = True
+            pub_st = _write_fd(tfd)
+            if pre_publish_check is not None:
+                pre_publish_check()
+            created_tmp = False
+            publish_exclusive_at_dir_fd(dfd, tmp_name, leaf, pub_st, published=published)
+            return {"byte_length": total[0], "sha256": h256.hexdigest(), "blake3": hb3.hexdigest()}
+        except BaseException as exc:
+            if created_tmp:
+                try: os.unlink(tmp_name, dir_fd=dfd)
+                except OSError as rb_exc: exc.add_note(f"rollback unlink of {tmp_name!r} failed: {rb_exc}")
+            raise
+        finally:
+            if owns_dfd:
+                with contextlib.suppress(OSError): os.close(dfd)
+    fd, tmp = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{leaf}.", suffix=".tmp")
+    try:
+        _write_fd(fd)
+        if pre_publish_check is not None:
+            pre_publish_check()
+        os.replace(tmp, out_path); fsync_dir(out_path.parent)
+        return {"byte_length": total[0], "sha256": h256.hexdigest(), "blake3": hb3.hexdigest()}
+    except BaseException:
+        if os.path.exists(tmp):
+            with contextlib.suppress(OSError): os.unlink(tmp)
+        raise
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, no_clobber: bool = False, dir_fd: int | None = None, pre_publish_check: Callable[[], None] | None = None, published: list[tuple[str, int, int]] | None = None) -> None:
+    _atomic_stream_write(path, data, lambda _emit: None, no_clobber=no_clobber, dir_fd=dir_fd, pre_publish_check=pre_publish_check, published=published)
 
 
 def f32_to_bf16_u16(value: float) -> int:
@@ -253,6 +540,10 @@ def read_safetensors(data: bytes) -> tuple[dict[str, str], dict[str, TensorData]
     return dict(hdr["metadata"]), {d["name"]: TensorData(d["dtype"], tuple(d["shape"]), bytes(payload[d["begin"] : d["end"]])) for d in hdr["tensors"]}
 
 
+def read_safetensors_tensor_slice_fd(fd: int, desc: Mapping[str, Any], data_start: int) -> TensorData:
+    return TensorData(str(desc["dtype"]), tuple(int(d) for d in desc["shape"]), pread_exact(fd, data_start + int(desc["begin"]), int(desc["n_bytes"]), label=str(desc["name"])))
+
+
 def read_safetensors_tensor_slice(path: Path, desc: Mapping[str, Any], data_start: int) -> TensorData:
     return TensorData(str(desc["dtype"]), tuple(int(d) for d in desc["shape"]), b"".join(stream_raw_slice(path, data_start + int(desc["begin"]), int(desc["n_bytes"]))))
 
@@ -272,7 +563,7 @@ def write_safetensors(tensors: Mapping[str, TensorData], metadata: Mapping[str, 
     return out
 
 
-def stream_write_safetensors(out_path: Path, specs: Sequence[tuple[str, str, Sequence[int], int]], payload_iter: Iterable[tuple[str, str, Iterable[bytes]]], metadata: Mapping[str, str] | None = None) -> dict[str, Any]:
+def stream_write_safetensors(out_path: Path, specs: Sequence[tuple[str, str, Sequence[int], int]], payload_iter: Iterable[tuple[str, str, Iterable[bytes]]], metadata: Mapping[str, str] | None = None, *, no_clobber: bool = False, dir_fd: int | None = None, pre_publish_check: Callable[[], None] | None = None, published: list[tuple[str, int, int]] | None = None) -> dict[str, Any]:
     header: dict[str, Any] = {"__metadata__": {str(k): str(metadata[k]) for k in sorted(metadata)}} if metadata else {}
     off, smap = 0, {}
     for nm, dt, shp, nb in specs:
@@ -289,14 +580,14 @@ def stream_write_safetensors(out_path: Path, specs: Sequence[tuple[str, str, Seq
             w = 0
             for ch in chunks:
                 if dt in _FLOAT_DTYPES:
-                    _check_finite_floats(dt, memoryview(ch))
+                    _check_finite_floats_fast(dt, memoryview(ch))
                 emit(ch); w += len(ch)
             if w != enb:
                 raise ArtifactValidationError(f"byte length mismatch streaming {nm!r}: {w} != {enb}")
             seen += 1
         if seen != len(specs):
             raise ArtifactValidationError("streaming safetensors tensor count mismatch")
-    return _atomic_stream_write(out_path, struct.pack("<Q", len(hraw)) + hraw, _body)
+    return _atomic_stream_write(out_path, struct.pack("<Q", len(hraw)) + hraw, _body, no_clobber=no_clobber, dir_fd=dir_fd, pre_publish_check=pre_publish_check, published=published)
 
 
 class _PrefixReader:
@@ -332,7 +623,9 @@ def _decode_gguf_value(reader: _PrefixReader, vt: int, *, skip_large_arrays: boo
             raise ArtifactValidationError(f"GGUF array length {cnt} > 1,048,576")
         if et in GGUF_SCALAR_SIZES:
             raw = reader.take(cnt * GGUF_SCALAR_SIZES[et])
-            return {"_skipped_array_len": cnt} if (skip_large_arrays and cnt > 256) else [struct.unpack_from(_GGUF_SCALAR_FMT[et], raw, i * GGUF_SCALAR_SIZES[et])[0] for i in range(cnt)]
+            if et == GGUF_TYPE_BOOL and (raw.count(0) + raw.count(1) != len(raw)):
+                raise ArtifactValidationError("invalid GGUF bool byte in array")
+            return {"_skipped_array_len": cnt} if (skip_large_arrays and cnt > 256) else [bool(b) if et == GGUF_TYPE_BOOL else struct.unpack_from(_GGUF_SCALAR_FMT[et], raw, i * GGUF_SCALAR_SIZES[et])[0] for i, b in (enumerate(raw) if et == GGUF_TYPE_BOOL else ((i, 0) for i in range(cnt)))]
         if et == GGUF_TYPE_STRING:
             if skip_large_arrays and cnt > 256:
                 for _ in range(cnt):
@@ -374,13 +667,16 @@ def parse_gguf_header(data: bytes, *, require_v3: bool = False, skip_large_array
         if k in kv:
             raise ArtifactValidationError(f"duplicate GGUF metadata key: {k!r}")
         vt = r.u32(); vs = r.pos; kv_t[k] = vt; kv[k] = _decode_gguf_value(r, vt, skip_large_arrays=skip_large_arrays); kv_raw[k] = data[vs : r.pos]
-    r.bound = len(data)
     align = kv.get("general.alignment", 32)
-    if not isinstance(align, int) or isinstance(align, bool) or not (32 <= align <= 4096) or (align & (align - 1)) != 0:
+    if ("general.alignment" in kv_t and kv_t["general.alignment"] not in (GGUF_TYPE_UINT32, GGUF_TYPE_UINT64)) or not isinstance(align, int) or isinstance(align, bool) or not (32 <= align <= 4096) or (align & (align - 1)) != 0:
         raise ArtifactValidationError(f"invalid GGUF alignment {align!r}")
+    if "general.file_type" in kv_t and (kv_t["general.file_type"] not in (GGUF_TYPE_UINT32, GGUF_TYPE_UINT64) or not isinstance(kv["general.file_type"], int) or isinstance(kv["general.file_type"], bool)):
+        raise ArtifactValidationError(f"invalid GGUF general.file_type {kv['general.file_type']!r} (expected UINT32/UINT64)")
     seen, tensors, intervals, total_b = set(), [], [], 0
     for _ in range(tc):
         nm = r.string()
+        if not nm:
+            raise ArtifactValidationError("empty GGUF tensor name rejected")
         if nm in seen:
             raise ArtifactValidationError(f"duplicate GGUF tensor name: {nm!r}")
         seen.add(nm); nd = r.u32()
@@ -394,6 +690,7 @@ def parse_gguf_header(data: bytes, *, require_v3: bool = False, skip_large_array
         nb = (dims[0] // be) * bb * math.prod(dims[1:])
         total_b += nb; intervals.append((off, off + nb, nm))
         tensors.append({"name": nm, "dims": dims, "ggml_type": gt, "ggml_type_name": tname, "offset": off, "n_bytes": nb})
+    r.bound = len(data)
     ds = ((r.pos + align - 1) // align) * align
     if ds > len(data):
         raise IncompleteHeaderError(f"GGUF header alignment padding truncated ({ds} > {len(data)})")
@@ -451,7 +748,7 @@ def write_gguf_v3(kv: Mapping[str, tuple[int, Any]], tensors: Mapping[str, tuple
     return raw
 
 
-def stream_write_gguf_v3(out_path: Path, kv: Mapping[str, tuple[int, Any]], specs: Sequence[tuple[str, Sequence[int], int, int]], payload_iter: Iterable[tuple[str, Iterable[bytes]]], *, alignment: int = 32) -> dict[str, Any]:
+def stream_write_gguf_v3(out_path: Path, kv: Mapping[str, tuple[int, Any]], specs: Sequence[tuple[str, Sequence[int], int, int]], payload_iter: Iterable[tuple[str, Iterable[bytes]]], *, alignment: int = 32, no_clobber: bool = False, dir_fd: int | None = None, pre_publish_check: Callable[[], None] | None = None, published: list[tuple[str, int, int]] | None = None) -> dict[str, Any]:
     hdr, lay = _build_gguf_header_bytes(kv, specs, alignment)
     def _body(emit: Callable[[bytes], None]) -> None:
         seen = 0
@@ -462,14 +759,21 @@ def stream_write_gguf_v3(out_path: Path, kv: Mapping[str, tuple[int, Any]], spec
             dt, w = _GGML_TO_ST.get(gt), 0
             for ch in chunks:
                 if dt in _FLOAT_DTYPES:
-                    _check_finite_floats(dt, memoryview(ch))
+                    _check_finite_floats_fast(dt, memoryview(ch))
                 emit(ch); w += len(ch)
             if w != enb:
                 raise ArtifactValidationError(f"byte length mismatch streaming GGUF {nm!r}: {w} != {enb}")
             seen += 1
         if seen != len(specs):
             raise ArtifactValidationError("streaming GGUF tensor count mismatch")
-    return _atomic_stream_write(out_path, hdr, _body)
+    return _atomic_stream_write(out_path, hdr, _body, no_clobber=no_clobber, dir_fd=dir_fd, pre_publish_check=pre_publish_check, published=published)
+
+
+def read_gguf_tensor_slice_fd(fd: int, desc: Mapping[str, Any], data_start: int) -> TensorData:
+    gt = int(desc["ggml_type"])
+    if gt not in _GGML_TO_ST:
+        raise ArtifactValidationError(f"quantized tensor {desc['name']!r} not dense-readable")
+    return TensorData(_GGML_TO_ST[gt], tuple(reversed([int(d) for d in desc["dims"]])), pread_exact(fd, data_start + int(desc["offset"]), int(desc["n_bytes"]), label=str(desc["name"])))
 
 
 def read_gguf_tensor_slice(path: Path, desc: Mapping[str, Any], data_start: int) -> TensorData:
@@ -492,18 +796,17 @@ def read_gguf_tensors(data: bytes, *, require_v3: bool = True) -> tuple[dict[str
     return hdr["metadata"], out
 
 
-def canonical_adapter_sha256(kind: str, tensor_file: Path, data_start: int, layer_descs: Mapping[str, tuple[dict[str, Any], dict[str, Any]]]) -> str:
+def canonical_adapter_sha256(kind: str, tensor_file: Path, data_start: int, layer_descs: Mapping[str, tuple[dict[str, Any], dict[str, Any]]], *, fd: int | None = None) -> str:
     entries = sorted([(gguf_to_peft_lora_name(f"{bl}.lora_{s}"), (int(d["shape"][0]), int(d["shape"][1])) if kind == "safetensors" else (int(d["dims"][1]), int(d["dims"][0])), d) for bl, (da, db) in layer_descs.items() for s, d in (("a", da), ("b", db))], key=lambda x: x[0])
     header, off = {}, 0
     for pn, shp, _ in entries:
         nb = shp[0] * shp[1] * 4; header[pn] = {"dtype": "F32", "shape": [shp[0], shp[1]], "data_offsets": [off, off + nb]}; off += nb
     hraw = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     h = hashlib.sha256(); h.update(struct.pack("<Q", len(hraw))); h.update(hraw)
-    rfn = read_safetensors_tensor_slice if kind == "safetensors" else read_gguf_tensor_slice
     for _, shp, d in entries:
-        td = rfn(tensor_file, d, data_start)
+        td = (read_safetensors_tensor_slice_fd(fd, d, data_start) if kind == "safetensors" else read_gguf_tensor_slice_fd(fd, d, data_start)) if fd is not None else (read_safetensors_tensor_slice(tensor_file, d, data_start) if kind == "safetensors" else read_gguf_tensor_slice(tensor_file, d, data_start))
         td = tensor_from_floats(tensor_to_f64_list(td), shp, "F32") if td.dtype != "F32" else td
-        _check_finite_floats("F32", memoryview(td.data)); h.update(td.data)
+        _check_finite_floats_fast("F32", memoryview(td.data)); h.update(td.data)
     return h.hexdigest()
 
 

@@ -113,9 +113,59 @@ def test_gguf_v3_file_type_compatibility_and_alignment_cases() -> None:
         _gguf(kvs, [("w", [30], 2, 0)], b"\x00" * 18),
         _gguf(kvs, [], b"", pad_byte=0xFF),
         _gguf(kvs, [("n", [1], 0, 0)], struct.pack("<f", float("inf"))),
+        # P1-8: non-finite F16/F32 scales/mins inside quantized blocks fail closed.
+        _gguf(kvs, [("blk.0.attn_q.weight", [32, 1], 2, 0)], struct.pack("<H", 0x7E00) + b"\x00" * 16),  # Q4_0 NaN d
+        _gguf(kvs, [("blk.0.attn_q.weight", [32, 1], 2, 0)], struct.pack("<H", 0xFC00) + b"\x00" * 16),  # Q4_0 -Inf d
+        _gguf(
+            [("general.architecture", 8, _gguf_str("qwen3")), ("general.file_type", 4, struct.pack("<I", 3))],
+            [("blk.0.attn_q.weight", [32, 1], 3, 0)],
+            struct.pack("<HH", 0x3C00, 0x7E01) + b"\x00" * 16,  # Q4_1 finite d, NaN min
+        ),
+        _gguf(
+            [("general.architecture", 8, _gguf_str("qwen3")), ("general.file_type", 4, struct.pack("<I", 7))],
+            [("blk.0.attn_q.weight", [32, 1], 8, 0)],
+            struct.pack("<H", 0x7C00) + b"\x00" * 32,  # Q8_0 +Inf d
+        ),
+        _gguf(
+            [("general.architecture", 8, _gguf_str("qwen3")), ("general.file_type", 4, struct.pack("<I", 15))],
+            [("blk.0.attn_q.weight", [256, 1], 12, 0)],
+            struct.pack("<HH", 0x3C00, 0x7E00) + b"\x00" * 140,  # Q4_K finite d, NaN dmin
+        ),
+        _gguf(
+            [("general.architecture", 8, _gguf_str("qwen3")), ("general.file_type", 4, struct.pack("<I", 18))],
+            [("blk.0.attn_q.weight", [256, 1], 14, 0)],
+            b"\x00" * 208 + struct.pack("<H", 0x7E00),  # Q6_K NaN trailing d
+        ),
+        _gguf(
+            [("general.architecture", 8, _gguf_str("qwen3")), ("general.file_type", 4, struct.pack("<I", 10))],
+            [("blk.0.attn_q.weight", [256, 1], 10, 0)],
+            b"\x00" * 80 + struct.pack("<HH", 0x3C00, 0xFC00),  # Q2_K finite d, -Inf dmin
+        ),
+        # P2-4 parity: BOOL array with byte > 1, empty tensor name, INT32 general.file_type / general.alignment.
+        _gguf(kvs + [("flags", 9, struct.pack("<IQ", 7, 3) + b"\x00\x01\x02")], tensors, payload),
+        _gguf(kvs, [("", [32, 1], 2, 0)], b"\x00" * 18),
+        _gguf([("general.architecture", 8, _gguf_str("qwen3")), ("general.file_type", 5, struct.pack("<i", 2))], tensors, payload),
+        _gguf(kvs[:-1] + [("general.alignment", 5, struct.pack("<i", 32))], tensors, payload),
     ):
         with pytest.raises(ArtifactValidationError):
             validate_gguf_bytes(bad, require_v3=True)
+    # Valid BOOL array (only 0/1) passes bytes + FD + parse_gguf_header; byte 0x02 fails all three (incl. skip_large_arrays).
+    from ck_core.validators import validate_gguf_fd
+    from ck_runtime.tensor_io import parse_gguf_header
+    ok_bool_gg = _gguf(kvs + [("flags", 9, struct.pack("<IQ", 7, 300) + b"\x00\x01" * 150)], tensors, payload)
+    bad_bool_gg = _gguf(kvs + [("flags", 9, struct.pack("<IQ", 7, 300) + b"\x00" * 299 + b"\x02")], tensors, payload)
+    assert validate_gguf_bytes(ok_bool_gg, require_v3=True)["file_type"] == 2
+    assert parse_gguf_header(ok_bool_gg, require_v3=True, skip_large_arrays=True)["kv_types"]["flags"] == 9
+    for skip in (True, False):
+        with pytest.raises(ArtifactValidationError, match="bool"):
+            parse_gguf_header(bad_bool_gg, require_v3=True, skip_large_arrays=skip)
+    with pytest.raises(ArtifactValidationError, match="empty GGUF tensor name"):
+        parse_gguf_header(_gguf(kvs, [("", [32, 1], 2, 0)], b"\x00" * 18), require_v3=True)
+    import tempfile
+    with tempfile.TemporaryFile() as tf:
+        tf.write(bad_bool_gg); tf.flush()
+        with pytest.raises(ArtifactValidationError, match="bool"):
+            validate_gguf_fd(tf.fileno(), total_size=len(bad_bool_gg), require_v3=True)
     assert validate_gguf_bytes(_gguf(kvs, tensors, payload, version=2), require_v3=False)["version"] == 2
 
     # C2: Role-aware GGUF validation (all-Q6_K under MOSTLY_Q2_K rejected, Q6_K on attn_q rejected, realistic MOSTLY_Q4_K_M passes).
