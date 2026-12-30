@@ -129,7 +129,7 @@ def load_trust_bundle(path: Path, *, now_unix_us: int | None = None) -> tuple[li
     rots, dels, rec, anc = [], [], {}, set()
     try:
         text = read_regular_nofollow_bounded(path, max_bytes=DEFAULT_MAX_BUNDLE_BYTES).decode("utf-8", errors="strict").strip()
-        for p in (() if not text else [_lj(ln) for ln in text.splitlines() if ln.strip()] if path.suffix.lower() == ".jsonl" else [_lj(text)]):
+        for p in (() if not text else [_lj(ln, reject_unsafe_ints=True) for ln in text.splitlines() if ln.strip()] if path.suffix.lower() == ".jsonl" else [_lj(text, reject_unsafe_ints=True)]):
             items = p if isinstance(p, list) else [p] if (isinstance(p, dict) and p.get("schema_version") in {_SVKR, _SVKD}) else ([it for k in ("records", "rotations", "delegations") for it in p.get(k, ())] if isinstance(p, dict) else None); _req(items is not None, "invalid trust bundle")
             if isinstance(p, dict): rec.update({str(k): str(v) for k, v in p["recovery_keys"].items()}) if isinstance(p.get("recovery_keys"), dict) else None; anc.update(str(x) for x in p["pre_compromise_anchors"]) if isinstance(p.get("pre_compromise_anchors"), list) else None
             for it in items: sv = it.get("schema_version") if isinstance(it, dict) else None; _req(sv in {_SVKR, _SVKD}, f"bad trust entry: {sv!r}"); (rots if sv == _SVKR else dels).append(it)
@@ -217,12 +217,12 @@ def _build_graph(records: Sequence[dict[str, Any]], tb: Path | None, now_us: int
 def _parse_bundle_lines(raw: bytes) -> list[dict[str, Any]]:
     recs, pk = [], None
     try:
-        for i, ln in enumerate(l for l in raw.decode("utf-8", errors="strict").splitlines() if l.strip()): lb = ln.encode("utf-8"); _req(len(lb) <= _MMAX, f"line {i} oversized"); r = _lj(ln); _req(isinstance(r, dict) and isinstance(r.get("signature"), Mapping) and isinstance(r["signature"].get("canonical_storage_path"), str) and isinstance(r.get("author_pubkey"), str), f"line {i} bad envelope"); _ceil(r, len(lb)); kb = (r["signature"]["canonical_storage_path"].encode(), r["author_pubkey"].encode()); _req(pk is None or kb > pk, "bundle unsorted/dup"); pk = kb; recs.append(r)
+        for i, ln in enumerate(l for l in raw.decode("utf-8", errors="strict").splitlines() if l.strip()): lb = ln.encode("utf-8"); _req(len(lb) <= _MMAX, f"line {i} oversized"); r = _lj(ln, reject_unsafe_ints=True); _req(isinstance(r, dict) and isinstance(r.get("signature"), Mapping) and isinstance(r["signature"].get("canonical_storage_path"), str) and isinstance(r.get("author_pubkey"), str), f"line {i} bad envelope"); _ceil(r, len(lb)); kb = (r["signature"]["canonical_storage_path"].encode(), r["author_pubkey"].encode()); _req(pk is None or kb > pk, "bundle unsorted/dup"); pk = kb; recs.append(r)
     except (UnicodeDecodeError, JsonContractError) as e: raise VerifyValidationError(f"bundle: {e}") from e
     _req(bool(recs), "empty records_bundle.jsonl"); return recs
 def _load_json(path: Path, *, root_dir: Path | None = None, max_bytes: int = _MMAX) -> tuple[dict[str, Any], bytes]:
     raw = read_regular_nofollow_bounded(path, root_dir=root_dir, max_bytes=max_bytes)
-    try: obj = _lj(raw)
+    try: obj = _lj(raw, reject_unsafe_ints=True)
     except JsonContractError as e: raise VerifyValidationError(f"bad I-JSON {path}: {e}") from e
     _req(isinstance(obj, dict), f"{path} must be JSON object"); return obj, raw
 def build_proof_pack(record_paths: Sequence[Path], out_path: Path, *, artifact_root: Path | None = None, trust_bundle_path: Path | None = None, now_unix_us: int | None = None, schemas_root: Path | None = None) -> dict[str, Any]:

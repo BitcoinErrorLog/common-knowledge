@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ck_core::crypto::z32_encode;
 use ck_core::jcs::{canonicalize_jcs, parse_strict_ijson, JsonValue};
 use ck_core::paths::compute_bep52_merkle;
-use ck_p2p::{bep52::*, descriptor::*, https_range::*, seeding::*, P2pError};
+use ck_p2p::{anchor::*, bep52::*, descriptor::*, https_range::*, seeding::*, P2pError};
 use ed25519_dalek::{Signer as _, SigningKey};
 use sha2::{Digest as _, Sha256};
 use MirrorFault as F;
@@ -82,6 +82,73 @@ fn resign_rec(mut v: serde_json::Value, sk: &SigningKey, path: &str) -> (String,
     let sig = URL_SAFE_NO_PAD.encode(sk.sign(&pre).to_bytes());
     v["signature"] = serde_json::json!({"alg":"Ed25519","signer":pk,"canonicalization":"JCS-RFC8785","canonical_storage_path":path,"payload_blake3":pb3,"sig":sig});
     (pk, jcs_val(&v))
+}
+
+fn as_serde(value: &JsonValue) -> serde_json::Value {
+    serde_json::from_slice(&canonicalize_jcs(value).unwrap()).unwrap()
+}
+
+fn resign_json(value: serde_json::Value, sk: &SigningKey) -> JsonValue {
+    let path = value["signature"]["canonical_storage_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    parse_strict_ijson(&resign_rec(value, sk, &path).1).unwrap()
+}
+
+fn anchored_record(
+    base: &JsonValue,
+    desc: &TorrentBundleDescriptor,
+    torrent: &[u8],
+    sk: &SigningKey,
+    strip_delegation: bool,
+) -> JsonValue {
+    let mut value = as_serde(base);
+    if strip_delegation {
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("publisher_delegation");
+    }
+    let entries: Vec<_> = desc
+        .files
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "relative_path": f.relative_path,
+                "role": f.role,
+                "byte_length": f.byte_length,
+                "sha256": f.sha256,
+                "blake3": f.blake3,
+                "pieces_root": f.pieces_root,
+                "license_spdx": "Apache-2.0"
+            })
+        })
+        .collect();
+    let key = if value["schema_version"] == "common-knowledge.release.v1" {
+        "artifacts"
+    } else {
+        "files"
+    };
+    value[key] = serde_json::Value::Array(entries);
+    value["bundle_merkle_blake3"] = serde_json::json!(desc.bundle_merkle_blake3);
+    let bt = desc.transports.bittorrent_v2.as_ref().unwrap();
+    value["bundle_locators"] = serde_json::json!([{
+        "scheme": "btih-v2",
+        "infohash_v2": bt.btih_v2,
+        "torrent_name": desc.info_name,
+        "piece_length": desc.bep52_piece_length,
+        "is_multi_file": true,
+        "torrent_metainfo_sha256": hex::encode(Sha256::digest(torrent)),
+        "magnet_uri": format!("magnet:?xt=urn:btmh:1220{}", bt.btih_v2),
+        "web_seeds": []
+    }, {
+        "scheme": "https",
+        "url": desc.transports.https_mirrors[0].base_url,
+        "supports_range": true,
+        "bep19_webseed": true
+    }]);
+    resign_json(value, sk)
 }
 
 #[test]
@@ -2322,4 +2389,316 @@ fn pack_and_fetch_align_jinja_extension_and_place_verified_marker_outside_bundle
         fs::remove_dir_all(&src),
         fs::remove_dir_all(&st),
     );
+}
+
+#[test]
+fn cli_trust_anchors_signed_binding_and_unanchored_cache_upgrade() {
+    let tmp = tdir("anchors");
+    let src = tmp.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("meta.json"), br#"{"ok":true}"#).unwrap();
+    let packed = pack_directory(
+        &src,
+        Some(16_384),
+        "https://mirror.example.org/b.torrent",
+        vec![],
+    )
+    .unwrap();
+    let mut desc = packed.descriptor;
+    let torrent = packed.torrent_bytes;
+    let server = LocalRangeMirrorServer::start_bundle_dir(&src, &desc.info_name, F::Ok).unwrap();
+    desc.transports.https_mirrors = vec![HttpsMirrorDescriptor {
+        base_url: server.base_url(),
+        bep19_webseed: true,
+        supports_range: true,
+    }];
+    let desc_p = tmp.join("descriptor.json");
+    let torrent_p = tmp.join("bundle.torrent");
+    fs::write(&desc_p, serde_json::to_vec_pretty(&desc).unwrap()).unwrap();
+    fs::write(&torrent_p, &torrent).unwrap();
+
+    let gv: JsonValue = parse_strict_ijson(
+        &fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors/v1/golden-vectors.v1.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let records = gv.get("public_records").unwrap().as_array().unwrap();
+    let (coord_sk, delegate_sk) = (
+        SigningKey::from_bytes(&[0x11; 32]),
+        SigningKey::from_bytes(&[0x22; 32]),
+    );
+    let coord_pk = z32_encode(&coord_sk.verifying_key().to_bytes());
+    let delegate_pk = z32_encode(&delegate_sk.verifying_key().to_bytes());
+    let release = anchored_record(&records[10], &desc, &torrent, &coord_sk, false);
+    let checkpoint = anchored_record(&records[3], &desc, &torrent, &coord_sk, false);
+    let embedded = anchored_record(&records[9], &desc, &torrent, &delegate_sk, false);
+    let embedded_checkpoint = anchored_record(&records[5], &desc, &torrent, &delegate_sk, false);
+    let external = anchored_record(&records[5], &desc, &torrent, &delegate_sk, true);
+    let delegation = records[5].get("publisher_delegation").unwrap();
+    for (record, publisher, del) in [
+        (&release, &coord_pk, None),
+        (&checkpoint, &coord_pk, None),
+        (&embedded, &coord_pk, None),
+        (&embedded_checkpoint, &coord_pk, None),
+        (&external, &coord_pk, Some(delegation)),
+    ] {
+        verify_signed_bundle_anchor(&desc, record, publisher, del, Some(&torrent)).unwrap();
+    }
+    assert!(
+        verify_signed_bundle_anchor(&desc, &release, &delegate_pk, None, Some(&torrent)).is_err()
+    );
+
+    let mut tampered = as_serde(&release);
+    tampered["signature"]["sig"] = serde_json::json!("A".repeat(86));
+    let tampered = parse_strict_ijson(&jcs_val(&tampered)).unwrap();
+    assert!(
+        verify_signed_bundle_anchor(&desc, &tampered, &coord_pk, None, Some(&torrent)).is_err()
+    );
+    for (field, value) in [
+        ("bundle_merkle_blake3", "0".repeat(64)),
+        ("artifact", "0".repeat(64)),
+        ("infohash_v2", "0".repeat(64)),
+        ("torrent_metainfo_sha256", "0".repeat(64)),
+    ] {
+        let mut bad = as_serde(&release);
+        match field {
+            "artifact" => bad["artifacts"][0]["sha256"] = serde_json::json!(value),
+            "bundle_merkle_blake3" => bad["bundle_merkle_blake3"] = serde_json::json!(value),
+            _ => bad["bundle_locators"][0][field] = serde_json::json!(value),
+        }
+        let bad = resign_json(bad, &coord_sk);
+        assert!(
+            verify_signed_bundle_anchor(&desc, &bad, &coord_pk, None, Some(&torrent)).is_err(),
+            "{field}"
+        );
+    }
+    let mut bad_del = as_serde(delegation);
+    bad_del["not_before"] = serde_json::json!(bad_del["not_before"].as_u64().unwrap() + 1);
+    let bad_del = parse_strict_ijson(&jcs_val(&bad_del)).unwrap();
+    assert!(verify_signed_bundle_anchor(
+        &desc,
+        &embedded_checkpoint,
+        &coord_pk,
+        Some(&bad_del),
+        Some(&torrent)
+    )
+    .is_err());
+    let mut direct_bad_del = as_serde(&release);
+    direct_bad_del["publisher_delegation"] = as_serde(delegation);
+    let direct_bad_del = resign_json(direct_bad_del, &coord_sk);
+    assert!(
+        verify_signed_bundle_anchor(&desc, &direct_bad_del, &coord_pk, None, Some(&torrent))
+            .is_err()
+    );
+
+    let cli = |store: &Path, extra: &[String]| {
+        Command::new(env!("CARGO_BIN_EXE_ck-p2p"))
+            .arg("p2p")
+            .arg("fetch")
+            .arg(&desc_p)
+            .arg("--torrent")
+            .arg(&torrent_p)
+            .arg("--store")
+            .arg(store)
+            .arg("--transport")
+            .arg("https")
+            .arg("--allow-private-mirror")
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let ss = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let bid = &desc.bundle_merkle_blake3;
+    let record_p = tmp.join("record.json");
+    let delegation_p = tmp.join("delegation.json");
+    fs::write(&record_p, canonicalize_jcs(&release).unwrap()).unwrap();
+    fs::write(&delegation_p, canonicalize_jcs(delegation).unwrap()).unwrap();
+    let bad_delegation_p = tmp.join("bad-delegation.json");
+    fs::write(&bad_delegation_p, canonicalize_jcs(&bad_del).unwrap()).unwrap();
+    let before = server.request_count();
+    let invalid = vec![
+        ss(&[]),
+        ss(&["--expect-bundle", bid, "--untrusted-descriptor"]),
+        ss(&["--release", record_p.to_str().unwrap()]),
+        ss(&["--authorized-publisher", &coord_pk]),
+        ss(&["--delegation", delegation_p.to_str().unwrap()]),
+        ss(&[
+            "--release",
+            record_p.to_str().unwrap(),
+            "--authorized-publisher",
+        ]),
+        ss(&["--expect-bundle"]),
+        ss(&["--torrent", torrent_p.to_str().unwrap()]),
+        ss(&["--expect-bundle", bid, "--expect-bundle", bid]),
+    ];
+    for args in invalid {
+        let out = cli(&tmp.join("invalid-store"), &args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(server.request_count(), before);
+    let missing_desc = Command::new(env!("CARGO_BIN_EXE_ck-p2p"))
+        .args([
+            "p2p",
+            "fetch",
+            "--expect-bundle",
+            bid,
+            "--store",
+            tmp.join("missing-desc-store").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing_desc.status.code(), Some(2));
+
+    let anchored_store = tmp.join("anchored-store");
+    let expect = ss(&["--expect-bundle", bid]);
+    let out = cli(&anchored_store, &expect);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("VERIFIED: "));
+    let marker = anchored_store
+        .join("bundles")
+        .join(format!("{bid}.verified.json"));
+    assert!(marker.is_file());
+    let mismatch = cli(
+        &tmp.join("mismatch-store"),
+        &ss(&["--expect-bundle", &"0".repeat(64)]),
+    );
+    assert_eq!(mismatch.status.code(), Some(2));
+
+    for (record, publisher, external_del) in [
+        (&release, &coord_pk, None),
+        (&checkpoint, &coord_pk, None),
+        (&embedded, &coord_pk, None),
+        (&embedded_checkpoint, &coord_pk, None),
+        (&external, &coord_pk, Some(&delegation_p)),
+        (&embedded_checkpoint, &coord_pk, Some(&delegation_p)),
+    ] {
+        fs::write(&record_p, canonicalize_jcs(record).unwrap()).unwrap();
+        let mut args = ss(&[
+            "--release",
+            record_p.to_str().unwrap(),
+            "--authorized-publisher",
+            publisher,
+        ]);
+        if let Some(del) = external_del {
+            args.extend(ss(&["--delegation", del.to_str().unwrap()]));
+        }
+        let out = cli(&anchored_store, &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("VERIFIED: "));
+    }
+    fs::write(&record_p, canonicalize_jcs(&embedded_checkpoint).unwrap()).unwrap();
+    let mismatch_del = cli(
+        &anchored_store,
+        &ss(&[
+            "--release",
+            record_p.to_str().unwrap(),
+            "--authorized-publisher",
+            &coord_pk,
+            "--delegation",
+            bad_delegation_p.to_str().unwrap(),
+        ]),
+    );
+    assert_eq!(mismatch_del.status.code(), Some(2));
+
+    let untrusted_store = tmp.join("untrusted-store");
+    let out = cli(&untrusted_store, &ss(&["--untrusted-descriptor"]));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("FETCHED_UNANCHORED: "));
+    let unanchored_marker = untrusted_store
+        .join("bundles")
+        .join(format!("{bid}.verified.json"));
+    let unanchored_dir = untrusted_store.join("bundles").join(bid);
+    assert!(!unanchored_marker.exists());
+    let np = NodePrivacyPolicy {
+        allow_seeding: true,
+        allow_private_ip_mirrors: true,
+        ..Default::default()
+    };
+    let mut registry = SeedingRegistry::default();
+    registry
+        .add_bundle(&desc, &unanchored_dir, 6881, true, &np)
+        .unwrap();
+    let dcfg = ck_dht::DhtPrivacyConfig::local_testnet(true, true, false);
+    let mut boot = ck_dht::CkDhtNode::bind("127.0.0.1:0".parse().unwrap(), dcfg).unwrap();
+    let mut ann = ck_dht::CkDhtNode::bind("127.0.0.1:0".parse().unwrap(), dcfg).unwrap();
+    let report = run_seed_announce_once(&registry, &ann, &[boot.local_addr()]).unwrap();
+    assert!(report.failed.contains_key(bid) && !report.announced.contains_key(bid));
+    let _ = (boot.shutdown(), ann.shutdown());
+
+    let upgraded = cli(&untrusted_store, &expect);
+    assert!(
+        upgraded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&upgraded.stderr)
+    );
+    assert!(unanchored_marker.is_file());
+    fs::remove_file(&unanchored_marker).unwrap();
+    fs::write(unanchored_dir.join("meta.json"), br#"{"tampered":true}"#).unwrap();
+    let before = server.request_count();
+    let rejected = cli(&untrusted_store, &expect);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(!unanchored_marker.exists() && server.request_count() == before);
+
+    #[cfg(unix)]
+    {
+        let desc_link = tmp.join("descriptor-link.json");
+        let record_link = tmp.join("record-link.json");
+        let delegation_link = tmp.join("delegation-link.json");
+        std::os::unix::fs::symlink(&desc_p, &desc_link).unwrap();
+        std::os::unix::fs::symlink(&record_p, &record_link).unwrap();
+        std::os::unix::fs::symlink(&delegation_p, &delegation_link).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_ck-p2p"))
+            .args(["p2p", "fetch"])
+            .arg(&desc_link)
+            .args(["--store"])
+            .arg(tmp.join("symlink-store"))
+            .args(["--expect-bundle", bid])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let record_link_fetch = cli(
+            &anchored_store,
+            &ss(&[
+                "--release",
+                record_link.to_str().unwrap(),
+                "--authorized-publisher",
+                &coord_pk,
+            ]),
+        );
+        assert_eq!(record_link_fetch.status.code(), Some(2));
+        fs::write(&record_p, canonicalize_jcs(&external).unwrap()).unwrap();
+        let delegation_link_fetch = cli(
+            &anchored_store,
+            &ss(&[
+                "--release",
+                record_p.to_str().unwrap(),
+                "--authorized-publisher",
+                &coord_pk,
+                "--delegation",
+                delegation_link.to_str().unwrap(),
+            ]),
+        );
+        assert_eq!(delegation_link_fetch.status.code(), Some(2));
+    }
+    drop(server);
+    let _ = fs::remove_dir_all(&tmp);
 }

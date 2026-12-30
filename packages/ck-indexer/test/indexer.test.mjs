@@ -18,7 +18,7 @@ import {
   queryDiscoveryState, recordCanonicalBlake3, stepBucket, validateRecordSchema, validateRecordSpdx, validateSchema,
   validateSocialFollowRecord, validateSocialTagRecord,
   verifyFetchedPublicRecord, verifyKeyDelegationRecord, verifyKeyRotationRecord,
-  verifyMirrorChallengeProof, verifyPublisherAuthorization, z32Decode,
+  verifyMirrorChallengeProof, verifyPublicRecordObject, verifyPublisherAuthorization, z32Decode,
 } from "../src/index.mjs";
 
 const Z32_ALPHA = "ybndrfg8ejkmcpqxot1uwisza345h769";
@@ -129,6 +129,22 @@ test("rejects adversarial JCS, duplicate keys, non-canonical base64url, small-or
   assert.throws(() => evaluateSpdx("CC0-1.0", "third_party_code", "cc0_dedication"));
   assert.throws(() => evaluateSpdx("CC0-1.0", "dataset_and_base_weights", null));
   for (const [e, c] of [["MPL-2.0", "third_party_code"], ["BSD-3-Clause AND MPL-2.0", "third_party_code"], ["BUSL-1.1", "third_party_code"], ["CC-BY-NC-4.0", "dataset_and_base_weights"]]) assert.throws(() => evaluateSpdx(e, c));
+});
+
+test("enforces RFC 7493 safe integers on raw and programmatic signed records", () => {
+  for (const raw of ['{"n":9007199254740991}', '{"n":-9007199254740991}']) assert.equal(parseStrictIJson(raw).n, raw[5] === "-" ? -9007199254740991 : 9007199254740991);
+  for (const raw of ['{"n":9007199254740992}', '{"n":9007199254740993}', '{"n":-9007199254740992}', '{"ext":{"n":999999999999999999999999999999}}']) {
+    assert.throws(() => parseStrictIJson(raw), /safe range/);
+    assert.doesNotThrow(() => parseStrictIJson(raw, { rejectUnsafeInts: false }));
+  }
+  assert.equal(parseStrictIJson('{"n":18014398509481984}', { rejectUnsafeInts: false }).n, 18014398509481984);
+  const proj = GOLDEN.public_records[0], uri = uriOf(proj);
+  const raw = Buffer.from(canonicalizeJcs(proj)).toString("utf8").replace(/}$/, ',"ext":{"n":9007199254740993}}');
+  assert.throws(() => verifyFetchedPublicRecord(raw, uri, GOLDEN_NOW_US), /safe range/);
+  for (const n of [Number.MAX_SAFE_INTEGER + 1, 9007199254740993n, 1e20]) {
+    const bad = structuredClone(proj); bad.ext = { n };
+    assert.throws(() => verifyPublicRecordObject(bad, uri, GOLDEN_NOW_US), /safe range/);
+  }
 });
 
 test("enforces Draft 2020-12 JSON Schema, semantic attestation checks, and singular/plural artifact & locator bans", () => {

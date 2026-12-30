@@ -17,7 +17,7 @@ from ck_core.crypto import (
     decode_canonical_ed25519_sig, ed25519_pubkey_from_seed, ed25519_sign, ed25519_verify_strict,
     record_canonical_blake3, verify_public_record_signature, z32_decode, z32_encode,
 )
-from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
+from ck_core.jcs import JsonContractError, assert_ijson_safe_integers, canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import (
     CROCKFORD_ALPHABET, build_dataset_path, compute_bep52_merkle, compute_bundle_merkle_blake3,
     compute_dataset_id, compute_dataset_urn, validate_relative_path,
@@ -331,6 +331,10 @@ def verify_public_record_strict(record: Mapping[str, Any], *, fetched_uri: str |
 def sign_public_record(record_body: Mapping[str, Any], storage_path: str, seed_32b: bytes) -> dict[str, Any]:
     signer = pubkey_z32_from_seed(seed_32b)
     body = {k: copy.deepcopy(v) for k, v in record_body.items() if k != "signature"}
+    try:
+        assert_ijson_safe_integers(body)
+    except JsonContractError as exc:
+        raise CryptoContractError(str(exc)) from exc
     if body.get("author_pubkey") != signer:
         raise CryptoContractError("record_body.author_pubkey must equal signer derived from seed_32b")
     jcs_bytes = canonicalize_jcs(body)
@@ -675,7 +679,7 @@ def validate_records_bundle_acyclic(
     for idx, line in enumerate(ln for ln in text.splitlines() if ln.strip()):
         if len(line.encode("utf-8")) > 4_194_304:
             raise CryptoContractError(f"records_bundle.jsonl line {idx} exceeds 4 MiB")
-        rec = loads_strict_ijson(line)
+        rec = loads_strict_ijson(line, reject_unsafe_ints=True)
         if not isinstance(rec, dict):
             raise CryptoContractError(f"records_bundle.jsonl line {idx} must be a JSON object")
         rec_b3 = verify_public_record_strict(rec)

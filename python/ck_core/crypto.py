@@ -9,7 +9,7 @@ from typing import Any, Mapping
 import blake3
 
 from ck_core.constants import DELEGATION_SIG_DOMAIN, METADATA_TORRENT_SIG_DOMAIN, MIRROR_CHALLENGE_SIG_DOMAIN, RECORD_SIG_DOMAIN
-from ck_core.jcs import canonicalize_jcs
+from ck_core.jcs import JsonContractError, assert_ijson_safe_integers, canonicalize_jcs
 from ck_core.paths import CROCKFORD_ALPHABET, TIMESTAMP_ID_RE, day_bucket, parse_canonical_storage_path, step_bucket
 
 Z32_ALPHABET = "ybndrfg8ejkmcpqxot1uwisza345h769"
@@ -228,6 +228,10 @@ def verify_public_record_signature(
     now_unix_us: int | None = None,
 ) -> str:
     """Verify embedded RFC 8785 JCS + strict RFC 8032 Ed25519 signature, timestamps, and path/URI bindings."""
+    try:
+        assert_ijson_safe_integers(record)
+    except JsonContractError as exc:
+        raise CryptoContractError(str(exc)) from exc
     sig = record.get("signature")
     if not isinstance(sig, Mapping) or set(sig.keys()) != _RECORD_SIG_KEYS:
         raise CryptoContractError("signature must be an object with exact 6 canonical keys")

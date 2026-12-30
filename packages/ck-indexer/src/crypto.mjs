@@ -70,6 +70,14 @@ const assertC = (ok, msg) => { if (!ok) throw new CryptoError(msg); };
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const hasExactKeys = (obj, req) => isObj(obj) && Object.keys(obj).length === req.length && req.every((k) => Object.hasOwn(obj, k));
 
+function assertIjsonSafeIntegers(value) {
+  if (typeof value === "bigint" || (typeof value === "number" && (!Number.isFinite(value) || Math.abs(value) > 9007199254740991))) {
+    throw new CryptoError("integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]");
+  }
+  if (Array.isArray(value)) for (const item of value) assertIjsonSafeIntegers(item);
+  else if (isObj(value)) for (const item of Object.values(value)) assertIjsonSafeIntegers(item);
+}
+
 export function resolveNowUnixUs(nowUnixUs) {
   if (nowUnixUs === undefined || nowUnixUs === null) return Date.now() * 1000;
   assertC(typeof nowUnixUs === "number" && Number.isSafeInteger(nowUnixUs) && nowUnixUs >= 0, "nowUnixUs must be a non-negative safe integer");
@@ -217,7 +225,8 @@ export function parseCanonicalStoragePath(path) {
   throw new CryptoError(`unrecognized canonical storage path '${path}'`);
 }
 
-export function parseStrictIJson(raw) {
+export function parseStrictIJson(raw, opts = undefined) {
+  const rejectUnsafeInts = opts?.rejectUnsafeInts ?? true;
   let text;
   if (typeof raw === "string") {
     assertC(raw.charCodeAt(0) !== 0xfeff, "UTF-8 BOM forbidden");
@@ -271,15 +280,24 @@ export function parseStrictIJson(raw) {
 
   function parseNumber() {
     const start = i;
+    let isFloat = false;
     if (text[i] === "-") i++;
     if (text[i] === "0") i++;
     else { assertC(text[i] >= "1" && text[i] <= "9", "invalid number"); while (text[i] >= "0" && text[i] <= "9") i++; }
-    if (text[i] === ".") { i++; assertC(text[i] >= "0" && text[i] <= "9", "invalid fraction"); while (text[i] >= "0" && text[i] <= "9") i++; }
+    if (text[i] === ".") { isFloat = true; i++; assertC(text[i] >= "0" && text[i] <= "9", "invalid fraction"); while (text[i] >= "0" && text[i] <= "9") i++; }
     if (text[i] === "e" || text[i] === "E") {
+      isFloat = true;
       i++; if (text[i] === "+" || text[i] === "-") i++;
       assertC(text[i] >= "0" && text[i] <= "9", "invalid exponent"); while (text[i] >= "0" && text[i] <= "9") i++;
     }
-    const num = Number(text.slice(start, i));
+    const tok = text.slice(start, i);
+    if (rejectUnsafeInts && !isFloat) {
+      const digits = tok[0] === "-" ? tok.slice(1) : tok;
+      assertC(digits.length <= 16, "integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]");
+      const bi = BigInt(tok);
+      assertC(bi >= -9007199254740991n && bi <= 9007199254740991n, "integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]");
+    }
+    const num = Number(tok);
     assertC(Number.isFinite(num), "non-finite JSON number forbidden");
     return num;
   }
@@ -476,6 +494,7 @@ export function verifyMirrorChallengeProof(rec) {
 }
 
 export function verifyPublicRecordObject(rec, fetchedUri = null, nowUnixUs = undefined) {
+  assertIjsonSafeIntegers(rec);
   assertC(isObj(rec), "record must be a JSON object");
   const effectiveNow = resolveNowUnixUs(nowUnixUs), sig = rec.signature;
   assertC(hasExactKeys(sig, SIG_KEYS) && sig.alg === "Ed25519" && sig.canonicalization === "JCS-RFC8785", "signature envelope failed closed-world 6-key schema check");

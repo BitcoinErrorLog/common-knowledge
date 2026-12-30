@@ -45,6 +45,7 @@ const PART_MANIFEST_FILE: &str = ".part.json";
 const PART_MANIFEST_SCHEMA: &str = "common-knowledge.part-progress.v1";
 const STREAM_BUF: usize = 65_536;
 const MAX_POOLED_CONNS: usize = 16;
+pub const MAX_LOCAL_MIRROR_CONNS: usize = 32;
 const UNIQ_HDRS: &str =
     "content-length content-range content-encoding transfer-encoding etag location";
 
@@ -80,6 +81,7 @@ pub struct MirrorFetchConfig {
     pub max_bundle_bytes: u64,
     pub max_artifact_bytes: u64,
     pub ca_cert_path: Option<PathBuf>,
+    pub write_verified_marker: bool,
 }
 impl Default for MirrorFetchConfig {
     fn default() -> Self {
@@ -89,6 +91,7 @@ impl Default for MirrorFetchConfig {
             max_bundle_bytes: DEFAULT_MAX_BUNDLE_BYTES,
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
             ca_cert_path: None,
+            write_verified_marker: true,
         }
     }
 }
@@ -883,16 +886,20 @@ pub fn fetch_verified_bundle(
     let target = broot.join(bid);
     reject_symlink(&target)?;
     if target.exists() {
-        let _ = migrate_legacy_verified_marker(
-            &target,
-            bid,
-            desc.transports
-                .bittorrent_v2
-                .as_ref()
-                .map(|b| b.btih_v2.as_str()),
-        )?;
+        if cfg.write_verified_marker {
+            let _ = migrate_legacy_verified_marker(
+                &target,
+                bid,
+                desc.transports
+                    .bittorrent_v2
+                    .as_ref()
+                    .map(|b| b.btih_v2.as_str()),
+            )?;
+        }
         verify_existing_bundle_dir(&target, &desc.files)?;
-        ensure_verified_marker(&target, desc)?;
+        if cfg.write_verified_marker {
+            ensure_verified_marker(&target, desc)?;
+        }
         return Ok(target);
     }
     // Deterministic per-bundle staging directory so verified completed files and BEP 52 verified
@@ -936,7 +943,7 @@ pub fn fetch_verified_bundle(
             manifest.files.remove(&f.relative_path);
             save_part_manifest(&staging, &manifest)?;
         }
-        finalize_staging_to_target(&staging, &target, desc)
+        finalize_staging_to_target(&staging, &target, desc, cfg.write_verified_marker)
     })();
 
     if let Err(err) = run_res {
@@ -980,6 +987,33 @@ fn write_verified_marker_tmp(
     Ok((tmp, vp))
 }
 
+fn sync_parent_dir(path: &Path) -> Result<(), P2pError> {
+    let parent = some_e(path.parent(), I, "path missing parent")?;
+    #[cfg(unix)]
+    let result = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(parent)
+            .and_then(|dir| dir.sync_all())
+    };
+    #[cfg(not(unix))]
+    let result = File::open(parent).and_then(|dir| dir.sync_all());
+    #[cfg(unix)]
+    {
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::EBADF)) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        result.map_err(P2pError::from)
+    }
+}
+
 pub(crate) fn ensure_verified_marker(
     target: &Path,
     desc: &TorrentBundleDescriptor,
@@ -988,7 +1022,7 @@ pub(crate) fn ensure_verified_marker(
     fs::rename(&tmp, &vp).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })?;
-    Ok(())
+    sync_parent_dir(target)
 }
 
 pub(crate) fn migrate_legacy_verified_marker(
@@ -1063,6 +1097,7 @@ pub(crate) fn finalize_staging_to_target(
     staging: &Path,
     target: &Path,
     desc: &TorrentBundleDescriptor,
+    write_verified_marker: bool,
 ) -> Result<(), P2pError> {
     let mp = staging.join(PART_MANIFEST_FILE);
     if fs::symlink_metadata(&mp).is_ok() {
@@ -1070,6 +1105,10 @@ pub(crate) fn finalize_staging_to_target(
         fs::remove_file(&mp)?;
     }
     verify_existing_bundle_dir(staging, &desc.files)?;
+    if !write_verified_marker {
+        fs::rename(staging, target)?;
+        return sync_parent_dir(target);
+    }
     let (marker_tmp, marker_vp) = write_verified_marker_tmp(target, desc)?;
     if let Err(err) = fs::rename(staging, target) {
         let _ = fs::remove_file(&marker_tmp);
@@ -1079,7 +1118,7 @@ pub(crate) fn finalize_staging_to_target(
         let _ = fs::remove_file(&marker_tmp);
         return Err(err.into());
     }
-    Ok(())
+    sync_parent_dir(target)
 }
 
 pub(crate) fn preflight_desc(
@@ -1457,9 +1496,17 @@ pub enum MirrorFault {
     WeakEtag,
 }
 
+struct ConnSlotGuard(Arc<AtomicUsize>);
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct LocalRangeMirrorServer {
     addr: SocketAddr,
     st: Arc<(AtomicBool, AtomicUsize)>,
+    active: Arc<AtomicUsize>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -1469,25 +1516,48 @@ impl LocalRangeMirrorServer {
         let l = TcpListener::bind("127.0.0.1:0")?;
         let addr = l.local_addr()?;
         let st = Arc::new((AtomicBool::new(false), AtomicUsize::new(0)));
-        let (s2, root) = (st.clone(), Arc::new((nm.to_owned(), dir.to_path_buf())));
+        let active = Arc::new(AtomicUsize::new(0));
+        let (s2, root, active_accept) = (
+            st.clone(),
+            Arc::new((nm.to_owned(), dir.to_path_buf())),
+            active.clone(),
+        );
         let handle = Some(thread::spawn(move || {
             for conn in l.incoming().flatten() {
                 if s2.0.load(Ordering::Relaxed) {
                     break;
                 }
+                if active_accept
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        (cur < MAX_LOCAL_MIRROR_CONNS).then_some(cur + 1)
+                    })
+                    .is_err()
+                {
+                    continue;
+                }
+                let slot = ConnSlotGuard(active_accept.clone());
                 let (st_c, r_c) = (s2.clone(), root.clone());
                 thread::spawn(move || {
+                    let _slot = slot;
                     let _ = serve_conn(conn, &r_c, fault, &st_c);
                 });
             }
         }));
-        Ok(Self { addr, st, handle })
+        Ok(Self {
+            addr,
+            st,
+            active,
+            handle,
+        })
     }
     pub fn base_url(&self) -> String {
         format!("http://{}/", self.addr)
     }
     pub fn request_count(&self) -> usize {
         self.st.1.load(Ordering::SeqCst)
+    }
+    pub fn active_connections(&self) -> usize {
+        self.active.load(Ordering::Acquire)
     }
 }
 impl Drop for LocalRangeMirrorServer {
@@ -1614,5 +1684,44 @@ fn serve_conn(
         if !keep_alive {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod local_mirror_tests {
+    use super::*;
+
+    #[test]
+    fn connection_cap_rejects_excess_and_releases_slots() {
+        let server =
+            LocalRangeMirrorServer::start_bundle_dir(Path::new("."), "bundle", MirrorFault::Ok)
+                .unwrap();
+        let addr = server.base_url().replace("http://", "").replace('/', "");
+        let mut conns: Vec<TcpStream> = (0..=MAX_LOCAL_MIRROR_CONNS)
+            .map(|_| TcpStream::connect(&addr).unwrap())
+            .collect();
+        for conn in &conns {
+            conn.set_nonblocking(true).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut rejected = false;
+        while Instant::now() < deadline && !rejected {
+            for conn in &mut conns {
+                let mut byte = [0u8; 1];
+                if matches!(conn.read(&mut byte), Ok(0)) {
+                    rejected = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rejected, "excess connection must be closed");
+        assert_eq!(server.active_connections(), MAX_LOCAL_MIRROR_CONNS);
+        drop(conns);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.active_connections() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.active_connections(), 0);
     }
 }

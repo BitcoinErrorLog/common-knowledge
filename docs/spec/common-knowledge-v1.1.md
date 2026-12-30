@@ -47,7 +47,7 @@ Optional `dataset_role` defaults to `training_corpus`; enum `["training_corpus",
     "signature": { "$ref": "../v1/common-knowledge.common.v1.schema.json#/$defs/SignatureEnvelope" }
   },
   "allOf": [
-    { "if": { "properties": { "mode": { "const": "rotate" } } }, "then": { "properties": { "new_pubkey": { "type": "string" }, "effective_at": { "type": "integer" }, "revoked_from": { "type": "null" }, "new_key_signature": { "$ref": "#/$defs/CompactSig" } } }, "else": { "required": ["reason"], "properties": { "new_pubkey": { "type": "null" }, "effective_at": { "type": "null" }, "revoked_from": { "type": "integer" }, "recovery_pubkey": { "type": "null" }, "new_key_signature": { "type": "null" } } } },
+    { "if": { "properties": { "mode": { "const": "rotate" } } }, "then": { "properties": { "new_pubkey": { "type": "string" }, "effective_at": { "type": "integer", "minimum": 1727740800000000, "maximum": 9007199254740991 }, "revoked_from": { "type": "null" }, "new_key_signature": { "$ref": "#/$defs/CompactSig" } } }, "else": { "required": ["reason"], "properties": { "new_pubkey": { "type": "null" }, "effective_at": { "type": "null" }, "revoked_from": { "type": "integer", "minimum": 1727740800000000, "maximum": 9007199254740991 }, "recovery_pubkey": { "type": "null" }, "new_key_signature": { "type": "null" } } } },
     { "if": { "properties": { "mode": { "const": "revoke_delegation" } } }, "then": { "properties": { "revoked_delegation_id": { "type": "string" } } }, "else": { "properties": { "revoked_delegation_id": { "type": "null" } } } },
     { "if": { "properties": { "seq": { "const": 1 } } }, "then": { "properties": { "prev_rotation_blake3": { "type": "null" } } }, "else": { "properties": { "prev_rotation_blake3": { "type": "string" } } } }
   ]

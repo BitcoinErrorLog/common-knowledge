@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod anchor;
 pub mod bep52;
 pub mod descriptor;
 pub mod https_range;

@@ -13,7 +13,7 @@ use ck_core::crypto::{
     verify_public_record_signature as vsig, verify_publisher_authorization as vauth,
     verify_publisher_delegation as vdel, z32_decode, ParentAuthContext,
 };
-use ck_core::jcs::{parse_strict_ijson, JsonValue as Jv};
+use ck_core::jcs::{parse_strict_ijson, parse_strict_ijson_safe, JsonValue as Jv};
 use ck_core::paths::{
     compute_bundle_merkle_blake3, is_valid_pubky_id as is_pk, parse_common_knowledge_uri as puri,
 };
@@ -185,7 +185,7 @@ pub fn ingest_authorized_record(
     sbom: Option<&[&str]>,
 ) -> IngestOutcome {
     use IngestOutcome::*;
-    let Ok(r) = parse_strict_ijson(raw) else {
+    let Ok(r) = parse_strict_ijson_safe(raw) else {
         return DroppedUnauthorized("ijson".into());
     };
     let Ok(b3) = vsig(&r, uri, now) else {
@@ -1423,7 +1423,7 @@ impl VerifiedCheckpointProgress {
             }
             _ => return Err(Schema("not a checkpoint".into())),
         };
-        let rec = parse_strict_ijson(raw).map_err(|e| Schema(e.0))?;
+        let rec = parse_strict_ijson_safe(raw).map_err(|e| Schema(e.0))?;
         let checkpoint_uri = ruri(&rec).ok_or(Schema("checkpoint uri".into()))?;
         let bundle_merkle_blake3 = gs(&rec, "bundle_merkle_blake3")
             .ok_or(Schema("bundle_merkle_blake3".into()))?
@@ -1473,7 +1473,7 @@ impl VerifiedCheckpointProgress {
             bound_p(exp, proj, now).is_some(),
             Schema("exp lineage".into())
         );
-        let rec = parse_strict_ijson(raw).map_err(|e| Schema(e.0))?;
+        let rec = parse_strict_ijson_safe(raw).map_err(|e| Schema(e.0))?;
         let b3 = vsig(&rec, uri, now).map_err(ce)?;
         chk!(
             gs(&rec, "schema_version") == Some("common-knowledge.checkpoint.v1")

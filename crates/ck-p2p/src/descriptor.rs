@@ -10,7 +10,7 @@ use ck_core::crypto::{
     record_canonical_blake3, verify_fetched_public_record, verify_metadata_torrent_descriptor,
     verify_publisher_authorization, ParentAuthContext, MIN_TIMESTAMP_MICROS,
 };
-use ck_core::jcs::{parse_strict_ijson, JsonValue};
+use ck_core::jcs::{parse_strict_ijson_safe, JsonValue};
 use ck_core::key_lifecycle::{build_key_authority_graph, AuthorityMode};
 use ck_core::paths::{
     compute_bep52_merkle, compute_bundle_merkle_blake3, compute_dataset_id, compute_dataset_urn,
@@ -68,7 +68,7 @@ pub fn verify_metadata_descriptor_bytes(
     allow_priv: bool,
 ) -> Res<VerifiedMetadataTorrentDescriptor> {
     ok_e(raw.len() <= MAX_METADATA_RECORD_BYTES, D, "MTD > 512 KiB")?;
-    let v = parse_strict_ijson(raw).map_err(|e| D(e.0))?;
+    let v = parse_strict_ijson_safe(raw).map_err(|e| D(e.0))?;
     let o = some_e(v.as_object(), D, "obj")?;
     let sv = rstr(&v, "schema_version")?;
     let mtd_ok = exact(o, MTD_K) && sv == "common-knowledge.metadata-torrent.v1";
@@ -179,7 +179,7 @@ fn verify_rec(e: &VerifiedMetadataRecordRef, raw: &[u8], now: Option<u64>) -> Re
         && blake3::hash(raw).to_hex().as_str() == e.blake3
         && pr.as_deref() == Some(e.pieces_root.as_str());
     ok_e(ok, I, "hash mismatch")?;
-    let v = parse_strict_ijson(raw).map_err(|er| D(er.0))?;
+    let v = parse_strict_ijson_safe(raw).map_err(|er| D(er.0))?;
     let uri = format!("pubky://{}{}", e.author_pubkey, e.canonical_storage_path);
     verify_fetched_public_record(&v, &uri, now).map_err(|er| D(er.0))?;
     for ak in ["files", "artifacts", "shards"] {

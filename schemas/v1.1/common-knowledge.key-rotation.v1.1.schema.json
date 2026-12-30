@@ -157,7 +157,9 @@
             "type": "string"
           },
           "effective_at": {
-            "type": "integer"
+            "type": "integer",
+            "minimum": 1727740800000000,
+            "maximum": 9007199254740991
           },
           "revoked_from": {
             "type": "null"
@@ -179,7 +181,9 @@
             "type": "null"
           },
           "revoked_from": {
-            "type": "integer"
+            "type": "integer",
+            "minimum": 1727740800000000,
+            "maximum": 9007199254740991
           },
           "recovery_pubkey": {
             "type": "null"

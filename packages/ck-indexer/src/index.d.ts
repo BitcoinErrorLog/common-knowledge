@@ -131,7 +131,7 @@ export const THIRD_PARTY_CODE_SPDX: readonly string[];
 export function blake3(input: Uint8Array | string): Uint8Array;
 export function blake3Hex(input: Uint8Array | string): string;
 export function blake3Base64(input: Uint8Array | string): string;
-export function parseStrictIJson(raw: Uint8Array | string): unknown;
+export function parseStrictIJson(raw: Uint8Array | string, opts?: { rejectUnsafeInts?: boolean }): unknown;
 export function canonicalizeJcs(value: unknown): Uint8Array;
 export function parseCanonicalStoragePath(path: string): ParsedCanonicalPath;
 export function stepBucket(step: number): string;

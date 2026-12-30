@@ -499,9 +499,13 @@ fn fetch_verified_bundle_bt(
     let target = broot.join(bid);
     reject_symlink(&target)?;
     if target.exists() {
-        let _ = migrate_legacy_verified_marker(&target, bid, Some(&bt.btih_v2))?;
+        if mirror_cfg.write_verified_marker {
+            let _ = migrate_legacy_verified_marker(&target, bid, Some(&bt.btih_v2))?;
+        }
         verify_existing_bundle_dir(&target, &desc.files)?;
-        ensure_verified_marker(&target, desc)?;
+        if mirror_cfg.write_verified_marker {
+            ensure_verified_marker(&target, desc)?;
+        }
         return Ok(target);
     }
 
@@ -601,7 +605,7 @@ fn fetch_verified_bundle_bt(
         std::io::copy(&mut sf, &mut df)?;
         df.sync_all()?;
     }
-    finalize_staging_to_target(&staging, &target, desc)?;
+    finalize_staging_to_target(&staging, &target, desc, mirror_cfg.write_verified_marker)?;
     stage_guard.1 = false;
     Ok(target)
 }

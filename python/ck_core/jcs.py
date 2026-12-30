@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import math
 from typing import Any
@@ -62,7 +63,31 @@ def _parse_int_strict(raw: str) -> int:
     return val
 
 
-def loads_strict_ijson(raw: str | bytes) -> Any:
+def _parse_int_safe(raw: str) -> int:
+    if len(raw.lstrip("-")) > 16:
+        raise JsonContractError("integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]")
+    val = int(raw)
+    if not MIN_SAFE_INT <= val <= MAX_SAFE_INT:
+        raise JsonContractError("integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]")
+    return val
+
+
+def assert_ijson_safe_integers(obj: Any) -> None:
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        if not MIN_SAFE_INT <= obj <= MAX_SAFE_INT:
+            raise JsonContractError("integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]")
+    elif isinstance(obj, float):
+        if not math.isfinite(obj) or abs(obj) > MAX_SAFE_INT:
+            raise JsonContractError("number outside RFC 7493 safe range [-(2^53-1), 2^53-1]")
+    elif isinstance(obj, Mapping):
+        for value in obj.values():
+            assert_ijson_safe_integers(value)
+    elif isinstance(obj, (list, tuple)):
+        for value in obj:
+            assert_ijson_safe_integers(value)
+
+
+def loads_strict_ijson(raw: str | bytes, *, reject_unsafe_ints: bool = False) -> Any:
     """Parse strict RFC 7493 I-JSON rejecting UTF-8 BOM, duplicate keys, surrogates, and non-finite numbers."""
     if isinstance(raw, (bytes, bytearray, memoryview)):
         raw_bytes = bytes(raw)
@@ -83,7 +108,7 @@ def loads_strict_ijson(raw: str | bytes) -> Any:
             object_pairs_hook=_no_duplicate_pairs,
             parse_constant=_reject_constant,
             parse_float=_parse_float_strict,
-            parse_int=_parse_int_strict,
+            parse_int=_parse_int_safe if reject_unsafe_ints else _parse_int_strict,
         )
     except JsonContractError:
         raise
