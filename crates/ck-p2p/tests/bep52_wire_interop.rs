@@ -284,6 +284,8 @@ fn bep52_peer_wire_ck_dht_handoff_and_rustls_bep19_https_interop() {
     let bad_cfg = MirrorFetchConfig {
         allow_private_mirror: true,
         ca_cert_path: None,
+        write_verified_marker: true,
+        persist_bittorrent_v2_marker: true,
         ..Default::default()
     };
     assert!(fetch_verified_bundle(
@@ -297,6 +299,8 @@ fn bep52_peer_wire_ck_dht_handoff_and_rustls_bep19_https_interop() {
     let ok_cfg = MirrorFetchConfig {
         allow_private_mirror: true,
         ca_cert_path: Some(ca),
+        write_verified_marker: true,
+        persist_bittorrent_v2_marker: true,
         ..Default::default()
     };
     let cli = HttpMirrorClient::new();

@@ -1128,6 +1128,9 @@ fn rfc7493_safe_integer_boundaries_cover_raw_and_programmatic_records() {
         br#"{"n":9007199254740992}"#.as_slice(),
         br#"{"n":9007199254740993}"#.as_slice(),
         br#"{"n":-9007199254740992}"#.as_slice(),
+        br#"{"n":1e20}"#.as_slice(),
+        br#"{"n":9007199254740992.0}"#.as_slice(),
+        br#"{"n":9007199254740993e0}"#.as_slice(),
         br#"{"ext":{"n":999999999999999999999999999999}}"#.as_slice(),
     ] {
         assert!(parse_strict_ijson_safe(raw).is_err());
@@ -1154,4 +1157,10 @@ fn rfc7493_safe_integer_boundaries_cover_raw_and_programmatic_records() {
         JsonValue::Object(vec![("n".into(), JsonValue::Float(1e20))]),
     );
     assert!(verify_public_record_signature(&unsafe_float, None, None).is_err());
+    let duplicate = JsonValue::Object(vec![
+        ("n".into(), JsonValue::Uint(1)),
+        ("n".into(), JsonValue::Uint(2)),
+    ]);
+    assert!(canonicalize_jcs(&duplicate).is_err());
+    assert!(assert_ijson_safe_integers(&duplicate).is_err());
 }

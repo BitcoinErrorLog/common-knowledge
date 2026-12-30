@@ -4,7 +4,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { canonicalizeJcs, parseStrictIJson, validateRelativeSafePath } from "./crypto.mjs";
+import { canonicalizeJcs, hasFloatSyntaxIndex, hasFloatSyntaxKey, parseStrictIJson, validateRelativeSafePath } from "./crypto.mjs";
 
 const SCHEMAS_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../../schemas/v1");
 const SCHEMAS_V1_1_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "../../../schemas/v1.1");
@@ -79,7 +79,7 @@ function resolveRef(ref, currentDoc, registry) {
   return { schema: cur, doc: targetDoc };
 }
 
-function validateNode(val, schema, rootDoc, registry, path, depth) {
+function validateNode(val, schema, rootDoc, registry, path, depth, floatSyntax = false) {
   const loc = path || "/";
   assertS(depth <= 64, `schema validation depth exceeded at '${loc}'`);
   if (schema === true) return;
@@ -88,11 +88,12 @@ function validateNode(val, schema, rootDoc, registry, path, depth) {
   if (typeof schema.$ref === "string") {
     if (schema.$ref.endsWith("/RelativeSafePath") && typeof val === "string") validateRelativeSafePath(val, true);
     const t = resolveRef(schema.$ref, rootDoc, registry);
-    validateNode(val, t.schema, t.doc, registry, path, depth + 1);
+    validateNode(val, t.schema, t.doc, registry, path, depth + 1, floatSyntax);
   }
   if (schema.type !== undefined) {
     const types = Array.isArray(schema.type) ? schema.type : [schema.type];
     assertS(types.some((t) => checkType(val, t)), `expected type ${types.join("|")} at '${loc}'`);
+    if (types.includes("integer") && !types.includes("number") && typeof val === "number") assertS(!floatSyntax && !Object.is(val, -0), `expected integer token at '${loc}'`);
   }
   if (Object.hasOwn(schema, "const")) assertS(jsonEqual(val, schema.const), `value does not match const at '${loc}'`);
   if (Array.isArray(schema.enum)) assertS(schema.enum.some((e) => jsonEqual(val, e)), `value not in enum at '${loc}'`);
@@ -123,10 +124,10 @@ function validateNode(val, schema, rootDoc, registry, path, depth) {
         seen.add(key);
       }
     }
-    if (schema.items !== undefined) for (let i = 0; i < val.length; i++) validateNode(val[i], schema.items, rootDoc, registry, `${path}/${i}`, depth + 1);
+    if (schema.items !== undefined) for (let i = 0; i < val.length; i++) validateNode(val[i], schema.items, rootDoc, registry, `${path}/${i}`, depth + 1, hasFloatSyntaxIndex(val, i));
     if (schema.contains !== undefined) {
       let hits = 0;
-      for (let i = 0; i < val.length; i++) { try { validateNode(val[i], schema.contains, rootDoc, registry, `${path}/${i}`, depth + 1); hits++; } catch {} }
+      for (let i = 0; i < val.length; i++) { try { validateNode(val[i], schema.contains, rootDoc, registry, `${path}/${i}`, depth + 1, hasFloatSyntaxIndex(val, i)); hits++; } catch {} }
       assertS(hits >= (schema.minContains ?? 1) && (schema.maxContains === undefined || hits <= schema.maxContains), `array failed contains constraint at '${loc}'`);
     }
   }
@@ -144,29 +145,29 @@ function validateNode(val, schema, rootDoc, registry, path, depth) {
     if (schema.propertyNames !== undefined) for (const k of keys) validateNode(k, schema.propertyNames, rootDoc, registry, `${path}/${k}`, depth + 1);
     for (const k of keys) {
       let matched = false;
-      if (isObj(schema.properties) && Object.hasOwn(schema.properties, k)) { matched = true; validateNode(val[k], schema.properties[k], rootDoc, registry, `${path}/${k}`, depth + 1); }
+      if (isObj(schema.properties) && Object.hasOwn(schema.properties, k)) { matched = true; validateNode(val[k], schema.properties[k], rootDoc, registry, `${path}/${k}`, depth + 1, hasFloatSyntaxKey(val, k)); }
       if (isObj(schema.patternProperties)) {
         for (const [pat, sub] of Object.entries(schema.patternProperties)) {
-          if (getRegex(pat).test(k)) { matched = true; validateNode(val[k], sub, rootDoc, registry, `${path}/${k}`, depth + 1); }
+          if (getRegex(pat).test(k)) { matched = true; validateNode(val[k], sub, rootDoc, registry, `${path}/${k}`, depth + 1, hasFloatSyntaxKey(val, k)); }
         }
       }
       if (!matched && schema.additionalProperties !== undefined) {
         assertS(schema.additionalProperties !== false, `additional property '${k}' not allowed at '${loc}'`);
-        validateNode(val[k], schema.additionalProperties, rootDoc, registry, `${path}/${k}`, depth + 1);
+        validateNode(val[k], schema.additionalProperties, rootDoc, registry, `${path}/${k}`, depth + 1, hasFloatSyntaxKey(val, k));
       }
     }
   }
 
-  for (const sub of schema.allOf ?? []) validateNode(val, sub, rootDoc, registry, path, depth + 1);
+  for (const sub of schema.allOf ?? []) validateNode(val, sub, rootDoc, registry, path, depth + 1, floatSyntax);
   if (Array.isArray(schema.anyOf)) {
     let ok = false, lastErr = null;
-    for (const sub of schema.anyOf) { try { validateNode(val, sub, rootDoc, registry, path, depth + 1); ok = true; break; } catch (e) { lastErr = e; } }
+    for (const sub of schema.anyOf) { try { validateNode(val, sub, rootDoc, registry, path, depth + 1, floatSyntax); ok = true; break; } catch (e) { lastErr = e; } }
     if (!ok) throw lastErr ?? new SchemaValidationError(`value failed anyOf at '${loc}'`);
   }
   if (Array.isArray(schema.oneOf)) {
     let matches = 0, bannedErr = null, lastErr = null;
     for (const sub of schema.oneOf) {
-      try { validateNode(val, sub, rootDoc, registry, path, depth + 1); matches++; }
+      try { validateNode(val, sub, rootDoc, registry, path, depth + 1, floatSyntax); matches++; }
       catch (e) { if (e?.message?.includes("banned artifact extension")) bannedErr = e; lastErr = e; }
     }
     if (matches !== 1) {
@@ -176,14 +177,14 @@ function validateNode(val, schema, rootDoc, registry, path, depth) {
   }
   if (schema.not !== undefined) {
     let matched = false;
-    try { validateNode(val, schema.not, rootDoc, registry, path, depth + 1); matched = true; } catch {}
+    try { validateNode(val, schema.not, rootDoc, registry, path, depth + 1, floatSyntax); matched = true; } catch {}
     assertS(!matched, `value matched forbidden 'not' schema at '${loc}'`);
   }
   if (schema.if !== undefined) {
     let cond = false;
-    try { validateNode(val, schema.if, rootDoc, registry, path, depth + 1); cond = true; } catch {}
-    if (cond && schema.then !== undefined) validateNode(val, schema.then, rootDoc, registry, path, depth + 1);
-    else if (!cond && schema.else !== undefined) validateNode(val, schema.else, rootDoc, registry, path, depth + 1);
+    try { validateNode(val, schema.if, rootDoc, registry, path, depth + 1, floatSyntax); cond = true; } catch {}
+    if (cond && schema.then !== undefined) validateNode(val, schema.then, rootDoc, registry, path, depth + 1, floatSyntax);
+    else if (!cond && schema.else !== undefined) validateNode(val, schema.else, rootDoc, registry, path, depth + 1, floatSyntax);
   }
 }
 

@@ -16,6 +16,7 @@ use ck_core::paths::is_valid_pubky_id;
 use ck_p2p::{
     anchor::*, bep52::*, descriptor::verify_metadata_descriptor_bytes, https_range::*, seeding::*,
 };
+use sha2::{Digest as _, Sha256};
 
 fn main() -> ExitCode {
     let a: Vec<String> = env::args().skip(1).collect();
@@ -89,6 +90,7 @@ where
 fn validate_fetch_args(r: &[String]) -> Result<(), (u8, String)> {
     const VALUES: &[&str] = &[
         "--expect-bundle",
+        "--expect-torrent-sha256",
         "--release",
         "--authorized-publisher",
         "--delegation",
@@ -100,8 +102,11 @@ fn validate_fetch_args(r: &[String]) -> Result<(), (u8, String)> {
         "--dht-bootstrap",
         "--peers",
         "--worker-script",
+        "--key-rotation",
+        "--key-revocation",
     ];
     let mut seen = HashSet::new();
+    let mut key_file_count = 0usize;
     if !r.first().is_some_and(|a| !a.starts_with("--")) {
         return Err((2, "missing descriptor path".into()));
     }
@@ -109,8 +114,15 @@ fn validate_fetch_args(r: &[String]) -> Result<(), (u8, String)> {
     while i < r.len() {
         let flag = r[i].as_str();
         if VALUES.contains(&flag) {
-            if !seen.insert(flag) {
+            let repeatable = matches!(flag, "--key-rotation" | "--key-revocation");
+            if !repeatable && !seen.insert(flag) {
                 return Err((2, format!("duplicate {flag}")));
+            }
+            if repeatable {
+                key_file_count += 1;
+                if key_file_count > 256 {
+                    return Err((2, "too many key lifecycle files".into()));
+                }
             }
             let value = r
                 .get(i + 1)
@@ -214,13 +226,15 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
         }
         (Some("p2p"), Some("fetch")) => {
             validate_fetch_args(r)?;
-            let (expected, release, publisher, delegation, untrusted) = (
+            let (expected, expected_torrent, release, publisher, delegation, untrusted) = (
                 fv("--expect-bundle"),
+                fv("--expect-torrent-sha256"),
                 fv("--release"),
                 fv("--authorized-publisher"),
                 fv("--delegation"),
                 has("--untrusted-descriptor"),
             );
+            let keyed = has("--key-rotation") || has("--key-revocation");
             if expected.is_none() && release.is_none() && !untrusted {
                 return Err((2, "p2p fetch requires a trust anchor: --expect-bundle <blake3>, --release <record.json> --authorized-publisher <pubkey>, or --untrusted-descriptor".into()));
             }
@@ -234,6 +248,20 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
             }
             if delegation.is_some() && release.is_none() {
                 return Err((2, "--delegation requires --release".into()));
+            }
+            if keyed && release.is_none() {
+                return Err((2, "--key-rotation and --key-revocation require --release".into()));
+            }
+            if let Some(expected) = expected_torrent {
+                if untrusted
+                    || expected.len() != 64
+                    || !expected.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return Err((2, "--expect-torrent-sha256 requires 64-character lowercase hex and a signed or bundle anchor".into()));
+                }
+                if fv("--torrent").is_none() {
+                    return Err((2, "--expect-torrent-sha256 requires --torrent".into()));
+                }
             }
             if let Some(bid) = expected {
                 if bid.len() != 64
@@ -265,6 +293,29 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
                 .map(|p| read_regular_nofollow_bounded(&PathBuf::from(p), MAX_TORRENT_BYTES, "torrent"))
                 .transpose()
                 .map_err(ep)?;
+            if let Some(expected) = expected_torrent {
+                let raw = tb.as_deref().unwrap();
+                if hex::encode(Sha256::digest(raw)) != expected
+                    || desc.transports.bittorrent_v2.as_ref().is_some_and(|bt| bt.torrent_sha256 != expected)
+                {
+                    return Err((2, "torrent sha256 does not match --expect-torrent-sha256".into()));
+                }
+            }
+            let mut key_records = Vec::new();
+            for (flag, revoke) in [("--key-rotation", false), ("--key-revocation", true)] {
+                for pair in r.windows(2).filter(|w| w[0] == flag) {
+                    let raw = rd_bounded(&pair[1], MAX_SIGNED_RECORD_BYTES, "key lifecycle record")?;
+                    let record = parse_safe(&raw)?;
+                    let mode = record.get("mode").and_then(JsonValue::as_str);
+                    if mode != Some(if revoke { "revoke" } else { "rotate" })
+                        && !(revoke && mode == Some("revoke_delegation"))
+                    {
+                        return Err((2, format!("invalid mode for {flag}")));
+                    }
+                    key_records.push(record);
+                }
+            }
+            let mut bt_anchored = expected_torrent.is_some();
             if let Some(record_path) = release {
                 let record_raw = read_regular_nofollow_bounded(
                     &PathBuf::from(record_path),
@@ -284,14 +335,16 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
                         .and_then(|raw| parse_safe(&raw))
                     })
                     .transpose()?;
-                verify_signed_bundle_anchor(
+                bt_anchored = verify_signed_bundle_anchor_with_keys(
                     &desc,
                     &record,
                     publisher.unwrap(),
                     del.as_ref(),
                     tb.as_deref(),
+                    &key_records,
                 )
-                .map_err(ep)?;
+                .map_err(ep)?
+                .bittorrent_v2_anchored;
             }
             let store = PathBuf::from(rf("--store")?);
             let transport = fv("--transport")
@@ -302,6 +355,7 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
                 allow_private_mirror: has("--allow-private-mirror"),
                 ca_cert_path: fv("--ca-cert").map(PathBuf::from),
                 write_verified_marker: !untrusted,
+                persist_bittorrent_v2_marker: bt_anchored,
                 ..Default::default()
             };
             let bt_timeout = fv("--bt-timeout-secs")

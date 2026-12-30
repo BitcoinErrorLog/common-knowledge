@@ -482,7 +482,7 @@ pub fn open_regular_nofollow(path: &Path) -> Result<(File, u64), ValidationError
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = io_err(opts.open(path))?;
     let fm = io_err(file.metadata())?;

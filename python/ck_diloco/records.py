@@ -457,6 +457,13 @@ def validate_against_v1_schema(record: Mapping[str, Any], schema_version: str, s
     make_ecma_validator(schemas[fname], registry).validate(dict(record))
 
 
+def _assert_safe_numbers(value: Mapping[str, Any]) -> None:
+    try:
+        assert_ijson_safe_integers(value)
+    except JsonContractError as exc:
+        raise CryptoContractError(str(exc)) from exc
+
+
 def create_dataset_revision_record(
     *, parent_dataset: Mapping[str, Any], new_dataset: Mapping[str, Any],
     revision_seq: int, curator_seed_32b: bytes, created_at_micros: int, rationale: str,
@@ -484,6 +491,7 @@ def create_dataset_revision_record(
         "parent_dataset_blake3": p_b3, "new_dataset_urn": str(new_dataset["dataset_urn"]),
         "new_dataset_blake3": n_b3, "rationale": rat,
     }
+    _assert_safe_numbers(body)
     sig = b64url_encode_nopad(ed25519_sign(curator_seed_32b, DATASET_REVISION_SIG_DOMAIN + canonicalize_jcs(body)))
     rec = dict(body)
     rec["signature"] = {"alg": "Ed25519", "signer": curator_pk, "canonicalization": "JCS-RFC8785", "sig": sig}
@@ -495,6 +503,7 @@ def verify_dataset_revision_record(
     revision: Mapping[str, Any], *, parent_dataset: Mapping[str, Any],
     new_dataset: Mapping[str, Any], expected_curator_pubkey: str | None = None,
 ) -> str:
+    _assert_safe_numbers(revision)
     if not isinstance(revision, Mapping) or set(revision.keys()) != DATASET_REVISION_KEYS:
         raise CryptoContractError("DatasetRevisionRecord failed closed-world key check")
     if revision.get("schema_version") != "common-knowledge.dataset-revision.v1":

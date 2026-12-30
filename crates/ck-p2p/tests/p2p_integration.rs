@@ -33,6 +33,8 @@ fn pcfg(ca: Option<PathBuf>) -> MirrorFetchConfig {
     MirrorFetchConfig {
         allow_private_mirror: true,
         ca_cert_path: ca,
+        write_verified_marker: true,
+        persist_bittorrent_v2_marker: true,
         ..Default::default()
     }
 }
@@ -149,6 +151,72 @@ fn anchored_record(
         "bep19_webseed": true
     }]);
     resign_json(value, sk)
+}
+
+fn timestamp_id(unix_micros: u64) -> String {
+    const CK: &[u8] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    (0..13)
+        .map(|i| CK[(((unix_micros << 1) >> (60 - i * 5)) & 31) as usize] as char)
+        .collect()
+}
+
+fn rotation_record(
+    old: &SigningKey,
+    new: &SigningKey,
+    created_at: u64,
+    effective_at: u64,
+) -> JsonValue {
+    let id = timestamp_id(created_at);
+    let old_pk = z32_encode(&old.verifying_key().to_bytes());
+    let new_pk = z32_encode(&new.verifying_key().to_bytes());
+    let body = serde_json::json!({
+        "schema_version": "common-knowledge.key-rotation.v1.1", "rotation_id": id,
+        "seq": 1, "old_pubkey": old_pk, "new_pubkey": new_pk, "effective_at": effective_at
+    });
+    let pre = [ck_core::KEY_ROTATION_NEW_KEY_DOMAIN, &jcs_val(&body)].concat();
+    let new_key_signature = serde_json::json!({
+        "alg": "Ed25519", "signer": new_pk, "canonicalization": "JCS-RFC8785",
+        "sig": URL_SAFE_NO_PAD.encode(new.sign(&pre).to_bytes())
+    });
+    let rec = serde_json::json!({
+        "schema_version": "common-knowledge.key-rotation.v1.1", "rotation_id": id,
+        "seq": 1, "prev_rotation_blake3": null, "mode": "rotate", "created_at": created_at,
+        "author_pubkey": old_pk, "old_pubkey": old_pk, "new_pubkey": new_pk,
+        "effective_at": effective_at, "revoked_from": null, "recovery_pubkey": null,
+        "revoked_delegation_id": null, "new_key_signature": new_key_signature,
+        "signature": {"canonical_storage_path": ck_core::paths::build_key_rotation_path(&id).unwrap()}
+    });
+    resign_json(rec, old)
+}
+
+fn revocation_record(
+    signer: &SigningKey,
+    created_at: u64,
+    revoked_from: u64,
+    delegation: Option<(&str, &str)>,
+) -> JsonValue {
+    let id = timestamp_id(created_at);
+    let pk = z32_encode(&signer.verifying_key().to_bytes());
+    let (mode, did, ext) =
+        delegation.map_or(("revoke", serde_json::Value::Null, None), |(did, b3)| {
+            (
+                "revoke_delegation",
+                serde_json::json!(did),
+                Some(serde_json::json!({"revocation_target_blake3": b3})),
+            )
+        });
+    let mut rec = serde_json::json!({
+        "schema_version": "common-knowledge.key-rotation.v1.1", "rotation_id": id,
+        "seq": 1, "prev_rotation_blake3": null, "mode": mode, "created_at": created_at,
+        "author_pubkey": pk, "old_pubkey": pk, "new_pubkey": null, "effective_at": null,
+        "revoked_from": revoked_from, "recovery_pubkey": null, "revoked_delegation_id": did,
+        "new_key_signature": null, "reason": "compromise",
+        "signature": {"canonical_storage_path": ck_core::paths::build_key_rotation_path(&id).unwrap()}
+    });
+    if let Some(ext) = ext {
+        rec["ext"] = ext;
+    }
+    resign_json(rec, signer)
 }
 
 #[test]
@@ -831,6 +899,12 @@ fn opt_in_seeding_policy_exit_24_and_safe_purge() {
     let (mut reg, id) = (SeedingRegistry::default(), d.bundle_merkle_blake3.as_str());
     let (bdir, out) = (dir.join("bundles").join(id), tdir("out"));
     fs::create_dir_all(&bdir).unwrap();
+    fs::copy(dir.join("a.tok16"), bdir.join("a.tok16")).unwrap();
+    fs::write(
+        dir.join("bundles").join(format!("{id}.verified.json")),
+        serde_json::to_vec(d).unwrap(),
+    )
+    .unwrap();
     reg.add_bundle(d, &bdir, 6881, true, &np_on).unwrap();
     for (dir_p, ok) in [(&out, false), (&bdir, true)] {
         reg.bundles.get_mut(id).unwrap().verified_dir = dir_p.to_string_lossy().into();
@@ -2227,13 +2301,17 @@ fn round3_pooled_accounting_control_body_caps_chunked_redirect_and_seed_worker_q
     let killed_mid_loop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let killed_mid_loop_c = killed_mid_loop.clone();
     let tamper_h = std::thread::spawn(move || {
+        let mut pid = None;
         for _ in 0..80 {
-            if pid_f2.is_file() {
-                break;
+            if let Ok(raw) = fs::read_to_string(&pid_f2) {
+                if let Ok(parsed) = raw.trim().parse::<u32>() {
+                    pid = Some(parsed);
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let pid: u32 = fs::read_to_string(&pid_f2).unwrap().trim().parse().unwrap();
+        let pid = pid.expect("mock seed worker did not write its PID");
         std::thread::sleep(Duration::from_millis(60));
         let _ = fs::write(vdir_t.join("meta.json"), br#"{"tampered":true}"#);
         for _ in 0..60 {
@@ -2449,6 +2527,106 @@ fn cli_trust_anchors_signed_binding_and_unanchored_cache_upgrade() {
     assert!(
         verify_signed_bundle_anchor(&desc, &release, &delegate_pk, None, Some(&torrent)).is_err()
     );
+    let mut signed_sbom = as_serde(&release);
+    signed_sbom["artifacts"][0]["role"] = serde_json::json!("sbom_cyclonedx");
+    let signed_sbom = resign_json(signed_sbom, &coord_sk);
+    assert!(
+        verify_signed_bundle_anchor(&desc, &signed_sbom, &coord_pk, None, Some(&torrent)).is_err()
+    );
+    assert!(
+        verify_signed_bundle_anchor(&desc, &release, &coord_pk, None, None)
+            .unwrap()
+            .bittorrent_v2_anchored
+    );
+    for (field, value) in [
+        ("torrent_name", serde_json::json!("wrong")),
+        (
+            "piece_length",
+            serde_json::json!(desc.bep52_piece_length * 2),
+        ),
+        ("torrent_metainfo_sha256", serde_json::json!("0".repeat(64))),
+    ] {
+        let mut bad = as_serde(&release);
+        bad["bundle_locators"][0][field] = value;
+        let bad = resign_json(bad, &coord_sk);
+        assert!(
+            verify_signed_bundle_anchor(&desc, &bad, &coord_pk, None, None).is_err(),
+            "{field}"
+        );
+    }
+    let mut no_bt_locator = as_serde(&release);
+    no_bt_locator["bundle_locators"] =
+        serde_json::json!([no_bt_locator["bundle_locators"][1].clone()]);
+    let no_bt_locator = resign_json(no_bt_locator, &coord_sk);
+    assert!(
+        verify_signed_bundle_anchor(&desc, &no_bt_locator, &coord_pk, None, Some(&torrent))
+            .is_err()
+    );
+    assert!(
+        !verify_signed_bundle_anchor(&desc, &no_bt_locator, &coord_pk, None, None)
+            .unwrap()
+            .bittorrent_v2_anchored
+    );
+
+    let created = release.get("created_at").unwrap().as_u64().unwrap();
+    let rotated_sk = SigningKey::from_bytes(&[0x33; 32]);
+    let rotation = rotation_record(&coord_sk, &rotated_sk, created - 20_000, created);
+    let rotated = anchored_record(&records[10], &desc, &torrent, &rotated_sk, false);
+    assert!(verify_signed_bundle_anchor_with_keys(
+        &desc,
+        &release,
+        &coord_pk,
+        None,
+        Some(&torrent),
+        std::slice::from_ref(&rotation)
+    )
+    .is_err());
+    assert!(verify_signed_bundle_anchor_with_keys(
+        &desc,
+        &rotated,
+        &coord_pk,
+        None,
+        Some(&torrent),
+        &[rotation]
+    )
+    .is_ok());
+    let revoke_publisher = revocation_record(&coord_sk, created - 10_000, created, None);
+    assert!(verify_signed_bundle_anchor_with_keys(
+        &desc,
+        &release,
+        &coord_pk,
+        None,
+        Some(&torrent),
+        &[revoke_publisher]
+    )
+    .is_err());
+    let revoke_delegate = revocation_record(&delegate_sk, created - 10_000, created, None);
+    assert!(verify_signed_bundle_anchor_with_keys(
+        &desc,
+        &external,
+        &coord_pk,
+        Some(delegation),
+        Some(&torrent),
+        &[revoke_delegate]
+    )
+    .is_err());
+    let del_id = delegation.get("delegation_id").unwrap().as_str().unwrap();
+    let del_b3 = ck_core::crypto::record_canonical_blake3(delegation).unwrap();
+    let revoke_delegation = revocation_record(
+        &coord_sk,
+        created - 10_000,
+        created,
+        Some((del_id, &del_b3)),
+    );
+    assert!(verify_signed_bundle_anchor_with_keys(
+        &desc,
+        &external,
+        &coord_pk,
+        Some(delegation),
+        Some(&torrent),
+        &[revoke_delegation]
+    )
+    .is_err());
 
     let mut tampered = as_serde(&release);
     tampered["signature"]["sig"] = serde_json::json!("A".repeat(86));
@@ -2475,11 +2653,21 @@ fn cli_trust_anchors_signed_binding_and_unanchored_cache_upgrade() {
         );
     }
     let mut bad_del = as_serde(delegation);
-    bad_del["not_before"] = serde_json::json!(bad_del["not_before"].as_u64().unwrap() + 1);
+    bad_del["not_before"] =
+        serde_json::json!(external.get("created_at").unwrap().as_u64().unwrap() + 1);
+    bad_del
+        .as_object_mut()
+        .unwrap()
+        .remove("coordinator_signature");
+    let pre = [ck_core::DELEGATION_SIG_DOMAIN, &jcs_val(&bad_del)].concat();
+    bad_del["coordinator_signature"] = serde_json::json!({
+        "alg": "Ed25519", "signer": coord_pk, "canonicalization": "JCS-RFC8785",
+        "sig": URL_SAFE_NO_PAD.encode(coord_sk.sign(&pre).to_bytes())
+    });
     let bad_del = parse_strict_ijson(&jcs_val(&bad_del)).unwrap();
     assert!(verify_signed_bundle_anchor(
         &desc,
-        &embedded_checkpoint,
+        &external,
         &coord_pk,
         Some(&bad_del),
         Some(&torrent)
@@ -2517,6 +2705,30 @@ fn cli_trust_anchors_signed_binding_and_unanchored_cache_upgrade() {
     fs::write(&delegation_p, canonicalize_jcs(delegation).unwrap()).unwrap();
     let bad_delegation_p = tmp.join("bad-delegation.json");
     fs::write(&bad_delegation_p, canonicalize_jcs(&bad_del).unwrap()).unwrap();
+    let rotation_p = tmp.join("rotation.json");
+    let revocation_p = tmp.join("revocation.json");
+    fs::write(
+        &rotation_p,
+        canonicalize_jcs(&rotation_record(
+            &coord_sk,
+            &rotated_sk,
+            created - 20_000,
+            created,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &revocation_p,
+        canonicalize_jcs(&revocation_record(
+            &coord_sk,
+            created - 10_000,
+            created,
+            Some((del_id, &del_b3)),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
     let before = server.request_count();
     let invalid = vec![
         ss(&[]),
@@ -2532,6 +2744,20 @@ fn cli_trust_anchors_signed_binding_and_unanchored_cache_upgrade() {
         ss(&["--expect-bundle"]),
         ss(&["--torrent", torrent_p.to_str().unwrap()]),
         ss(&["--expect-bundle", bid, "--expect-bundle", bid]),
+        ss(&[
+            "--expect-bundle",
+            bid,
+            "--expect-torrent-sha256",
+            &"0".repeat(64),
+        ]),
+        ss(&[
+            "--expect-bundle",
+            bid,
+            "--expect-torrent-sha256",
+            &hex::encode(Sha256::digest(&torrent)),
+            "--expect-torrent-sha256",
+            &hex::encode(Sha256::digest(&torrent)),
+        ]),
     ];
     for args in invalid {
         let out = cli(&tmp.join("invalid-store"), &args);
@@ -2569,6 +2795,52 @@ fn cli_trust_anchors_signed_binding_and_unanchored_cache_upgrade() {
         .join("bundles")
         .join(format!("{bid}.verified.json"));
     assert!(marker.is_file());
+    let stripped: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    assert!(stripped["transports"]["bittorrent_v2"].is_null());
+    let torrent_store = tmp.join("torrent-anchored-store");
+    let torrent_sha = hex::encode(Sha256::digest(&torrent));
+    let torrent_out = cli(
+        &torrent_store,
+        &ss(&[
+            "--expect-bundle",
+            bid,
+            "--expect-torrent-sha256",
+            &torrent_sha,
+        ]),
+    );
+    assert!(
+        torrent_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&torrent_out.stderr)
+    );
+    let persisted: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            torrent_store
+                .join("bundles")
+                .join(format!("{bid}.verified.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        persisted["transports"]["bittorrent_v2"]["torrent_sha256"],
+        torrent_sha
+    );
+    let no_torrent = Command::new(env!("CARGO_BIN_EXE_ck-p2p"))
+        .arg("p2p")
+        .arg("fetch")
+        .arg(&desc_p)
+        .args([
+            "--expect-bundle",
+            bid,
+            "--expect-torrent-sha256",
+            &torrent_sha,
+            "--store",
+        ])
+        .arg(tmp.join("no-torrent-store"))
+        .output()
+        .unwrap();
+    assert_eq!(no_torrent.status.code(), Some(2));
     let mismatch = cli(
         &tmp.join("mismatch-store"),
         &ss(&["--expect-bundle", &"0".repeat(64)]),
@@ -2601,6 +2873,51 @@ fn cli_trust_anchors_signed_binding_and_unanchored_cache_upgrade() {
         );
         assert!(String::from_utf8_lossy(&out.stdout).starts_with("VERIFIED: "));
     }
+    fs::write(&record_p, canonicalize_jcs(&rotated).unwrap()).unwrap();
+    let rotated_out = cli(
+        &anchored_store,
+        &ss(&[
+            "--release",
+            record_p.to_str().unwrap(),
+            "--authorized-publisher",
+            &coord_pk,
+            "--key-rotation",
+            rotation_p.to_str().unwrap(),
+        ]),
+    );
+    assert!(
+        rotated_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rotated_out.stderr)
+    );
+    fs::write(&record_p, canonicalize_jcs(&release).unwrap()).unwrap();
+    let superseded = cli(
+        &anchored_store,
+        &ss(&[
+            "--release",
+            record_p.to_str().unwrap(),
+            "--authorized-publisher",
+            &coord_pk,
+            "--key-rotation",
+            rotation_p.to_str().unwrap(),
+        ]),
+    );
+    assert_eq!(superseded.status.code(), Some(2));
+    fs::write(&record_p, canonicalize_jcs(&external).unwrap()).unwrap();
+    let revoked = cli(
+        &anchored_store,
+        &ss(&[
+            "--release",
+            record_p.to_str().unwrap(),
+            "--authorized-publisher",
+            &coord_pk,
+            "--delegation",
+            delegation_p.to_str().unwrap(),
+            "--key-revocation",
+            revocation_p.to_str().unwrap(),
+        ]),
+    );
+    assert_eq!(revoked.status.code(), Some(2));
     fs::write(&record_p, canonicalize_jcs(&embedded_checkpoint).unwrap()).unwrap();
     let mismatch_del = cli(
         &anchored_store,
@@ -2634,15 +2951,30 @@ fn cli_trust_anchors_signed_binding_and_unanchored_cache_upgrade() {
         ..Default::default()
     };
     let mut registry = SeedingRegistry::default();
-    registry
+    assert!(registry
         .add_bundle(&desc, &unanchored_dir, 6881, true, &np)
-        .unwrap();
+        .is_err());
+    registry.acknowledged_ip_exposure = true;
+    registry.bundles.insert(
+        bid.clone(),
+        SeededBundleEntry {
+            bundle_merkle_blake3: bid.clone(),
+            btih_v2: desc
+                .transports
+                .bittorrent_v2
+                .as_ref()
+                .unwrap()
+                .btih_v2
+                .clone(),
+            verified_dir: unanchored_dir.to_string_lossy().into_owned(),
+            bt_listen_port: 6881,
+        },
+    );
     let dcfg = ck_dht::DhtPrivacyConfig::local_testnet(true, true, false);
     let mut boot = ck_dht::CkDhtNode::bind("127.0.0.1:0".parse().unwrap(), dcfg).unwrap();
     let mut ann = ck_dht::CkDhtNode::bind("127.0.0.1:0".parse().unwrap(), dcfg).unwrap();
     let report = run_seed_announce_once(&registry, &ann, &[boot.local_addr()]).unwrap();
     assert!(report.failed.contains_key(bid) && !report.announced.contains_key(bid));
-    let _ = (boot.shutdown(), ann.shutdown());
 
     let upgraded = cli(&untrusted_store, &expect);
     assert!(
@@ -2651,6 +2983,15 @@ fn cli_trust_anchors_signed_binding_and_unanchored_cache_upgrade() {
         String::from_utf8_lossy(&upgraded.stderr)
     );
     assert!(unanchored_marker.is_file());
+    let mut forged = desc.clone();
+    forged.files[0].blake3 = "0".repeat(64);
+    fs::write(&unanchored_marker, serde_json::to_vec(&forged).unwrap()).unwrap();
+    assert!(registry
+        .add_bundle(&desc, &unanchored_dir, 6881, true, &np)
+        .is_err());
+    let forged_report = run_seed_announce_once(&registry, &ann, &[boot.local_addr()]).unwrap();
+    assert!(forged_report.failed.contains_key(bid));
+    let _ = (boot.shutdown(), ann.shutdown());
     fs::remove_file(&unanchored_marker).unwrap();
     fs::write(unanchored_dir.join("meta.json"), br#"{"tampered":true}"#).unwrap();
     let before = server.request_count();
@@ -2698,6 +3039,31 @@ fn cli_trust_anchors_signed_binding_and_unanchored_cache_upgrade() {
             ]),
         );
         assert_eq!(delegation_link_fetch.status.code(), Some(2));
+
+        let real_store = tmp.join("real-store");
+        let real_record = tmp.join("real-record");
+        fs::create_dir(&real_store).unwrap();
+        fs::create_dir(&real_record).unwrap();
+        let linked_store = tmp.join("linked-store");
+        let linked_record = tmp.join("linked-record");
+        std::os::unix::fs::symlink(&real_store, &linked_store).unwrap();
+        std::os::unix::fs::symlink(&real_record, &linked_record).unwrap();
+        let ancestor_store = cli(&linked_store.join("store"), &expect);
+        assert_eq!(ancestor_store.status.code(), Some(2));
+        assert_eq!(fs::read_dir(&real_store).unwrap().count(), 0);
+        let signed_record = real_record.join("record.json");
+        fs::write(&signed_record, canonicalize_jcs(&release).unwrap()).unwrap();
+        let ancestor_record = cli(
+            &tmp.join("ancestor-record-store"),
+            &ss(&[
+                "--release",
+                linked_record.join("record.json").to_str().unwrap(),
+                "--authorized-publisher",
+                &coord_pk,
+            ]),
+        );
+        assert_eq!(ancestor_record.status.code(), Some(2));
+        assert_eq!(fs::read_dir(&real_record).unwrap().count(), 1);
     }
     drop(server);
     let _ = fs::remove_dir_all(&tmp);

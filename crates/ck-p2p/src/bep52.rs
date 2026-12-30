@@ -223,14 +223,20 @@ pub fn pack_directory(
         let dup = cur.insert(Vec::new(), BVal::Dict(leaf)).is_some();
         ok_e(!dup, B, "dup leaf")?;
         let ext = Path::new(&rel).extension().and_then(|e| e.to_str());
-        let (role, mt) = match ext.unwrap_or("").to_ascii_lowercase().as_str() {
-            "safetensors" => ("model_weights", "application/x-safetensors"),
-            "gguf" => ("model_weights", "application/x-gguf"),
-            "tok16" => ("dataset_shard", "application/octet-stream"),
-            "jsonl" => ("records_bundle", "application/x-ndjson"),
-            "json" => ("metadata_json", "application/json"),
-            "jinja" => ("chat_template", "text/plain; charset=utf-8"),
-            _ => ("source_file", "text/plain; charset=utf-8"),
+        let cyclonedx = rel.ends_with(".cdx.json")
+            || Path::new(&rel).file_name().and_then(|n| n.to_str()) == Some("cyclonedx-sbom.json");
+        let (role, mt) = if cyclonedx {
+            ("sbom_cyclonedx", "application/vnd.cyclonedx+json")
+        } else {
+            match ext.unwrap_or("").to_ascii_lowercase().as_str() {
+                "safetensors" => ("model_weights", "application/x-safetensors"),
+                "gguf" => ("model_weights", "application/x-gguf"),
+                "tok16" => ("dataset_shard", "application/octet-stream"),
+                "jsonl" => ("records_bundle", "application/x-ndjson"),
+                "json" => ("metadata_json", "application/json"),
+                "jinja" => ("chat_template", "text/plain; charset=utf-8"),
+                _ => ("source_file", "text/plain; charset=utf-8"),
+            }
         };
         es.push(BundleFileEntry {
             relative_path: rel,

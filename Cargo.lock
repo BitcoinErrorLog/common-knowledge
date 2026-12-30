@@ -243,6 +243,7 @@ dependencies = [
  "blake3",
  "ck-core",
  "ck-dht",
+ "ck-dirfd",
  "ed25519-dalek",
  "getrandom",
  "hex",

@@ -63,6 +63,13 @@ def _parse_int_strict(raw: str) -> int:
     return val
 
 
+def _parse_float_safe(raw: str) -> float:
+    val = _parse_float_strict(raw)
+    if abs(val) > MAX_SAFE_INT:
+        raise JsonContractError("number outside RFC 7493 safe range [-(2^53-1), 2^53-1]")
+    return val
+
+
 def _parse_int_safe(raw: str) -> int:
     if len(raw.lstrip("-")) > 16:
         raise JsonContractError("integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]")
@@ -107,7 +114,7 @@ def loads_strict_ijson(raw: str | bytes, *, reject_unsafe_ints: bool = False) ->
             text,
             object_pairs_hook=_no_duplicate_pairs,
             parse_constant=_reject_constant,
-            parse_float=_parse_float_strict,
+            parse_float=_parse_float_safe if reject_unsafe_ints else _parse_float_strict,
             parse_int=_parse_int_safe if reject_unsafe_ints else _parse_int_strict,
         )
     except JsonContractError:

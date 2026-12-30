@@ -13,11 +13,11 @@ import blake3
 from ck_core.constants import RECORD_SIG_DOMAIN
 from ck_core.contract_gen import EXPECTED_SCHEMA_FILENAMES, build_schema_registry, make_ecma_validator
 from ck_core.crypto import (
-    MIN_TIMESTAMP_MICROS, CryptoContractError, b64url_encode_nopad, decode_canonical_ed25519_sig,
+    MIN_TIMESTAMP_MICROS, MAX_SAFE_TIMESTAMP_MICROS, CryptoContractError, b64url_encode_nopad, decode_canonical_ed25519_sig,
     ed25519_pubkey_from_seed, ed25519_sign, ed25519_verify_strict, record_canonical_blake3,
     verify_public_record_signature, verify_publisher_authorization, z32_decode, z32_encode,
 )
-from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
+from ck_core.jcs import JsonContractError, assert_ijson_safe_integers, canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import (
     CROCKFORD_ALPHABET, PathContractError, build_attestation_path, build_release_path,
     compute_bep52_merkle, compute_bundle_merkle_blake3, day_bucket, validate_relative_path,
@@ -108,14 +108,25 @@ def compute_pool_seal_hash(tasks: Sequence[Mapping[str, Any]]) -> str:
     return blake3.blake3(canonicalize_jcs(sorted(tasks, key=lambda t: str(t.get("task_id", ""))))).hexdigest()
 
 
+def _assert_pool_safe(envelope: Mapping[str, Any]) -> None:
+    try:
+        assert_ijson_safe_integers(envelope)
+    except JsonContractError as exc:
+        raise SuiteManifestError(str(exc)) from exc
+
+
 def sign_pool_seal_envelope(*, signing_seed_hex: str, suite_id: str, pool_b_seal_blake3: str, pool_c_seal_blake3: str, frozen_at: int) -> dict[str, Any]:
+    if not isinstance(frozen_at, int) or isinstance(frozen_at, bool) or not MIN_TIMESTAMP_MICROS <= frozen_at <= MAX_SAFE_TIMESTAMP_MICROS:
+        raise SuiteManifestError("invalid PoolSealEnvelope frozen_at")
     seed = bytes.fromhex(signing_seed_hex)
     signer = z32_encode(ed25519_pubkey_from_seed(seed))
     unsigned = {"schema_version": "common-knowledge.pool-seal.v1", "suite_id": suite_id, "pool_b_seal_blake3": pool_b_seal_blake3, "pool_c_seal_blake3": pool_c_seal_blake3, "frozen_at": frozen_at, "signer_pubkey": signer}
+    _assert_pool_safe(unsigned)
     return {**unsigned, "sig": b64url_encode_nopad(ed25519_sign(seed, POOL_SEAL_SIG_DOMAIN + canonicalize_jcs(unsigned)))}
 
 
 def verify_pool_seal_envelope(envelope: Mapping[str, Any], trusted_seal_pubkeys: frozenset[str] | set[str]) -> dict[str, Any]:
+    _assert_pool_safe(envelope)
     if not trusted_seal_pubkeys: raise SuiteManifestError("trusted_seal_pubkeys must be non-empty")
     if not isinstance(envelope, Mapping) or set(envelope.keys()) != _POOL_SEAL_KEYS:
         raise SuiteManifestError("PoolSealEnvelope failed closed-world schema key check")
@@ -123,7 +134,7 @@ def verify_pool_seal_envelope(envelope: Mapping[str, Any], trusted_seal_pubkeys:
         raise SuiteManifestError("invalid PoolSealEnvelope schema_version or suite_id")
     if not (_HEX64_RE.match(str(envelope["pool_b_seal_blake3"])) and _HEX64_RE.match(str(envelope["pool_c_seal_blake3"]))):
         raise SuiteManifestError("PoolSealEnvelope requires 64-hex pool_b/c seals")
-    if not isinstance(envelope["frozen_at"], int) or isinstance(envelope["frozen_at"], bool) or envelope["frozen_at"] < MIN_TIMESTAMP_MICROS:
+    if not isinstance(envelope["frozen_at"], int) or isinstance(envelope["frozen_at"], bool) or not MIN_TIMESTAMP_MICROS <= envelope["frozen_at"] <= MAX_SAFE_TIMESTAMP_MICROS:
         raise SuiteManifestError("invalid PoolSealEnvelope frozen_at")
     signer = envelope["signer_pubkey"]
     if not isinstance(signer, str) or signer not in trusted_seal_pubkeys:

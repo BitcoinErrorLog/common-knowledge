@@ -17,7 +17,7 @@ from ck_core.crypto import (
     ed25519_pubkey_from_seed, ed25519_sign, ed25519_verify_strict, record_canonical_blake3,
     verify_public_record_signature, verify_publisher_authorization, z32_decode, z32_encode,
 )
-from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
+from ck_core.jcs import JsonContractError, assert_ijson_safe_integers, canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import CROCKFORD_ALPHABET, build_common_knowledge_uri, build_fork_path
 from ck_eval.benchmark import resolve_schemas_dir
 from ck_eval.sandbox import SandboxSecurityError, derive_sandbox_receipt_outcome, verify_sandbox_receipt
@@ -87,6 +87,13 @@ DEFAULT_MAX_DRILL_AGE_SECONDS: int = 86_400
 
 class DrillContractError(ValueError):
     """Raised when Track C drill config, ruleset, HostIsolationAttestation, ForkRecord, or approval fails."""
+
+
+def _assert_safe_signed(value: Mapping[str, Any]) -> None:
+    try:
+        assert_ijson_safe_integers(value)
+    except JsonContractError as exc:
+        raise DrillContractError(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -458,6 +465,7 @@ def build_signed_host_isolation_attestation(
         "sysctl_disable_ipv6": sysctl_disable_ipv6, "nft_drop_proof": dict(nft_drop_proof),
         "cold_cache_attestation": dict(cold_cache_attestation),
     }
+    _assert_safe_signed(unsigned)
     sig = b64url_encode_nopad(ed25519_sign(seed, HOST_ISOLATION_SIG_DOMAIN + canonicalize_jcs(unsigned)))
     return {**unsigned, "sig": sig}
 
@@ -481,6 +489,7 @@ def verify_host_isolation_attestation(
     else:
         try:
             unsigned = {k: v for k, v in attestation.items() if k != "sig"}
+            _assert_safe_signed(unsigned)
             ed25519_verify_strict(z32_decode(signer, 32), decode_canonical_ed25519_sig(str(attestation["sig"])), HOST_ISOLATION_SIG_DOMAIN + canonicalize_jcs(unsigned))
         except Exception as exc:
             errors.append(f"HostIsolationAttestation Ed25519 signature failed: {exc}")
@@ -595,6 +604,7 @@ def build_signed_operator_fork_approval(
         "pkarr_resolved_independently": pkarr_resolved_independently,
         "synonym_relays_used": synonym_relays_used, "silent_paykit_transfer": silent_paykit_transfer,
     }
+    _assert_safe_signed(unsigned)
     sig = b64url_encode_nopad(ed25519_sign(seed, OPERATOR_APPROVAL_SIG_DOMAIN + canonicalize_jcs(unsigned)))
     return {**unsigned, "signature": {"alg": "Ed25519", "signer": obs_pk, "canonicalization": "JCS-RFC8785", "sig": sig}}
 
@@ -758,6 +768,7 @@ def verify_fork_record_and_observer_approval(
     else:
         try:
             unsigned_app = {k: v for k, v in observer_approval.items() if k != "signature"}
+            _assert_safe_signed(unsigned_app)
             ed25519_verify_strict(z32_decode(str(obs_pk), 32), decode_canonical_ed25519_sig(str(sig_obj["sig"])), OPERATOR_APPROVAL_SIG_DOMAIN + canonicalize_jcs(unsigned_app))
         except Exception as exc:
             errors.append(f"observer_approval Ed25519 signature failed: {exc}")
@@ -791,6 +802,7 @@ def _sign_gate_receipt(gid: str, gate_body: Mapping[str, Any], runner_seed_hex: 
     seed = bytes.fromhex(runner_seed_hex)
     signer = z32_encode(ed25519_pubkey_from_seed(seed))
     unsigned = {k: v for k, v in gate_body.items() if k != "gate_signature"}
+    _assert_safe_signed(unsigned)
     sig = b64url_encode_nopad(
         ed25519_sign(seed, DRILL_GATE_RECEIPT_SIG_DOMAIN + gid.encode("ascii") + b"\x00" + canonicalize_jcs(unsigned))
     )
@@ -815,6 +827,7 @@ def _verify_gate_signature(
         return False, f"{gid}: untrusted or invalid gate_signature signer/alg"
     try:
         unsigned = {k: v for k, v in gate_body.items() if k != "gate_signature"}
+        _assert_safe_signed(unsigned)
         ed25519_verify_strict(
             z32_decode(signer, 32),
             decode_canonical_ed25519_sig(str(sig_obj["sig"])),
@@ -940,6 +953,7 @@ def bind_drill_receipts(
             "signer": signer,
             "canonicalization": "JCS-RFC8785",
         }
+        _assert_safe_signed(unsigned_bundle)
         sig = b64url_encode_nopad(ed25519_sign(seed, DRILL_BUNDLE_SIG_DOMAIN + canonicalize_jcs(unsigned_bundle)))
         out["bundle_signature"] = {**unsigned_bundle, "sig": sig}
     return out
@@ -1149,6 +1163,7 @@ def verify_drill_receipts(
                 return
         try:
             unsigned_bundle = {k: v for k, v in bsig.items() if k != "sig"}
+            _assert_safe_signed(unsigned_bundle)
             ed25519_verify_strict(
                 z32_decode(signer, 32),
                 decode_canonical_ed25519_sig(str(bsig["sig"])),

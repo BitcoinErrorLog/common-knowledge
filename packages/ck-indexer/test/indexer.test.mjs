@@ -18,7 +18,7 @@ import {
   queryDiscoveryState, recordCanonicalBlake3, stepBucket, validateRecordSchema, validateRecordSpdx, validateSchema,
   validateSocialFollowRecord, validateSocialTagRecord,
   verifyFetchedPublicRecord, verifyKeyDelegationRecord, verifyKeyRotationRecord,
-  verifyMirrorChallengeProof, verifyPublicRecordObject, verifyPublisherAuthorization, z32Decode,
+  verifyMirrorChallengeProof, verifyPublicRecordObject, verifyPublisherAuthorization, verifyPublisherDelegation, z32Decode,
 } from "../src/index.mjs";
 
 const Z32_ALPHA = "ybndrfg8ejkmcpqxot1uwisza345h769";
@@ -133,7 +133,7 @@ test("rejects adversarial JCS, duplicate keys, non-canonical base64url, small-or
 
 test("enforces RFC 7493 safe integers on raw and programmatic signed records", () => {
   for (const raw of ['{"n":9007199254740991}', '{"n":-9007199254740991}']) assert.equal(parseStrictIJson(raw).n, raw[5] === "-" ? -9007199254740991 : 9007199254740991);
-  for (const raw of ['{"n":9007199254740992}', '{"n":9007199254740993}', '{"n":-9007199254740992}', '{"ext":{"n":999999999999999999999999999999}}']) {
+  for (const raw of ['{"n":9007199254740992}', '{"n":9007199254740993}', '{"n":-9007199254740992}', '{"n":1e20}', '{"n":9007199254740992.0}', '{"n":9007199254740993e0}', '{"ext":{"n":999999999999999999999999999999}}']) {
     assert.throws(() => parseStrictIJson(raw), /safe range/);
     assert.doesNotThrow(() => parseStrictIJson(raw, { rejectUnsafeInts: false }));
   }
@@ -145,6 +145,22 @@ test("enforces RFC 7493 safe integers on raw and programmatic signed records", (
     const bad = structuredClone(proj); bad.ext = { n };
     assert.throws(() => verifyPublicRecordObject(bad, uri, GOLDEN_NOW_US), /safe range/);
   }
+  for (const token of [`${proj.created_at}.0`, `${proj.created_at}e0`, "-0.0"]) {
+    const floatRaw = Buffer.from(canonicalizeJcs(proj)).toString("utf8").replace(`"created_at":${proj.created_at}`, `"created_at":${token}`);
+    assert.throws(() => verifyFetchedPublicRecord(floatRaw, uri, GOLDEN_NOW_US), /created_at/);
+  }
+  const intSchema = { type: "object", properties: { n: { type: "integer" } }, required: ["n"] };
+  for (const raw of ['{"n":1e0}', '{"n":-0.0}', '{"n":1.0}']) assert.throws(() => validateSchema(parseStrictIJson(raw), intSchema), /integer token/);
+  assert.doesNotThrow(() => validateSchema(parseStrictIJson('{"loss":0.0}'), { type: "object", properties: { loss: { type: "number" } } }));
+  assert.throws(() => canonicalizeJcs("\ud800"), /surrogate/);
+  assert.throws(() => canonicalizeJcs({ "\ud800": 1 }), /surrogate/);
+
+  const ckpt = GOLDEN.public_records[5], del = structuredClone(ckpt.publisher_delegation), { priv, pk } = keyFromSeed(0x11);
+  del.not_before = 9007199254740993;
+  delete del.coordinator_signature;
+  const pre = Buffer.concat([Buffer.from("common-knowledge-delegation-v1\0", "utf8"), Buffer.from(canonicalizeJcs(del))]);
+  del.coordinator_signature = { alg: "Ed25519", signer: pk, canonicalization: "JCS-RFC8785", sig: cryptoSign(null, pre, priv).toString("base64url") };
+  assert.throws(() => verifyPublisherDelegation(del, pk, ckpt, "checkpoint"), /safe range/);
 });
 
 test("enforces Draft 2020-12 JSON Schema, semantic attestation checks, and singular/plural artifact & locator bans", () => {

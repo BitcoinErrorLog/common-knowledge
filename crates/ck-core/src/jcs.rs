@@ -154,9 +154,16 @@ pub fn assert_ijson_safe_integers(value: &JsonValue) -> Result<(), JcsError> {
             "number outside RFC 7493 safe range [-(2^53-1), 2^53-1]".into(),
         )),
         JsonValue::Array(items) => items.iter().try_for_each(assert_ijson_safe_integers),
-        JsonValue::Object(entries) => entries
-            .iter()
-            .try_for_each(|(_, value)| assert_ijson_safe_integers(value)),
+        JsonValue::Object(entries) => {
+            let mut seen = HashSet::new();
+            for (key, value) in entries {
+                if !seen.insert(key) {
+                    return Err(JcsError("duplicate JSON key in object".into()));
+                }
+                assert_ijson_safe_integers(value)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -321,6 +328,12 @@ fn write_jcs(value: &JsonValue, out: &mut String) -> Result<(), JcsError> {
             out.push(']');
         }
         JsonValue::Object(entries) => {
+            let mut seen = HashSet::new();
+            for (key, _) in entries {
+                if !seen.insert(key.as_str()) {
+                    return Err(JcsError("duplicate JSON key in object".into()));
+                }
+            }
             let mut sorted: Vec<(&(String, JsonValue), Vec<u16>)> = entries
                 .iter()
                 .map(|p| (p, p.0.encode_utf16().collect()))

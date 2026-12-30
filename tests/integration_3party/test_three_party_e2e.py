@@ -166,7 +166,7 @@ def test_three_party_full_lifecycle_partition_and_sticky_fork_recovery(tmp_path:
         ckpt1_uri = f"pubky://{p1_pk}{ckpt1_m['signature']['canonical_storage_path']}"
         assert crawl1["socialIgnored"] == 2 and crawl1["follows"] == 2 and crawl1["replayedAccepted"] >= 2 and crawl1["pendingRemaining"] == 0 and crawl1["rejected"] == 0 and ckpt1_uri in crawl1["recordUris"]
         # 7. Rust ck-p2p rustls fetch (HTTP 206 Range) + 3 ck-dht nodes + live BEP 52 TCP peer + checkpoint load
-        fetch_r = _run_ok([str(ck_p2p), "p2p", "fetch", str(desc_p), "--torrent", str(tor_p), "--store", str(tmp_path / "p3s"), "--transport", "https", "--allow-private-mirror", "--ca-cert", str(pki["ca_cert"]), "--expect-bundle", ckpt1_m["bundle_merkle_blake3"]])
+        fetch_r = _run_ok([str(ck_p2p), "p2p", "fetch", str(desc_p), "--torrent", str(tor_p), "--store", str(tmp_path / "p3s"), "--transport", "https", "--allow-private-mirror", "--ca-cert", str(pki["ca_cert"]), "--expect-bundle", ckpt1_m["bundle_merkle_blake3"], "--expect-torrent-sha256", hashlib.sha256(tor_p.read_bytes()).hexdigest()])
         assert "VERIFIED:" in fetch_r.stdout and sum(1 for r in bep19_log if r["status"] == 206 and r["range"] and r["content_range"]) >= 3
         vdir = Path(fetch_r.stdout.strip().split("VERIFIED:", 1)[1].strip().splitlines()[0])
         assert (vdir.parent / f"{vdir.name}.verified.json").is_file() and not (vdir / "verified.json").exists()
@@ -207,7 +207,7 @@ def test_three_party_full_lifecycle_partition_and_sticky_fork_recovery(tmp_path:
         fb19_s, fb19_t, f_murl = start_tls_bep19_mirror(fckpt_dir, fname_ref, pki["srv_cert"], pki["srv_key"]); bep19_srvs.append((fb19_s, fb19_t))
         _run_ok([str(ck_p2p), "p2p", "pack", str(fckpt_dir), "--piece-length", "16384", "--mirror", f_murl, "--out", str(fdesc_p), "--torrent-out", str(ftor_p)])
         fname_ref[0] = json.loads(fdesc_p.read_text(encoding="utf-8"))["info_name"]
-        fvdir = Path(_run_ok([str(ck_p2p), "p2p", "fetch", str(fdesc_p), "--torrent", str(ftor_p), "--store", str(tmp_path / "f_st"), "--transport", "https", "--allow-private-mirror", "--ca-cert", str(pki["ca_cert"]), "--expect-bundle", fckpt["bundle_merkle_blake3"]]).stdout.strip().split("VERIFIED:", 1)[1].strip().splitlines()[0])
+        fvdir = Path(_run_ok([str(ck_p2p), "p2p", "fetch", str(fdesc_p), "--torrent", str(ftor_p), "--store", str(tmp_path / "f_st"), "--transport", "https", "--allow-private-mirror", "--ca-cert", str(pki["ca_cert"]), "--expect-bundle", fckpt["bundle_merkle_blake3"], "--expect-torrent-sha256", hashlib.sha256(ftor_p.read_bytes()).hexdigest()]).stdout.strip().split("VERIFIED:", 1)[1].strip().splitlines()[0])
         assert (fvdir.parent / f"{fvdir.name}.verified.json").is_file() and not (fvdir / "verified.json").exists()
         fckpt_https_dir = fvdir
         fb52_s, fb52_st, fb52_t, fb52_p = start_bep52_seeder(fckpt_dir, fckpt); bep52_srvs.append((fb52_s, fb52_st, fb52_t))

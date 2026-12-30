@@ -398,6 +398,8 @@ pub fn verify_publisher_delegation(
     record: &JsonValue,
     required_role: &str,
 ) -> Result<(), CryptoError> {
+    assert_ijson_safe_integers(del).map_err(|e| cerr(e.0))?;
+    assert_ijson_safe_integers(record).map_err(|e| cerr(e.0))?;
     let entries = del
         .as_object()
         .ok_or_else(|| cerr("delegation must be object"))?;
@@ -716,6 +718,7 @@ pub fn verify_metadata_torrent_descriptor(
     desc: &JsonValue,
     authorized: &HashSet<&str>,
 ) -> Result<(), CryptoError> {
+    assert_ijson_safe_integers(desc).map_err(|e| cerr(e.0))?;
     let pub_key = req_str(desc, "publisher_pubkey")?;
     ensure(authorized.contains(pub_key), "unauthorized MTD publisher")?;
     let recs = desc
@@ -747,6 +750,7 @@ pub fn verify_metadata_torrent_descriptor(
 }
 
 pub fn verify_mirror_challenge_proof(rec: &JsonValue) -> Result<(), CryptoError> {
+    assert_ijson_safe_integers(rec).map_err(|e| cerr(e.0))?;
     let sv_ok = req_str(rec, "schema_version")? == "common-knowledge.contribution.v1";
     ensure(
         sv_ok && req_str(rec, "kind")? == "mirror_receipt",
