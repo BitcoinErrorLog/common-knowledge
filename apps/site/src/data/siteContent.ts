@@ -233,10 +233,14 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     category: "Sealed two-container benchmark",
     metric: "320",
     metricLabel: "Evaluation tasks (260 sealed)",
-    title: "Release gate that ships retrieval when adapters miss latency",
+    title: "Release gate that blocks slow or overfitted adapters",
     summary:
-      "Across 320 paired coding tasks (60 dev, 260 sealed holdouts) in a sealed two-container verifier suite, the Qwen3 4B adapter cleared accuracy (+20.5 pp) and non-regression floors but reduced unmerged decode throughput by 21.64% (125.29 down to 98.18 tok/s), a +27.62% increase in time per token (above the 15% cap), so the fail-closed gate shipped a signed offline BM25 docs bundle instead.",
-    facts: ["+20.5 pp accuracy lift", "21.64% throughput drop (+27.62% time/tok)", "1,182-chunk BM25 pack"],
+      "Across 320 paired coding tasks (60 dev, 260 sealed holdouts) in a two-container verifier suite, the original unmerged --lora Qwen3 4B run (v1) scored +20.5 pp (p = 1.673e-7) on its holdout but was blocked for a 21.64% throughput drop (125.29 down to 98.18 tok/s, +27.62% time/token, above the 15% cap). Deterministic Q4_0 weight fusion (ck merge --output-kind merged-model --quantize-type Q4_0) eliminated decode latency overhead (0.00% on both v2 and v3), yet both freshly trained fused follow-up adapters failed the accuracy gate and were blocked: v2 scored +5.5 pp (p = 0.13, below the +8.0 pp and p < 0.05 bar), and v3 scored -6.0 pp on freshly sealed holdouts and -20.0 pp (12 net losses) on the general coding floor despite 60/60 on dev tasks. Because the original +20.5 pp adapter (cffba0c4...) has not yet been fused and re-scored on fresh holdouts, +20.5 pp is treated as unreplicated and the published release remains the signed 1,182-chunk offline BM25 docs bundle.",
+    facts: [
+      "v1: +20.5 pp unreplicated, blocked (+27.62% time/tok)",
+      "Fused Q4_0: 0.00% latency; v2 +5.5 pp, v3 -6.0 pp",
+      "Shipped: signed 1,182-chunk offline BM25 pack",
+    ],
     linkLabel: "Read Experiment 2 report",
     href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md`,
   },
