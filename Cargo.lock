@@ -170,6 +170,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "blake3",
+ "ck-dirfd",
  "ck-fsm",
  "ed25519-dalek",
  "hex",

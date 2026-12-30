@@ -283,7 +283,7 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
             )
             .map_err(ep)?;
             parse_safe(&desc_raw)?;
-            let desc: TorrentBundleDescriptor = serde_json::from_slice(&desc_raw).map_err(|e| e2(&e))?;
+            let mut desc: TorrentBundleDescriptor = serde_json::from_slice(&desc_raw).map_err(|e| e2(&e))?;
             if let Some(bid) = expected {
                 if desc.bundle_merkle_blake3 != bid {
                     return Err((2, "descriptor bundle_merkle_blake3 does not match --expect-bundle".into()));
@@ -345,6 +345,9 @@ fn run(a: &[String]) -> Result<(), (u8, String)> {
                 )
                 .map_err(ep)?
                 .bittorrent_v2_anchored;
+            }
+            if !untrusted && !bt_anchored {
+                desc.transports.bittorrent_v2 = None;
             }
             let store = PathBuf::from(rf("--store")?);
             let transport = fv("--transport")

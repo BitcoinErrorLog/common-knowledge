@@ -44,6 +44,7 @@ def verify_key_rotation_record(rec: Mapping[str, Any], *, fetched_uri: str | Non
         if isinstance(ext := rec.get("ext"), Mapping):
             if ext.get("revoked_delegation_uri") is not None: _ok(isinstance(ext["revoked_delegation_uri"], str), "bad uri"); dp = parse_common_knowledge_uri(ext["revoked_delegation_uri"]); _ok(dp.schema_version == "common-knowledge.key-delegation.v1.1" and dp.params.get("delegation_id") == rec["revoked_delegation_id"], "uri mismatch")
             if ext.get("revoked_delegation_blake3") is not None: _ok(_h64(ext["revoked_delegation_blake3"]), "bad blake3")
+            if ext.get("revocation_target_blake3") is not None: _ok(_h64(ext["revocation_target_blake3"]), "bad blake3")
     else: raise KeyLifecycleError(f"unsupported mode {mode!r}")
     return b3
 def verify_key_delegation_record(rec: Mapping[str, Any], *, fetched_uri: str | None = None, now_unix_us: int | None = None) -> str:
@@ -117,7 +118,7 @@ def build_key_authority_graph(rotations: Sequence[Mapping[str, Any]] = (), deleg
             rf = rot["revoked_from"]; g.root_of_key.setdefault(old, root); meta[b3] = (root, pe, mode)
             if mode == "revoke": _ok((seq > 1 or (root, "k", old) not in s_1) and (au == old or g.recovery_keys.get(old) == au), "bad revoke"); s_1.add((root, "k", old)) if seq == 1 else None; g.revoked_from_key[old] = min(rf, g.revoked_from_key[old]) if old in g.revoked_from_key else rf
             else:
-                did, ext = rot["revoked_delegation_id"], rot.get("ext") if isinstance(rot.get("ext"), Mapping) else {}; ru = ext.get("revoked_delegation_uri") if isinstance(ext.get("revoked_delegation_uri"), str) else None; rb = ext.get("revoked_delegation_blake3") if isinstance(ext.get("revoked_delegation_blake3"), str) else None; s1k = (root, "d", did, ru or "", rb or ""); _ok(seq > 1 or s1k not in s_1, "dup revoke_delegation"); s_1.add(s1k) if seq == 1 else None; _ok(ru is None or g.root_of(parse_common_knowledge_uri(ru).owner_pubkey) == root, "cross-root revoked_delegation_uri"); pend_rd.append((b3, root, au, rot["created_at"], did, rf, ru, rb, rot["prev_rotation_blake3"] if pmode == "revoke_delegation" else None))
+                did, ext = rot["revoked_delegation_id"], rot.get("ext") if isinstance(rot.get("ext"), Mapping) else {}; ru = ext.get("revoked_delegation_uri") if isinstance(ext.get("revoked_delegation_uri"), str) else None; rb = ext.get("revoked_delegation_blake3") if isinstance(ext.get("revoked_delegation_blake3"), str) else (ext.get("revocation_target_blake3") if isinstance(ext.get("revocation_target_blake3"), str) else None); s1k = (root, "d", did, ru or "", rb or ""); _ok(seq > 1 or s1k not in s_1, "dup revoke_delegation"); s_1.add(s1k) if seq == 1 else None; _ok(ru is None or g.root_of(parse_common_knowledge_uri(ru).owner_pubkey) == root, "cross-root revoked_delegation_uri"); pend_rd.append((b3, root, au, rot["created_at"], did, rf, ru, rb, rot["prev_rotation_blake3"] if pmode == "revoke_delegation" else None))
         g.verified_rotations[b3] = (root, mode, seq)
     q = deque(g.revoked_from_key.items())
     while q:

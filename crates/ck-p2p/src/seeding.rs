@@ -21,10 +21,10 @@ use crate::bep52::{
     parse_and_verify_v2_torrent, verify_torrent_matches_descriptor, TorrentBundleDescriptor,
 };
 use crate::https_range::{
-    create_dir_0700, create_parent_dirs_safe, ensure_verified_marker, fetch_verified_bundle,
-    finalize_staging_to_target, is_public_unicast_ip, migrate_legacy_verified_marker,
-    parse_and_validate_url, preflight_desc, reject_symlink, safe_join, verified_marker_path,
-    verify_existing_bundle_dir, HttpMirrorClient, MirrorFetchConfig,
+    create_dir_0700, ensure_verified_marker_at, fetch_verified_bundle, finalize_staging_to_target,
+    is_public_unicast_ip, migrate_legacy_verified_marker, parse_and_validate_url, preflight_desc,
+    reject_symlink, safe_join, verified_marker_path, verify_existing_bundle_dir, HttpMirrorClient,
+    MirrorFetchConfig,
 };
 use crate::{
     ok_e, some_e, P2pError, P2pError::Bep52 as B, P2pError::Integrity as I, P2pError::Policy as P,
@@ -503,17 +503,22 @@ fn fetch_verified_bundle_bt(
         "missing bittorrent_v2",
     )?;
     preflight_desc(desc, Some(raw_torrent), mirror_cfg, false)?;
-    ck_dirfd::VerifiedDir::open_ancestors_nofollow(store_root, true)
+    let store_dir = ck_dirfd::VerifiedDir::open_ancestors_nofollow(store_root, true)
+        .map_err(|e| I(e.to_string()))?;
+    let sroot_dir = store_dir
+        .ensure_subdir_nofollow(Path::new(".staging"))
+        .map_err(|e| I(e.to_string()))?;
+    let broot_dir = store_dir
+        .ensure_subdir_nofollow(Path::new("bundles"))
         .map_err(|e| I(e.to_string()))?;
     let (sroot, broot) = (store_root.join(".staging"), store_root.join("bundles"));
-    for root in [&sroot, &broot] {
-        ck_dirfd::VerifiedDir::open_ancestors_nofollow(root, true).map_err(|e| I(e.to_string()))?;
-        create_dir_0700(root)?;
-    }
     let bid = &desc.bundle_merkle_blake3;
+    let bid_c = ck_dirfd::cstr_single_component(bid).map_err(|e| I(e.to_string()))?;
     let target = broot.join(bid);
-    reject_symlink(&target)?;
-    if target.exists() {
+    if broot_dir
+        .is_dir_nofollow(&bid_c)
+        .map_err(|e| I(e.to_string()))?
+    {
         if mirror_cfg.write_verified_marker {
             let _ = migrate_legacy_verified_marker(
                 &target,
@@ -524,7 +529,12 @@ fn fetch_verified_bundle_bt(
         }
         verify_existing_bundle_dir(&target, &desc.files)?;
         if mirror_cfg.write_verified_marker {
-            ensure_verified_marker(&target, desc, mirror_cfg.persist_bittorrent_v2_marker)?;
+            ensure_verified_marker_at(
+                &broot_dir,
+                bid,
+                desc,
+                mirror_cfg.persist_bittorrent_v2_marker,
+            )?;
         }
         return Ok(target);
     }
@@ -556,12 +566,15 @@ fn fetch_verified_bundle_bt(
     let iso = build_libtorrent_config(desc, &peers, &bt_opts.seeding_policy, &eff_node)?;
 
     let tag = rand_hex16()?;
-    let (work, staging) = (
-        sroot.join(format!("{bid}-bt-{tag}")),
-        sroot.join(format!("{bid}-st-{tag}")),
-    );
-    create_dir_0700(&work)?;
-    create_dir_0700(&staging)?;
+    let (work_name, staging_name) = (format!("{bid}-bt-{tag}"), format!("{bid}-st-{tag}"));
+    let staging_c = ck_dirfd::cstr_single_component(&staging_name).map_err(|e| I(e.to_string()))?;
+    let (work, staging) = (sroot.join(&work_name), sroot.join(&staging_name));
+    let work_dir = sroot_dir
+        .ensure_subdir_nofollow(Path::new(&work_name))
+        .map_err(|e| I(e.to_string()))?;
+    let staging_dir = sroot_dir
+        .ensure_subdir_nofollow(Path::new(&staging_name))
+        .map_err(|e| I(e.to_string()))?;
     let _work_guard = TempDirGuard(work.clone(), true);
     let mut stage_guard = TempDirGuard(staging.clone(), true);
 
@@ -570,9 +583,27 @@ fn fetch_verified_bundle_bt(
         work.join("cfg.json"),
         work.join("dl"),
     );
-    create_dir_0700(&dl_dir)?;
-    fs::write(&t_path, raw_torrent)?;
-    fs::write(&c_path, serde_json::to_string(&iso).unwrap())?;
+    work_dir
+        .ensure_subdir_nofollow(Path::new("dl"))
+        .map_err(|e| I(e.to_string()))?;
+    let (t_name, t_tmp) = (
+        ck_dirfd::cstr_single_component("b.torrent").map_err(|e| I(e.to_string()))?,
+        ck_dirfd::cstr_single_component("b.torrent.tmp").map_err(|e| I(e.to_string()))?,
+    );
+    let (c_name, c_tmp) = (
+        ck_dirfd::cstr_single_component("cfg.json").map_err(|e| I(e.to_string()))?,
+        ck_dirfd::cstr_single_component("cfg.json.tmp").map_err(|e| I(e.to_string()))?,
+    );
+    work_dir
+        .atomic_write_synced(&t_name, &t_tmp, raw_torrent)
+        .map_err(|e| I(e.to_string()))?;
+    work_dir
+        .atomic_write_synced(
+            &c_name,
+            &c_tmp,
+            serde_json::to_string(&iso).unwrap().as_bytes(),
+        )
+        .map_err(|e| I(e.to_string()))?;
 
     let worker = bt_opts
         .worker_script
@@ -610,22 +641,35 @@ fn fetch_verified_bundle_bt(
     };
     reject_symlink(&payload_root)?;
     for f in &desc.files {
-        let (src, dst) = (
-            safe_join(&payload_root, &f.relative_path)?,
-            safe_join(&staging, &f.relative_path)?,
-        );
-        if let Some(par) = dst.parent() {
-            create_parent_dirs_safe(&staging, par)?;
-        }
+        let src = safe_join(&payload_root, &f.relative_path)?;
+        let rel_p = Path::new(&f.relative_path);
+        let parent_rel = rel_p.parent().unwrap_or_else(|| Path::new(""));
+        let leaf = some_e(
+            rel_p.file_name().and_then(|s| s.to_str()),
+            I,
+            "missing filename",
+        )?;
+        let leaf_c = ck_dirfd::cstr_single_component(leaf).map_err(|e| I(e.to_string()))?;
+        let file_dir = staging_dir
+            .ensure_subdir_nofollow(parent_rel)
+            .map_err(|e| I(e.to_string()))?;
         let (mut sf, _) = ck_core::validators::open_regular_nofollow(&src).map_err(|e| I(e.0))?;
-        let mut df = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&dst)?;
+        let mut df = file_dir
+            .create_new_file_write_nofollow(&leaf_c)
+            .map_err(|e| I(e.to_string()))?;
         std::io::copy(&mut sf, &mut df)?;
         df.sync_all()?;
     }
-    finalize_staging_to_target(&staging, &target, desc, mirror_cfg)?;
+    finalize_staging_to_target(
+        &sroot_dir,
+        &staging_dir,
+        &staging_c,
+        &broot_dir,
+        &bid_c,
+        &staging,
+        desc,
+        mirror_cfg,
+    )?;
     stage_guard.1 = false;
     Ok(target)
 }

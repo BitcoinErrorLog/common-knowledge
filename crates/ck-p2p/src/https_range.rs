@@ -5,7 +5,7 @@
 //! non-destructive resumable retries with `1.5x` byte budget, and local loopback HTTP `Range` server.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
@@ -57,7 +57,14 @@ type PooledResp = Result<(u16, HashMap<String, String>, Vec<u8>, u64), (P2pError
 type TrackedRangeResp = Result<(Vec<u8>, Option<String>, u64), (P2pError, u64)>;
 type Root = (String, PathBuf);
 type PoolKey = (String, String, u16, SocketAddr, Option<PathBuf>);
-type DlTgt<'a> = (&'a str, &'a Path, &'a BundleFileEntry, Option<&'a [String]>);
+type DlTgt<'a> = (
+    &'a str,
+    &'a ck_dirfd::VerifiedDir,
+    &'a std::ffi::CStr,
+    &'a Path,
+    &'a BundleFileEntry,
+    Option<&'a [String]>,
+);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PartProgressManifest {
@@ -784,19 +791,23 @@ fn part_file_path(final_dest: &Path) -> Res<PathBuf> {
     Ok(p)
 }
 
-fn load_part_manifest(staging: &Path, bid: &str, piece_length: usize) -> PartProgressManifest {
+fn load_part_manifest(
+    staging_dir: &ck_dirfd::VerifiedDir,
+    bid: &str,
+    piece_length: usize,
+) -> PartProgressManifest {
     let empty = || PartProgressManifest {
         schema: PART_MANIFEST_SCHEMA.into(),
         bundle_merkle_blake3: bid.into(),
         piece_length,
         files: BTreeMap::new(),
     };
-    let mp = staging.join(PART_MANIFEST_FILE);
-    let Ok((dir, name)) = ck_dirfd::VerifiedDir::open_parent_and_name(&mp, false) else {
+    let Ok(name) = ck_dirfd::cstr_single_component(PART_MANIFEST_FILE) else {
         return empty();
     };
-    let Ok(raw) = dir.read_file_bounded_nofollow(&name, 4 * 1024 * 1024) else {
-        let _ = fs::remove_file(&mp);
+    let Ok(Some(raw)) = staging_dir.read_file_bounded_nofollow_optional(&name, 4 * 1024 * 1024)
+    else {
+        let _ = staging_dir.unlink_file_at(&name);
         return empty();
     };
     if let Ok(m) = serde_json::from_slice::<PartProgressManifest>(&raw) {
@@ -807,25 +818,39 @@ fn load_part_manifest(staging: &Path, bid: &str, piece_length: usize) -> PartPro
             return m;
         }
     }
-    let _ = fs::remove_file(&mp);
+    let _ = staging_dir.unlink_file_at(&name);
     empty()
 }
 
-fn save_part_manifest(staging: &Path, manifest: &PartProgressManifest) -> Res<()> {
-    let mp = staging.join(PART_MANIFEST_FILE);
-    reject_symlink(&mp)?;
-    let mut rnd = [0u8; 8];
-    getrandom::getrandom(&mut rnd).map_err(|e| P2pError::Io(e.to_string()))?;
-    let tmp = staging.join(format!("{PART_MANIFEST_FILE}.{}.tmp", hex::encode(rnd)));
-    let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-    f.write_all(serde_json::to_string_pretty(manifest).unwrap().as_bytes())?;
-    f.sync_all()?;
-    fs::rename(&tmp, &mp)?;
-    Ok(())
+fn save_part_manifest(
+    staging_dir: &ck_dirfd::VerifiedDir,
+    manifest: &PartProgressManifest,
+) -> Res<()> {
+    let name = ck_dirfd::cstr_single_component(PART_MANIFEST_FILE).map_err(|e| I(e.to_string()))?;
+    let payload = serde_json::to_vec_pretty(manifest).map_err(|e| I(e.to_string()))?;
+    for _ in 0..4 {
+        let tmp =
+            ck_dirfd::append_cstr_suffix(&name, &format!(".{}.tmp", crate::seeding::rand_hex16()?))
+                .map_err(|e| I(e.to_string()))?;
+        match staging_dir.atomic_write_synced(&name, &tmp, &payload) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(I(e.to_string())),
+        }
+    }
+    Err(I("part manifest temporary name retries exhausted".into()))
 }
 
-fn verify_single_file_exact(p: &Path, e: &BundleFileEntry) -> Res<()> {
-    let (mut f, tot) = open_regular_nofollow(p).map_err(|er| I(er.0))?;
+fn verify_single_file_exact_at(
+    dir: &ck_dirfd::VerifiedDir,
+    name: &std::ffi::CStr,
+    p: &Path,
+    e: &BundleFileEntry,
+) -> Res<()> {
+    let mut f = dir
+        .open_read_nofollow(name)
+        .map_err(|er| I(er.to_string()))?;
+    let tot = f.metadata()?.len();
     ok_e(tot == e.byte_length, I, "existing size")?;
     let (mut sha, mut b3) = (Sha256::new(), blake3::Hasher::new());
     stream_chunks(&mut f, (0, tot, 1), |c| {
@@ -839,8 +864,25 @@ fn verify_single_file_exact(p: &Path, e: &BundleFileEntry) -> Res<()> {
     verify_artifact_file_streaming(p, e)
 }
 
+fn verify_single_file_exact(p: &Path, e: &BundleFileEntry) -> Res<()> {
+    let (dir, name) =
+        ck_dirfd::VerifiedDir::open_parent_and_name(p, false).map_err(|er| I(er.to_string()))?;
+    verify_single_file_exact_at(&dir, &name, p, e)
+}
+
+fn split_rel_parent_leaf(rel: &str) -> Res<(PathBuf, std::ffi::CString)> {
+    let p = Path::new(rel);
+    let leaf = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| I("missing relative filename".into()))?;
+    let leaf_c = ck_dirfd::cstr_single_component(leaf).map_err(|e| I(e.to_string()))?;
+    let parent = p.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    Ok((parent, leaf_c))
+}
+
 fn has_verified_staging_progress(
-    staging: &Path,
+    staging_dir: &ck_dirfd::VerifiedDir,
     files: &[BundleFileEntry],
     m: &PartProgressManifest,
 ) -> bool {
@@ -848,8 +890,11 @@ fn has_verified_staging_progress(
         return true;
     }
     files.iter().any(|f| {
-        safe_join(staging, &f.relative_path).is_ok_and(|p| {
-            fs::symlink_metadata(&p).is_ok_and(|md| !md.file_type().is_symlink() && md.is_file())
+        split_rel_parent_leaf(&f.relative_path).is_ok_and(|(parent, leaf)| {
+            staging_dir
+                .open_subdir_nofollow(&parent)
+                .and_then(|d| d.is_regular_nofollow(&leaf))
+                .unwrap_or(false)
         })
     })
 }
@@ -862,17 +907,22 @@ pub fn fetch_verified_bundle(
     cli: &HttpMirrorClient,
 ) -> Result<PathBuf, P2pError> {
     let pt = preflight_desc(desc, tb, cfg, true)?;
-    ck_dirfd::VerifiedDir::open_ancestors_nofollow(store_root, true)
+    let store_dir = ck_dirfd::VerifiedDir::open_ancestors_nofollow(store_root, true)
+        .map_err(|e| I(e.to_string()))?;
+    let sroot_dir = store_dir
+        .ensure_subdir_nofollow(Path::new(".staging"))
+        .map_err(|e| I(e.to_string()))?;
+    let broot_dir = store_dir
+        .ensure_subdir_nofollow(Path::new("bundles"))
         .map_err(|e| I(e.to_string()))?;
     let (sroot, broot) = (store_root.join(".staging"), store_root.join("bundles"));
-    for root in [&sroot, &broot] {
-        ck_dirfd::VerifiedDir::open_ancestors_nofollow(root, true).map_err(|e| I(e.to_string()))?;
-        create_dir_0700(root)?;
-    }
     let bid = &desc.bundle_merkle_blake3;
+    let bid_c = ck_dirfd::cstr_single_component(bid).map_err(|e| I(e.to_string()))?;
     let target = broot.join(bid);
-    reject_symlink(&target)?;
-    if target.exists() {
+    if broot_dir
+        .is_dir_nofollow(&bid_c)
+        .map_err(|e| I(e.to_string()))?
+    {
         if cfg.write_verified_marker {
             let _ = migrate_legacy_verified_marker(
                 &target,
@@ -886,15 +936,17 @@ pub fn fetch_verified_bundle(
         }
         verify_existing_bundle_dir(&target, &desc.files)?;
         if cfg.write_verified_marker {
-            ensure_verified_marker(&target, desc, cfg.persist_bittorrent_v2_marker)?;
+            ensure_verified_marker_at(&broot_dir, bid, desc, cfg.persist_bittorrent_v2_marker)?;
         }
         return Ok(target);
     }
     // Deterministic per-bundle staging directory so verified completed files and BEP 52 verified
     // `.part` pieces survive transient network/mirror errors and resume on retry.
     let staging = sroot.join(bid);
-    create_dir_0700(&staging)?;
-    let mut manifest = load_part_manifest(&staging, bid, desc.bep52_piece_length);
+    let staging_dir = sroot_dir
+        .ensure_subdir_nofollow(Path::new(bid))
+        .map_err(|e| I(e.to_string()))?;
+    let mut manifest = load_part_manifest(&staging_dir, bid, desc.bep52_piece_length);
     let mut fails = vec![0usize; desc.transports.https_mirrors.len()];
     let bundle_budget = download_byte_budget(desc.total_bytes, desc.bep52_piece_length);
     let mut bundle_wire = 0u64;
@@ -902,15 +954,23 @@ pub fn fetch_verified_bundle(
     let run_res: Res<()> = (|| {
         for f in &desc.files {
             let final_dest = safe_join(&staging, &f.relative_path)?;
-            create_parent_dirs_safe(&staging, final_dest.parent().unwrap())?;
-            if final_dest.exists() {
-                if verify_single_file_exact(&final_dest, f).is_ok() {
+            let (parent_rel, leaf_c) = split_rel_parent_leaf(&f.relative_path)?;
+            let file_dir = staging_dir
+                .ensure_subdir_nofollow(&parent_rel)
+                .map_err(|e| I(e.to_string()))?;
+            if file_dir
+                .is_regular_nofollow(&leaf_c)
+                .map_err(|e| I(e.to_string()))?
+            {
+                if verify_single_file_exact_at(&file_dir, &leaf_c, &final_dest, f).is_ok() {
                     manifest.files.remove(&f.relative_path);
                     continue;
                 }
-                let _ = fs::remove_file(&final_dest);
+                let _ = file_dir.unlink_file_at(&leaf_c);
             }
             let part_dest = part_file_path(&final_dest)?;
+            let part_c =
+                ck_dirfd::append_cstr_suffix(&leaf_c, ".part").map_err(|e| I(e.to_string()))?;
             let ls = pt
                 .as_ref()
                 .and_then(|t| t.piece_layers.get(f.pieces_root.as_deref()?));
@@ -918,24 +978,37 @@ pub fn fetch_verified_bundle(
                 desc,
                 f,
                 ls.map(Vec::as_slice),
+                &file_dir,
+                &part_c,
                 &part_dest,
                 Some(&mut fails),
                 bundle_budget.saturating_sub(bundle_wire),
-                Some((&staging, &mut manifest)),
+                Some((&staging_dir, &mut manifest)),
                 cfg,
                 cli,
             )?;
             bundle_wire = bundle_wire.saturating_add(file_wire);
             ok_e(bundle_wire <= bundle_budget, R, "1.5x bundle byte budget")?;
-            fs::rename(&part_dest, &final_dest)?;
+            file_dir
+                .rename_at(&part_c, &file_dir, &leaf_c)
+                .map_err(|e| I(e.to_string()))?;
             manifest.files.remove(&f.relative_path);
-            save_part_manifest(&staging, &manifest)?;
+            save_part_manifest(&staging_dir, &manifest)?;
         }
-        finalize_staging_to_target(&staging, &target, desc, cfg)
+        finalize_staging_to_target(
+            &sroot_dir,
+            &staging_dir,
+            &bid_c,
+            &broot_dir,
+            &bid_c,
+            &staging,
+            desc,
+            cfg,
+        )
     })();
 
     if let Err(err) = run_res {
-        if !has_verified_staging_progress(&staging, &desc.files, &manifest) {
+        if !has_verified_staging_progress(&staging_dir, &desc.files, &manifest) {
             let _ = fs::remove_dir_all(&staging);
         }
         return Err(err);
@@ -958,41 +1031,14 @@ pub fn verified_marker_path(bundle_dir: &Path) -> Result<PathBuf, P2pError> {
     Ok(parent.join(format!("{name}.verified.json")))
 }
 
-fn sync_parent_dir(path: &Path) -> Result<(), P2pError> {
-    let parent = some_e(path.parent(), I, "path missing parent")?;
-    #[cfg(unix)]
-    let result = {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(parent)
-            .and_then(|dir| dir.sync_all())
-    };
-    #[cfg(not(unix))]
-    let result = File::open(parent).and_then(|dir| dir.sync_all());
-    #[cfg(unix)]
-    {
-        match result {
-            Ok(()) => Ok(()),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::EBADF)) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        result.map_err(P2pError::from)
-    }
-}
-
-pub(crate) fn ensure_verified_marker(
-    target: &Path,
+pub(crate) fn ensure_verified_marker_at(
+    broot_dir: &ck_dirfd::VerifiedDir,
+    bid: &str,
     desc: &TorrentBundleDescriptor,
     persist_bittorrent_v2: bool,
 ) -> Result<(), P2pError> {
-    let vp = verified_marker_path(target)?;
-    let (dir, name) =
-        ck_dirfd::VerifiedDir::open_parent_and_name(&vp, false).map_err(|e| I(e.to_string()))?;
+    let name = ck_dirfd::cstr_single_component(&format!("{bid}.verified.json"))
+        .map_err(|e| I(e.to_string()))?;
     let mut marker_desc = desc.clone();
     if !persist_bittorrent_v2 {
         marker_desc.transports.bittorrent_v2 = None;
@@ -1002,13 +1048,29 @@ pub(crate) fn ensure_verified_marker(
         let tmp =
             ck_dirfd::append_cstr_suffix(&name, &format!(".{}.tmp", crate::seeding::rand_hex16()?))
                 .map_err(|e| I(e.to_string()))?;
-        match dir.atomic_write_synced(&name, &tmp, &payload) {
+        match broot_dir.atomic_write_synced(&name, &tmp, &payload) {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(I(e.to_string())),
         }
     }
     Err(I("verified marker temporary name retries exhausted".into()))
+}
+
+pub(crate) fn ensure_verified_marker(
+    target: &Path,
+    desc: &TorrentBundleDescriptor,
+    persist_bittorrent_v2: bool,
+) -> Result<(), P2pError> {
+    let vp = verified_marker_path(target)?;
+    let (dir, _) =
+        ck_dirfd::VerifiedDir::open_parent_and_name(&vp, false).map_err(|e| I(e.to_string()))?;
+    let name = some_e(
+        target.file_name().and_then(|s| s.to_str()),
+        I,
+        "bundle dir missing filename",
+    )?;
+    ensure_verified_marker_at(&dir, name, desc, persist_bittorrent_v2)
 }
 
 pub(crate) fn migrate_legacy_verified_marker(
@@ -1081,25 +1143,37 @@ pub(crate) fn migrate_legacy_verified_marker(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_staging_to_target(
+    sroot_dir: &ck_dirfd::VerifiedDir,
+    staging_dir: &ck_dirfd::VerifiedDir,
+    staging_name: &std::ffi::CStr,
+    broot_dir: &ck_dirfd::VerifiedDir,
+    target_name: &std::ffi::CStr,
     staging: &Path,
-    target: &Path,
     desc: &TorrentBundleDescriptor,
     cfg: &MirrorFetchConfig,
 ) -> Result<(), P2pError> {
-    let mp = staging.join(PART_MANIFEST_FILE);
-    if fs::symlink_metadata(&mp).is_ok() {
-        reject_symlink(&mp)?;
-        fs::remove_file(&mp)?;
+    let mp_name =
+        ck_dirfd::cstr_single_component(PART_MANIFEST_FILE).map_err(|e| I(e.to_string()))?;
+    match staging_dir.unlink_file_at(&mp_name) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(I(e.to_string())),
     }
     verify_existing_bundle_dir(staging, &desc.files)?;
-    let parent = some_e(target.parent(), I, "target missing parent")?;
-    ck_dirfd::VerifiedDir::open_ancestors_nofollow(parent, false).map_err(|e| I(e.to_string()))?;
-    fs::rename(staging, target)?;
+    sroot_dir
+        .rename_at(staging_name, broot_dir, target_name)
+        .map_err(|e| I(e.to_string()))?;
     if cfg.write_verified_marker {
-        ensure_verified_marker(target, desc, cfg.persist_bittorrent_v2_marker)?;
+        ensure_verified_marker_at(
+            broot_dir,
+            &desc.bundle_merkle_blake3,
+            desc,
+            cfg.persist_bittorrent_v2_marker,
+        )?;
     } else {
-        sync_parent_dir(target)?;
+        broot_dir.sync_dir().map_err(|e| I(e.to_string()))?;
     }
     Ok(())
 }
@@ -1202,11 +1276,15 @@ pub fn download_file_resumable(
     cfg: &MirrorFetchConfig,
     cli: &HttpMirrorClient,
 ) -> Result<u64, P2pError> {
+    let (dest_dir, dest_name) =
+        ck_dirfd::VerifiedDir::open_parent_and_name(dest, false).map_err(|e| I(e.to_string()))?;
     let file_budget = download_byte_budget(entry.byte_length, desc.bep52_piece_length);
     download_file_resumable_budgeted(
         desc,
         entry,
         layers,
+        &dest_dir,
+        &dest_name,
         dest,
         fails,
         file_budget,
@@ -1222,10 +1300,12 @@ fn download_file_resumable_budgeted(
     desc: &TorrentBundleDescriptor,
     entry: &BundleFileEntry,
     layers: Option<&[String]>,
-    dest: &Path,
+    dest_dir: &ck_dirfd::VerifiedDir,
+    dest_name: &std::ffi::CStr,
+    dest_path: &Path,
     mut fails: Option<&mut [usize]>,
     max_wire_budget: u64,
-    mut progress: Option<(&Path, &mut PartProgressManifest)>,
+    mut progress: Option<(&ck_dirfd::VerifiedDir, &mut PartProgressManifest)>,
     cfg: &MirrorFetchConfig,
     cli: &HttpMirrorClient,
 ) -> Result<(u64, u64), P2pError> {
@@ -1248,7 +1328,7 @@ fn download_file_resumable_budgeted(
         let url = bep19_file_url(&m.base_url, &desc.info_name, &entry.relative_path, multi)?;
         let prog_ref = progress.as_mut().map(|(s, pm)| (*s, &mut **pm));
         match dl_one(
-            (&url, dest, entry, layers),
+            (&url, dest_dir, dest_name, dest_path, entry, layers),
             (pl, np, mp),
             (&mut payload_bytes, &mut wire_bytes, file_budget),
             prog_ref,
@@ -1271,11 +1351,11 @@ fn download_file_resumable_budgeted(
 }
 
 fn record_verified_pieces(
-    progress: &mut Option<(&Path, &mut PartProgressManifest)>,
+    progress: &mut Option<(&ck_dirfd::VerifiedDir, &mut PartProgressManifest)>,
     rel_path: &str,
     verified_count: usize,
 ) -> Res<()> {
-    if let Some((staging, manifest)) = progress.as_mut() {
+    if let Some((staging_dir, manifest)) = progress.as_mut() {
         if verified_count == 0 {
             manifest.files.remove(rel_path);
         } else {
@@ -1283,28 +1363,21 @@ fn record_verified_pieces(
                 .files
                 .insert(rel_path.to_owned(), (0..verified_count).collect());
         }
-        save_part_manifest(staging, manifest)?;
+        save_part_manifest(staging_dir, manifest)?;
     }
     Ok(())
 }
 
 fn dl_one(
-    (url, dest, entry, layers): DlTgt<'_>,
+    (url, dest_dir, dest_name, dest, entry, layers): DlTgt<'_>,
     (pl, np, mp): (usize, usize, bool),
     (payload_bytes, wire_bytes, budget): (&mut u64, &mut u64, u64),
-    mut progress: Option<(&Path, &mut PartProgressManifest)>,
+    mut progress: Option<(&ck_dirfd::VerifiedDir, &mut PartProgressManifest)>,
     (cfg, cli): (&MirrorFetchConfig, &HttpMirrorClient),
 ) -> Res<()> {
-    reject_symlink(dest)?;
-    let mut oo = OpenOptions::new();
-    oo.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        oo.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = oo.open(dest)?;
-    ok_e(f.metadata()?.is_file(), I, "dest not regular file")?;
+    let mut f = dest_dir
+        .open_or_create_file_rw_nofollow(dest_name)
+        .map_err(|e| I(e.to_string()))?;
     let blen = entry.byte_length;
     let exp_p = |i: usize| {
         let lp = layers.and_then(|l| l.get(i)).map(String::as_str);
@@ -1427,27 +1500,6 @@ pub(crate) fn create_dir_0700(p: &Path) -> Result<(), P2pError> {
     ok_e(!meta.file_type().is_symlink() && meta.is_dir(), I, "dir")?;
     #[cfg(unix)]
     fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-    Ok(())
-}
-
-pub(crate) fn create_parent_dirs_safe(base: &Path, target_parent: &Path) -> Result<(), P2pError> {
-    reject_symlink(base)?;
-    let rel = target_parent
-        .strip_prefix(base)
-        .map_err(|_| I("parent escapes staging".into()))?;
-    let mut cur = base.to_path_buf();
-    for c in rel.components() {
-        let Component::Normal(s) = c else {
-            return Err(I("path".into()));
-        };
-        cur.push(s);
-        reject_symlink(&cur)?;
-        if !cur.exists() {
-            fs::create_dir(&cur)?;
-        } else {
-            ok_e(fs::symlink_metadata(&cur)?.is_dir(), I, "non-dir parent")?;
-        }
-    }
     Ok(())
 }
 

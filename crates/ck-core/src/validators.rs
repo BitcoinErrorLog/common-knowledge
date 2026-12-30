@@ -471,31 +471,7 @@ pub fn validate_unpacked_source_tree_with_limits(
 }
 
 pub fn open_regular_nofollow(path: &Path) -> Result<(File, u64), ValidationError> {
-    let meta = io_err(fs::symlink_metadata(path))?;
-    let ft = meta.file_type();
-    ensure(
-        !ft.is_symlink() && ft.is_file(),
-        "symlink or non-regular file rejected",
-    )?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = io_err(opts.open(path))?;
-    let fm = io_err(file.metadata())?;
-    ensure(fm.is_file(), "opened non-regular file")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        ensure(
-            fm.dev() == meta.dev() && fm.ino() == meta.ino(),
-            "TOCTOU swap rejected",
-        )?;
-    }
-    Ok((file, fm.len()))
+    io_err(ck_dirfd::open_regular_nofollow(path))
 }
 
 fn read_head_tail_sample(f: &mut File, tot: u64) -> Result<Vec<u8>, ValidationError> {

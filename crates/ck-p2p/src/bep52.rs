@@ -383,7 +383,10 @@ pub fn verify_torrent_matches_descriptor(
     p: &ParsedV2Torrent,
     d: &TorrentBundleDescriptor,
 ) -> Result<(), P2pError> {
-    let bt = some_e(d.transports.bittorrent_v2.as_ref(), B, "no bt")?;
+    let bt_ok = match d.transports.bittorrent_v2.as_ref() {
+        Some(bt) => p.btih_v2 == bt.btih_v2 && p.torrent_sha256 == bt.torrent_sha256,
+        None => true,
+    };
     let sum = p
         .files
         .values()
@@ -392,8 +395,8 @@ pub fn verify_torrent_matches_descriptor(
         .files
         .iter()
         .all(|f| p.files.get(&f.relative_path) == Some(&(f.byte_length, f.pieces_root.clone())));
-    let m1 = d.schema == "common-knowledge.torrent-bundle.v1" && p.btih_v2 == bt.btih_v2;
-    let m2 = p.torrent_sha256 == bt.torrent_sha256 && p.piece_length == d.bep52_piece_length;
+    let m1 = d.schema == "common-knowledge.torrent-bundle.v1" && bt_ok;
+    let m2 = p.piece_length == d.bep52_piece_length;
     let m3 = p.info_name == d.info_name && p.files.len() == d.files.len();
     let ok = m1 && m2 && m3 && p.files.len() == d.file_count && sum == Some(d.total_bytes) && fok;
     ok_e(ok, B, "mismatch")

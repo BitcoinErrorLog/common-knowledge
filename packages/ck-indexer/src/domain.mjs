@@ -10,7 +10,7 @@ import {
   isValidHashId, isValidPubkyId, isValidSlugId, isValidTimestampId, MAX_FUTURE_SKEW_MICROS,
   MAX_URI_CODEPOINTS, MIN_TIMESTAMP_MICROS, parseCanonicalStoragePath, parseStrictIJson,
   recordCanonicalBlake3, resolveNowUnixUs, SCHEMA_TO_RECORD_TYPE, validateRecordArtifacts, verifyDatasetIdentity,
-  verifyFetchedPublicRecord, verifyMirrorChallengeProof, verifyPublisherAuthorization,
+  verifyFetchedPublicRecord, verifyMirrorChallengeProof, verifyPublicRecordObject, verifyPublisherAuthorization,
 } from "./crypto.mjs";
 import { validateRecordSchema } from "./schema.mjs";
 import { evaluateCatalogLicense, validateRecordSpdx } from "./spdx.mjs";
@@ -1083,8 +1083,14 @@ function verifyStage2ParentAuthorization(state, record, authContext, effectiveNo
 
   const entryOrCtx = (u, ctxRec) => {
     if (ctxRec) {
-      const verified = verifyFetchedPublicRecord(JSON.stringify(ctxRec), u, effectiveNow);
-      return { uri: u, record: verified.record, recordBlake3: verified.recordBlake3, fromOverride: true };
+      if (typeof ctxRec === "string" || ctxRec instanceof Uint8Array) {
+        const verified = verifyFetchedPublicRecord(ctxRec, u, effectiveNow);
+        validateRecordSchema(verified.record);
+        return { uri: u, record: verified.record, recordBlake3: verified.recordBlake3, fromOverride: true };
+      }
+      const verified = verifyPublicRecordObject(ctxRec, u, effectiveNow);
+      validateRecordSchema(ctxRec);
+      return { uri: u, record: ctxRec, recordBlake3: verified.recordBlake3, fromOverride: true };
     }
     const existing = lookupEntry(u);
     return existing ? { uri: existing.uri, record: existing.record, recordBlake3: existing.recordBlake3, fromOverride: false } : null;

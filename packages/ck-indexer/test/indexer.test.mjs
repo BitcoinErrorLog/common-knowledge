@@ -147,15 +147,31 @@ test("enforces RFC 7493 safe integers on raw and programmatic signed records", (
   }
   for (const token of [`${proj.created_at}.0`, `${proj.created_at}e0`, "-0.0"]) {
     const floatRaw = Buffer.from(canonicalizeJcs(proj)).toString("utf8").replace(`"created_at":${proj.created_at}`, `"created_at":${token}`);
-    assert.throws(() => verifyFetchedPublicRecord(floatRaw, uri, GOLDEN_NOW_US), /created_at/);
+    assert.throws(() => parseStrictIJson(floatRaw), /float token syntax|created_at/);
+    assert.throws(() => verifyFetchedPublicRecord(floatRaw, uri, GOLDEN_NOW_US), /float token syntax|created_at/);
+    assert.throws(() => { const p = parseStrictIJson(floatRaw); verifyPublicRecordObject({ ...p }, uri, GOLDEN_NOW_US); }, /float token syntax|created_at/);
+    assert.throws(() => { const p = parseStrictIJson(floatRaw); verifyPublicRecordObject(structuredClone(p), uri, GOLDEN_NOW_US); }, /float token syntax|created_at/);
   }
   const intSchema = { type: "object", properties: { n: { type: "integer" } }, required: ["n"] };
+  assert.equal(parseStrictIJson('{"n":-0}').n, 0);
+  assert.ok(!Object.is(parseStrictIJson('{"n":-0}').n, -0));
+  assert.doesNotThrow(() => validateSchema(parseStrictIJson('{"n":-0}'), intSchema));
   for (const raw of ['{"n":1e0}', '{"n":-0.0}', '{"n":1.0}']) assert.throws(() => validateSchema(parseStrictIJson(raw), intSchema), /integer token/);
   assert.doesNotThrow(() => validateSchema(parseStrictIJson('{"loss":0.0}'), { type: "object", properties: { loss: { type: "number" } } }));
   assert.throws(() => canonicalizeJcs("\ud800"), /surrogate/);
   assert.throws(() => canonicalizeJcs({ "\ud800": 1 }), /surrogate/);
 
   const ckpt = GOLDEN.public_records[5], del = structuredClone(ckpt.publisher_delegation), { priv, pk } = keyFromSeed(0x11);
+  const ckptFloatCreated = Buffer.from(canonicalizeJcs(ckpt)).toString("utf8").replace(`"created_at":${ckpt.created_at}`, `"created_at":${ckpt.created_at}e0`);
+  assert.throws(() => parseStrictIJson(ckptFloatCreated), /float token syntax/);
+  const ckptRawNonStrict = parseStrictIJson(ckptFloatCreated, { rejectUnsafeInts: false });
+  assert.throws(() => verifyPublisherDelegation(del, pk, ckptRawNonStrict, "checkpoint"), /validity window/);
+  const ckpt0 = GOLDEN.public_records[3];
+  const ckpt0FloatSeq = Buffer.from(canonicalizeJcs(ckpt0)).toString("utf8").replace(`"checkpoint_seq":${ckpt0.checkpoint_seq}`, `"checkpoint_seq":${ckpt0.checkpoint_seq}e0`);
+  assert.throws(() => parseStrictIJson(ckpt0FloatSeq), /float token syntax/);
+  const ckpt0NonStrict = parseStrictIJson(ckpt0FloatSeq, { rejectUnsafeInts: false });
+  assert.throws(() => verifyPublisherAuthorization(ckpt0NonStrict, { project: GOLDEN.public_records[0], experiment: GOLDEN.public_records[2], nowUnixUs: GOLDEN_NOW_US }), /checkpoint_seq/);
+
   del.not_before = 9007199254740993;
   delete del.coordinator_signature;
   const pre = Buffer.concat([Buffer.from("common-knowledge-delegation-v1\0", "utf8"), Buffer.from(canonicalizeJcs(del))]);

@@ -72,6 +72,7 @@ const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const hasExactKeys = (obj, req) => isObj(obj) && Object.keys(obj).length === req.length && req.every((k) => Object.hasOwn(obj, k));
 
 const FLOAT_SYNTAX_KEYS = new WeakMap(), FLOAT_SYNTAX_INDICES = new WeakMap();
+const PROTOCOL_INT_KEYS = new Set("allowance_end_after_pause_sec allowance_expires_at auto_fork_quorum_score base_step bep52_piece_length block_byte_length byte_length checkpoint_cadence_sec checkpoint_cadence_steps checkpoint_seq chunk_index context_length created_at effective_at expires_at file_count global_batch_tokens global_step grace_window_sec inner_steps_completed inner_steps_h issued_at length lifetime_sats_cap local_step logical_worker_slots max_executions_per_period max_manifest_staleness_sec max_per_payment_sats max_position_embeddings max_total_sats_per_period max_upload_kbps max_verifier_hops microbatches_assigned min_independent_mirrors_k min_mirrors_k_floor min_wot_attestations_m min_wot_attestations_m_floor nonce_write_counter nonzero_elements not_before observed_mirror_count observed_peer_count offset parameter_count parent_global_step piece_length record_count resumed_steps revoked_from seq sequence_length shard_index slot_index state_seq target_step task_count tensor_count token_count tokens_processed total_bytes total_bytes_hosted total_shards total_steps total_tokens updated_at verified_at vocab_size worker_slot".split(" "));
 export const hasFloatSyntaxKey = (obj, key) => FLOAT_SYNTAX_KEYS.get(obj)?.has(key) ?? false;
 export const hasFloatSyntaxIndex = (arr, idx) => FLOAT_SYNTAX_INDICES.get(arr)?.has(idx) ?? false;
 function assertNoLoneSurrogates(str) {
@@ -319,8 +320,8 @@ export function parseStrictIJson(raw, opts = undefined) {
     const num = Number(tok);
     assertC(Number.isFinite(num), "non-finite JSON number forbidden");
     if (rejectUnsafeInts) assertC(Math.abs(num) <= 9007199254740991, "number outside RFC 7493 safe range [-(2^53-1), 2^53-1]");
-    lastNumWasFloatSyntax = isFloat || tok === "-0";
-    return num;
+    lastNumWasFloatSyntax = isFloat;
+    return (!isFloat && Object.is(num, -0)) ? 0 : num;
   }
 
   function parseValue(depth) {
@@ -338,6 +339,9 @@ export function parseStrictIJson(raw, opts = undefined) {
         skipWs(); assertC(text[i++] === ":", "expected ':'");
         const val = parseValue(depth + 1);
         if (typeof val === "number" && lastNumWasFloatSyntax) {
+          if (rejectUnsafeInts && PROTOCOL_INT_KEYS.has(k)) {
+            throw new CryptoError(`integer field '${k}' forbids float token syntax`);
+          }
           if (!FLOAT_SYNTAX_KEYS.has(obj)) FLOAT_SYNTAX_KEYS.set(obj, new Set());
           FLOAT_SYNTAX_KEYS.get(obj).add(k);
         }
@@ -603,7 +607,7 @@ export function verifyPublisherDelegation(del, expectedCoord, record, requiredRo
   for (const r of del.allowed_roles) { assertC((r === "checkpoint" || r === "release") && !rset.has(r), "invalid allowed_roles in PublisherDelegation"); rset.add(r); }
   assertC(rset.has(requiredRole), "PublisherDelegation missing required role");
   const { created_at: created } = record, { not_before: nb, expires_at: exp } = del;
-  assertC(isStrictSafeIntField(del, "not_before") && isStrictSafeIntField(del, "expires_at") && nb <= exp && created >= nb && created <= exp, "record created_at outside PublisherDelegation validity window");
+  assertC(isStrictSafeIntField(record, "created_at") && isStrictSafeIntField(del, "not_before") && isStrictSafeIntField(del, "expires_at") && nb <= exp && created >= nb && created <= exp, "record created_at outside PublisherDelegation validity window");
   const body = Object.create(null);
   for (const [k, v] of Object.entries(del)) if (k !== "coordinator_signature") body[k] = v;
   verifyCompactSig(del.coordinator_signature, expectedCoord, DELEGATION_SIG_DOMAIN, body, "PublisherDelegation coordinator_signature");
@@ -691,7 +695,7 @@ export function verifyPublisherAuthorization(rec, ctx = {}, depth = 0, visited =
     const coord = verifyExpBinding(rec, p.uri, p.b3, p.author, experiment, effectiveNow, keyGraph);
     verifyCkptSigner(rec, coord, null, revokedDelegationIds, keyGraph);
     const { checkpoint_seq: seq, global_step: step } = rec;
-    assertC(Number.isSafeInteger(seq) && Number.isSafeInteger(step) && seq >= 0 && step >= 0, "invalid checkpoint_seq or global_step");
+    assertC(isStrictSafeIntField(rec, "checkpoint_seq") && isStrictSafeIntField(rec, "global_step") && seq >= 0 && step >= 0, "invalid checkpoint_seq or global_step");
     const pu = rec.parent_checkpoint_uri ?? null, pb = rec.parent_checkpoint_blake3 ?? null, pm = rec.parent_bundle_merkle_blake3 ?? null;
     if (seq === 0) {
       assertC(step === 0 && pu === null && pb === null && pm === null && parentCheckpoint === null, "invalid genesis CheckpointManifest");
@@ -703,7 +707,7 @@ export function verifyPublisherAuthorization(rec, ctx = {}, depth = 0, visited =
     if (parentCheckpoint.project_uri === rec.project_uri && parentCheckpoint.experiment_uri === rec.experiment_uri) {
       const pp = verifyProjBinding(parentCheckpoint, project, effectiveNow);
       verifyCkptSigner(parentCheckpoint, verifyExpBinding(parentCheckpoint, pp.uri, pp.b3, pp.author, experiment, effectiveNow, keyGraph), null, revokedDelegationIds, keyGraph);
-      assertC(parentCheckpoint.checkpoint_seq + 1 === seq && step > parentCheckpoint.global_step, "non-monotonic CheckpointManifest seq/step");
+      assertC(isStrictSafeIntField(parentCheckpoint, "checkpoint_seq") && isStrictSafeIntField(parentCheckpoint, "global_step") && parentCheckpoint.checkpoint_seq + 1 === seq && step > parentCheckpoint.global_step, "non-monotonic CheckpointManifest seq/step");
       return;
     }
     assertC(ctx.allowForkAnchor, "parent CheckpointManifest belongs to different project/experiment");
@@ -778,7 +782,7 @@ export function buildKeyAuthorityGraphWithCache({ rotations = [], delegations = 
     const { seq, mode, old_pubkey: oldPk, author_pubkey: author } = rot; let root = rootOf(oldPk), prevEff = null, prevMode = null;
     if (seq > 1) { const pr = verifiedRots.get(rot.prev_rotation_blake3), pm = meta.get(rot.prev_rotation_blake3); assertC(Boolean(pr && pm) && pr.seq + 1 === seq && (mode === "rotate" ? pm.mode === "rotate" : pm.mode !== "revoke") && oldPk === (pm.mode === "rotate" ? pr.new_pubkey : pr.old_pubkey) && !seenRS.has(`${pm.root}:${seq}`), "bad rotation chain"); root = pm.root; prevEff = pm.effAt; prevMode = pm.mode; seenRS.add(`${root}:${seq}`); }
     if (mode === "rotate") { const { new_pubkey: newPk, effective_at: effAt } = rot, dNew = (depthOf.get(root) ?? 0) + 1; assertC(dNew <= MAX_ROTATION_CHAIN_DEPTH && (seq > 1 || !seenS1.has(`${root}:r`)) && !successorOf.has(oldPk) && !usedKeys.has(newPk) && !rootOfKey.has(newPk) && (prevEff === null || effAt >= prevEff), "rotation fork/cycle/depth/eff"); if (seq === 1) seenS1.add(`${root}:r`); depthOf.set(root, dNew); rootOfKey.set(oldPk, root); rootOfKey.set(newPk, root); successorOf.set(oldPk, { newPk, effAt, seq, rotB3: b3 }); effectiveFromKey.set(newPk, { effAt, seq }); rotCat.set(oldPk, rot.created_at); usedKeys.add(oldPk); usedKeys.add(newPk); if (rot.recovery_pubkey !== null) recKeys.set(newPk, rot.recovery_pubkey); meta.set(b3, { root, effAt, mode: "rotate" }); }
-    else { const rf = rot.revoked_from; if (!rootOfKey.has(oldPk)) rootOfKey.set(oldPk, root); if (mode === "revoke") { assertC((seq > 1 || !seenS1.has(`${root}:k:${oldPk}`)) && (author === oldPk || recKeys.get(oldPk) === author), "bad revoke"); if (seq === 1) seenS1.add(`${root}:k:${oldPk}`); revokedFromKey.set(oldPk, revokedFromKey.has(oldPk) ? Math.min(revokedFromKey.get(oldPk), rf) : rf); } else { const did = rot.revoked_delegation_id, ru = isObj(rot.ext) && typeof rot.ext.revoked_delegation_uri === "string" ? rot.ext.revoked_delegation_uri : null, rb = isObj(rot.ext) && typeof rot.ext.revoked_delegation_blake3 === "string" ? rot.ext.revoked_delegation_blake3 : null, s1k = `${root}:d:${did}:${ru ?? ""}:${rb ?? ""}`; assertC(seq > 1 || !seenS1.has(s1k), "dup revoke_delegation"); if (seq === 1) seenS1.add(s1k); if (ru !== null) assertC(rootOf(ru.slice(8, 60)) === root, "cross-root revoked_delegation_uri"); pendRd.push({ b3, root, author, cAt: rot.created_at, did, rf, ru, rb, prd: prevMode === "revoke_delegation" ? rot.prev_rotation_blake3 : null }); } meta.set(b3, { root, effAt: prevEff, mode }); }
+    else { const rf = rot.revoked_from; if (!rootOfKey.has(oldPk)) rootOfKey.set(oldPk, root); if (mode === "revoke") { assertC((seq > 1 || !seenS1.has(`${root}:k:${oldPk}`)) && (author === oldPk || recKeys.get(oldPk) === author), "bad revoke"); if (seq === 1) seenS1.add(`${root}:k:${oldPk}`); revokedFromKey.set(oldPk, revokedFromKey.has(oldPk) ? Math.min(revokedFromKey.get(oldPk), rf) : rf); } else { const did = rot.revoked_delegation_id, ru = isObj(rot.ext) && typeof rot.ext.revoked_delegation_uri === "string" ? rot.ext.revoked_delegation_uri : null, rb = isObj(rot.ext) ? (typeof rot.ext.revoked_delegation_blake3 === "string" ? rot.ext.revoked_delegation_blake3 : (typeof rot.ext.revocation_target_blake3 === "string" ? rot.ext.revocation_target_blake3 : null)) : null, s1k = `${root}:d:${did}:${ru ?? ""}:${rb ?? ""}`; assertC(seq > 1 || !seenS1.has(s1k), "dup revoke_delegation"); if (seq === 1) seenS1.add(s1k); if (ru !== null) assertC(rootOf(ru.slice(8, 60)) === root, "cross-root revoked_delegation_uri"); pendRd.push({ b3, root, author, cAt: rot.created_at, did, rf, ru, rb, prd: prevMode === "revoke_delegation" ? rot.prev_rotation_blake3 : null }); } meta.set(b3, { root, effAt: prevEff, mode }); }
     verifiedRotations.set(b3, { root, mode, seq });
   }
   const q = [...revokedFromKey.entries()];

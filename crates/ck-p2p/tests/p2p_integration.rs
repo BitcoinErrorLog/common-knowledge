@@ -3064,6 +3064,118 @@ fn cli_trust_anchors_signed_binding_and_unanchored_cache_upgrade() {
         );
         assert_eq!(ancestor_record.status.code(), Some(2));
         assert_eq!(fs::read_dir(&real_record).unwrap().count(), 1);
+
+        // P1-1: bundle-only anchor without --expect-torrent-sha256 must strip bittorrent_v2
+        // BEFORE transport selection (Auto skips BT worker; Bt fails closed pre-network).
+        let bt_probe_worker = tmp.join("should-not-run-worker.py");
+        let bt_probe_marker = tmp.join("worker-ran.flag");
+        fs::write(
+            &bt_probe_worker,
+            format!(
+                "import pathlib, sys\npathlib.Path({:?}).write_text('ran')\nsys.exit(9)\n",
+                bt_probe_marker.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let auto_no_tsha_store = tmp.join("auto-no-tsha-store");
+        let auto_no_tsha = Command::new(env!("CARGO_BIN_EXE_ck-p2p"))
+            .args([
+                "p2p",
+                "fetch",
+                desc_p.to_str().unwrap(),
+                "--expect-bundle",
+                bid,
+                "--torrent",
+                torrent_p.to_str().unwrap(),
+                "--store",
+                auto_no_tsha_store.to_str().unwrap(),
+                "--transport",
+                "auto",
+                "--peers",
+                "127.0.0.1:6881",
+                "--worker-script",
+                bt_probe_worker.to_str().unwrap(),
+                "--allow-private-mirror",
+            ])
+            .output()
+            .unwrap();
+        assert!(auto_no_tsha.status.success(), "{auto_no_tsha:?}");
+        assert!(
+            !bt_probe_marker.exists(),
+            "unanchored Auto must not invoke BT worker"
+        );
+        let auto_marker: TorrentBundleDescriptor = serde_json::from_slice(
+            &fs::read(verified_marker_path(&auto_no_tsha_store.join("bundles").join(bid)).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(auto_marker.transports.bittorrent_v2.is_none());
+
+        let bt_no_tsha_store = tmp.join("bt-no-tsha-store");
+        let bt_no_tsha = Command::new(env!("CARGO_BIN_EXE_ck-p2p"))
+            .args([
+                "p2p",
+                "fetch",
+                desc_p.to_str().unwrap(),
+                "--expect-bundle",
+                bid,
+                "--torrent",
+                torrent_p.to_str().unwrap(),
+                "--store",
+                bt_no_tsha_store.to_str().unwrap(),
+                "--transport",
+                "bt",
+                "--peers",
+                "127.0.0.1:6881",
+                "--worker-script",
+                bt_probe_worker.to_str().unwrap(),
+                "--allow-private-mirror",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !bt_no_tsha.status.success(),
+            "unanchored --transport bt must fail closed"
+        );
+        assert!(
+            !bt_probe_marker.exists(),
+            "unanchored Bt must fail pre-network before worker"
+        );
+
+        // P1-3: retained VerifiedDir FD resists ancestor-symlink swap TOCTOU and FIFO blocking.
+        let orig_root = tmp.join("dirfd-orig");
+        let moved_root = tmp.join("dirfd-moved");
+        let attacker_root = tmp.join("dirfd-attacker");
+        fs::create_dir(&orig_root).unwrap();
+        fs::create_dir(&attacker_root).unwrap();
+        let anchored_dir =
+            ck_dirfd::VerifiedDir::open_ancestors_nofollow(&orig_root, false).unwrap();
+        let sub_dir = anchored_dir
+            .ensure_subdir_nofollow(Path::new("sub"))
+            .unwrap();
+        fs::rename(&orig_root, &moved_root).unwrap();
+        std::os::unix::fs::symlink(&attacker_root, &orig_root).unwrap();
+        let part_c = ck_dirfd::cstr_single_component("payload.part").unwrap();
+        let final_c = ck_dirfd::cstr_single_component("payload.bin").unwrap();
+        {
+            use std::io::Write as _;
+            let mut pf = sub_dir.open_or_create_file_rw_nofollow(&part_c).unwrap();
+            pf.write_all(b"anchored-bytes").unwrap();
+            pf.sync_all().unwrap();
+        }
+        sub_dir.rename_at(&part_c, &sub_dir, &final_c).unwrap();
+        assert_eq!(
+            fs::read(moved_root.join("sub/payload.bin")).unwrap(),
+            b"anchored-bytes"
+        );
+        assert_eq!(fs::read_dir(&attacker_root).unwrap().count(), 0);
+
+        let fifo_path = moved_root.join("sub/trap.fifo");
+        let mkfifo_out = Command::new("mkfifo").arg(&fifo_path).output().unwrap();
+        assert!(mkfifo_out.status.success());
+        let fifo_c = ck_dirfd::cstr_single_component("trap.fifo").unwrap();
+        assert!(sub_dir.open_or_create_file_rw_nofollow(&fifo_c).is_err());
+        assert!(ck_core::validators::open_regular_nofollow(&fifo_path).is_err());
     }
     drop(server);
     let _ = fs::remove_dir_all(&tmp);
