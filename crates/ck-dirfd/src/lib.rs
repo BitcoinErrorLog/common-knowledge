@@ -156,6 +156,46 @@ mod unix_impl {
         Ok(())
     }
 
+    fn clear_nonblock(fd: libc::c_int) -> io::Result<()> {
+        // SAFETY: `fd` is a valid open descriptor owned by the caller.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (flags & libc::O_NONBLOCK) != 0 {
+            // SAFETY: clearing `O_NONBLOCK` on an open regular file descriptor is safe.
+            let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+            if rc < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_rel_segs(rel: &Path) -> io::Result<Vec<CString>> {
+        let raw = rel.as_os_str().as_bytes();
+        if raw.contains(&0) || raw.starts_with(b"/") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid relative directory path",
+            ));
+        }
+        let mut segs = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(s) => segs.push(cstr_from_os(s)?),
+                Component::RootDir | Component::ParentDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "non-normal component in relative path",
+                    ));
+                }
+            }
+        }
+        Ok(segs)
+    }
+
     fn walk_from(mut cur: OwnedFd, segs: &[CString], create_missing: bool) -> io::Result<OwnedFd> {
         for seg in segs {
             match open_dir_at(&cur, seg) {
@@ -263,7 +303,7 @@ mod unix_impl {
                 libc::openat(
                     self.fd.as_raw_fd(),
                     name.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
                 )
             };
             if fd < 0 {
@@ -273,7 +313,132 @@ mod unix_impl {
             let file = unsafe { File::from_raw_fd(fd) };
             let st = fstat_fd(file.as_raw_fd())?;
             check_regular_mode(st.st_mode)?;
+            clear_nonblock(file.as_raw_fd())?;
             Ok(file)
+        }
+
+        pub fn ensure_subdir_nofollow(&self, rel: &Path) -> io::Result<Self> {
+            let segs = parse_rel_segs(rel)?;
+            let dup = self.fd.try_clone()?;
+            let fd = walk_from(dup, &segs, true)?;
+            Ok(Self { fd })
+        }
+
+        pub fn open_subdir_nofollow(&self, rel: &Path) -> io::Result<Self> {
+            let segs = parse_rel_segs(rel)?;
+            let dup = self.fd.try_clone()?;
+            let fd = walk_from(dup, &segs, false)?;
+            Ok(Self { fd })
+        }
+
+        pub fn open_or_create_file_rw_nofollow(&self, name: &CStr) -> io::Result<File> {
+            validate_single_component_bytes(name.to_bytes())?;
+            // SAFETY: `self.fd` is open, `name` is a validated single segment, mode promoted to `c_uint`.
+            let fd = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fd` is a freshly opened valid descriptor owned exclusively by `file`.
+            let file = unsafe { File::from_raw_fd(fd) };
+            let st = fstat_fd(file.as_raw_fd())?;
+            check_regular_mode(st.st_mode)?;
+            clear_nonblock(file.as_raw_fd())?;
+            Ok(file)
+        }
+
+        pub fn create_new_file_write_nofollow(&self, name: &CStr) -> io::Result<File> {
+            validate_single_component_bytes(name.to_bytes())?;
+            // SAFETY: `self.fd` is open, `name` is a validated single segment, mode promoted to `c_uint`.
+            let fd = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fd` is a freshly opened valid descriptor owned exclusively by `file`.
+            let file = unsafe { File::from_raw_fd(fd) };
+            let st = fstat_fd(file.as_raw_fd())?;
+            check_regular_mode(st.st_mode)?;
+            clear_nonblock(file.as_raw_fd())?;
+            Ok(file)
+        }
+
+        pub fn rename_at(
+            &self,
+            from_name: &CStr,
+            target_dir: &Self,
+            to_name: &CStr,
+        ) -> io::Result<()> {
+            validate_single_component_bytes(from_name.to_bytes())?;
+            validate_single_component_bytes(to_name.to_bytes())?;
+            // SAFETY: both directory descriptors are open and both names are validated NUL-terminated single segments.
+            let rc = unsafe {
+                libc::renameat(
+                    self.fd.as_raw_fd(),
+                    from_name.as_ptr(),
+                    target_dir.fd.as_raw_fd(),
+                    to_name.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub fn unlink_file_at(&self, name: &CStr) -> io::Result<()> {
+            validate_single_component_bytes(name.to_bytes())?;
+            // SAFETY: `self.fd` is open and `name` is a validated NUL-terminated single segment.
+            let rc = unsafe { libc::unlinkat(self.fd.as_raw_fd(), name.as_ptr(), 0) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        pub fn is_dir_nofollow(&self, name: &CStr) -> io::Result<bool> {
+            validate_single_component_bytes(name.to_bytes())?;
+            let Some(st) = fstatat_nofollow(&self.fd, name)? else {
+                return Ok(false);
+            };
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => Ok(true),
+                libc::S_IFLNK => Err(io::Error::from_raw_os_error(libc::ELOOP)),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "target is not a directory",
+                )),
+            }
+        }
+
+        pub fn is_regular_nofollow(&self, name: &CStr) -> io::Result<bool> {
+            validate_single_component_bytes(name.to_bytes())?;
+            let Some(st) = fstatat_nofollow(&self.fd, name)? else {
+                return Ok(false);
+            };
+            check_regular_mode(st.st_mode)?;
+            Ok(true)
         }
 
         pub fn read_file_bounded_nofollow(
@@ -481,6 +646,35 @@ mod non_unix_impl {
         pub fn open_read_nofollow(&self, _name: &CStr) -> io::Result<File> {
             unsupported()
         }
+        pub fn ensure_subdir_nofollow(&self, _rel: &Path) -> io::Result<Self> {
+            unsupported()
+        }
+        pub fn open_subdir_nofollow(&self, _rel: &Path) -> io::Result<Self> {
+            unsupported()
+        }
+        pub fn open_or_create_file_rw_nofollow(&self, _name: &CStr) -> io::Result<File> {
+            unsupported()
+        }
+        pub fn create_new_file_write_nofollow(&self, _name: &CStr) -> io::Result<File> {
+            unsupported()
+        }
+        pub fn rename_at(
+            &self,
+            _from_name: &CStr,
+            _target_dir: &Self,
+            _to_name: &CStr,
+        ) -> io::Result<()> {
+            unsupported()
+        }
+        pub fn unlink_file_at(&self, _name: &CStr) -> io::Result<()> {
+            unsupported()
+        }
+        pub fn is_dir_nofollow(&self, _name: &CStr) -> io::Result<bool> {
+            unsupported()
+        }
+        pub fn is_regular_nofollow(&self, _name: &CStr) -> io::Result<bool> {
+            unsupported()
+        }
         pub fn read_file_bounded_nofollow(
             &self,
             _name: &CStr,
@@ -533,6 +727,15 @@ pub fn open_parent_and_name(
 pub fn open_read_nofollow(path: &Path) -> io::Result<File> {
     let (dir, name) = VerifiedDir::open_parent_and_name(path, false)?;
     dir.open_read_nofollow(&name)
+}
+pub fn open_regular_nofollow(path: &Path) -> io::Result<(File, u64)> {
+    let file = open_read_nofollow(path)?;
+    let len = file.metadata()?.len();
+    Ok((file, len))
+}
+pub fn cstr_single_component(name: &str) -> io::Result<CString> {
+    validate_single_component_bytes(name.as_bytes())?;
+    CString::new(name).map_err(|_| invalid_component_err())
 }
 pub fn is_policy_error(err: &io::Error) -> bool {
     if matches!(

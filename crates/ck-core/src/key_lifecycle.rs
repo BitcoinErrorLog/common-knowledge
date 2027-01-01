@@ -145,8 +145,10 @@ pub fn verify_key_rotation_record(rec: &JV, uri: Option<&str>, now: Option<u64>)
                     let pd = dp.params.get("delegation_id").map(String::as_str);
                     req!(dp.schema_version == SV_DEL && pd == Some(did), "rdel_uri");
                 }
-                if let Some(v) = nn(ext, "revoked_delegation_blake3") {
-                    req!(v.as_str().is_some_and(h64), "rdel_b3");
+                for key in ["revoked_delegation_blake3", "revocation_target_blake3"] {
+                    if let Some(v) = nn(ext, key) {
+                        req!(v.as_str().is_some_and(h64), "rdel_b3");
+                    }
                 }
             }
         }
@@ -285,6 +287,34 @@ impl KeyAuthorityGraph {
             return Ok(seq);
         }
         Ok(0)
+    }
+    pub fn check_key_active(&self, pk: &str, created_at: u64, record_b3: &str) -> R<u64> {
+        self.active(pk, created_at, record_b3)
+    }
+    pub fn check_publisher_delegation_not_revoked(
+        &self,
+        issuer_pk: &str,
+        delegation_id: &str,
+        delegation_b3: &str,
+        created_at: u64,
+        record_b3: &str,
+    ) -> R<()> {
+        let root = self.root_of(issuer_pk);
+        let key = (root.to_owned(), delegation_id.to_owned());
+        if let Some(revs) = self.rev_d.get(&key) {
+            let hit = revs
+                .iter()
+                .filter(|(_, _, b3)| b3.as_deref().is_none_or(|b| b == delegation_b3))
+                .map(|(rv, _, _)| *rv)
+                .min();
+            if let Some(rv) = hit {
+                req!(created_at < rv && self.anc.contains(record_b3), "del_rev");
+            }
+        }
+        if let Some(&cut) = self.root_cut.get(root) {
+            req!(created_at < cut && self.anc.contains(record_b3), "lin");
+        }
+        Ok(())
     }
     fn cdel(&self, d: &JV, rec: &JV, rt: &str, b3: &str, er: Option<&str>) -> R<AR> {
         req!(DEL_T.contains(&rt), "del_forb");
@@ -469,7 +499,7 @@ pub fn build_key_authority_graph(
                 let gs_e = |k| ext.and_then(|e| os(e, k)).map(str::to_owned);
                 let (ru_v, rb_v) = (
                     gs_e("revoked_delegation_uri"),
-                    gs_e("revoked_delegation_blake3"),
+                    gs_e("revoked_delegation_blake3").or_else(|| gs_e("revocation_target_blake3")),
                 );
                 let (rus, rbs) = (ru_v.as_deref().unwrap_or(""), rb_v.as_deref().unwrap_or(""));
                 req!(

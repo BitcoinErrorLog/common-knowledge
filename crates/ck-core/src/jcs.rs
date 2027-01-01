@@ -142,6 +142,96 @@ pub fn parse_strict_ijson(bytes: &[u8]) -> Result<JsonValue, JcsError> {
     Ok(val)
 }
 
+pub fn assert_ijson_safe_integers(value: &JsonValue) -> Result<(), JcsError> {
+    match value {
+        JsonValue::Int(n) if !(-MAX_SAFE_INT..=MAX_SAFE_INT).contains(n) => Err(JcsError(
+            "integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]".into(),
+        )),
+        JsonValue::Uint(n) if *n > MAX_SAFE_INT as u64 => Err(JcsError(
+            "integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]".into(),
+        )),
+        JsonValue::Float(f) if !f.is_finite() || f.abs() > MAX_SAFE_INT as f64 => Err(JcsError(
+            "number outside RFC 7493 safe range [-(2^53-1), 2^53-1]".into(),
+        )),
+        JsonValue::Array(items) => items.iter().try_for_each(assert_ijson_safe_integers),
+        JsonValue::Object(entries) => {
+            let mut seen = HashSet::new();
+            for (key, value) in entries {
+                if !seen.insert(key) {
+                    return Err(JcsError("duplicate JSON key in object".into()));
+                }
+                assert_ijson_safe_integers(value)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn reject_unsafe_integer_tokens(text: &str) -> Result<(), JcsError> {
+    let bytes = text.as_bytes();
+    let (mut i, mut in_string, mut escaped) = (0usize, false, false);
+    while i < bytes.len() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'-' || bytes[i].is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && !matches!(bytes[i], b',' | b']' | b'}' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+            }
+            let token = &text[start..i];
+            if token.contains(['.', 'e', 'E']) {
+                continue;
+            }
+            let digits = token.strip_prefix('-').unwrap_or(token);
+            if digits.len() > 16 {
+                return Err(JcsError(
+                    "integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]".into(),
+                ));
+            }
+            let value = token
+                .parse::<i64>()
+                .map_err(|e| JcsError(format!("invalid integer token: {e}")))?;
+            if !(-MAX_SAFE_INT..=MAX_SAFE_INT).contains(&value) {
+                return Err(JcsError(
+                    "integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]".into(),
+                ));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+pub fn parse_strict_ijson_safe(bytes: &[u8]) -> Result<JsonValue, JcsError> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err(JcsError("UTF-8 BOM forbidden in strict I-JSON".into()));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| JcsError(e.to_string()))?;
+    reject_unsafe_integer_tokens(text)?;
+    let value = parse_strict_ijson(bytes)?;
+    assert_ijson_safe_integers(&value)?;
+    Ok(value)
+}
+
 pub fn format_ecma262_f64(value: f64) -> Result<String, JcsError> {
     if !value.is_finite() {
         return Err(JcsError("non-finite float forbidden in JCS".into()));
@@ -238,6 +328,12 @@ fn write_jcs(value: &JsonValue, out: &mut String) -> Result<(), JcsError> {
             out.push(']');
         }
         JsonValue::Object(entries) => {
+            let mut seen = HashSet::new();
+            for (key, _) in entries {
+                if !seen.insert(key.as_str()) {
+                    return Err(JcsError("duplicate JSON key in object".into()));
+                }
+            }
             let mut sorted: Vec<(&(String, JsonValue), Vec<u16>)> = entries
                 .iter()
                 .map(|p| (p, p.0.encode_utf16().collect()))

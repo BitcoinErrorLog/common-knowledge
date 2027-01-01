@@ -4,7 +4,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -14,6 +13,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ck_core::paths::compute_bundle_merkle_blake3;
 use ck_dht::{CkDhtNode, DhtPrivacyConfig, LibtorrentDhtBridgeConfig};
 use serde::{Deserialize, Serialize};
 
@@ -21,10 +21,10 @@ use crate::bep52::{
     parse_and_verify_v2_torrent, verify_torrent_matches_descriptor, TorrentBundleDescriptor,
 };
 use crate::https_range::{
-    create_dir_0700, create_parent_dirs_safe, ensure_verified_marker, fetch_verified_bundle,
-    finalize_staging_to_target, is_public_unicast_ip, migrate_legacy_verified_marker,
-    parse_and_validate_url, preflight_desc, reject_symlink, safe_join, verified_marker_path,
-    verify_existing_bundle_dir, HttpMirrorClient, MirrorFetchConfig,
+    create_dir_0700, ensure_verified_marker_at, fetch_verified_bundle, finalize_staging_to_target,
+    is_public_unicast_ip, migrate_legacy_verified_marker, parse_and_validate_url, preflight_desc,
+    reject_symlink, safe_join, verified_marker_path, verify_existing_bundle_dir, HttpMirrorClient,
+    MirrorFetchConfig,
 };
 use crate::{
     ok_e, some_e, P2pError, P2pError::Bep52 as B, P2pError::Integrity as I, P2pError::Policy as P,
@@ -97,30 +97,35 @@ pub struct SeededBundleEntry {
 
 impl SeedingRegistry {
     pub fn load(path: &Path) -> Result<Self, P2pError> {
-        if fs::symlink_metadata(path).is_err() {
+        const MAX_REGISTRY_BYTES: u64 = 1_048_576;
+        let (dir, name) = match ck_dirfd::VerifiedDir::open_parent_and_name(path, false) {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(P(e.to_string())),
+        };
+        let Some(raw) = dir
+            .read_file_bounded_nofollow_optional(&name, MAX_REGISTRY_BYTES)
+            .map_err(|e| P(e.to_string()))?
+        else {
             return Ok(Self::default());
-        }
-        let (mut f, _) = ck_core::validators::open_regular_nofollow(path).map_err(|e| P(e.0))?;
-        let mut raw = String::new();
-        std::io::Read::read_to_string(&mut f, &mut raw)?;
-        serde_json::from_str(&raw).map_err(|e| P(e.to_string()))
+        };
+        ck_core::jcs::parse_strict_ijson_safe(&raw).map_err(|e| P(e.0))?;
+        serde_json::from_slice(&raw).map_err(|e| P(e.to_string()))
     }
     pub fn save(&self, path: &Path) -> Result<(), P2pError> {
-        reject_symlink(path)?;
-        if let Some(p) = path.parent() {
-            create_dir_0700(p)?;
+        let (dir, name) = ck_dirfd::VerifiedDir::open_parent_and_name(path, true)
+            .map_err(|e| P(e.to_string()))?;
+        let payload = serde_json::to_vec_pretty(self).map_err(|e| P(e.to_string()))?;
+        for _ in 0..4 {
+            let tmp = ck_dirfd::append_cstr_suffix(&name, &format!(".{}.tmp", rand_hex16()?))
+                .map_err(|e| P(e.to_string()))?;
+            match dir.atomic_write_synced(&name, &tmp, &payload) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
         }
-        let tmp = path.with_extension(format!("json.{}.tmp", rand_hex16()?));
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
-        std::io::Write::write_all(
-            &mut f,
-            serde_json::to_string_pretty(self).unwrap().as_bytes(),
-        )?;
-        f.sync_all()?;
-        Ok(fs::rename(&tmp, path)?)
+        Err(P("registry temporary name retries exhausted".into()))
     }
     pub fn add_bundle(
         &mut self,
@@ -134,13 +139,20 @@ impl SeedingRegistry {
         let bt = some_e(bto, SU, "CK_SEEDING_UNAVAILABLE")?;
         let ok = node.allow_seeding && (ack || self.acknowledged_ip_exposure) && port > 0;
         ok_e(ok, P, "seeding policy/ack/port failed")?;
-        self.acknowledged_ip_exposure = true;
         let e = SeededBundleEntry {
             bundle_merkle_blake3: b.bundle_merkle_blake3.clone(),
             btih_v2: bt.btih_v2.clone(),
             verified_dir: vdir.to_string_lossy().into_owned(),
             bt_listen_port: port,
         };
+        let revalidated = revalidate_seeded_bundle(&b.bundle_merkle_blake3, &e)?;
+        ok_e(
+            revalidated.bundle_merkle_blake3 == b.bundle_merkle_blake3
+                && revalidated.files == b.files,
+            I,
+            "seed descriptor differs from verified marker",
+        )?;
+        self.acknowledged_ip_exposure = true;
         let k = e.bundle_merkle_blake3.clone();
         self.bundles.insert(k, e.clone());
         Ok(e)
@@ -491,17 +503,39 @@ fn fetch_verified_bundle_bt(
         "missing bittorrent_v2",
     )?;
     preflight_desc(desc, Some(raw_torrent), mirror_cfg, false)?;
-    reject_symlink(store_root)?;
+    let store_dir = ck_dirfd::VerifiedDir::open_ancestors_nofollow(store_root, true)
+        .map_err(|e| I(e.to_string()))?;
+    let sroot_dir = store_dir
+        .ensure_subdir_nofollow(Path::new(".staging"))
+        .map_err(|e| I(e.to_string()))?;
+    let broot_dir = store_dir
+        .ensure_subdir_nofollow(Path::new("bundles"))
+        .map_err(|e| I(e.to_string()))?;
     let (sroot, broot) = (store_root.join(".staging"), store_root.join("bundles"));
-    create_dir_0700(&sroot)?;
-    create_dir_0700(&broot)?;
     let bid = &desc.bundle_merkle_blake3;
+    let bid_c = ck_dirfd::cstr_single_component(bid).map_err(|e| I(e.to_string()))?;
     let target = broot.join(bid);
-    reject_symlink(&target)?;
-    if target.exists() {
-        let _ = migrate_legacy_verified_marker(&target, bid, Some(&bt.btih_v2))?;
+    if broot_dir
+        .is_dir_nofollow(&bid_c)
+        .map_err(|e| I(e.to_string()))?
+    {
+        if mirror_cfg.write_verified_marker {
+            let _ = migrate_legacy_verified_marker(
+                &target,
+                bid,
+                Some(&bt.btih_v2),
+                mirror_cfg.persist_bittorrent_v2_marker,
+            )?;
+        }
         verify_existing_bundle_dir(&target, &desc.files)?;
-        ensure_verified_marker(&target, desc)?;
+        if mirror_cfg.write_verified_marker {
+            ensure_verified_marker_at(
+                &broot_dir,
+                bid,
+                desc,
+                mirror_cfg.persist_bittorrent_v2_marker,
+            )?;
+        }
         return Ok(target);
     }
 
@@ -532,12 +566,15 @@ fn fetch_verified_bundle_bt(
     let iso = build_libtorrent_config(desc, &peers, &bt_opts.seeding_policy, &eff_node)?;
 
     let tag = rand_hex16()?;
-    let (work, staging) = (
-        sroot.join(format!("{bid}-bt-{tag}")),
-        sroot.join(format!("{bid}-st-{tag}")),
-    );
-    create_dir_0700(&work)?;
-    create_dir_0700(&staging)?;
+    let (work_name, staging_name) = (format!("{bid}-bt-{tag}"), format!("{bid}-st-{tag}"));
+    let staging_c = ck_dirfd::cstr_single_component(&staging_name).map_err(|e| I(e.to_string()))?;
+    let (work, staging) = (sroot.join(&work_name), sroot.join(&staging_name));
+    let work_dir = sroot_dir
+        .ensure_subdir_nofollow(Path::new(&work_name))
+        .map_err(|e| I(e.to_string()))?;
+    let staging_dir = sroot_dir
+        .ensure_subdir_nofollow(Path::new(&staging_name))
+        .map_err(|e| I(e.to_string()))?;
     let _work_guard = TempDirGuard(work.clone(), true);
     let mut stage_guard = TempDirGuard(staging.clone(), true);
 
@@ -546,9 +583,27 @@ fn fetch_verified_bundle_bt(
         work.join("cfg.json"),
         work.join("dl"),
     );
-    create_dir_0700(&dl_dir)?;
-    fs::write(&t_path, raw_torrent)?;
-    fs::write(&c_path, serde_json::to_string(&iso).unwrap())?;
+    work_dir
+        .ensure_subdir_nofollow(Path::new("dl"))
+        .map_err(|e| I(e.to_string()))?;
+    let (t_name, t_tmp) = (
+        ck_dirfd::cstr_single_component("b.torrent").map_err(|e| I(e.to_string()))?,
+        ck_dirfd::cstr_single_component("b.torrent.tmp").map_err(|e| I(e.to_string()))?,
+    );
+    let (c_name, c_tmp) = (
+        ck_dirfd::cstr_single_component("cfg.json").map_err(|e| I(e.to_string()))?,
+        ck_dirfd::cstr_single_component("cfg.json.tmp").map_err(|e| I(e.to_string()))?,
+    );
+    work_dir
+        .atomic_write_synced(&t_name, &t_tmp, raw_torrent)
+        .map_err(|e| I(e.to_string()))?;
+    work_dir
+        .atomic_write_synced(
+            &c_name,
+            &c_tmp,
+            serde_json::to_string(&iso).unwrap().as_bytes(),
+        )
+        .map_err(|e| I(e.to_string()))?;
 
     let worker = bt_opts
         .worker_script
@@ -586,22 +641,35 @@ fn fetch_verified_bundle_bt(
     };
     reject_symlink(&payload_root)?;
     for f in &desc.files {
-        let (src, dst) = (
-            safe_join(&payload_root, &f.relative_path)?,
-            safe_join(&staging, &f.relative_path)?,
-        );
-        if let Some(par) = dst.parent() {
-            create_parent_dirs_safe(&staging, par)?;
-        }
+        let src = safe_join(&payload_root, &f.relative_path)?;
+        let rel_p = Path::new(&f.relative_path);
+        let parent_rel = rel_p.parent().unwrap_or_else(|| Path::new(""));
+        let leaf = some_e(
+            rel_p.file_name().and_then(|s| s.to_str()),
+            I,
+            "missing filename",
+        )?;
+        let leaf_c = ck_dirfd::cstr_single_component(leaf).map_err(|e| I(e.to_string()))?;
+        let file_dir = staging_dir
+            .ensure_subdir_nofollow(parent_rel)
+            .map_err(|e| I(e.to_string()))?;
         let (mut sf, _) = ck_core::validators::open_regular_nofollow(&src).map_err(|e| I(e.0))?;
-        let mut df = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&dst)?;
+        let mut df = file_dir
+            .create_new_file_write_nofollow(&leaf_c)
+            .map_err(|e| I(e.to_string()))?;
         std::io::copy(&mut sf, &mut df)?;
         df.sync_all()?;
     }
-    finalize_staging_to_target(&staging, &target, desc)?;
+    finalize_staging_to_target(
+        &sroot_dir,
+        &staging_dir,
+        &staging_c,
+        &broot_dir,
+        &bid_c,
+        &staging,
+        desc,
+        mirror_cfg,
+    )?;
     stage_guard.1 = false;
     Ok(target)
 }
@@ -624,31 +692,53 @@ fn revalidate_seeded_bundle(
     let dir_ok =
         fs::symlink_metadata(vdir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
     ok_e(dir_ok, I, "verified_dir missing or symlink")?;
-    let _ = migrate_legacy_verified_marker(vdir, bid, Some(&entry.btih_v2))?;
+    let _ = migrate_legacy_verified_marker(vdir, bid, Some(&entry.btih_v2), true)?;
     let vpath = verified_marker_path(vdir)?;
-    let (vf, vlen) = ck_core::validators::open_regular_nofollow(&vpath).map_err(|e| I(e.0))?;
     const MAX_MARKER_BYTES: u64 = 4 * 1024 * 1024;
-    ok_e(vlen <= MAX_MARKER_BYTES, I, "verified marker > 4 MiB")?;
-    let mut vraw = Vec::new();
-    vf.take(MAX_MARKER_BYTES + 1).read_to_end(&mut vraw)?;
-    ok_e(
-        u64::try_from(vraw.len()).unwrap_or(u64::MAX) == vlen,
-        I,
-        "verified marker read mismatch",
-    )?;
+    let (dir, name) =
+        ck_dirfd::VerifiedDir::open_parent_and_name(&vpath, false).map_err(|e| I(e.to_string()))?;
+    let vraw = dir
+        .read_file_bounded_nofollow(&name, MAX_MARKER_BYTES)
+        .map_err(|e| I(e.to_string()))?;
+    ck_core::jcs::parse_strict_ijson_safe(&vraw).map_err(|e| I(e.0))?;
     let desc: TorrentBundleDescriptor =
         serde_json::from_slice(&vraw).map_err(|e| I(format!("verified.json invalid: {e}")))?;
-    ok_e(
-        desc.bundle_merkle_blake3 == bid,
-        I,
-        "verified.json bundle_merkle_blake3 mismatch",
-    )?;
     let bt_match = desc
         .transports
         .bittorrent_v2
         .as_ref()
         .is_some_and(|b| b.btih_v2 == entry.btih_v2);
-    ok_e(bt_match, I, "verified.json btih_v2 mismatch")?;
+    let total = desc
+        .files
+        .iter()
+        .try_fold(0u64, |sum, f| sum.checked_add(f.byte_length));
+    ok_e(
+        desc.schema == "common-knowledge.torrent-bundle.v1"
+            && !desc.files.is_empty()
+            && desc.file_count == desc.files.len()
+            && desc.bundle_merkle_blake3 == bid
+            && total == Some(desc.total_bytes)
+            && bt_match,
+        I,
+        "verified.json descriptor mismatch",
+    )?;
+    let refs: Vec<_> = desc
+        .files
+        .iter()
+        .map(|f| {
+            (
+                f.relative_path.as_str(),
+                f.byte_length,
+                f.sha256.as_str(),
+                f.blake3.as_str(),
+            )
+        })
+        .collect();
+    ok_e(
+        compute_bundle_merkle_blake3(&refs).map_err(|e| I(e.0))? == bid,
+        I,
+        "verified.json merkle mismatch",
+    )?;
     verify_existing_bundle_dir(vdir, &desc.files)?;
     Ok(desc)
 }
@@ -759,11 +849,13 @@ pub fn run_seeding_loop(
                 continue;
             };
             let tpath = tdir.join(format!("{bid}.torrent"));
-            let Ok((mut tf, _)) = ck_core::validators::open_regular_nofollow(&tpath) else {
+            let Ok(traw) = crate::anchor::read_regular_nofollow_bounded(
+                &tpath,
+                crate::anchor::MAX_TORRENT_BYTES,
+                "seed torrent",
+            ) else {
                 continue;
             };
-            let mut traw = Vec::new();
-            tf.read_to_end(&mut traw)?;
             let bt = desc.transports.bittorrent_v2.as_ref();
             let parsed = parse_and_verify_v2_torrent(
                 &traw,

@@ -211,7 +211,7 @@ export const FAQ_ITEMS: FaqItem[] = [
     question: "How do I run Common Knowledge models locally offline?",
     paragraphs: [
       "Clone the repository and start offline with `PYTHONPATH=python python3 -m ck_core.cli verify proofs/exp2-qwen3-coding-loop/release_record.json` and `PYTHONPATH=python python3 -m ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --ctx 4096` to verify signatures and check memory and disk headroom before downloading weights.",
-      "Once you have a verified publisher release and real peer or HTTPS web mirror locators, fetch the bundle with `ck-p2p p2p fetch <descriptor.json> --store ./models`. Merge LoRA adapters on CPU with `ck merge` if needed, and with llama.cpp installed and the verified GGUF weights on disk, run `ck serve --model qwen3-4b-q4_0.gguf --ctx 4096` to start a loopback endpoint for local clients such as OpenCode completely offline.",
+      "Once you have a verified publisher release and real peer or HTTPS web mirror locators, fetch the bundle with `ck-p2p p2p fetch <descriptor.json> --release <release_record.json> --authorized-publisher <publisher_pubkey> --store ./models`, or pin its digest with `--expect-bundle <bundle_merkle_blake3>` instead of `--release` and `--authorized-publisher`. Merge LoRA adapters on CPU with `ck merge` if needed, and with llama.cpp installed and the verified GGUF weights on disk, run `ck serve --model qwen3-4b-q4_0.gguf --ctx 4096` to start a loopback endpoint for local clients such as OpenCode completely offline.",
     ],
     tags: ["ck fit", "ck-p2p", "ck serve", "ggml-org/llama.cpp", "Loopback Offline"],
   },

@@ -13,6 +13,7 @@ description = "Common Knowledge v1 Ring 1 core protocol registry, OL9 SPDX valid
 [dependencies]
 base64 = "=0.22.1"
 blake3 = "=1.5.5"
+ck-dirfd = { path = "../ck-dirfd" }
 ed25519-dalek = { version = "=2.1.1", default-features = false, features = ["std"] }
 hex = "=0.4.3"
 ryu = "=1.0.18"

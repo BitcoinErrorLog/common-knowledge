@@ -12,7 +12,9 @@ use base64::Engine as _;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-use crate::jcs::{canonicalize_jcs, JsonValue};
+use crate::jcs::{
+    assert_ijson_safe_integers, canonicalize_jcs, parse_strict_ijson_safe, JsonValue,
+};
 use crate::paths::{day_bucket, is_valid_timestamp_id, parse_canonical_storage_path, step_bucket};
 use crate::{
     DELEGATION_SIG_DOMAIN, METADATA_TORRENT_SIG_DOMAIN, MIRROR_CHALLENGE_SIG_DOMAIN,
@@ -233,6 +235,7 @@ pub fn verify_public_record_signature(
     fetched_uri: Option<&str>,
     now: Option<u64>,
 ) -> Result<String, CryptoError> {
+    assert_ijson_safe_integers(rec).map_err(|e| cerr(e.0))?;
     let sig = req_val(rec, "signature")?;
     let sig_entries = sig
         .as_object()
@@ -338,6 +341,15 @@ pub fn verify_fetched_public_record(
     verify_public_record_signature(record, Some(fetched_uri), now_unix_us)
 }
 
+pub fn verify_fetched_public_record_bytes(
+    raw: &[u8],
+    fetched_uri: &str,
+    now_unix_us: Option<u64>,
+) -> Result<String, CryptoError> {
+    let record = parse_strict_ijson_safe(raw).map_err(|e| cerr(e.0))?;
+    verify_fetched_public_record(&record, fetched_uri, now_unix_us)
+}
+
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -386,6 +398,8 @@ pub fn verify_publisher_delegation(
     record: &JsonValue,
     required_role: &str,
 ) -> Result<(), CryptoError> {
+    assert_ijson_safe_integers(del).map_err(|e| cerr(e.0))?;
+    assert_ijson_safe_integers(record).map_err(|e| cerr(e.0))?;
     let entries = del
         .as_object()
         .ok_or_else(|| cerr("delegation must be object"))?;
@@ -704,6 +718,7 @@ pub fn verify_metadata_torrent_descriptor(
     desc: &JsonValue,
     authorized: &HashSet<&str>,
 ) -> Result<(), CryptoError> {
+    assert_ijson_safe_integers(desc).map_err(|e| cerr(e.0))?;
     let pub_key = req_str(desc, "publisher_pubkey")?;
     ensure(authorized.contains(pub_key), "unauthorized MTD publisher")?;
     let recs = desc
@@ -735,6 +750,7 @@ pub fn verify_metadata_torrent_descriptor(
 }
 
 pub fn verify_mirror_challenge_proof(rec: &JsonValue) -> Result<(), CryptoError> {
+    assert_ijson_safe_integers(rec).map_err(|e| cerr(e.0))?;
     let sv_ok = req_str(rec, "schema_version")? == "common-knowledge.contribution.v1";
     ensure(
         sv_ok && req_str(rec, "kind")? == "mirror_receipt",

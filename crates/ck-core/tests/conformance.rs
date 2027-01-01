@@ -1115,3 +1115,52 @@ fn c2_experiment_binding_author_enforcement_and_unified_file_validators() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn rfc7493_safe_integer_boundaries_cover_raw_and_programmatic_records() {
+    for raw in [
+        br#"{"n":9007199254740991}"#.as_slice(),
+        br#"{"n":-9007199254740991}"#.as_slice(),
+    ] {
+        assert!(parse_strict_ijson_safe(raw).is_ok());
+    }
+    for raw in [
+        br#"{"n":9007199254740992}"#.as_slice(),
+        br#"{"n":9007199254740993}"#.as_slice(),
+        br#"{"n":-9007199254740992}"#.as_slice(),
+        br#"{"n":1e20}"#.as_slice(),
+        br#"{"n":9007199254740992.0}"#.as_slice(),
+        br#"{"n":9007199254740993e0}"#.as_slice(),
+        br#"{"ext":{"n":999999999999999999999999999999}}"#.as_slice(),
+    ] {
+        assert!(parse_strict_ijson_safe(raw).is_err());
+        assert!(parse_strict_ijson(raw).is_ok());
+    }
+    assert!(parse_strict_ijson_safe(br#"{"s":"9007199254740993"}"#).is_ok());
+
+    let b = golden();
+    let project = &ga(&b, "public_records")[0];
+    let unsafe_record = wf(
+        project,
+        "ext",
+        JsonValue::Object(vec![("n".into(), JsonValue::Uint(MAX_SAFE_INT as u64 + 1))]),
+    );
+    assert!(verify_public_record_signature(&unsafe_record, None, None).is_err());
+    assert!(verify_fetched_public_record(&unsafe_record, &ruri(project), None).is_err());
+    let mut raw = canonicalize_jcs(project).unwrap();
+    raw.pop();
+    raw.extend_from_slice(br#", "ext":{"n":9007199254740993}}"#);
+    assert!(verify_fetched_public_record_bytes(&raw, &ruri(project), None).is_err());
+    let unsafe_float = wf(
+        project,
+        "ext",
+        JsonValue::Object(vec![("n".into(), JsonValue::Float(1e20))]),
+    );
+    assert!(verify_public_record_signature(&unsafe_float, None, None).is_err());
+    let duplicate = JsonValue::Object(vec![
+        ("n".into(), JsonValue::Uint(1)),
+        ("n".into(), JsonValue::Uint(2)),
+    ]);
+    assert!(canonicalize_jcs(&duplicate).is_err());
+    assert!(assert_ijson_safe_integers(&duplicate).is_err());
+}

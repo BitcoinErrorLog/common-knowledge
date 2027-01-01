@@ -15,7 +15,7 @@ from ck_core.crypto import (
     CryptoContractError, b64url_encode_nopad, decode_canonical_ed25519_sig,
     ed25519_pubkey_from_seed, ed25519_sign, ed25519_verify_strict, z32_decode, z32_encode,
 )
-from ck_core.jcs import JsonContractError, canonicalize_jcs, loads_strict_ijson
+from ck_core.jcs import JsonContractError, assert_ijson_safe_integers, canonicalize_jcs, loads_strict_ijson
 from ck_core.spdx import SpdxError, evaluate_spdx_no_denied_leaves
 from ck_runtime import scrub as _canonical_scrub
 
@@ -640,6 +640,10 @@ def sign_sandbox_receipt(unsigned_body: Mapping[str, Any], verifier_seed_hex: st
     pkeys = set(payload.keys()) | {"sig"}
     if not (_RECEIPT_KEYS <= pkeys <= (_RECEIPT_KEYS | _OPTIONAL_RECEIPT_KEYS)):
         raise SandboxSecurityError(f"receipt missing/extra keys: {sorted(pkeys ^ _RECEIPT_KEYS)}")
+    try:
+        assert_ijson_safe_integers(payload)
+    except JsonContractError as exc:
+        raise SandboxSecurityError(str(exc)) from exc
     sig = b64url_encode_nopad(ed25519_sign(seed, SANDBOX_RECEIPT_SIG_DOMAIN + canonicalize_jcs(payload)))
     return SandboxExecutionReceipt(**{**payload, "sig": sig, "errors": tuple(payload.get("errors", ()))})
 
@@ -671,6 +675,10 @@ def verify_sandbox_receipt(receipt: SandboxExecutionReceipt | Mapping[str, Any],
     if not trusted_verifier_pubkeys:
         raise SandboxSecurityError("trusted_verifier_pubkeys must be non-empty")
     rec = receipt.to_dict() if isinstance(receipt, SandboxExecutionReceipt) else dict(receipt)
+    try:
+        assert_ijson_safe_integers(rec)
+    except JsonContractError as exc:
+        raise SandboxSecurityError(str(exc)) from exc
     rkeys = set(rec.keys())
     if not (_RECEIPT_KEYS <= rkeys <= (_RECEIPT_KEYS | _OPTIONAL_RECEIPT_KEYS)):
         raise SandboxSecurityError("sandbox receipt failed closed-world schema key check")

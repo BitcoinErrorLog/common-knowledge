@@ -170,6 +170,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "blake3",
+ "ck-dirfd",
  "ck-fsm",
  "ed25519-dalek",
  "hex",
@@ -243,6 +244,7 @@ dependencies = [
  "blake3",
  "ck-core",
  "ck-dht",
+ "ck-dirfd",
  "ed25519-dalek",
  "getrandom",
  "hex",

@@ -7,8 +7,8 @@ from typing import Any
 import blake3, pytest
 from ck_core.constants import THIRD_PARTY_CODE_SPDX
 from ck_core.contract_gen import build_schema_registry, make_ecma_validator
-from ck_core.crypto import CryptoContractError, RECORD_SIG_DOMAIN, decode_canonical_ed25519_sig, ed25519_verify_strict, record_canonical_blake3, verify_fetched_public_record, verify_publisher_authorization, z32_decode
-from ck_core.jcs import canonicalize_jcs
+from ck_core.crypto import CryptoContractError, RECORD_SIG_DOMAIN, decode_canonical_ed25519_sig, ed25519_verify_strict, record_canonical_blake3, verify_fetched_public_record, verify_public_record_signature, verify_publisher_authorization, verify_publisher_delegation, verify_metadata_torrent_descriptor, verify_mirror_challenge_proof, z32_decode
+from ck_core.jcs import JsonContractError, canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import PathContractError, day_bucket, parse_canonical_storage_path, step_bucket, validate_relative_path
 from ck_core.spdx import SpdxError, canonicalize_pep503, evaluate_spdx, evaluate_spdx_no_denied_leaves, resolve_python_dist_spdx
 from ck_core.validators import ArtifactValidationError, MAX_SOURCE_FILE_BYTES, validate_gguf_bytes, validate_jinja_template_bytes, validate_safetensors_bytes, validate_tok16_bytes
@@ -187,3 +187,33 @@ def test_third_party_spdx_16_and_simulated_numpy_2_6_pep639(tmp_path: Path, monk
     rs_prefs = set(_re.findall(r'"([^"]+)"', rs_pref_m.group(1)))
     assert rs_exact == (set(BANNED_PACKAGE_EXACT) | set(_CDX_RING3_EXACT_SEGMENTS))
     assert rs_prefs == (set(BANNED_PACKAGE_PREFIXES) | set(_CDX_RING3_PREFIXES))
+
+
+def test_rfc7493_safe_integer_boundaries_and_eval_artifact_compatibility() -> None:
+    for raw, expected in (('{"n":9007199254740991}', 9_007_199_254_740_991), ('{"n":-9007199254740991}', -9_007_199_254_740_991)):
+        assert loads_strict_ijson(raw, reject_unsafe_ints=True)["n"] == expected
+    for raw in ('{"n":9007199254740992}', '{"n":9007199254740993}', '{"n":-9007199254740992}', '{"n":1e20}', '{"n":9007199254740992.0}', '{"n":9007199254740993e0}', '{"ext":{"n":999999999999999999999999999999}}'):
+        assert isinstance(loads_strict_ijson(raw)["n" if "ext" not in raw else "ext"], (int, float, dict))
+        with pytest.raises(JsonContractError, match="safe range"):
+            loads_strict_ijson(raw, reject_unsafe_ints=True)
+
+    proof_raw = (REPO_ROOT / "proofs" / "exp2-qwen3-coding-loop" / "exp2_ol10_gate_report.json").read_bytes()
+    assert loads_strict_ijson(proof_raw)["pool_b"]["mcnemar"]["p_value_denominator"] == 1 << 54
+    with pytest.raises(JsonContractError, match="safe range"):
+        loads_strict_ijson(proof_raw, reject_unsafe_ints=True)
+
+    project = _load_pack()["positive_records"][0]["record"]
+    for bad_val in (9_007_199_254_740_993, 1e20):
+        unsafe = json.loads(json.dumps(project)); unsafe["ext"] = {"n": bad_val}
+        with pytest.raises(CryptoContractError, match="safe range"):
+            verify_public_record_signature(unsafe)
+
+    with pytest.raises(CryptoContractError, match="safe range"):
+        verify_publisher_delegation({"not_before": 1e20}, "", project, "release")
+    with pytest.raises(CryptoContractError, match="safe range"):
+        verify_metadata_torrent_descriptor({"created_at": 1e20}, set())
+    with pytest.raises(CryptoContractError, match="safe range"):
+        verify_mirror_challenge_proof({"created_at": 1e20})
+    from ck_diloco.records import verify_dataset_revision_record
+    with pytest.raises(CryptoContractError, match="safe range"):
+        verify_dataset_revision_record({"created_at": 1e20}, parent_dataset={}, new_dataset={})

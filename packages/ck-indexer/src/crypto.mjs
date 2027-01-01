@@ -2,7 +2,7 @@
 // Strict RFC 7493 I-JSON, RFC 8785 JCS, z32/Crockford codecs, strict RFC 8032 Ed25519,
 // canonical routing, dataset ID/URN & bundle Merkle, mirror challenge, and publisher authorization.
 
-import { createPublicKey, verify as cryptoVerify } from "node:crypto";
+import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
 import { blake3, blake3Hex } from "./blake3.mjs";
 
 const ENC = new TextEncoder();
@@ -10,6 +10,7 @@ export const PUB_NAMESPACE = "/pub/common-knowledge/v1/";
 export const RECORD_SIG_DOMAIN = ENC.encode("common-knowledge-record-v1\0");
 export const DELEGATION_SIG_DOMAIN = ENC.encode("common-knowledge-delegation-v1\0");
 export const MIRROR_CHALLENGE_SIG_DOMAIN = ENC.encode("common-knowledge-mirror-challenge-v1\0");
+export const METADATA_TORRENT_SIG_DOMAIN = ENC.encode("common-knowledge-metadata-torrent-v1\0");
 export const DATASET_ID_DOMAIN = ENC.encode("common-knowledge-dataset-id-v1\0");
 export const KEY_ROTATION_NEW_KEY_DOMAIN = ENC.encode("common-knowledge-key-rotation-new-key-v1.1\0");
 export const KEY_DELEGATION_COUNTERSIG_DOMAIN = ENC.encode("common-knowledge-key-delegation-v1.1\0");
@@ -69,6 +70,32 @@ export class CryptoError extends Error {
 const assertC = (ok, msg) => { if (!ok) throw new CryptoError(msg); };
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const hasExactKeys = (obj, req) => isObj(obj) && Object.keys(obj).length === req.length && req.every((k) => Object.hasOwn(obj, k));
+
+const FLOAT_SYNTAX_KEYS = new WeakMap(), FLOAT_SYNTAX_INDICES = new WeakMap();
+const PROTOCOL_INT_KEYS = new Set("allowance_end_after_pause_sec allowance_end_deadline_unix_ms allowance_expires_at auto_fork_quorum_score base_step bep52_piece_length block_byte_length block_index byte_length byte_offset bytes_verified checkpoint_cadence_sec checkpoint_cadence_steps checkpoint_seq chunk_index context_length created_at effective_at expires_at file_count global_batch_tokens global_step global_tokens_consumed grace_window_sec healthy_since_unix_ms inner_steps_completed inner_steps_h issued_at length lifetime_sats_cap local_checkpoint_seq local_step logical_worker_slots max_executions_per_period max_manifest_staleness_sec max_per_payment_sats max_position_embeddings max_total_sats_per_period max_upload_kbps max_verifier_hops microbatches_assigned min_independent_mirrors_k min_mirrors_k_floor min_wot_attestations_m min_wot_attestations_m_floor nonce_write_counter nonzero_elements not_before observed_mirror_count observed_peer_count offset outer_round parameter_count parent_global_step pause_started_unix_ms permutation_seed piece_length quarantined_conflict_count record_count resumed_steps revoked_from seed_base seq sequence_length shard_index slot_index state_seq target_step task_count tensor_count token_count token_offset tokens_consumed tokens_processed total_bytes total_bytes_hosted total_shards total_steps total_tokens updated_at verified_at vocab_size warning_deadline_unix_ms worker_slot".split(" "));
+export const hasFloatSyntaxKey = (obj, key) => FLOAT_SYNTAX_KEYS.get(obj)?.has(key) ?? false;
+export const hasFloatSyntaxIndex = (arr, idx) => FLOAT_SYNTAX_INDICES.get(arr)?.has(idx) ?? false;
+function assertNoLoneSurrogates(str) {
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      assertC(i + 1 < str.length && str.charCodeAt(i + 1) >= 0xdc00 && str.charCodeAt(i + 1) <= 0xdfff, "unpaired high surrogate");
+      i++;
+    } else assertC(c < 0xdc00 || c > 0xdfff, "unpaired low surrogate");
+  }
+}
+function assertIjsonSafeIntegers(value) {
+  if (typeof value === "string") assertNoLoneSurrogates(value);
+  if (typeof value === "bigint" || (typeof value === "number" && (!Number.isFinite(value) || Math.abs(value) > 9007199254740991))) {
+    throw new CryptoError("integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]");
+  }
+  if (Array.isArray(value)) for (const item of value) assertIjsonSafeIntegers(item);
+  else if (isObj(value)) for (const [key, item] of Object.entries(value)) { assertNoLoneSurrogates(key); assertIjsonSafeIntegers(item); }
+}
+function isStrictSafeIntField(obj, key) {
+  const v = obj[key];
+  return typeof v === "number" && Number.isSafeInteger(v) && !Object.is(v, -0) && !hasFloatSyntaxKey(obj, key);
+}
 
 export function resolveNowUnixUs(nowUnixUs) {
   if (nowUnixUs === undefined || nowUnixUs === null) return Date.now() * 1000;
@@ -217,7 +244,8 @@ export function parseCanonicalStoragePath(path) {
   throw new CryptoError(`unrecognized canonical storage path '${path}'`);
 }
 
-export function parseStrictIJson(raw) {
+export function parseStrictIJson(raw, opts = undefined) {
+  const rejectUnsafeInts = opts?.rejectUnsafeInts ?? true;
   let text;
   if (typeof raw === "string") {
     assertC(raw.charCodeAt(0) !== 0xfeff, "UTF-8 BOM forbidden");
@@ -228,6 +256,7 @@ export function parseStrictIJson(raw) {
     text = new TextDecoder("utf-8", { fatal: true }).decode(b);
   }
   let i = 0; const n = text.length;
+  let lastNumWasFloatSyntax = false;
   const skipWs = () => { while (i < n && " \t\n\r".includes(text[i])) i++; };
   const escMap = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
 
@@ -271,20 +300,32 @@ export function parseStrictIJson(raw) {
 
   function parseNumber() {
     const start = i;
+    let isFloat = false;
     if (text[i] === "-") i++;
     if (text[i] === "0") i++;
     else { assertC(text[i] >= "1" && text[i] <= "9", "invalid number"); while (text[i] >= "0" && text[i] <= "9") i++; }
-    if (text[i] === ".") { i++; assertC(text[i] >= "0" && text[i] <= "9", "invalid fraction"); while (text[i] >= "0" && text[i] <= "9") i++; }
+    if (text[i] === ".") { isFloat = true; i++; assertC(text[i] >= "0" && text[i] <= "9", "invalid fraction"); while (text[i] >= "0" && text[i] <= "9") i++; }
     if (text[i] === "e" || text[i] === "E") {
+      isFloat = true;
       i++; if (text[i] === "+" || text[i] === "-") i++;
       assertC(text[i] >= "0" && text[i] <= "9", "invalid exponent"); while (text[i] >= "0" && text[i] <= "9") i++;
     }
-    const num = Number(text.slice(start, i));
+    const tok = text.slice(start, i);
+    if (rejectUnsafeInts && !isFloat) {
+      const digits = tok[0] === "-" ? tok.slice(1) : tok;
+      assertC(digits.length <= 16, "integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]");
+      const bi = BigInt(tok);
+      assertC(bi >= -9007199254740991n && bi <= 9007199254740991n, "integer outside RFC 7493 safe range [-(2^53-1), 2^53-1]");
+    }
+    const num = Number(tok);
     assertC(Number.isFinite(num), "non-finite JSON number forbidden");
-    return num;
+    if (rejectUnsafeInts) assertC(Math.abs(num) <= 9007199254740991, "number outside RFC 7493 safe range [-(2^53-1), 2^53-1]");
+    lastNumWasFloatSyntax = isFloat;
+    return (!isFloat && Object.is(num, -0)) ? 0 : num;
   }
 
   function parseValue(depth) {
+    lastNumWasFloatSyntax = false;
     assertC(depth <= 64, "JSON nesting depth exceeded");
     skipWs(); assertC(i < n, "unexpected EOF");
     const ch = text[i];
@@ -296,7 +337,15 @@ export function parseStrictIJson(raw) {
         skipWs(); const k = parseString();
         assertC(!seen.has(k), `duplicate JSON key '${k}'`); seen.add(k);
         skipWs(); assertC(text[i++] === ":", "expected ':'");
-        obj[k] = parseValue(depth + 1);
+        const val = parseValue(depth + 1);
+        if (typeof val === "number" && lastNumWasFloatSyntax) {
+          if (rejectUnsafeInts && PROTOCOL_INT_KEYS.has(k)) {
+            throw new CryptoError(`integer field '${k}' forbids float token syntax`);
+          }
+          if (!FLOAT_SYNTAX_KEYS.has(obj)) FLOAT_SYNTAX_KEYS.set(obj, new Set());
+          FLOAT_SYNTAX_KEYS.get(obj).add(k);
+        }
+        obj[k] = val;
         skipWs();
         if (text[i] === "}") { i++; return obj; }
         assertC(text[i++] === ",", "expected ',' or '}'");
@@ -307,7 +356,12 @@ export function parseStrictIJson(raw) {
       const arr = [];
       if (text[i] === "]") { i++; return arr; }
       while (true) {
-        arr.push(parseValue(depth + 1));
+        const val = parseValue(depth + 1);
+        if (typeof val === "number" && lastNumWasFloatSyntax) {
+          if (!FLOAT_SYNTAX_INDICES.has(arr)) FLOAT_SYNTAX_INDICES.set(arr, new Set());
+          FLOAT_SYNTAX_INDICES.get(arr).add(arr.length);
+        }
+        arr.push(val);
         skipWs();
         if (text[i] === "]") { i++; return arr; }
         assertC(text[i++] === ",", "expected ',' or ']'");
@@ -331,9 +385,9 @@ export function canonicalizeJcs(value) {
     if (v === null) return "null";
     if (typeof v === "boolean") return v ? "true" : "false";
     if (typeof v === "number") { assertC(Number.isFinite(v), "non-finite float in JCS"); return Object.is(v, -0) ? "0" : JSON.stringify(v); }
-    if (typeof v === "string") return JSON.stringify(v);
+    if (typeof v === "string") { assertNoLoneSurrogates(v); return JSON.stringify(v); }
     if (Array.isArray(v)) return `[${v.map(write).join(",")}]`;
-    if (typeof v === "object") return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${write(v[k])}`).join(",")}}`;
+    if (typeof v === "object") return `{${Object.keys(v).sort().map((k) => { assertNoLoneSurrogates(k); return `${JSON.stringify(k)}:${write(v[k])}`; }).join(",")}}`;
     throw new CryptoError("unsupported value type in JCS");
   }
   return ENC.encode(write(value));
@@ -457,6 +511,7 @@ function verifyCompactSig(sigObj, expectedSigner, domain, bodyObj, label) {
 }
 
 export function verifyMirrorChallengeProof(rec) {
+  assertIjsonSafeIntegers(rec);
   assertC(isObj(rec) && rec.schema_version === "common-knowledge.contribution.v1" && rec.kind === "mirror_receipt", "record is not a mirror_receipt ContributionRecord");
   const proof = rec.bep52_challenge_proof;
   assertC(isObj(proof), "missing bep52_challenge_proof");
@@ -465,9 +520,9 @@ export function verifyMirrorChallengeProof(rec) {
   assertC(ch !== rec.author_pubkey && ch !== rec.mirror_operator, "self-challenged mirror_receipt forbidden");
   assertC(typeof proof.target_record_blake3 === "string" && proof.target_record_blake3 === rec.target_record_blake3, "mirror_receipt challenge target_record_blake3 mismatch");
   const { issued_at: iss, expires_at: exp, verified_at: ver } = proof, cre = rec.created_at;
-  assertC(Number.isSafeInteger(iss) && Number.isSafeInteger(exp) && Number.isSafeInteger(cre), "mirror_receipt challenge timestamps must be integers");
+  assertC(isStrictSafeIntField(proof, "issued_at") && isStrictSafeIntField(proof, "expires_at") && isStrictSafeIntField(rec, "created_at"), "mirror_receipt challenge timestamps must be integers");
   assertC(exp > iss && exp - iss <= MAX_MIRROR_CHALLENGE_WINDOW_MICROS && cre >= iss && cre <= exp, "mirror_receipt outside challenge validity window");
-  if (ver !== undefined) assertC(Number.isSafeInteger(ver) && ver >= iss && ver <= exp, "mirror_receipt verified_at outside challenge validity window");
+  if (ver !== undefined) assertC(isStrictSafeIntField(proof, "verified_at") && ver >= iss && ver <= exp, "mirror_receipt verified_at outside challenge validity window");
   assertC(typeof proof.challenge_nonce === "string" && HEX64_RE.test(proof.challenge_nonce) && typeof proof.endpoint_uri === "string", "invalid mirror_receipt challenge_nonce or endpoint_uri");
   verifyCompactSig(proof.challenger_signature, ch, MIRROR_CHALLENGE_SIG_DOMAIN, {
     challenger_pubkey: ch, challenge_nonce: proof.challenge_nonce, target_record_blake3: proof.target_record_blake3,
@@ -476,6 +531,7 @@ export function verifyMirrorChallengeProof(rec) {
 }
 
 export function verifyPublicRecordObject(rec, fetchedUri = null, nowUnixUs = undefined) {
+  assertIjsonSafeIntegers(rec);
   assertC(isObj(rec), "record must be a JSON object");
   const effectiveNow = resolveNowUnixUs(nowUnixUs), sig = rec.signature;
   assertC(hasExactKeys(sig, SIG_KEYS) && sig.alg === "Ed25519" && sig.canonicalization === "JCS-RFC8785", "signature envelope failed closed-world 6-key schema check");
@@ -487,10 +543,13 @@ export function verifyPublicRecordObject(rec, fetchedUri = null, nowUnixUs = und
   assertC(rec.schema_version === parsed.schemaVersion, "schema_version does not match canonical_storage_path");
   for (const [k, v] of Object.entries(parsed.params)) assertC(rec[k] === v, `path param '${k}' disagrees with record body`);
   const created = rec.created_at;
-  assertC(Number.isSafeInteger(created) && created >= MIN_TIMESTAMP_MICROS, "created_at below minimum");
-  if (rec.updated_at !== undefined && rec.updated_at !== null) assertC(Number.isSafeInteger(rec.updated_at) && rec.updated_at >= created, "updated_at < created_at");
+  assertC(isStrictSafeIntField(rec, "created_at") && created >= MIN_TIMESTAMP_MICROS, "created_at below minimum");
+  if (rec.updated_at !== undefined && rec.updated_at !== null) assertC(isStrictSafeIntField(rec, "updated_at") && rec.updated_at >= created, "updated_at < created_at");
   assertC(created <= effectiveNow + MAX_FUTURE_SKEW_MICROS, "created_at exceeds now + 2h");
-  if (parsed.params.step_bucket) assertC(stepBucket(rec.global_step ?? rec.target_step) === parsed.params.step_bucket, "step_bucket mismatch");
+  if (parsed.params.step_bucket) {
+    const stepKey = rec.global_step !== undefined ? "global_step" : "target_step";
+    assertC(isStrictSafeIntField(rec, stepKey) && stepBucket(rec[stepKey]) === parsed.params.step_bucket, "step_bucket mismatch");
+  }
   if (parsed.params.day_bucket) assertC(dayBucket(created) === parsed.params.day_bucket, "day_bucket mismatch");
   const tidKey = {
     "common-knowledge.experiment.v1": "experiment_id", "common-knowledge.checkpoint.v1": "checkpoint_id",
@@ -528,6 +587,8 @@ function extractOptStringField(obj, field) {
 }
 
 export function verifyPublisherDelegation(del, expectedCoord, record, requiredRole, revokedIds = null) {
+  assertIjsonSafeIntegers(del);
+  assertIjsonSafeIntegers(record);
   assertC(hasExactKeys(del, DELEGATION_KEYS) && del.schema_version === "common-knowledge.delegation.v1" && isValidTimestampId(del.delegation_id), "PublisherDelegation failed closed-world schema check");
   assertC(!(revokedIds && revokedIds.has(del.delegation_id)), `PublisherDelegation '${del.delegation_id}' is revoked`);
   const delExpUri = extractOptStringField(del, "experiment_uri");
@@ -546,10 +607,33 @@ export function verifyPublisherDelegation(del, expectedCoord, record, requiredRo
   for (const r of del.allowed_roles) { assertC((r === "checkpoint" || r === "release") && !rset.has(r), "invalid allowed_roles in PublisherDelegation"); rset.add(r); }
   assertC(rset.has(requiredRole), "PublisherDelegation missing required role");
   const { created_at: created } = record, { not_before: nb, expires_at: exp } = del;
-  assertC(Number.isSafeInteger(nb) && Number.isSafeInteger(exp) && nb <= exp && created >= nb && created <= exp, "record created_at outside PublisherDelegation validity window");
+  assertC(isStrictSafeIntField(record, "created_at") && isStrictSafeIntField(del, "not_before") && isStrictSafeIntField(del, "expires_at") && nb <= exp && created >= nb && created <= exp, "record created_at outside PublisherDelegation validity window");
   const body = Object.create(null);
   for (const [k, v] of Object.entries(del)) if (k !== "coordinator_signature") body[k] = v;
   verifyCompactSig(del.coordinator_signature, expectedCoord, DELEGATION_SIG_DOMAIN, body, "PublisherDelegation coordinator_signature");
+}
+
+export function verifyMetadataTorrentDescriptor(desc, authorizedPublishers) {
+  assertC(isObj(desc), "MTD must be object");
+  assertIjsonSafeIntegers(desc);
+  const publisher = desc.publisher_pubkey, records = desc.records;
+  assertC(typeof publisher === "string" && authorizedPublishers?.has(publisher), "unauthorized MTD publisher");
+  assertC(typeof desc.project_uri === "string" && isStrictSafeIntField(desc, "created_at") && isStrictSafeIntField(desc, "piece_length"), "invalid MTD fields");
+  assertC(Array.isArray(records) && records.length > 0, "empty MTD");
+  let prev = null;
+  for (const entry of records) {
+    assertC(isObj(entry), "invalid MTD record");
+    const path = entry.canonical_storage_path;
+    assertC(typeof path === "string" && isStrictSafeIntField(entry, "byte_length"), "invalid MTD record");
+    const cur = Buffer.from(path, "utf8");
+    assertC(prev === null || Buffer.compare(prev, cur) < 0, "MTD paths not ascending unique");
+    prev = cur;
+  }
+  const topic = createHash("sha256").update(Buffer.from("common-knowledge-project-dht-v1\0", "utf8")).update(desc.project_uri, "utf8").digest("hex").slice(0, 40);
+  assertC(desc.project_dht_topic_hex === topic, "MTD topic mismatch");
+  const body = Object.create(null);
+  for (const [k, v] of Object.entries(desc)) if (k !== "publisher_signature") body[k] = v;
+  verifyCompactSig(desc.publisher_signature, publisher, METADATA_TORRENT_SIG_DOMAIN, body, "MetadataTorrentDescriptor");
 }
 
 function verifyProjBinding(rec, proj, nowUnixUs) {
@@ -611,7 +695,7 @@ export function verifyPublisherAuthorization(rec, ctx = {}, depth = 0, visited =
     const coord = verifyExpBinding(rec, p.uri, p.b3, p.author, experiment, effectiveNow, keyGraph);
     verifyCkptSigner(rec, coord, null, revokedDelegationIds, keyGraph);
     const { checkpoint_seq: seq, global_step: step } = rec;
-    assertC(Number.isSafeInteger(seq) && Number.isSafeInteger(step) && seq >= 0 && step >= 0, "invalid checkpoint_seq or global_step");
+    assertC(isStrictSafeIntField(rec, "checkpoint_seq") && isStrictSafeIntField(rec, "global_step") && seq >= 0 && step >= 0, "invalid checkpoint_seq or global_step");
     const pu = rec.parent_checkpoint_uri ?? null, pb = rec.parent_checkpoint_blake3 ?? null, pm = rec.parent_bundle_merkle_blake3 ?? null;
     if (seq === 0) {
       assertC(step === 0 && pu === null && pb === null && pm === null && parentCheckpoint === null, "invalid genesis CheckpointManifest");
@@ -623,7 +707,7 @@ export function verifyPublisherAuthorization(rec, ctx = {}, depth = 0, visited =
     if (parentCheckpoint.project_uri === rec.project_uri && parentCheckpoint.experiment_uri === rec.experiment_uri) {
       const pp = verifyProjBinding(parentCheckpoint, project, effectiveNow);
       verifyCkptSigner(parentCheckpoint, verifyExpBinding(parentCheckpoint, pp.uri, pp.b3, pp.author, experiment, effectiveNow, keyGraph), null, revokedDelegationIds, keyGraph);
-      assertC(parentCheckpoint.checkpoint_seq + 1 === seq && step > parentCheckpoint.global_step, "non-monotonic CheckpointManifest seq/step");
+      assertC(isStrictSafeIntField(parentCheckpoint, "checkpoint_seq") && isStrictSafeIntField(parentCheckpoint, "global_step") && parentCheckpoint.checkpoint_seq + 1 === seq && step > parentCheckpoint.global_step, "non-monotonic CheckpointManifest seq/step");
       return;
     }
     assertC(ctx.allowForkAnchor, "parent CheckpointManifest belongs to different project/experiment");
@@ -672,18 +756,18 @@ export function computeSocialTagId(uri, label) {
 
 const ROT_REQ = "schema_version rotation_id seq prev_rotation_blake3 mode created_at author_pubkey old_pubkey new_pubkey effective_at revoked_from recovery_pubkey revoked_delegation_id new_key_signature signature".split(" "), ROT_ALL = new Set([...ROT_REQ, "reason", "ext"]), DEL_REQ = "schema_version delegation_id created_at author_pubkey issuer_pubkey delegate_pubkey allowed_record_types not_before expires_at project_uri experiment_uri delegate_signature signature".split(" "), DEL_ALL = new Set([...DEL_REQ, "ext"]);
 export const SCHEMA_TO_RECORD_TYPE = Object.freeze({ "common-knowledge.project.v1": "ProjectRecord", "common-knowledge.experiment.v1": "ExperimentRecord", "common-knowledge.dataset.v1": "DatasetManifest", "common-knowledge.checkpoint.v1": "CheckpointManifest", "common-knowledge.contribution.v1": "ContributionRecord", "common-knowledge.attestation.v1": "ReproductionAttestation", "common-knowledge.release.v1": "ReleaseRecord", "common-knowledge.fork.v1": "ForkRecord", "common-knowledge.key-rotation.v1.1": "KeyRotationRecord", "common-knowledge.key-delegation.v1.1": "KeyDelegationRecord" }), MAX_AUTHORITY_GRAPH_ROTATIONS = 4096, MAX_AUTHORITY_GRAPH_DELEGATIONS = 4096, MAX_ROTATION_CHAIN_DEPTH = 64;
-const isUnixUs = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= MIN_TIMESTAMP_MICROS, checkClosedKeys = (o, req, all, lbl) => assertC(isObj(o) && req.every((k) => Object.hasOwn(o, k)) && Object.keys(o).every((k) => all.has(k)), `${lbl} keys mismatch`);
+const isUnixUs = (v) => typeof v === "number" && Number.isSafeInteger(v) && v >= MIN_TIMESTAMP_MICROS, isUnixUsField = (o, k) => isStrictSafeIntField(o, k) && o[k] >= MIN_TIMESTAMP_MICROS, checkClosedKeys = (o, req, all, lbl) => assertC(isObj(o) && req.every((k) => Object.hasOwn(o, k)) && Object.keys(o).every((k) => all.has(k)), `${lbl} keys mismatch`);
 function verifyKeyRotationRecordSemantics(rec) {
   checkClosedKeys(rec, ROT_REQ, ROT_ALL, "KeyRotationRecord"); const { seq, mode, created_at: cAt, author_pubkey: author, old_pubkey: oldPk, new_pubkey: newPk } = rec;
-  assertC(rec.schema_version === "common-knowledge.key-rotation.v1.1" && isUnixUs(cAt) && Number.isInteger(seq) && seq >= 1 && seq <= 1_000_000 && isValidPubkyId(oldPk) && ((seq === 1 && rec.prev_rotation_blake3 === null) || (seq > 1 && typeof rec.prev_rotation_blake3 === "string" && HEX64_RE.test(rec.prev_rotation_blake3))) && (rec.reason === undefined || (typeof rec.reason === "string" && [...rec.reason].length >= 1 && [...rec.reason].length <= 512)) && (rec.ext === undefined || isObj(rec.ext)), "invalid KeyRotationRecord");
-  if (mode === "rotate") { assertC(author === oldPk && isValidPubkyId(newPk) && newPk !== oldPk && isUnixUs(rec.effective_at) && rec.effective_at >= cAt && rec.revoked_from === null && rec.revoked_delegation_id === null && (rec.recovery_pubkey === null || (isValidPubkyId(rec.recovery_pubkey) && rec.recovery_pubkey !== oldPk && rec.recovery_pubkey !== newPk)), "invalid rotate"); verifyCompactSig(rec.new_key_signature, newPk, KEY_ROTATION_NEW_KEY_DOMAIN, { schema_version: "common-knowledge.key-rotation.v1.1", rotation_id: rec.rotation_id, seq, old_pubkey: oldPk, new_pubkey: newPk, effective_at: rec.effective_at }, "new_key_signature"); }
-  else if (mode === "revoke") assertC(newPk === null && rec.effective_at === null && rec.recovery_pubkey === null && rec.revoked_delegation_id === null && rec.new_key_signature === null && isUnixUs(rec.revoked_from) && typeof rec.reason === "string" && rec.reason.length > 0, "invalid revoke");
-  else if (mode === "revoke_delegation") { assertC(author === oldPk && newPk === null && rec.effective_at === null && rec.recovery_pubkey === null && rec.new_key_signature === null && isValidTimestampId(rec.revoked_delegation_id) && isUnixUs(rec.revoked_from) && typeof rec.reason === "string" && rec.reason.length > 0, "invalid revoke_delegation"); if (isObj(rec.ext) && rec.ext.revoked_delegation_uri != null) { const ru = rec.ext.revoked_delegation_uri; assertC(typeof ru === "string" && ru.startsWith("pubky://") && isValidPubkyId(ru.slice(8, 60)), "bad revoked_delegation_uri"); const dp = parseCanonicalStoragePath(ru.slice(60)); assertC(dp.schemaVersion === "common-knowledge.key-delegation.v1.1" && dp.params.delegation_id === rec.revoked_delegation_id, "revoked_delegation_uri mismatch"); } if (isObj(rec.ext) && rec.ext.revoked_delegation_blake3 != null) assertC(typeof rec.ext.revoked_delegation_blake3 === "string" && HEX64_RE.test(rec.ext.revoked_delegation_blake3), "bad revoked_delegation_blake3"); }
+  assertC(rec.schema_version === "common-knowledge.key-rotation.v1.1" && isUnixUsField(rec, "created_at") && isStrictSafeIntField(rec, "seq") && seq >= 1 && seq <= 1_000_000 && isValidPubkyId(oldPk) && ((seq === 1 && rec.prev_rotation_blake3 === null) || (seq > 1 && typeof rec.prev_rotation_blake3 === "string" && HEX64_RE.test(rec.prev_rotation_blake3))) && (rec.reason === undefined || (typeof rec.reason === "string" && [...rec.reason].length >= 1 && [...rec.reason].length <= 512)) && (rec.ext === undefined || isObj(rec.ext)), "invalid KeyRotationRecord");
+  if (mode === "rotate") { assertC(author === oldPk && isValidPubkyId(newPk) && newPk !== oldPk && isUnixUsField(rec, "effective_at") && rec.effective_at >= cAt && rec.revoked_from === null && rec.revoked_delegation_id === null && (rec.recovery_pubkey === null || (isValidPubkyId(rec.recovery_pubkey) && rec.recovery_pubkey !== oldPk && rec.recovery_pubkey !== newPk)), "invalid rotate"); verifyCompactSig(rec.new_key_signature, newPk, KEY_ROTATION_NEW_KEY_DOMAIN, { schema_version: "common-knowledge.key-rotation.v1.1", rotation_id: rec.rotation_id, seq, old_pubkey: oldPk, new_pubkey: newPk, effective_at: rec.effective_at }, "new_key_signature"); }
+  else if (mode === "revoke") assertC(newPk === null && rec.effective_at === null && rec.recovery_pubkey === null && rec.revoked_delegation_id === null && rec.new_key_signature === null && isUnixUsField(rec, "revoked_from") && typeof rec.reason === "string" && rec.reason.length > 0, "invalid revoke");
+  else if (mode === "revoke_delegation") { assertC(author === oldPk && newPk === null && rec.effective_at === null && rec.recovery_pubkey === null && rec.new_key_signature === null && isValidTimestampId(rec.revoked_delegation_id) && isUnixUsField(rec, "revoked_from") && typeof rec.reason === "string" && rec.reason.length > 0, "invalid revoke_delegation"); if (isObj(rec.ext) && rec.ext.revoked_delegation_uri != null) { const ru = rec.ext.revoked_delegation_uri; assertC(typeof ru === "string" && ru.startsWith("pubky://") && isValidPubkyId(ru.slice(8, 60)), "bad revoked_delegation_uri"); const dp = parseCanonicalStoragePath(ru.slice(60)); assertC(dp.schemaVersion === "common-knowledge.key-delegation.v1.1" && dp.params.delegation_id === rec.revoked_delegation_id, "revoked_delegation_uri mismatch"); } if (isObj(rec.ext)) { for (const k of ["revoked_delegation_blake3", "revocation_target_blake3"]) if (rec.ext[k] != null) assertC(typeof rec.ext[k] === "string" && HEX64_RE.test(rec.ext[k]), `bad ${k}`); } }
   else throw new CryptoError(`unsupported mode '${mode}'`);
 }
 function verifyKeyDelegationRecordSemantics(rec) {
   checkClosedKeys(rec, DEL_REQ, DEL_ALL, "KeyDelegationRecord"); const { author_pubkey: author, issuer_pubkey: issuer, delegate_pubkey: delegate, created_at: cAt, not_before: nb, expires_at: exp, allowed_record_types: arts } = rec; let pSlug = null;
-  assertC(rec.schema_version === "common-knowledge.key-delegation.v1.1" && isUnixUs(cAt) && author === issuer && isValidPubkyId(issuer) && isValidPubkyId(delegate) && issuer !== delegate && Array.isArray(arts) && arts.length >= 1 && arts.length <= 2 && new Set(arts).size === arts.length && arts.every((rt) => typeof rt === "string" && ALLOWED_DELEGATED_RECORD_TYPES.includes(rt)) && isUnixUs(nb) && isUnixUs(exp) && nb <= exp && (exp - nb) <= MAX_KEY_DELEGATION_TTL_MICROS && cAt <= exp && (rec.ext === undefined || isObj(rec.ext)), "invalid KeyDelegationRecord");
+  assertC(rec.schema_version === "common-knowledge.key-delegation.v1.1" && isUnixUsField(rec, "created_at") && author === issuer && isValidPubkyId(issuer) && isValidPubkyId(delegate) && issuer !== delegate && Array.isArray(arts) && arts.length >= 1 && arts.length <= 2 && new Set(arts).size === arts.length && arts.every((rt) => typeof rt === "string" && ALLOWED_DELEGATED_RECORD_TYPES.includes(rt)) && isUnixUsField(rec, "not_before") && isUnixUsField(rec, "expires_at") && nb <= exp && (exp - nb) <= MAX_KEY_DELEGATION_TTL_MICROS && cAt <= exp && (rec.ext === undefined || isObj(rec.ext)), "invalid KeyDelegationRecord");
   if (rec.project_uri !== null) { assertC(typeof rec.project_uri === "string" && rec.project_uri.startsWith("pubky://") && isValidPubkyId(rec.project_uri.slice(8, 60)), "bad project_uri"); const pp = parseCanonicalStoragePath(rec.project_uri.slice(60)); assertC(pp.schemaVersion === "common-knowledge.project.v1", "bad project_uri"); pSlug = pp.params.project_slug; }
   if (rec.experiment_uri !== null) { assertC(rec.project_uri !== null && typeof rec.experiment_uri === "string" && rec.experiment_uri.startsWith("pubky://") && isValidPubkyId(rec.experiment_uri.slice(8, 60)), "bad experiment_uri"); const ep = parseCanonicalStoragePath(rec.experiment_uri.slice(60)); assertC(ep.schemaVersion === "common-knowledge.experiment.v1" && ep.params.project_slug === pSlug, "experiment_uri mismatch"); }
   verifyCompactSig(rec.delegate_signature, delegate, KEY_DELEGATION_COUNTERSIG_DOMAIN, { schema_version: "common-knowledge.key-delegation.v1.1", delegation_id: rec.delegation_id, issuer_pubkey: issuer, delegate_pubkey: delegate, allowed_record_types: arts, not_before: nb, expires_at: exp, project_uri: rec.project_uri, experiment_uri: rec.experiment_uri }, "delegate_signature");
@@ -698,7 +782,7 @@ export function buildKeyAuthorityGraphWithCache({ rotations = [], delegations = 
     const { seq, mode, old_pubkey: oldPk, author_pubkey: author } = rot; let root = rootOf(oldPk), prevEff = null, prevMode = null;
     if (seq > 1) { const pr = verifiedRots.get(rot.prev_rotation_blake3), pm = meta.get(rot.prev_rotation_blake3); assertC(Boolean(pr && pm) && pr.seq + 1 === seq && (mode === "rotate" ? pm.mode === "rotate" : pm.mode !== "revoke") && oldPk === (pm.mode === "rotate" ? pr.new_pubkey : pr.old_pubkey) && !seenRS.has(`${pm.root}:${seq}`), "bad rotation chain"); root = pm.root; prevEff = pm.effAt; prevMode = pm.mode; seenRS.add(`${root}:${seq}`); }
     if (mode === "rotate") { const { new_pubkey: newPk, effective_at: effAt } = rot, dNew = (depthOf.get(root) ?? 0) + 1; assertC(dNew <= MAX_ROTATION_CHAIN_DEPTH && (seq > 1 || !seenS1.has(`${root}:r`)) && !successorOf.has(oldPk) && !usedKeys.has(newPk) && !rootOfKey.has(newPk) && (prevEff === null || effAt >= prevEff), "rotation fork/cycle/depth/eff"); if (seq === 1) seenS1.add(`${root}:r`); depthOf.set(root, dNew); rootOfKey.set(oldPk, root); rootOfKey.set(newPk, root); successorOf.set(oldPk, { newPk, effAt, seq, rotB3: b3 }); effectiveFromKey.set(newPk, { effAt, seq }); rotCat.set(oldPk, rot.created_at); usedKeys.add(oldPk); usedKeys.add(newPk); if (rot.recovery_pubkey !== null) recKeys.set(newPk, rot.recovery_pubkey); meta.set(b3, { root, effAt, mode: "rotate" }); }
-    else { const rf = rot.revoked_from; if (!rootOfKey.has(oldPk)) rootOfKey.set(oldPk, root); if (mode === "revoke") { assertC((seq > 1 || !seenS1.has(`${root}:k:${oldPk}`)) && (author === oldPk || recKeys.get(oldPk) === author), "bad revoke"); if (seq === 1) seenS1.add(`${root}:k:${oldPk}`); revokedFromKey.set(oldPk, revokedFromKey.has(oldPk) ? Math.min(revokedFromKey.get(oldPk), rf) : rf); } else { const did = rot.revoked_delegation_id, ru = isObj(rot.ext) && typeof rot.ext.revoked_delegation_uri === "string" ? rot.ext.revoked_delegation_uri : null, rb = isObj(rot.ext) && typeof rot.ext.revoked_delegation_blake3 === "string" ? rot.ext.revoked_delegation_blake3 : null, s1k = `${root}:d:${did}:${ru ?? ""}:${rb ?? ""}`; assertC(seq > 1 || !seenS1.has(s1k), "dup revoke_delegation"); if (seq === 1) seenS1.add(s1k); if (ru !== null) assertC(rootOf(ru.slice(8, 60)) === root, "cross-root revoked_delegation_uri"); pendRd.push({ b3, root, author, cAt: rot.created_at, did, rf, ru, rb, prd: prevMode === "revoke_delegation" ? rot.prev_rotation_blake3 : null }); } meta.set(b3, { root, effAt: prevEff, mode }); }
+    else { const rf = rot.revoked_from; if (!rootOfKey.has(oldPk)) rootOfKey.set(oldPk, root); if (mode === "revoke") { assertC((seq > 1 || !seenS1.has(`${root}:k:${oldPk}`)) && (author === oldPk || recKeys.get(oldPk) === author), "bad revoke"); if (seq === 1) seenS1.add(`${root}:k:${oldPk}`); revokedFromKey.set(oldPk, revokedFromKey.has(oldPk) ? Math.min(revokedFromKey.get(oldPk), rf) : rf); } else { const did = rot.revoked_delegation_id, ru = isObj(rot.ext) && typeof rot.ext.revoked_delegation_uri === "string" ? rot.ext.revoked_delegation_uri : null, rb = isObj(rot.ext) ? (typeof rot.ext.revoked_delegation_blake3 === "string" ? rot.ext.revoked_delegation_blake3 : (typeof rot.ext.revocation_target_blake3 === "string" ? rot.ext.revocation_target_blake3 : null)) : null, s1k = `${root}:d:${did}:${ru ?? ""}:${rb ?? ""}`; assertC(seq > 1 || !seenS1.has(s1k), "dup revoke_delegation"); if (seq === 1) seenS1.add(s1k); if (ru !== null) assertC(rootOf(ru.slice(8, 60)) === root, "cross-root revoked_delegation_uri"); pendRd.push({ b3, root, author, cAt: rot.created_at, did, rf, ru, rb, prd: prevMode === "revoke_delegation" ? rot.prev_rotation_blake3 : null }); } meta.set(b3, { root, effAt: prevEff, mode }); }
     verifiedRotations.set(b3, { root, mode, seq });
   }
   const q = [...revokedFromKey.entries()];

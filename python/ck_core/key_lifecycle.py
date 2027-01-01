@@ -8,7 +8,7 @@ from typing import Any, Mapping, Sequence
 import blake3
 from ck_core.constants import ALLOWED_DELEGATED_RECORD_TYPES, DATASET_ROLES, KEY_DELEGATION_COUNTERSIG_DOMAIN, KEY_ROTATION_NEW_KEY_DOMAIN, MAX_AUTHORITY_GRAPH_DELEGATIONS, MAX_AUTHORITY_GRAPH_ROTATIONS, MAX_KEY_DELEGATION_TTL_MICROS, MAX_ROTATION_CHAIN_DEPTH, RECORD_SIG_DOMAIN
 from ck_core.crypto import MAX_SAFE_TIMESTAMP_MICROS, MIN_TIMESTAMP_MICROS, CryptoContractError, _check_compact_sig_meta, _is_int, b64url_encode_nopad, ed25519_pubkey_from_seed, ed25519_sign, ed25519_verify_strict, record_canonical_blake3, verify_public_record_signature, z32_decode, z32_encode
-from ck_core.jcs import canonicalize_jcs
+from ck_core.jcs import JsonContractError, assert_ijson_safe_integers, canonicalize_jcs
 from ck_core.paths import PUBKY_ID_RE, SLUG_ID_RE, TIMESTAMP_ID_RE, build_key_delegation_path, build_key_rotation_path, parse_common_knowledge_uri
 _H64, _DOC = re.compile(r"\A[0-9a-f]{64}\Z"), (".md", ".txt", ".rst", ".html", ".json", ".jsonl")
 _ROT_REQ, _DEL_REQ, _ORC_REQ = frozenset("schema_version rotation_id seq prev_rotation_blake3 mode created_at author_pubkey old_pubkey new_pubkey effective_at revoked_from recovery_pubkey revoked_delegation_id new_key_signature signature".split()), frozenset("schema_version delegation_id created_at author_pubkey issuer_pubkey delegate_pubkey allowed_record_types not_before expires_at project_uri experiment_uri delegate_signature signature".split()), frozenset("suite_id task_count oracle_manifest_sha256 oracle_manifest_blake3 sealed_pool_digest_sha256 allow_network".split())
@@ -18,16 +18,22 @@ class KeyLifecycleError(CryptoContractError): """Raised when a v1.1 key lifecycl
 _pk, _h64, _us = (lambda v: isinstance(v, str) and bool(PUBKY_ID_RE.match(v))), (lambda v: isinstance(v, str) and bool(_H64.match(v))), (lambda v: _is_int(v) and MIN_TIMESTAMP_MICROS <= v <= MAX_SAFE_TIMESTAMP_MICROS)
 def _ok(c: bool, m: str) -> None:
     if not c: raise KeyLifecycleError(m)
+def _assert_safe(rec: Mapping[str, Any]) -> None:
+    try: assert_ijson_safe_integers(rec)
+    except JsonContractError as exc: raise KeyLifecycleError(str(exc)) from exc
 _csig = lambda s, dom, b: {"alg": "Ed25519", "canonicalization": "JCS-RFC8785", "signer": z32_encode(ed25519_pubkey_from_seed(s)), "sig": b64url_encode_nopad(ed25519_sign(s, dom + canonicalize_jcs(b)))}
 def _sign_rec(seed: bytes, rec: dict[str, Any], path: str) -> dict[str, Any]: jcs = canonicalize_jcs(rec); return {**rec, "signature": {"alg": "Ed25519", "canonicalization": "JCS-RFC8785", "signer": z32_encode(ed25519_pubkey_from_seed(seed)), "canonical_storage_path": path, "payload_blake3": blake3.blake3(jcs).hexdigest(), "sig": b64url_encode_nopad(ed25519_sign(seed, RECORD_SIG_DOMAIN + path.encode() + b"\x00" + jcs))}}
 def sign_key_rotation_record(*, rotation_id: str, seq: int, prev_rotation_blake3: str | None, mode: str, created_at: int, signer_seed: bytes, old_pubkey: str, new_key_seed: bytes | None = None, effective_at: int | None = None, revoked_from: int | None = None, recovery_pubkey: str | None = None, revoked_delegation_id: str | None = None, reason: str | None = None, ext: dict[str, Any] | None = None) -> dict[str, Any]:
     np = z32_encode(ed25519_pubkey_from_seed(new_key_seed)) if new_key_seed is not None else None; rec: dict[str, Any] = {"schema_version": "common-knowledge.key-rotation.v1.1", "rotation_id": rotation_id, "seq": seq, "prev_rotation_blake3": prev_rotation_blake3, "mode": mode, "created_at": created_at, "author_pubkey": z32_encode(ed25519_pubkey_from_seed(signer_seed)), "old_pubkey": old_pubkey, "new_pubkey": np, "effective_at": effective_at, "revoked_from": revoked_from, "recovery_pubkey": recovery_pubkey, "revoked_delegation_id": revoked_delegation_id, "new_key_signature": None, **({"reason": reason} if reason is not None else {}), **({"ext": ext} if ext is not None else {})}
+    _assert_safe(rec)
     if mode == "rotate": _ok(new_key_seed is not None and np is not None, "rotate needs new_key_seed"); rec["new_key_signature"] = _csig(new_key_seed, KEY_ROTATION_NEW_KEY_DOMAIN, {k: rec[k] for k in _ROT_B})
     s = _sign_rec(signer_seed, rec, build_key_rotation_path(rotation_id)); verify_key_rotation_record(s, now_unix_us=created_at); return s
 def sign_key_delegation_record(*, delegation_id: str, created_at: int, issuer_seed: bytes, delegate_seed: bytes, allowed_record_types: Sequence[str], not_before: int, expires_at: int, project_uri: str | None = None, experiment_uri: str | None = None, ext: dict[str, Any] | None = None) -> dict[str, Any]:
     iss, dl = z32_encode(ed25519_pubkey_from_seed(issuer_seed)), z32_encode(ed25519_pubkey_from_seed(delegate_seed)); rec: dict[str, Any] = {"schema_version": "common-knowledge.key-delegation.v1.1", "delegation_id": delegation_id, "created_at": created_at, "author_pubkey": iss, "issuer_pubkey": iss, "delegate_pubkey": dl, "allowed_record_types": list(allowed_record_types), "not_before": not_before, "expires_at": expires_at, "project_uri": project_uri, "experiment_uri": experiment_uri, "delegate_signature": None, **({"ext": ext} if ext is not None else {})}
+    _assert_safe(rec)
     rec["delegate_signature"] = _csig(delegate_seed, KEY_DELEGATION_COUNTERSIG_DOMAIN, {k: rec[k] for k in _DEL_B}); s = _sign_rec(issuer_seed, rec, build_key_delegation_path(delegation_id)); verify_key_delegation_record(s, now_unix_us=created_at); return s
 def verify_key_rotation_record(rec: Mapping[str, Any], *, fetched_uri: str | None = None, now_unix_us: int | None = None) -> str:
+    _assert_safe(rec)
     _ok(isinstance(rec, Mapping) and _ROT_REQ <= set(rec) <= (_ROT_REQ | {"reason", "ext"}) and rec["schema_version"] == "common-knowledge.key-rotation.v1.1", "KeyRotationRecord keys")
     b3 = verify_public_record_signature(rec, fetched_uri=fetched_uri, now_unix_us=now_unix_us); seq, mode, cat, au, old, np = rec["seq"], rec["mode"], rec["created_at"], rec["author_pubkey"], rec["old_pubkey"], rec["new_pubkey"]
     _ok(_us(cat) and _is_int(seq) and 1 <= seq <= 1_000_000 and _pk(old) and ((seq == 1 and rec["prev_rotation_blake3"] is None) or (seq > 1 and _h64(rec["prev_rotation_blake3"]))) and ("reason" not in rec or (isinstance(rec["reason"], str) and 1 <= len(rec["reason"]) <= 512)) and ("ext" not in rec or isinstance(rec["ext"], Mapping)), "invalid KeyRotationRecord")
@@ -38,9 +44,11 @@ def verify_key_rotation_record(rec: Mapping[str, Any], *, fetched_uri: str | Non
         if isinstance(ext := rec.get("ext"), Mapping):
             if ext.get("revoked_delegation_uri") is not None: _ok(isinstance(ext["revoked_delegation_uri"], str), "bad uri"); dp = parse_common_knowledge_uri(ext["revoked_delegation_uri"]); _ok(dp.schema_version == "common-knowledge.key-delegation.v1.1" and dp.params.get("delegation_id") == rec["revoked_delegation_id"], "uri mismatch")
             if ext.get("revoked_delegation_blake3") is not None: _ok(_h64(ext["revoked_delegation_blake3"]), "bad blake3")
+            if ext.get("revocation_target_blake3") is not None: _ok(_h64(ext["revocation_target_blake3"]), "bad blake3")
     else: raise KeyLifecycleError(f"unsupported mode {mode!r}")
     return b3
 def verify_key_delegation_record(rec: Mapping[str, Any], *, fetched_uri: str | None = None, now_unix_us: int | None = None) -> str:
+    _assert_safe(rec)
     _ok(isinstance(rec, Mapping) and _DEL_REQ <= set(rec) <= (_DEL_REQ | {"ext"}) and rec["schema_version"] == "common-knowledge.key-delegation.v1.1", "KeyDelegationRecord keys")
     b3 = verify_public_record_signature(rec, fetched_uri=fetched_uri, now_unix_us=now_unix_us); iss, dl, al, nb, ex, cat = rec["issuer_pubkey"], rec["delegate_pubkey"], rec["allowed_record_types"], rec["not_before"], rec["expires_at"], rec["created_at"]
     _ok(_us(cat) and rec["author_pubkey"] == iss and _pk(iss) and _pk(dl) and iss != dl and isinstance(al, list) and 1 <= len(al) <= 2 and len(set(al)) == len(al) and all(isinstance(rt, str) and rt in ALLOWED_DELEGATED_RECORD_TYPES for rt in al) and _us(nb) and _us(ex) and nb <= ex and (ex - nb) <= MAX_KEY_DELEGATION_TTL_MICROS and cat <= ex and ("ext" not in rec or isinstance(rec["ext"], Mapping)), "invalid KeyDelegationRecord"); ps = None
@@ -110,7 +118,7 @@ def build_key_authority_graph(rotations: Sequence[Mapping[str, Any]] = (), deleg
             rf = rot["revoked_from"]; g.root_of_key.setdefault(old, root); meta[b3] = (root, pe, mode)
             if mode == "revoke": _ok((seq > 1 or (root, "k", old) not in s_1) and (au == old or g.recovery_keys.get(old) == au), "bad revoke"); s_1.add((root, "k", old)) if seq == 1 else None; g.revoked_from_key[old] = min(rf, g.revoked_from_key[old]) if old in g.revoked_from_key else rf
             else:
-                did, ext = rot["revoked_delegation_id"], rot.get("ext") if isinstance(rot.get("ext"), Mapping) else {}; ru = ext.get("revoked_delegation_uri") if isinstance(ext.get("revoked_delegation_uri"), str) else None; rb = ext.get("revoked_delegation_blake3") if isinstance(ext.get("revoked_delegation_blake3"), str) else None; s1k = (root, "d", did, ru or "", rb or ""); _ok(seq > 1 or s1k not in s_1, "dup revoke_delegation"); s_1.add(s1k) if seq == 1 else None; _ok(ru is None or g.root_of(parse_common_knowledge_uri(ru).owner_pubkey) == root, "cross-root revoked_delegation_uri"); pend_rd.append((b3, root, au, rot["created_at"], did, rf, ru, rb, rot["prev_rotation_blake3"] if pmode == "revoke_delegation" else None))
+                did, ext = rot["revoked_delegation_id"], rot.get("ext") if isinstance(rot.get("ext"), Mapping) else {}; ru = ext.get("revoked_delegation_uri") if isinstance(ext.get("revoked_delegation_uri"), str) else None; rb = ext.get("revoked_delegation_blake3") if isinstance(ext.get("revoked_delegation_blake3"), str) else (ext.get("revocation_target_blake3") if isinstance(ext.get("revocation_target_blake3"), str) else None); s1k = (root, "d", did, ru or "", rb or ""); _ok(seq > 1 or s1k not in s_1, "dup revoke_delegation"); s_1.add(s1k) if seq == 1 else None; _ok(ru is None or g.root_of(parse_common_knowledge_uri(ru).owner_pubkey) == root, "cross-root revoked_delegation_uri"); pend_rd.append((b3, root, au, rot["created_at"], did, rf, ru, rb, rot["prev_rotation_blake3"] if pmode == "revoke_delegation" else None))
         g.verified_rotations[b3] = (root, mode, seq)
     q = deque(g.revoked_from_key.items())
     while q:

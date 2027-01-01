@@ -12,12 +12,13 @@ import pytest
 
 from ck_core.cli import main as ck_cli_main
 from ck_core.contract_gen import EXPECTED_SCHEMA_FILENAMES, build_schema_registry, make_ecma_validator
-from ck_core.crypto import ed25519_pubkey_from_seed, record_canonical_blake3, verify_public_record_signature, verify_publisher_authorization, z32_encode
+from ck_core.crypto import b64url_encode_nopad, ed25519_pubkey_from_seed, ed25519_sign, record_canonical_blake3, verify_public_record_signature, verify_publisher_authorization, z32_encode
 from ck_core.jcs import canonicalize_jcs, loads_strict_ijson
 from ck_core.paths import compute_bep52_merkle
 from ck_eval.benchmark import (
     EvalGateError, SuiteManifestError, compute_bep52_v2_infohash, compute_latency_metrics,
     compute_pool_seal_hash, evaluate_ol10_gate, sign_pool_seal_envelope, validate_benchmark_suite,
+    verify_pool_seal_envelope, POOL_SEAL_SIG_DOMAIN,
 )
 from ck_eval.mcnemar import cluster_bootstrap_ci, exact_mcnemar_fraction, exact_mcnemar_test, pool_c_regression_rejection_prob, trinomial_mcnemar_power
 from ck_eval.sandbox import sign_sandbox_receipt
@@ -148,6 +149,13 @@ def test_exact_mcnemar_locked_ol10_constants_and_signed_pool_seal() -> None:
     suite, seal_env = _build_320_suite()
     assert validate_benchmark_suite(suite, expected_pool_seals=seal_env, trusted_seal_pubkeys={SEAL_PUBKEY})["total_tasks"] == 320
     with pytest.raises(SuiteManifestError): validate_benchmark_suite(suite, expected_pool_seals=seal_env, trusted_seal_pubkeys={VERIFIER_PUBKEY})
+    with pytest.raises(SuiteManifestError, match="frozen_at"):
+        sign_pool_seal_envelope(signing_seed_hex=SEAL_SEED, suite_id=SUITE_ID, pool_b_seal_blake3="a" * 64, pool_c_seal_blake3="b" * 64, frozen_at=9_007_199_254_740_992)
+    unsigned = {k: v for k, v in seal_env.items() if k != "sig"}
+    unsigned["frozen_at"] = 9_007_199_254_740_993
+    unsigned["sig"] = b64url_encode_nopad(ed25519_sign(bytes.fromhex(SEAL_SEED), POOL_SEAL_SIG_DOMAIN + canonicalize_jcs(unsigned)))
+    with pytest.raises(SuiteManifestError, match="safe range"):
+        verify_pool_seal_envelope(unsigned, {SEAL_PUBKEY})
 
 
 def test_ol17_identity_bound_receipts_probe_a_bep52_btih_and_unobserved_attestation(tmp_path: Path) -> None:

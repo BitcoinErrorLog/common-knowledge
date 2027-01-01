@@ -18,7 +18,7 @@ import {
   queryDiscoveryState, recordCanonicalBlake3, stepBucket, validateRecordSchema, validateRecordSpdx, validateSchema,
   validateSocialFollowRecord, validateSocialTagRecord,
   verifyFetchedPublicRecord, verifyKeyDelegationRecord, verifyKeyRotationRecord,
-  verifyMirrorChallengeProof, verifyPublisherAuthorization, z32Decode,
+  verifyMirrorChallengeProof, verifyPublicRecordObject, verifyPublisherAuthorization, verifyPublisherDelegation, z32Decode,
 } from "../src/index.mjs";
 
 const Z32_ALPHA = "ybndrfg8ejkmcpqxot1uwisza345h769";
@@ -129,6 +129,63 @@ test("rejects adversarial JCS, duplicate keys, non-canonical base64url, small-or
   assert.throws(() => evaluateSpdx("CC0-1.0", "third_party_code", "cc0_dedication"));
   assert.throws(() => evaluateSpdx("CC0-1.0", "dataset_and_base_weights", null));
   for (const [e, c] of [["MPL-2.0", "third_party_code"], ["BSD-3-Clause AND MPL-2.0", "third_party_code"], ["BUSL-1.1", "third_party_code"], ["CC-BY-NC-4.0", "dataset_and_base_weights"]]) assert.throws(() => evaluateSpdx(e, c));
+});
+
+test("enforces RFC 7493 safe integers on raw and programmatic signed records", () => {
+  for (const raw of ['{"n":9007199254740991}', '{"n":-9007199254740991}']) assert.equal(parseStrictIJson(raw).n, raw[5] === "-" ? -9007199254740991 : 9007199254740991);
+  for (const raw of ['{"n":9007199254740992}', '{"n":9007199254740993}', '{"n":-9007199254740992}', '{"n":1e20}', '{"n":9007199254740992.0}', '{"n":9007199254740993e0}', '{"ext":{"n":999999999999999999999999999999}}']) {
+    assert.throws(() => parseStrictIJson(raw), /safe range/);
+    assert.doesNotThrow(() => parseStrictIJson(raw, { rejectUnsafeInts: false }));
+  }
+  assert.equal(parseStrictIJson('{"n":18014398509481984}', { rejectUnsafeInts: false }).n, 18014398509481984);
+  const proj = GOLDEN.public_records[0], uri = uriOf(proj);
+  const raw = Buffer.from(canonicalizeJcs(proj)).toString("utf8").replace(/}$/, ',"ext":{"n":9007199254740993}}');
+  assert.throws(() => verifyFetchedPublicRecord(raw, uri, GOLDEN_NOW_US), /safe range/);
+  for (const n of [Number.MAX_SAFE_INTEGER + 1, 9007199254740993n, 1e20]) {
+    const bad = structuredClone(proj); bad.ext = { n };
+    assert.throws(() => verifyPublicRecordObject(bad, uri, GOLDEN_NOW_US), /safe range/);
+  }
+  for (const token of [`${proj.created_at}.0`, `${proj.created_at}e0`, "-0.0"]) {
+    const floatRaw = Buffer.from(canonicalizeJcs(proj)).toString("utf8").replace(`"created_at":${proj.created_at}`, `"created_at":${token}`);
+    assert.throws(() => parseStrictIJson(floatRaw), /float token syntax|created_at/);
+    assert.throws(() => verifyFetchedPublicRecord(floatRaw, uri, GOLDEN_NOW_US), /float token syntax|created_at/);
+    assert.throws(() => { const p = parseStrictIJson(floatRaw); verifyPublicRecordObject({ ...p }, uri, GOLDEN_NOW_US); }, /float token syntax|created_at/);
+    assert.throws(() => { const p = parseStrictIJson(floatRaw); verifyPublicRecordObject(structuredClone(p), uri, GOLDEN_NOW_US); }, /float token syntax|created_at/);
+  }
+  const intSchema = { type: "object", properties: { n: { type: "integer" } }, required: ["n"] };
+  assert.equal(parseStrictIJson('{"n":-0}').n, 0);
+  assert.ok(!Object.is(parseStrictIJson('{"n":-0}').n, -0));
+  assert.doesNotThrow(() => validateSchema(parseStrictIJson('{"n":-0}'), intSchema));
+  for (const raw of ['{"n":1e0}', '{"n":-0.0}', '{"n":1.0}']) assert.throws(() => validateSchema(parseStrictIJson(raw), intSchema), /integer token/);
+  assert.doesNotThrow(() => validateSchema(parseStrictIJson('{"loss":0.0}'), { type: "object", properties: { loss: { type: "number" } } }));
+  assert.throws(() => canonicalizeJcs("\ud800"), /surrogate/);
+  assert.throws(() => canonicalizeJcs({ "\ud800": 1 }), /surrogate/);
+
+  const ckpt = GOLDEN.public_records[5], del = structuredClone(ckpt.publisher_delegation), { priv, pk } = keyFromSeed(0x11);
+  const ckptFloatCreated = Buffer.from(canonicalizeJcs(ckpt)).toString("utf8").replace(`"created_at":${ckpt.created_at}`, `"created_at":${ckpt.created_at}e0`);
+  assert.throws(() => parseStrictIJson(ckptFloatCreated), /float token syntax/);
+  const ckptRawNonStrict = parseStrictIJson(ckptFloatCreated, { rejectUnsafeInts: false });
+  assert.throws(() => verifyPublisherDelegation(del, pk, ckptRawNonStrict, "checkpoint"), /validity window/);
+  const ckpt0 = GOLDEN.public_records[3];
+  const ckpt0FloatSeq = Buffer.from(canonicalizeJcs(ckpt0)).toString("utf8").replace(`"checkpoint_seq":${ckpt0.checkpoint_seq}`, `"checkpoint_seq":${ckpt0.checkpoint_seq}e0`);
+  assert.throws(() => parseStrictIJson(ckpt0FloatSeq), /float token syntax/);
+  const ckpt0NonStrict = parseStrictIJson(ckpt0FloatSeq, { rejectUnsafeInts: false });
+  assert.throws(() => verifyPublisherAuthorization(ckpt0NonStrict, { project: GOLDEN.public_records[0], experiment: GOLDEN.public_records[2], nowUnixUs: GOLDEN_NOW_US }), /checkpoint_seq/);
+  const ckpt0FloatOuter = Buffer.from(canonicalizeJcs(ckpt0)).toString("utf8").replace(`"outer_round":${ckpt0.outer_round}`, `"outer_round":${ckpt0.outer_round}.0`);
+  assert.throws(() => parseStrictIJson(ckpt0FloatOuter), /float token syntax/);
+  assert.throws(() => { const p = parseStrictIJson(ckpt0FloatOuter); verifyPublicRecordObject({ ...p }, uriOf(ckpt0), GOLDEN_NOW_US); }, /float token syntax/);
+  assert.throws(() => { const p = parseStrictIJson(ckpt0FloatOuter); verifyPublicRecordObject(structuredClone(p), uriOf(ckpt0), GOLDEN_NOW_US); }, /float token syntax/);
+  for (const k of ["outer_round", "tokens_consumed", "seed_base", "permutation_seed", "global_tokens_consumed", "byte_offset", "token_offset", "bytes_verified", "block_index", "quarantined_conflict_count", "allowance_end_deadline_unix_ms", "healthy_since_unix_ms", "local_checkpoint_seq", "pause_started_unix_ms", "warning_deadline_unix_ms"]) {
+    assert.throws(() => parseStrictIJson(`{"${k}":0.0}`), /float token syntax/);
+    assert.throws(() => parseStrictIJson(`{"${k}":1e0}`), /float token syntax/);
+    assert.throws(() => parseStrictIJson(`{"${k}":-0.0}`), /float token syntax/);
+  }
+
+  del.not_before = 9007199254740993;
+  delete del.coordinator_signature;
+  const pre = Buffer.concat([Buffer.from("common-knowledge-delegation-v1\0", "utf8"), Buffer.from(canonicalizeJcs(del))]);
+  del.coordinator_signature = { alg: "Ed25519", signer: pk, canonicalization: "JCS-RFC8785", sig: cryptoSign(null, pre, priv).toString("base64url") };
+  assert.throws(() => verifyPublisherDelegation(del, pk, ckpt, "checkpoint"), /safe range/);
 });
 
 test("enforces Draft 2020-12 JSON Schema, semantic attestation checks, and singular/plural artifact & locator bans", () => {
@@ -1339,6 +1396,8 @@ test("C6-1: v1.1 key rotation, revocation, scoped delegation, out-of-order repla
   assert.throws(() => domain.reduce(stR3, putEvt(mkRot(teff, 1, null, "revoke_delegation", 0x11, k1.pk, null, null, t0 + 15, null, del1.rec.delegation_id, "retired"), { cursor: 7n, homeserverKey: "hs1" })), /superseded/); assert.throws(() => domain.reduce(stR3, putEvt(mkRot(teff - 1, 1, null, "revoke_delegation", 0x22, k2.pk, null, null, t0 + 15, null, del1.rec.delegation_id, "early"), { cursor: 7n, homeserverKey: "hs1" })), /premature/);
   for (const [rs, brd, anc] of [[[rot1.rec], mkRot(teff, 1, null, "revoke_delegation", 0x11, k1.pk, null, null, t0 + 15, null, del1.rec.delegation_id, "retired").rec, []], [[rot1.rec], mkRot(teff - 1, 1, null, "revoke_delegation", 0x22, k2.pk, null, null, t0 + 15, null, del1.rec.delegation_id, "early").rec, []], [[rot1.rec, revK2.rec], mkRot(trev, 1, null, "revoke_delegation", 0x22, k2.pk, null, null, t0 + 15, null, del1.rec.delegation_id, "rev").rec, [recordCanonicalBlake3(cDel.rec)]]]) { const gb = buildKeyAuthorityGraph({ rotations: [...rs, brd], delegations: [del1.rec], preCompromiseAnchors: anc, nowUnixUs: GOLDEN_NOW_US }); assert.throws(() => gb.resolveRecordAuthority(brd, k1.pk)); assert.equal(gb.resolveRecordAuthority(cDel.rec, k1.pk).mode, "delegated"); }
   assert.equal(domain.reduce(stR3, putEvt(mkRot(t0 + 12, 1, null, "revoke_delegation", 0x11, k1.pk, null, null, t0 + 12, null, del1.rec.delegation_id, "miss", { revoked_delegation_blake3: "0".repeat(64) }), { cursor: 7n, homeserverKey: "hs1" })).action, "indexed_record"); assert.equal(stR3.records.has(cDel.uri), true);
+  assert.equal(buildKeyAuthorityGraph({ rotations: [mkRot(t0 + 12, 1, null, "revoke_delegation", 0x11, k1.pk, null, null, t0 + 12, null, del1.rec.delegation_id, "alias-miss", { revocation_target_blake3: "0".repeat(64) }).rec], delegations: [del1.rec], nowUnixUs: GOLDEN_NOW_US }).resolveRecordAuthority(cDel.rec, k1.pk).mode, "delegated");
+  assert.throws(() => buildKeyAuthorityGraph({ rotations: [mkRot(t0 + 12, 1, null, "revoke_delegation", 0x11, k1.pk, null, null, t0 + 12, null, del1.rec.delegation_id, "alias-hit", { revocation_target_blake3: recordCanonicalBlake3(del1.rec) }).rec], delegations: [del1.rec], nowUnixUs: GOLDEN_NOW_US }).resolveRecordAuthority(cDel.rec, k1.pk), /revoked/);
   assert.equal(domain.reduce(stR3, putEvt(mkRot(t0 + 18, 1, null, "revoke_delegation", 0x11, k1.pk, null, null, t0 + 18, null, del1.rec.delegation_id, "broad"), { cursor: 8n, homeserverKey: "hs1" })).action, "indexed_record"); assert.equal(stR3.records.has(cDel.uri), false);
   const stCh = domain.createEmptyState(), chain = []; let prevB3 = null; for (let i = 0; i < 20; i++) { const r = mkRot(t0 + i + 1, i + 1, prevB3, "rotate", 0x80 + i, keyFromSeed(0x80 + i).pk, 0x81 + i, t0 + 100 + i, null, i === 19 ? kRec.pk : null, null, null); chain.push(r); prevB3 = recordCanonicalBlake3(r.rec); domain.reduce(stCh, putEvt(r, { cursor: BigInt(i + 1), homeserverKey: "hsA" })); }
   const orphRev = mkRot(t0 + 200, 1, null, "revoke", 0x44, keyFromSeed(0x94).pk, null, null, t0 + 200, null, null, "rec"); domain.reduce(stCh, putEvt(orphRev, { cursor: 21n, homeserverKey: "hsA" })); const delCh = domain.reduce(stCh, { type: "DEL", fetchedUri: chain[0].uri, path: chain[0].path, cursor: 22n, homeserverKey: "hsA", nowUnixUs: GOLDEN_NOW_US }); assert.equal(delCh.action, "deleted"); assert.equal(delCh.evictedRecords?.length, 20); assert.equal(stCh.records.size, 0);

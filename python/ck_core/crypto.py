@@ -9,7 +9,7 @@ from typing import Any, Mapping
 import blake3
 
 from ck_core.constants import DELEGATION_SIG_DOMAIN, METADATA_TORRENT_SIG_DOMAIN, MIRROR_CHALLENGE_SIG_DOMAIN, RECORD_SIG_DOMAIN
-from ck_core.jcs import canonicalize_jcs
+from ck_core.jcs import JsonContractError, assert_ijson_safe_integers, canonicalize_jcs
 from ck_core.paths import CROCKFORD_ALPHABET, TIMESTAMP_ID_RE, day_bucket, parse_canonical_storage_path, step_bucket
 
 Z32_ALPHABET = "ybndrfg8ejkmcpqxot1uwisza345h769"
@@ -218,6 +218,13 @@ def record_canonical_blake3(record: Mapping[str, Any]) -> str:
     return blake3.blake3(canonicalize_jcs(dict(record))).hexdigest()
 
 
+def _assert_safe_numbers(value: Mapping[str, Any]) -> None:
+    try:
+        assert_ijson_safe_integers(value)
+    except JsonContractError as exc:
+        raise CryptoContractError(str(exc)) from exc
+
+
 def _record_uri(record: Mapping[str, Any]) -> str:
     return f"pubky://{record['author_pubkey']}{record['signature']['canonical_storage_path']}"
 
@@ -228,6 +235,10 @@ def verify_public_record_signature(
     now_unix_us: int | None = None,
 ) -> str:
     """Verify embedded RFC 8785 JCS + strict RFC 8032 Ed25519 signature, timestamps, and path/URI bindings."""
+    try:
+        assert_ijson_safe_integers(record)
+    except JsonContractError as exc:
+        raise CryptoContractError(str(exc)) from exc
     sig = record.get("signature")
     if not isinstance(sig, Mapping) or set(sig.keys()) != _RECORD_SIG_KEYS:
         raise CryptoContractError("signature must be an object with exact 6 canonical keys")
@@ -314,6 +325,8 @@ def verify_publisher_delegation(
     required_role: str,
 ) -> None:
     """Enforce closed-world PublisherDelegation schema, 7 bindings, and strict RFC 8032 signature."""
+    _assert_safe_numbers(delegation)
+    _assert_safe_numbers(record)
     if not isinstance(delegation, Mapping) or set(delegation.keys()) != _DELEGATION_KEYS:
         raise CryptoContractError("PublisherDelegation failed closed-world schema key check")
     if delegation.get("schema_version") != "common-knowledge.delegation.v1":
@@ -551,6 +564,7 @@ def verify_metadata_torrent_descriptor(
     authorized_publishers: set[str],
 ) -> None:
     """Verify MetadataTorrentDescriptor authorization, sorted unique paths, DHT topic, and signature."""
+    _assert_safe_numbers(descriptor)
     publisher = descriptor.get("publisher_pubkey")
     if not isinstance(publisher, str) or publisher not in authorized_publishers:
         raise CryptoContractError(f"unauthorized MetadataTorrentDescriptor publisher: {publisher!r}")
@@ -582,6 +596,7 @@ def verify_metadata_torrent_descriptor(
 
 def verify_mirror_challenge_proof(record: Mapping[str, Any]) -> None:
     """Verify external expiring mirror_receipt challenge proof per Section 7.1."""
+    _assert_safe_numbers(record)
     if record.get("schema_version") != "common-knowledge.contribution.v1" or record.get("kind") != "mirror_receipt":
         raise CryptoContractError("record is not a mirror_receipt ContributionRecord")
     proof = record.get("bep52_challenge_proof")

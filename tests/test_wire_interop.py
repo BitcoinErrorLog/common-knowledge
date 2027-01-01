@@ -101,14 +101,21 @@ def test_rustls_bep19_https_range_interop_via_ck_p2p_binary(tmp_path: Path) -> N
     srv, th, mirror_url = start_tls_bep19_mirror(bdir, iname_ref, pki["srv_cert"], pki["srv_key"], req_log=req_log)
     try:
         assert subprocess.run([str(ck_p2p), "p2p", "pack", str(bdir), "--piece-length", "16384", "--mirror", mirror_url, "--out", str(desc_p), "--torrent-out", str(tor_p)], capture_output=True, check=False).returncode == 0
-        iname_ref[0] = json.loads(desc_p.read_text(encoding="utf-8"))["info_name"]; ctx = ssl.create_default_context(cafile=str(pki["ca_cert"]))
+        desc = json.loads(desc_p.read_text(encoding="utf-8")); iname_ref[0] = desc["info_name"]; ctx = ssl.create_default_context(cafile=str(pki["ca_cert"]))
+        expect = ["--expect-bundle", desc["bundle_merkle_blake3"]]
         for bad_rel in ("%2e%2e/secret.txt", "..%2fsecret.txt", "../secret.txt"):
             with pytest.raises(urllib.error.HTTPError) as ei: urllib.request.urlopen(f"{mirror_url}{iname_ref[0]}/{bad_rel}", context=ctx, timeout=5)
             assert ei.value.code == 404
-        assert subprocess.run([str(ck_p2p), "p2p", "fetch", str(desc_p), "--torrent", str(tor_p), "--store", str(tmp_path / "s_bad"), "--transport", "https", "--allow-private-mirror"], capture_output=True, check=False).returncode != 0
-        ok_r = subprocess.run([str(ck_p2p), "p2p", "fetch", str(desc_p), "--torrent", str(tor_p), "--store", str(tmp_path / "s_ok"), "--transport", "https", "--allow-private-mirror", "--ca-cert", str(pki["ca_cert"])], capture_output=True, text=True, check=False)
+        bare = subprocess.run([str(ck_p2p), "p2p", "fetch", str(desc_p), "--torrent", str(tor_p), "--store", str(tmp_path / "s_bare"), "--transport", "https", "--allow-private-mirror", "--ca-cert", str(pki["ca_cert"])], capture_output=True, text=True, check=False)
+        assert bare.returncode == 2 and "trust anchor" in bare.stderr
+        assert subprocess.run([str(ck_p2p), "p2p", "fetch", str(desc_p), "--torrent", str(tor_p), "--store", str(tmp_path / "s_bad"), "--transport", "https", "--allow-private-mirror", *expect], capture_output=True, check=False).returncode != 0
+        ok_r = subprocess.run([str(ck_p2p), "p2p", "fetch", str(desc_p), "--torrent", str(tor_p), "--store", str(tmp_path / "s_ok"), "--transport", "https", "--allow-private-mirror", "--ca-cert", str(pki["ca_cert"]), *expect], capture_output=True, text=True, check=False)
         assert ok_r.returncode == 0 and "VERIFIED:" in ok_r.stdout, ok_r.stderr
         assert (Path(ok_r.stdout.strip().split("VERIFIED:", 1)[1].strip().splitlines()[0]) / "config" / "qwen3-ck-v1-nothink.jinja").is_file()
+        unanchored = subprocess.run([str(ck_p2p), "p2p", "fetch", str(desc_p), "--torrent", str(tor_p), "--store", str(tmp_path / "s_unanchored"), "--transport", "https", "--allow-private-mirror", "--ca-cert", str(pki["ca_cert"]), "--untrusted-descriptor"], capture_output=True, text=True, check=False)
+        assert unanchored.returncode == 0 and "FETCHED_UNANCHORED:" in unanchored.stdout and "VERIFIED:" not in unanchored.stdout, unanchored.stderr
+        udir = Path(unanchored.stdout.strip().split("FETCHED_UNANCHORED:", 1)[1].strip().splitlines()[0])
+        assert not (udir.parent / f"{udir.name}.verified.json").exists()
         assert sum(1 for e in req_log if e["status"] == 206 and (e["range"] or "").startswith("bytes=") and (e["content_range"] or "").startswith("bytes ")) >= 3
     finally: srv.shutdown(); srv.server_close(); th.join(timeout=2.0)
 

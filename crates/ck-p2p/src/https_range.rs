@@ -5,7 +5,7 @@
 //! non-destructive resumable retries with `1.5x` byte budget, and local loopback HTTP `Range` server.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
@@ -45,6 +45,9 @@ const PART_MANIFEST_FILE: &str = ".part.json";
 const PART_MANIFEST_SCHEMA: &str = "common-knowledge.part-progress.v1";
 const STREAM_BUF: usize = 65_536;
 const MAX_POOLED_CONNS: usize = 16;
+pub const MAX_LOCAL_MIRROR_CONNS: usize = 32;
+const LOCAL_MIRROR_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCAL_MIRROR_CONN_DEADLINE: Duration = Duration::from_secs(30);
 const UNIQ_HDRS: &str =
     "content-length content-range content-encoding transfer-encoding etag location";
 
@@ -54,7 +57,14 @@ type PooledResp = Result<(u16, HashMap<String, String>, Vec<u8>, u64), (P2pError
 type TrackedRangeResp = Result<(Vec<u8>, Option<String>, u64), (P2pError, u64)>;
 type Root = (String, PathBuf);
 type PoolKey = (String, String, u16, SocketAddr, Option<PathBuf>);
-type DlTgt<'a> = (&'a str, &'a Path, &'a BundleFileEntry, Option<&'a [String]>);
+type DlTgt<'a> = (
+    &'a str,
+    &'a ck_dirfd::VerifiedDir,
+    &'a std::ffi::CStr,
+    &'a Path,
+    &'a BundleFileEntry,
+    Option<&'a [String]>,
+);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PartProgressManifest {
@@ -80,6 +90,8 @@ pub struct MirrorFetchConfig {
     pub max_bundle_bytes: u64,
     pub max_artifact_bytes: u64,
     pub ca_cert_path: Option<PathBuf>,
+    pub write_verified_marker: bool,
+    pub persist_bittorrent_v2_marker: bool,
 }
 impl Default for MirrorFetchConfig {
     fn default() -> Self {
@@ -89,6 +101,8 @@ impl Default for MirrorFetchConfig {
             max_bundle_bytes: DEFAULT_MAX_BUNDLE_BYTES,
             max_artifact_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
             ca_cert_path: None,
+            write_verified_marker: false,
+            persist_bittorrent_v2_marker: false,
         }
     }
 }
@@ -247,20 +261,12 @@ fn remaining_deadline(deadline: Instant) -> Res<Duration> {
 fn build_tls_client_config(ca_cert_path: Option<&Path>) -> Res<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     if let Some(ca_path) = ca_cert_path {
-        let (f, tot) = open_regular_nofollow(ca_path).map_err(|e| R(format!("ca cert: {e}")))?;
-        ok_e(
-            tot <= MAX_CUSTOM_CA_PEM_BYTES as u64,
-            R,
-            "ca_cert_path exceeds 1 MiB cap",
-        )?;
-        let mut pem_bytes = Vec::new();
-        f.take(MAX_CUSTOM_CA_PEM_BYTES as u64 + 1)
-            .read_to_end(&mut pem_bytes)?;
-        ok_e(
-            pem_bytes.len() <= MAX_CUSTOM_CA_PEM_BYTES,
-            R,
-            "ca_cert_path exceeds 1 MiB cap",
-        )?;
+        let pem_bytes = crate::anchor::read_regular_nofollow_bounded(
+            ca_path,
+            MAX_CUSTOM_CA_PEM_BYTES as u64,
+            "ca_cert_path",
+        )
+        .map_err(|e| R(e.to_string()))?;
         let mut added = 0usize;
         for cert in CertificateDer::pem_slice_iter(&pem_bytes) {
             let der = cert.map_err(|e| R(format!("invalid PEM CA cert: {e}")))?;
@@ -785,60 +791,66 @@ fn part_file_path(final_dest: &Path) -> Res<PathBuf> {
     Ok(p)
 }
 
-fn load_part_manifest(staging: &Path, bid: &str, piece_length: usize) -> PartProgressManifest {
-    let mp = staging.join(PART_MANIFEST_FILE);
-    let Ok((mut f, tot)) = open_regular_nofollow(&mp) else {
-        return PartProgressManifest {
-            schema: PART_MANIFEST_SCHEMA.into(),
-            bundle_merkle_blake3: bid.into(),
-            piece_length,
-            files: BTreeMap::new(),
-        };
-    };
-    if tot > 4 * 1024 * 1024 {
-        let _ = fs::remove_file(&mp);
-        return PartProgressManifest {
-            schema: PART_MANIFEST_SCHEMA.into(),
-            bundle_merkle_blake3: bid.into(),
-            piece_length,
-            files: BTreeMap::new(),
-        };
-    }
-    let mut raw = Vec::new();
-    if f.read_to_end(&mut raw).is_ok() {
-        if let Ok(m) = serde_json::from_slice::<PartProgressManifest>(&raw) {
-            if m.schema == PART_MANIFEST_SCHEMA
-                && m.bundle_merkle_blake3 == bid
-                && m.piece_length == piece_length
-            {
-                return m;
-            }
-        }
-    }
-    let _ = fs::remove_file(&mp);
-    PartProgressManifest {
+fn load_part_manifest(
+    staging_dir: &ck_dirfd::VerifiedDir,
+    bid: &str,
+    piece_length: usize,
+) -> PartProgressManifest {
+    let empty = || PartProgressManifest {
         schema: PART_MANIFEST_SCHEMA.into(),
         bundle_merkle_blake3: bid.into(),
         piece_length,
         files: BTreeMap::new(),
+    };
+    let Ok(name) = ck_dirfd::cstr_single_component(PART_MANIFEST_FILE) else {
+        return empty();
+    };
+    let Ok(Some(raw)) = staging_dir.read_file_bounded_nofollow_optional(&name, 4 * 1024 * 1024)
+    else {
+        let _ = staging_dir.unlink_file_at(&name);
+        return empty();
+    };
+    if let Ok(m) = serde_json::from_slice::<PartProgressManifest>(&raw) {
+        if m.schema == PART_MANIFEST_SCHEMA
+            && m.bundle_merkle_blake3 == bid
+            && m.piece_length == piece_length
+        {
+            return m;
+        }
     }
+    let _ = staging_dir.unlink_file_at(&name);
+    empty()
 }
 
-fn save_part_manifest(staging: &Path, manifest: &PartProgressManifest) -> Res<()> {
-    let mp = staging.join(PART_MANIFEST_FILE);
-    reject_symlink(&mp)?;
-    let mut rnd = [0u8; 8];
-    getrandom::getrandom(&mut rnd).map_err(|e| P2pError::Io(e.to_string()))?;
-    let tmp = staging.join(format!("{PART_MANIFEST_FILE}.{}.tmp", hex::encode(rnd)));
-    let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-    f.write_all(serde_json::to_string_pretty(manifest).unwrap().as_bytes())?;
-    f.sync_all()?;
-    fs::rename(&tmp, &mp)?;
-    Ok(())
+fn save_part_manifest(
+    staging_dir: &ck_dirfd::VerifiedDir,
+    manifest: &PartProgressManifest,
+) -> Res<()> {
+    let name = ck_dirfd::cstr_single_component(PART_MANIFEST_FILE).map_err(|e| I(e.to_string()))?;
+    let payload = serde_json::to_vec_pretty(manifest).map_err(|e| I(e.to_string()))?;
+    for _ in 0..4 {
+        let tmp =
+            ck_dirfd::append_cstr_suffix(&name, &format!(".{}.tmp", crate::seeding::rand_hex16()?))
+                .map_err(|e| I(e.to_string()))?;
+        match staging_dir.atomic_write_synced(&name, &tmp, &payload) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(I(e.to_string())),
+        }
+    }
+    Err(I("part manifest temporary name retries exhausted".into()))
 }
 
-fn verify_single_file_exact(p: &Path, e: &BundleFileEntry) -> Res<()> {
-    let (mut f, tot) = open_regular_nofollow(p).map_err(|er| I(er.0))?;
+fn verify_single_file_exact_at(
+    dir: &ck_dirfd::VerifiedDir,
+    name: &std::ffi::CStr,
+    p: &Path,
+    e: &BundleFileEntry,
+) -> Res<()> {
+    let mut f = dir
+        .open_read_nofollow(name)
+        .map_err(|er| I(er.to_string()))?;
+    let tot = f.metadata()?.len();
     ok_e(tot == e.byte_length, I, "existing size")?;
     let (mut sha, mut b3) = (Sha256::new(), blake3::Hasher::new());
     stream_chunks(&mut f, (0, tot, 1), |c| {
@@ -852,8 +864,25 @@ fn verify_single_file_exact(p: &Path, e: &BundleFileEntry) -> Res<()> {
     verify_artifact_file_streaming(p, e)
 }
 
+fn verify_single_file_exact(p: &Path, e: &BundleFileEntry) -> Res<()> {
+    let (dir, name) =
+        ck_dirfd::VerifiedDir::open_parent_and_name(p, false).map_err(|er| I(er.to_string()))?;
+    verify_single_file_exact_at(&dir, &name, p, e)
+}
+
+fn split_rel_parent_leaf(rel: &str) -> Res<(PathBuf, std::ffi::CString)> {
+    let p = Path::new(rel);
+    let leaf = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| I("missing relative filename".into()))?;
+    let leaf_c = ck_dirfd::cstr_single_component(leaf).map_err(|e| I(e.to_string()))?;
+    let parent = p.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+    Ok((parent, leaf_c))
+}
+
 fn has_verified_staging_progress(
-    staging: &Path,
+    staging_dir: &ck_dirfd::VerifiedDir,
     files: &[BundleFileEntry],
     m: &PartProgressManifest,
 ) -> bool {
@@ -861,8 +890,11 @@ fn has_verified_staging_progress(
         return true;
     }
     files.iter().any(|f| {
-        safe_join(staging, &f.relative_path).is_ok_and(|p| {
-            fs::symlink_metadata(&p).is_ok_and(|md| !md.file_type().is_symlink() && md.is_file())
+        split_rel_parent_leaf(&f.relative_path).is_ok_and(|(parent, leaf)| {
+            staging_dir
+                .open_subdir_nofollow(&parent)
+                .and_then(|d| d.is_regular_nofollow(&leaf))
+                .unwrap_or(false)
         })
     })
 }
@@ -875,31 +907,46 @@ pub fn fetch_verified_bundle(
     cli: &HttpMirrorClient,
 ) -> Result<PathBuf, P2pError> {
     let pt = preflight_desc(desc, tb, cfg, true)?;
-    reject_symlink(store_root)?;
+    let store_dir = ck_dirfd::VerifiedDir::open_ancestors_nofollow(store_root, true)
+        .map_err(|e| I(e.to_string()))?;
+    let sroot_dir = store_dir
+        .ensure_subdir_nofollow(Path::new(".staging"))
+        .map_err(|e| I(e.to_string()))?;
+    let broot_dir = store_dir
+        .ensure_subdir_nofollow(Path::new("bundles"))
+        .map_err(|e| I(e.to_string()))?;
     let (sroot, broot) = (store_root.join(".staging"), store_root.join("bundles"));
-    create_dir_0700(&sroot)?;
-    create_dir_0700(&broot)?;
     let bid = &desc.bundle_merkle_blake3;
+    let bid_c = ck_dirfd::cstr_single_component(bid).map_err(|e| I(e.to_string()))?;
     let target = broot.join(bid);
-    reject_symlink(&target)?;
-    if target.exists() {
-        let _ = migrate_legacy_verified_marker(
-            &target,
-            bid,
-            desc.transports
-                .bittorrent_v2
-                .as_ref()
-                .map(|b| b.btih_v2.as_str()),
-        )?;
+    if broot_dir
+        .is_dir_nofollow(&bid_c)
+        .map_err(|e| I(e.to_string()))?
+    {
+        if cfg.write_verified_marker {
+            let _ = migrate_legacy_verified_marker(
+                &target,
+                bid,
+                desc.transports
+                    .bittorrent_v2
+                    .as_ref()
+                    .map(|b| b.btih_v2.as_str()),
+                cfg.persist_bittorrent_v2_marker,
+            )?;
+        }
         verify_existing_bundle_dir(&target, &desc.files)?;
-        ensure_verified_marker(&target, desc)?;
+        if cfg.write_verified_marker {
+            ensure_verified_marker_at(&broot_dir, bid, desc, cfg.persist_bittorrent_v2_marker)?;
+        }
         return Ok(target);
     }
     // Deterministic per-bundle staging directory so verified completed files and BEP 52 verified
     // `.part` pieces survive transient network/mirror errors and resume on retry.
     let staging = sroot.join(bid);
-    create_dir_0700(&staging)?;
-    let mut manifest = load_part_manifest(&staging, bid, desc.bep52_piece_length);
+    let staging_dir = sroot_dir
+        .ensure_subdir_nofollow(Path::new(bid))
+        .map_err(|e| I(e.to_string()))?;
+    let mut manifest = load_part_manifest(&staging_dir, bid, desc.bep52_piece_length);
     let mut fails = vec![0usize; desc.transports.https_mirrors.len()];
     let bundle_budget = download_byte_budget(desc.total_bytes, desc.bep52_piece_length);
     let mut bundle_wire = 0u64;
@@ -907,15 +954,23 @@ pub fn fetch_verified_bundle(
     let run_res: Res<()> = (|| {
         for f in &desc.files {
             let final_dest = safe_join(&staging, &f.relative_path)?;
-            create_parent_dirs_safe(&staging, final_dest.parent().unwrap())?;
-            if final_dest.exists() {
-                if verify_single_file_exact(&final_dest, f).is_ok() {
+            let (parent_rel, leaf_c) = split_rel_parent_leaf(&f.relative_path)?;
+            let file_dir = staging_dir
+                .ensure_subdir_nofollow(&parent_rel)
+                .map_err(|e| I(e.to_string()))?;
+            if file_dir
+                .is_regular_nofollow(&leaf_c)
+                .map_err(|e| I(e.to_string()))?
+            {
+                if verify_single_file_exact_at(&file_dir, &leaf_c, &final_dest, f).is_ok() {
                     manifest.files.remove(&f.relative_path);
                     continue;
                 }
-                let _ = fs::remove_file(&final_dest);
+                let _ = file_dir.unlink_file_at(&leaf_c);
             }
             let part_dest = part_file_path(&final_dest)?;
+            let part_c =
+                ck_dirfd::append_cstr_suffix(&leaf_c, ".part").map_err(|e| I(e.to_string()))?;
             let ls = pt
                 .as_ref()
                 .and_then(|t| t.piece_layers.get(f.pieces_root.as_deref()?));
@@ -923,24 +978,37 @@ pub fn fetch_verified_bundle(
                 desc,
                 f,
                 ls.map(Vec::as_slice),
+                &file_dir,
+                &part_c,
                 &part_dest,
                 Some(&mut fails),
                 bundle_budget.saturating_sub(bundle_wire),
-                Some((&staging, &mut manifest)),
+                Some((&staging_dir, &mut manifest)),
                 cfg,
                 cli,
             )?;
             bundle_wire = bundle_wire.saturating_add(file_wire);
             ok_e(bundle_wire <= bundle_budget, R, "1.5x bundle byte budget")?;
-            fs::rename(&part_dest, &final_dest)?;
+            file_dir
+                .rename_at(&part_c, &file_dir, &leaf_c)
+                .map_err(|e| I(e.to_string()))?;
             manifest.files.remove(&f.relative_path);
-            save_part_manifest(&staging, &manifest)?;
+            save_part_manifest(&staging_dir, &manifest)?;
         }
-        finalize_staging_to_target(&staging, &target, desc)
+        finalize_staging_to_target(
+            &sroot_dir,
+            &staging_dir,
+            &bid_c,
+            &broot_dir,
+            &bid_c,
+            &staging,
+            desc,
+            cfg,
+        )
     })();
 
     if let Err(err) = run_res {
-        if !has_verified_staging_progress(&staging, &desc.files, &manifest) {
+        if !has_verified_staging_progress(&staging_dir, &desc.files, &manifest) {
             let _ = fs::remove_dir_all(&staging);
         }
         return Err(err);
@@ -963,49 +1031,65 @@ pub fn verified_marker_path(bundle_dir: &Path) -> Result<PathBuf, P2pError> {
     Ok(parent.join(format!("{name}.verified.json")))
 }
 
-fn write_verified_marker_tmp(
-    target: &Path,
+pub(crate) fn ensure_verified_marker_at(
+    broot_dir: &ck_dirfd::VerifiedDir,
+    bid: &str,
     desc: &TorrentBundleDescriptor,
-) -> Result<(PathBuf, PathBuf), P2pError> {
-    let vp = verified_marker_path(target)?;
-    reject_symlink(&vp)?;
-    let tmp = vp.with_extension(format!("{}.tmp", crate::seeding::rand_hex16()?));
-    reject_symlink(&tmp)?;
-    let payload = serde_json::to_vec_pretty(desc).map_err(|e| I(e.to_string()))?;
-    let mut vf = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-    if let Err(err) = vf.write_all(&payload).and_then(|()| vf.sync_all()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
+    persist_bittorrent_v2: bool,
+) -> Result<(), P2pError> {
+    let name = ck_dirfd::cstr_single_component(&format!("{bid}.verified.json"))
+        .map_err(|e| I(e.to_string()))?;
+    let mut marker_desc = desc.clone();
+    if !persist_bittorrent_v2 {
+        marker_desc.transports.bittorrent_v2 = None;
     }
-    Ok((tmp, vp))
+    let payload = serde_json::to_vec_pretty(&marker_desc).map_err(|e| I(e.to_string()))?;
+    for _ in 0..4 {
+        let tmp =
+            ck_dirfd::append_cstr_suffix(&name, &format!(".{}.tmp", crate::seeding::rand_hex16()?))
+                .map_err(|e| I(e.to_string()))?;
+        match broot_dir.atomic_write_synced(&name, &tmp, &payload) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(I(e.to_string())),
+        }
+    }
+    Err(I("verified marker temporary name retries exhausted".into()))
 }
 
 pub(crate) fn ensure_verified_marker(
     target: &Path,
     desc: &TorrentBundleDescriptor,
+    persist_bittorrent_v2: bool,
 ) -> Result<(), P2pError> {
-    let (tmp, vp) = write_verified_marker_tmp(target, desc)?;
-    fs::rename(&tmp, &vp).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })?;
-    Ok(())
+    let vp = verified_marker_path(target)?;
+    let (dir, _) =
+        ck_dirfd::VerifiedDir::open_parent_and_name(&vp, false).map_err(|e| I(e.to_string()))?;
+    let name = some_e(
+        target.file_name().and_then(|s| s.to_str()),
+        I,
+        "bundle dir missing filename",
+    )?;
+    ensure_verified_marker_at(&dir, name, desc, persist_bittorrent_v2)
 }
 
 pub(crate) fn migrate_legacy_verified_marker(
     target: &Path,
     expected_bid: &str,
     expected_btih: Option<&str>,
+    persist_bittorrent_v2: bool,
 ) -> Result<bool, P2pError> {
     let legacy = target.join("verified.json");
     if verified_marker_path(target)?.exists() || fs::symlink_metadata(&legacy).is_err() {
         return Ok(false);
     }
     const MAX_MARKER_BYTES: u64 = 4 * 1024 * 1024;
-    let (vf, vlen) = ck_core::validators::open_regular_nofollow(&legacy).map_err(|e| I(e.0))?;
-    ok_e(vlen <= MAX_MARKER_BYTES, I, "legacy verified.json > 4 MiB")?;
-    let mut vraw = Vec::new();
-    vf.take(MAX_MARKER_BYTES + 1).read_to_end(&mut vraw)?;
-    ok_e(vraw.len() as u64 == vlen, I, "legacy marker read mismatch")?;
+    let (dir, name) = ck_dirfd::VerifiedDir::open_parent_and_name(&legacy, false)
+        .map_err(|e| I(e.to_string()))?;
+    let vraw = dir
+        .read_file_bounded_nofollow(&name, MAX_MARKER_BYTES)
+        .map_err(|e| I(e.to_string()))?;
+    ck_core::jcs::parse_strict_ijson_safe(&vraw).map_err(|e| I(e.0))?;
     let desc: TorrentBundleDescriptor =
         serde_json::from_slice(&vraw).map_err(|e| I(format!("legacy verified.json: {e}")))?;
     ok_e(
@@ -1054,30 +1138,42 @@ pub(crate) fn migrate_legacy_verified_marker(
     for f in &desc.files {
         verify_single_file_exact(&safe_join(target, &f.relative_path)?, f)?;
     }
-    ensure_verified_marker(target, &desc)?;
+    ensure_verified_marker(target, &desc, persist_bittorrent_v2)?;
     fs::remove_file(&legacy)?;
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_staging_to_target(
+    sroot_dir: &ck_dirfd::VerifiedDir,
+    staging_dir: &ck_dirfd::VerifiedDir,
+    staging_name: &std::ffi::CStr,
+    broot_dir: &ck_dirfd::VerifiedDir,
+    target_name: &std::ffi::CStr,
     staging: &Path,
-    target: &Path,
     desc: &TorrentBundleDescriptor,
+    cfg: &MirrorFetchConfig,
 ) -> Result<(), P2pError> {
-    let mp = staging.join(PART_MANIFEST_FILE);
-    if fs::symlink_metadata(&mp).is_ok() {
-        reject_symlink(&mp)?;
-        fs::remove_file(&mp)?;
+    let mp_name =
+        ck_dirfd::cstr_single_component(PART_MANIFEST_FILE).map_err(|e| I(e.to_string()))?;
+    match staging_dir.unlink_file_at(&mp_name) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(I(e.to_string())),
     }
     verify_existing_bundle_dir(staging, &desc.files)?;
-    let (marker_tmp, marker_vp) = write_verified_marker_tmp(target, desc)?;
-    if let Err(err) = fs::rename(staging, target) {
-        let _ = fs::remove_file(&marker_tmp);
-        return Err(err.into());
-    }
-    if let Err(err) = fs::rename(&marker_tmp, &marker_vp) {
-        let _ = fs::remove_file(&marker_tmp);
-        return Err(err.into());
+    sroot_dir
+        .rename_at(staging_name, broot_dir, target_name)
+        .map_err(|e| I(e.to_string()))?;
+    if cfg.write_verified_marker {
+        ensure_verified_marker_at(
+            broot_dir,
+            &desc.bundle_merkle_blake3,
+            desc,
+            cfg.persist_bittorrent_v2_marker,
+        )?;
+    } else {
+        broot_dir.sync_dir().map_err(|e| I(e.to_string()))?;
     }
     Ok(())
 }
@@ -1180,11 +1276,15 @@ pub fn download_file_resumable(
     cfg: &MirrorFetchConfig,
     cli: &HttpMirrorClient,
 ) -> Result<u64, P2pError> {
+    let (dest_dir, dest_name) =
+        ck_dirfd::VerifiedDir::open_parent_and_name(dest, false).map_err(|e| I(e.to_string()))?;
     let file_budget = download_byte_budget(entry.byte_length, desc.bep52_piece_length);
     download_file_resumable_budgeted(
         desc,
         entry,
         layers,
+        &dest_dir,
+        &dest_name,
         dest,
         fails,
         file_budget,
@@ -1200,10 +1300,12 @@ fn download_file_resumable_budgeted(
     desc: &TorrentBundleDescriptor,
     entry: &BundleFileEntry,
     layers: Option<&[String]>,
-    dest: &Path,
+    dest_dir: &ck_dirfd::VerifiedDir,
+    dest_name: &std::ffi::CStr,
+    dest_path: &Path,
     mut fails: Option<&mut [usize]>,
     max_wire_budget: u64,
-    mut progress: Option<(&Path, &mut PartProgressManifest)>,
+    mut progress: Option<(&ck_dirfd::VerifiedDir, &mut PartProgressManifest)>,
     cfg: &MirrorFetchConfig,
     cli: &HttpMirrorClient,
 ) -> Result<(u64, u64), P2pError> {
@@ -1226,7 +1328,7 @@ fn download_file_resumable_budgeted(
         let url = bep19_file_url(&m.base_url, &desc.info_name, &entry.relative_path, multi)?;
         let prog_ref = progress.as_mut().map(|(s, pm)| (*s, &mut **pm));
         match dl_one(
-            (&url, dest, entry, layers),
+            (&url, dest_dir, dest_name, dest_path, entry, layers),
             (pl, np, mp),
             (&mut payload_bytes, &mut wire_bytes, file_budget),
             prog_ref,
@@ -1249,11 +1351,11 @@ fn download_file_resumable_budgeted(
 }
 
 fn record_verified_pieces(
-    progress: &mut Option<(&Path, &mut PartProgressManifest)>,
+    progress: &mut Option<(&ck_dirfd::VerifiedDir, &mut PartProgressManifest)>,
     rel_path: &str,
     verified_count: usize,
 ) -> Res<()> {
-    if let Some((staging, manifest)) = progress.as_mut() {
+    if let Some((staging_dir, manifest)) = progress.as_mut() {
         if verified_count == 0 {
             manifest.files.remove(rel_path);
         } else {
@@ -1261,28 +1363,21 @@ fn record_verified_pieces(
                 .files
                 .insert(rel_path.to_owned(), (0..verified_count).collect());
         }
-        save_part_manifest(staging, manifest)?;
+        save_part_manifest(staging_dir, manifest)?;
     }
     Ok(())
 }
 
 fn dl_one(
-    (url, dest, entry, layers): DlTgt<'_>,
+    (url, dest_dir, dest_name, dest, entry, layers): DlTgt<'_>,
     (pl, np, mp): (usize, usize, bool),
     (payload_bytes, wire_bytes, budget): (&mut u64, &mut u64, u64),
-    mut progress: Option<(&Path, &mut PartProgressManifest)>,
+    mut progress: Option<(&ck_dirfd::VerifiedDir, &mut PartProgressManifest)>,
     (cfg, cli): (&MirrorFetchConfig, &HttpMirrorClient),
 ) -> Res<()> {
-    reject_symlink(dest)?;
-    let mut oo = OpenOptions::new();
-    oo.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        oo.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = oo.open(dest)?;
-    ok_e(f.metadata()?.is_file(), I, "dest not regular file")?;
+    let mut f = dest_dir
+        .open_or_create_file_rw_nofollow(dest_name)
+        .map_err(|e| I(e.to_string()))?;
     let blen = entry.byte_length;
     let exp_p = |i: usize| {
         let lp = layers.and_then(|l| l.get(i)).map(String::as_str);
@@ -1408,27 +1503,6 @@ pub(crate) fn create_dir_0700(p: &Path) -> Result<(), P2pError> {
     Ok(())
 }
 
-pub(crate) fn create_parent_dirs_safe(base: &Path, target_parent: &Path) -> Result<(), P2pError> {
-    reject_symlink(base)?;
-    let rel = target_parent
-        .strip_prefix(base)
-        .map_err(|_| I("parent escapes staging".into()))?;
-    let mut cur = base.to_path_buf();
-    for c in rel.components() {
-        let Component::Normal(s) = c else {
-            return Err(I("path".into()));
-        };
-        cur.push(s);
-        reject_symlink(&cur)?;
-        if !cur.exists() {
-            fs::create_dir(&cur)?;
-        } else {
-            ok_e(fs::symlink_metadata(&cur)?.is_dir(), I, "non-dir parent")?;
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn safe_join(base: &Path, rel: &str) -> Result<PathBuf, P2pError> {
     reject_symlink(base)?;
     let mut out = base.to_path_buf();
@@ -1457,37 +1531,108 @@ pub enum MirrorFault {
     WeakEtag,
 }
 
+struct ConnSlotGuard(Arc<AtomicUsize>);
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct LocalRangeMirrorServer {
     addr: SocketAddr,
     st: Arc<(AtomicBool, AtomicUsize)>,
+    active: Arc<AtomicUsize>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl LocalRangeMirrorServer {
     pub fn start_bundle_dir(dir: &Path, nm: &str, fault: MirrorFault) -> Result<Self, P2pError> {
+        Self::start_with_deadlines(
+            dir,
+            nm,
+            fault,
+            LOCAL_MIRROR_IO_TIMEOUT,
+            LOCAL_MIRROR_CONN_DEADLINE,
+        )
+    }
+    #[cfg(test)]
+    fn start_bundle_dir_with_deadlines(
+        dir: &Path,
+        nm: &str,
+        fault: MirrorFault,
+    ) -> Result<Self, P2pError> {
+        Self::start_with_deadlines(
+            dir,
+            nm,
+            fault,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        )
+    }
+    fn start_with_deadlines(
+        dir: &Path,
+        nm: &str,
+        fault: MirrorFault,
+        io_timeout: Duration,
+        conn_timeout: Duration,
+    ) -> Result<Self, P2pError> {
         validate_name(nm)?;
         let l = TcpListener::bind("127.0.0.1:0")?;
         let addr = l.local_addr()?;
         let st = Arc::new((AtomicBool::new(false), AtomicUsize::new(0)));
-        let (s2, root) = (st.clone(), Arc::new((nm.to_owned(), dir.to_path_buf())));
-        let handle = Some(thread::spawn(move || {
+        let active = Arc::new(AtomicUsize::new(0));
+        let (s2, root, active_accept) = (
+            st.clone(),
+            Arc::new((nm.to_owned(), dir.to_path_buf())),
+            active.clone(),
+        );
+        let handle = Some(thread::Builder::new().spawn(move || {
             for conn in l.incoming().flatten() {
                 if s2.0.load(Ordering::Relaxed) {
                     break;
                 }
+                let mut acquired = false;
+                let mut cur = active_accept.load(Ordering::Acquire);
+                while cur < MAX_LOCAL_MIRROR_CONNS {
+                    match active_accept.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            acquired = true;
+                            break;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+                if !acquired {
+                    continue;
+                }
+                let slot = ConnSlotGuard(active_accept.clone());
                 let (st_c, r_c) = (s2.clone(), root.clone());
-                thread::spawn(move || {
-                    let _ = serve_conn(conn, &r_c, fault, &st_c);
+                let _ = thread::Builder::new().spawn(move || {
+                    let _slot = slot;
+                    let _ = serve_conn(conn, &r_c, fault, &st_c, io_timeout, conn_timeout);
                 });
             }
-        }));
-        Ok(Self { addr, st, handle })
+        })?);
+        Ok(Self {
+            addr,
+            st,
+            active,
+            handle,
+        })
     }
     pub fn base_url(&self) -> String {
         format!("http://{}/", self.addr)
     }
     pub fn request_count(&self) -> usize {
         self.st.1.load(Ordering::SeqCst)
+    }
+    pub fn active_connections(&self) -> usize {
+        self.active.load(Ordering::Acquire)
     }
 }
 impl Drop for LocalRangeMirrorServer {
@@ -1503,16 +1648,32 @@ fn serve_conn(
     root: &Root,
     fault: MirrorFault,
     shared: &(AtomicBool, AtomicUsize),
+    io_timeout: Duration,
+    conn_timeout: Duration,
 ) -> io::Result<()> {
     use MirrorFault as M;
-    st.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let conn_deadline = Instant::now() + conn_timeout;
+    let remaining = |deadline: Instant| -> io::Result<Duration> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "local mirror deadline",
+            ))
+        } else {
+            Ok(rem)
+        }
+    };
     loop {
         if shared.0.load(Ordering::Relaxed) {
             return Ok(());
         }
+        let header_deadline = (Instant::now() + io_timeout).min(conn_deadline);
         let mut req_buf = Vec::new();
         let mut tmp = [0u8; 4096];
         loop {
+            st.set_read_timeout(Some(remaining(header_deadline)?))?;
+            st.set_write_timeout(Some(io_timeout.min(remaining(conn_deadline)?)))?;
             let rd = match st.read(&mut tmp) {
                 Ok(0) => return Ok(()),
                 Ok(n) => n,
@@ -1539,7 +1700,8 @@ fn serve_conn(
         let keep_alive = hdr("connection").is_some_and(|v| v.eq_ignore_ascii_case("keep-alive"))
             && fault == M::Ok;
         let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
-        let send0 = |s: &mut TcpStream, head: &str| {
+        let send0 = |s: &mut TcpStream, head: &str| -> io::Result<()> {
+            s.set_write_timeout(Some(io_timeout.min(remaining(conn_deadline)?)))?;
             let r = format!("HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             s.write_all(r.as_bytes())
         };
@@ -1597,6 +1759,7 @@ fn serve_conn(
         let h = format!(
             "HTTP/1.1 {code}\r\n{eh}Content-Length: {clen}\r\nConnection: {conn_hdr}\r\n\r\n"
         );
+        st.set_write_timeout(Some(io_timeout.min(remaining(conn_deadline)?)))?;
         st.write_all(h.as_bytes())?;
         f.seek(SeekFrom::Start(a))?;
         let flip = (fault == M::Corrupt0 && a == 0 && len > 0)
@@ -1606,13 +1769,112 @@ fn serve_conn(
             f.read_exact(&mut b0)?;
             st.write_all(&[b0[0] ^ 0xff])?;
         }
-        io::copy(&mut f.take(len - u64::from(flip)), &mut st)?;
+        let mut left = len - u64::from(flip);
+        let mut chunk = [0u8; STREAM_BUF];
+        while left > 0 {
+            st.set_write_timeout(Some(io_timeout.min(remaining(conn_deadline)?)))?;
+            let take = left.min(chunk.len() as u64) as usize;
+            f.read_exact(&mut chunk[..take])?;
+            st.write_all(&chunk[..take])?;
+            left -= take as u64;
+        }
         if fault == M::Oversized {
+            st.set_write_timeout(Some(io_timeout.min(remaining(conn_deadline)?)))?;
             st.write_all(&[0u8; 32])?;
         }
         st.flush()?;
         if !keep_alive {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod local_mirror_tests {
+    use super::*;
+
+    #[test]
+    fn connection_cap_rejects_excess_and_releases_slots() {
+        let server =
+            LocalRangeMirrorServer::start_bundle_dir(Path::new("."), "bundle", MirrorFault::Ok)
+                .unwrap();
+        let addr = server.base_url().replace("http://", "").replace('/', "");
+        let mut conns: Vec<TcpStream> = (0..=MAX_LOCAL_MIRROR_CONNS)
+            .map(|_| TcpStream::connect(&addr).unwrap())
+            .collect();
+        for conn in &conns {
+            conn.set_nonblocking(true).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut rejected = false;
+        while Instant::now() < deadline && !rejected {
+            for conn in &mut conns {
+                let mut byte = [0u8; 1];
+                if matches!(conn.read(&mut byte), Ok(0)) {
+                    rejected = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rejected, "excess connection must be closed");
+        assert_eq!(server.active_connections(), MAX_LOCAL_MIRROR_CONNS);
+        drop(conns);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.active_connections() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(server.active_connections(), 0);
+    }
+
+    #[test]
+    fn deadlines_release_trickled_and_stalled_writer_slots() {
+        let dir = std::env::temp_dir().join(format!(
+            "ck-local-mirror-{}",
+            crate::seeding::rand_hex16().unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("big.json"), vec![b'x'; 32 * 1024 * 1024]).unwrap();
+        let server = LocalRangeMirrorServer::start_bundle_dir_with_deadlines(
+            &dir,
+            "bundle",
+            MirrorFault::Ok,
+        )
+        .unwrap();
+        let addr = server.base_url().replace("http://", "").replace('/', "");
+        let wait_empty = || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while server.active_connections() != 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(server.active_connections(), 0);
+        };
+        let mut trickle = TcpStream::connect(&addr).unwrap();
+        for _ in 0..6 {
+            thread::sleep(Duration::from_millis(50));
+            let _ = trickle.write_all(b"G");
+        }
+        wait_empty();
+
+        let mut stalled = TcpStream::connect(&addr).unwrap();
+        stalled
+            .write_all(b"GET /bundle/big.json HTTP/1.1\r\nRange: bytes=0-33554431\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        wait_empty();
+
+        let mut fresh = TcpStream::connect(&addr).unwrap();
+        fresh
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        fresh
+            .write_all(
+                b"GET /bundle/big.json HTTP/1.1\r\nRange: bytes=0-0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut response = [0u8; 12];
+        fresh.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"HTTP/1.1 206");
+        drop(server);
+        let _ = fs::remove_dir_all(dir);
     }
 }
