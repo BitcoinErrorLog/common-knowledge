@@ -235,11 +235,11 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     metricLabel: "Evaluation tasks (260 sealed)",
     title: "Release gate that blocks slow or overfitted adapters",
     summary:
-      "Across 320 paired coding tasks (60 dev, 260 sealed holdouts) in a two-container verifier suite, the original unmerged --lora Qwen3 4B run (v1) scored +20.5 pp (p = 1.673e-7) on its holdout but was blocked for a 21.64% throughput drop (125.29 down to 98.18 tok/s, +27.62% time/token, above the 15% cap). Deterministic Q4_0 weight fusion (ck merge --output-kind merged-model --quantize-type Q4_0) eliminated decode latency overhead (0.00% on both v2 and v3), yet both freshly trained fused follow-up adapters failed the accuracy gate and were blocked: v2 scored +5.5 pp (p = 0.13, below the +8.0 pp and p < 0.05 bar), and v3 scored -6.0 pp on freshly sealed holdouts and -20.0 pp (12 net losses) on the general coding floor despite 60/60 on dev tasks. Because the original +20.5 pp adapter (cffba0c4...) has not yet been fused and re-scored on fresh holdouts, +20.5 pp is treated as unreplicated and the published release remains the signed 1,182-chunk offline BM25 docs bundle.",
+      "Across 320 paired coding tasks (60 dev, 260 sealed holdouts) in a two-container verifier suite, the original unmerged --lora Qwen3 4B run (v1) scored +20.5 pp (p = 1.673e-7) on its holdout but was blocked for a 21.64% throughput drop (125.29 down to 98.18 tok/s, +27.62% time/token, above the 15% cap). Deterministic Q4_0 weight fusion (ck merge --output-kind merged-model --quantize-type Q4_0) eliminated decode latency overhead (0.00% at primary 4096 context across v2, v3, and the fused cffba0c4... replication), yet all three fused adapters failed the accuracy gate and were blocked: v2 scored +5.5 pp (p = 0.13), v3 scored -6.0 pp on fresh holdouts and -20.0 pp (12 net losses) on general coding, and fusing the original cffba0c4... adapter scored -1.5 pp (p = 0.71) on 200 fresh unseen holdouts and -25.0 pp (15 net losses) on general coding. The original +20.5 pp lift did not replicate on unseen tasks, while plain offline BM25 retrieval beat the base model across all three context lengths (+4.0 to +8.5 pp) with zero forgetting, keeping the signed 1,182-chunk offline BM25 docs bundle as the published release.",
     facts: [
-      "v1: +20.5 pp unreplicated, blocked (+27.62% time/tok)",
       "Fused Q4_0: 0.00% latency; v2 +5.5 pp, v3 -6.0 pp",
-      "Shipped: signed 1,182-chunk offline BM25 pack",
+      "Fused cffba0c4...: -1.5 pp holdout, -25.0 pp general (did not replicate)",
+      "Shipped: signed 1,182-chunk offline BM25 pack (+4.0 to +8.5 pp)",
     ],
     linkLabel: "Read Experiment 2 report",
     href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md`,

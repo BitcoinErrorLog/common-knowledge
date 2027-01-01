@@ -143,7 +143,9 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   await expect(exp2Card).toContainText("-6.0 pp");
   await expect(exp2Card).toContainText("-20.0 pp");
   await expect(exp2Card).toContainText("cffba0c4...");
-  await expect(exp2Card).toContainText("unreplicated");
+  await expect(exp2Card).toContainText("-1.5 pp");
+  await expect(exp2Card).toContainText("-25.0 pp");
+  await expect(exp2Card).toContainText("did not replicate");
   await expect(exp2Card).toContainText("1,182-chunk");
   await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7/7");
   await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7.75 GB 150M");
@@ -461,7 +463,9 @@ test("prerendered HTML, AIO endpoints, SEO metadata, JSON-LD, and strict style-s
   expect(llmsText).toContain("Apache-2.0");
   expect(llmsText).toContain("active experimental research track");
   expect(llmsText).toContain("0.00%");
-  expect(llmsText).toContain("unreplicated");
+  expect(llmsText).toContain("-1.5 pp");
+  expect(llmsText).toContain("-25.0 pp");
+  expect(llmsText).toContain("did not replicate");
   expect(llmsText.indexOf("32.1%")).toBeGreaterThan(-1);
   expect(llmsText.indexOf("27.46x")).toBeGreaterThan(llmsText.indexOf("32.1%"));
   expect(llmsText).not.toMatch(/\b(?:Phase 0|Stage 2|Track C|Wave [1-3]|Ring [1-3]|OL\d+|BEP 52|BEP 19)\b/);
@@ -597,7 +601,9 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
   expect(llmsFull).toContain("https://ck.tools/faq");
   expect(llmsFull).toContain("active experimental research track");
   expect(llmsFull).toContain("0.00%");
-  expect(llmsFull).toContain("unreplicated");
+  expect(llmsFull).toContain("-1.5 pp");
+  expect(llmsFull).toContain("-25.0 pp");
+  expect(llmsFull).toContain("did not replicate");
   expect(llmsFull.indexOf("32.1%")).toBeGreaterThan(-1);
   expect(llmsFull.indexOf("27.46x")).toBeGreaterThan(llmsFull.indexOf("32.1%"));
   expect(llmsFull).not.toMatch(/\b(?:Phase 0|Stage 2|Track C|Wave [1-3]|Ring [1-3]|OL\d+|BEP 52|BEP 19)\b/);
@@ -703,7 +709,9 @@ test("prerendered /faq page serves HTTP 200 with FAQPage JSON-LD, search, catego
   await expect(faqExp2).toContainText("-6.0 pp");
   await expect(faqExp2).toContainText("-20.0 pp");
   await expect(faqExp2).toContainText("cffba0c4...");
-  await expect(faqExp2).toContainText("unreplicated");
+  await expect(faqExp2).toContainText("-1.5 pp");
+  await expect(faqExp2).toContainText("-25.0 pp");
+  await expect(faqExp2).toContainText("did not replicate");
   await expect(faqExp2).toContainText("1,182-chunk");
   await expect(page.getByTestId("faq-item-what-happens-if-coordinator-disappears")).toContainText("834 KB");
   await expect(page.getByTestId("faq-item-what-happens-if-coordinator-disappears")).toContainText("separate GPU harness");
