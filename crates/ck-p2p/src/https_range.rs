@@ -1591,12 +1591,23 @@ impl LocalRangeMirrorServer {
                 if s2.0.load(Ordering::Relaxed) {
                     break;
                 }
-                if active_accept
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        (cur < MAX_LOCAL_MIRROR_CONNS).then_some(cur + 1)
-                    })
-                    .is_err()
-                {
+                let mut acquired = false;
+                let mut cur = active_accept.load(Ordering::Acquire);
+                while cur < MAX_LOCAL_MIRROR_CONNS {
+                    match active_accept.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            acquired = true;
+                            break;
+                        }
+                        Err(actual) => cur = actual,
+                    }
+                }
+                if !acquired {
                     continue;
                 }
                 let slot = ConnSlotGuard(active_accept.clone());
