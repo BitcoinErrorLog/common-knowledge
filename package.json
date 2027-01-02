@@ -2,7 +2,7 @@
   "name": "common-knowledge",
   "version": "0.1.0",
   "private": true,
-  "description": "Common Knowledge monorepo workspace (packages/* planned for Wave 1B-1E; apps/site planned for Wave 1F per OL15)",
+  "description": "Common Knowledge monorepo workspace (packages/ck-indexer and apps/site under Apache-2.0)",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",

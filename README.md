@@ -83,7 +83,7 @@ Every command below runs out of the box on a fresh clone with zero pre-existing 
 # 1. Clone and install lightweight Python verification dependencies
 git clone https://github.com/BitcoinErrorLog/common-knowledge.git && cd common-knowledge
 python3 -m venv .venv && . .venv/bin/activate
-pip install pytest blake3 cryptography jsonschema "numpy>=1.26.0,<2.4" ijson
+pip install pytest blake3 jsonschema "numpy>=1.26.0,<2.4"
 
 # 2. Verify signed release and checkpoint manifests offline via the CLI
 PYTHONPATH=python python3 -m ck_core.cli verify proofs/exp2-qwen3-coding-loop/release_record.json
