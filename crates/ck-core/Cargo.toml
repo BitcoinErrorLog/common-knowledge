@@ -8,7 +8,7 @@ rust-version = "1.83"
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Common Knowledge v1 Ring 1 core protocol registry, OL9 SPDX validator, RFC 8785 JCS, strict RFC 8032 Ed25519, and zero-pickle validators"
+description = "Common Knowledge v1 core protocol registry, permissive SPDX validator, RFC 8785 JCS, strict RFC 8032 Ed25519, and zero-pickle validators"
 
 [dependencies]
 base64 = "=0.22.1"

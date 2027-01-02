@@ -203,7 +203,7 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     metricLabel: "Lower cumulative update traffic (27.46x per sparse round)",
     title: "150M WAN pretraining research across four 24 GB GPUs",
     summary:
-      "On the active experimental ck diloco research track, a 750-step 150M-parameter rerun across four 24 GB cloud GPUs (2 unthrottled + 2 Linux tc-shaped at 17.8 to 19.1 Mbps) cut cumulative 6-round update traffic by 32.1% (1.21 GB vs 1.79 GB per slot). After the 500-step dense warmup (4 dense rounds), SparseLoCo delivered 27.46x per-round reduction on sparse rounds 5 and 6 (298.1 MB down to 10.86 MB per slot). Restoring outer Nesterov momentum and coordinate-wise non-zero sparse averaging brought sealed perplexity to 32.0 vs 22.6 single-GPU AdamW control (down from 55.3 in an earlier four-GPU churn run that verified 5.58 GiB peak VRAM on a 12 GiB consumer GPU). Controlled dense/sparse ablations and Byzantine-robust outer aggregation are next on the research roadmap before opening untrusted volunteer pretraining slots.",
+      "On the active experimental ck diloco research track, sparse outer sync across four 24 GB GPUs cut cumulative 6-round update traffic by 32.1% (27.46x per sparse round after the 500-step dense warmup) while reaching 32.0 vs 22.6 single-GPU AdamW control perplexity, with controlled ablations and Byzantine-robust aggregation next on the roadmap.",
     facts: [
       "32.1% lower total traffic (1.21 vs 1.79 GB)",
       "27.46x per sparse round after 500-step warmup",
@@ -219,7 +219,7 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     metricLabel: "Step-1 replay delta (8.35 GB checkpoint)",
     title: "Mid-round kill -9 recovery and 20-step checkpoint parity",
     summary:
-      "Live mid-round worker departure was verified in the earlier four-GPU churn run (7.75 GB checkpoint): when a bandwidth-shaped worker was stopped with kill -9 at step 560, surviving peers reassigned the remaining 65 steps at exact 524,288 tokens/step and accepted a cold-cache rejoin at step 625. In the follow-up 24 GB cloud rerun (no forced mid-run worker departure, 8.35 GB checkpoint), 10/11 automated 20-step parity checks passed (0.0 step-1 replay delta, 8.35 GB BitTorrent v2 and HTTPS Range mirror verification, and 3/3 tampered negative controls rejected), while reproduction_attestation.json records hard_fail solely on the 0.05 running-EMA spike cap (+0.0727 at step 765 on real Common Pile shards while overall loss fell from 3.4585 to 3.4379).",
+      "Killing a bandwidth-shaped worker mid-round with kill -9 recovered automatically at exact token counts with a step-625 rejoin, while the follow-up 8.35 GB checkpoint passed 10/11 automated 20-step replay checks (0.0 step-1 delta, with hard_fail recorded solely on a real-corpus step-765 EMA spike cap).",
     facts: [
       "10/11 parity gates (EMA cap at 765)",
       "5.40e-6 20-step mean delta",
@@ -235,10 +235,10 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     metricLabel: "Evaluation tasks (260 sealed)",
     title: "Release gate that blocks slow or overfitted adapters",
     summary:
-      "Across 320 paired coding tasks (60 dev, 260 sealed holdouts) in a two-container verifier suite, the original unmerged --lora Qwen3 4B run (v1) scored +20.5 pp (p = 1.673e-7) on its holdout but was blocked for a 21.64% throughput drop (125.29 down to 98.18 tok/s, +27.62% time/token, above the 15% cap). Deterministic Q4_0 weight fusion (ck merge --output-kind merged-model --quantize-type Q4_0) eliminated decode latency overhead (0.00% at primary 4096 context across v2, v3, and the fused cffba0c4... replication), yet all three fused adapters failed the accuracy gate and were blocked: v2 scored +5.5 pp (p = 0.13), v3 scored -6.0 pp on fresh holdouts and -20.0 pp (12 net losses) on general coding, and fusing the original cffba0c4... adapter scored -1.5 pp (p = 0.71) on 200 fresh unseen holdouts and -25.0 pp (15 net losses) on general coding. The original +20.5 pp lift did not replicate on unseen tasks, while plain offline BM25 retrieval beat the base model across all three context lengths (+4.0 to +8.5 pp) with zero forgetting, keeping the signed 1,182-chunk offline BM25 docs bundle as the published release.",
+      "The two-container release gate blocked every candidate LoRA after fresh unseen holdouts failed to replicate (despite 0.00% decode latency overhead after Q4_0 weight fusion), and shipped the signed 1,182-chunk offline BM25 documentation bundle instead (+4.0 to +8.5 pp across 2k to 8k context).",
     facts: [
-      "Fused Q4_0: 0.00% latency; v2 +5.5 pp, v3 -6.0 pp",
-      "Fused cffba0c4...: -1.5 pp holdout, -25.0 pp general (did not replicate)",
+      "Blocked: unmerged LoRA latency & unreplicated fused runs",
+      "Fused Q4_0: 0.00% decode latency overhead",
       "Shipped: signed 1,182-chunk offline BM25 pack (+4.0 to +8.5 pp)",
     ],
     linkLabel: "Read Experiment 2 report",
@@ -251,8 +251,12 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     metricLabel: "Disconnect checks passed",
     title: "Offline fork and recovery across four severed hosts",
     summary:
-      "Under kernel nftables severance with zero upstream bytes, four independent hosts recovered 10.05 GB over BitTorrent v2 and HTTPS web mirrors (including the full 7.75 GB 150M checkpoint, which ran an offline CPU forward pass), ran automated 20-step offline CPU parity and training fork on a separate 834 KB drill checkpoint (the full 150M 20-step continuation ran in a separate GPU harness), crawled the fork and reproduced air-gapped Qwen3 4B evaluation (10/20 vs 9/20 published).",
-    facts: ["7.75 GB 150M P2P recovery + forward pass", "834 KB drill checkpoint for CPU fork", "7/7 gate receipts offline in git"],
+      "After kernel nftables severed the coordinator with zero upstream bytes, four independent hosts passed 7/7 disconnect checks by recovering 10.05 GB over BitTorrent v2 and HTTPS mirrors, forking under a new key, and reproducing air-gapped Qwen3 4B evaluation with 7/7 signed gate receipts committed in git.",
+    facts: [
+      "7.75 GB 150M P2P recovery + forward pass",
+      "834 KB drill checkpoint for CPU fork (separate GPU harness for 150M)",
+      "7/7 gate receipts offline in git",
+    ],
     linkLabel: "Read disconnect drill report",
     href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/track-c-credible-exit.md`,
   },

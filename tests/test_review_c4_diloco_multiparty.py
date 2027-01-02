@@ -237,7 +237,7 @@ def test_c4_2_authenticated_dataset_manifest_closure_and_parity_gate(tmp_path: P
     for bad_lic in ("GPL-3.0-only", "MPL-2.0", "CC-BY-NC-4.0", "NOASSERTION", "LicenseRef-Custom"):
         bs = copy.deepcopy(base_sbom); bs["components"][0]["licenses"] = [{"expression": bad_lic}]
         bs_raw = json.dumps(bs, sort_keys=True).encode("utf-8")
-        with pytest.raises(CheckpointError, match="failed OL9 third_party_code license gate"): derive_transitive_license_closure(bs_raw, dataset_manifests=[ds_manifest], experiment_record=exp_bound)
+        with pytest.raises(CheckpointError, match="failed permissive third_party_code license gate"): derive_transitive_license_closure(bs_raw, dataset_manifests=[ds_manifest], experiment_record=exp_bound)
         bm = copy.deepcopy(manifest); bm["transitive_license_closure"]["sbom_blake3"] = blake3.blake3(bs_raw).hexdigest()
         assert _verify_spdx_and_sbom(bm, {**loaded["loaded_raw"], "meta/cyclonedx-sbom.json": bs_raw}) == (False, False)
 

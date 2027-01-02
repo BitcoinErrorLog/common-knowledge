@@ -153,7 +153,7 @@ def _validate_task_common(task: Mapping[str, Any], seen_ids: set[str], pool_name
     if not isinstance(fam, str) or not fam.strip() or not isinstance(spdx, str) or not spdx.strip():
         raise SuiteManifestError(f"{pool_name} task {tid!r}: missing repo_family_id or license_spdx")
     try: evaluate_spdx_no_denied_leaves(spdx, category="third_party_code")
-    except SpdxError as exc: raise SuiteManifestError(f"{pool_name} task {tid!r}: OL9 license rejected ({exc})") from exc
+    except SpdxError as exc: raise SuiteManifestError(f"{pool_name} task {tid!r}: permissive license rejected ({exc})") from exc
     if require_oracle_sha and (not isinstance(task.get("oracle_manifest_sha256"), str) or not _HEX64_RE.match(task["oracle_manifest_sha256"]) or task["oracle_manifest_sha256"] == "0" * 64):
         raise SuiteManifestError(f"{pool_name} task {tid!r}: missing non-zero 64-hex oracle_manifest_sha256")
     if fam in PRE_CUTOFF_PUBKY_REPOS:
@@ -297,7 +297,7 @@ def _validate_real_sbom(raw: bytes) -> None:
     if errors:
         raise EvalGateError(errors[0])
     if fp_leaves != {"Apache-2.0"} or not tp_leaves:
-        raise EvalGateError("sbom_cyclonedx missing valid Ring 1 or Ring 2 SPDX licenses")
+        raise EvalGateError("sbom_cyclonedx missing valid first-party or third-party SPDX licenses")
 
 
 def _hash_real_bundle_artifacts(bundle_dir: Path, artifact_specs: Sequence[Mapping[str, Any]], ledger_payload: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -310,7 +310,7 @@ def _hash_real_bundle_artifacts(bundle_dir: Path, artifact_specs: Sequence[Mappi
         try: validate_relative_path(rel, safe_only=True)
         except PathContractError as exc: raise EvalGateError(f"unsafe bundle artifact relative_path {rel!r}: {exc}") from exc
         try: evaluate_spdx_no_denied_leaves(spdx, category="dataset_and_base_weights")
-        except SpdxError as exc: raise EvalGateError(f"artifact {rel!r} license_spdx rejected under OL9: {exc}") from exc
+        except SpdxError as exc: raise EvalGateError(f"artifact {rel!r} license_spdx rejected under permissive license policy: {exc}") from exc
         fpath = bundle_dir / rel
         if not fpath.resolve().is_relative_to(root_res): raise EvalGateError(f"artifact path escapes bundle_dir: {rel!r}")
         validated_specs.append((role, rel, fmt, spdx, fpath))
@@ -567,7 +567,7 @@ def evaluate_ol10_gate(
 
     if not promoted:
         if release_context is None or project_record is None or bundle_dir is None or not signing_seed_hex:
-            raise EvalGateError("OL12 fallback requires release_context, project_record, bundle_dir, and signing_seed_hex")
+            raise EvalGateError("documentation-bundle fallback requires release_context, project_record, bundle_dir, and signing_seed_hex")
         rel = build_signed_documentation_bundle_release(
             signing_seed_hex=signing_seed_hex, project_record=project_record, bundle_dir=bundle_dir,
             artifact_specs=release_context["artifact_specs"], bundle_locators=release_context["bundle_locators"],

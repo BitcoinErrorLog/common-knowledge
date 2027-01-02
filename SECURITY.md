@@ -16,6 +16,10 @@ Please report security vulnerabilities privately through GitHub Security Advisor
 
 - [Open a private security advisory](https://github.com/BitcoinErrorLog/common-knowledge/security/advisories/new)
 
+If GitHub Private Vulnerability Reporting is unavailable or disabled on this repository, report the issue privately by email instead:
+
+- **Fallback private email:** [security@synonym.to](mailto:security@synonym.to)
+
 Do not open public GitHub issues or pull requests for undisclosed security vulnerabilities.
 
 When submitting a report, please include:

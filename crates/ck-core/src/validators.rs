@@ -1242,7 +1242,7 @@ fn validate_cdx_component(
     )?;
     ensure(
         !is_forbidden_ring3_component(name),
-        "CycloneDX component rejected by OL9 Ring 3 vendor ban",
+        "CycloneDX component rejected by out-of-tree accelerator vendor ban",
     )?;
     if let Some(ver_val) = comp.get("version") {
         let ver = some_or(
@@ -1260,7 +1260,7 @@ fn validate_cdx_component(
         )?;
         ensure(
             !is_forbidden_ring3_component(group),
-            "CycloneDX component group rejected by OL9 Ring 3 vendor ban",
+            "CycloneDX component group rejected by out-of-tree accelerator vendor ban",
         )?;
     }
     if let Some(purl_val) = comp.get("purl") {
@@ -1271,7 +1271,7 @@ fn validate_cdx_component(
         )?;
         ensure(
             !is_forbidden_ring3_component(purl),
-            "CycloneDX component purl rejected by OL9 Ring 3 vendor ban",
+            "CycloneDX component purl rejected by out-of-tree accelerator vendor ban",
         )?;
     }
     let lics = some_or(
