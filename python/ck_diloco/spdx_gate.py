@@ -691,7 +691,7 @@ def build_permissive_dataset(
                 "license_spdx_leaves": list(leaves_seq), "license_expression": expr_str,
                 "public_domain_provenance": dec.public_domain_provenance, "copyright_notice": notice_val,
                 "provenance_evidence_sha256": dec.provenance_evidence_sha256,
-                "modifications": "Scrubbed and tokenized to uint16_le .tok16 under OL9 affirmative SPDX gate",
+                "modifications": "Scrubbed and tokenized to uint16_le .tok16 under the affirmative permissive SPDX gate",
             })
     attributions.sort(key=lambda row: row["doc_hash"])
     attr_bytes = "".join(json.dumps(r, sort_keys=True, separators=(",", ":")) + "\n" for r in attributions).encode("utf-8")
@@ -811,7 +811,7 @@ def build_permissive_dataset(
         "ext": {"bundle_infohash_v2": bundle_infohash_v2, "legal_sidecars": {"license": {"relative_path": "LICENSE", **lic_dig}, "notice": {"relative_path": "NOTICE", **notice_dig}}},
     }
     if sel_dig is not None:
-        body["selection_provenance"] = {"rule_summary": "Affirmative per-document Common Pile v0.1 OL9 SPDX + evidence + PII gate with 6-tuple homogeneous shards.", "quarantined_conflict_count": quarantined_conflicts, "review_hours": float(review_hours), "selection_report_sha256": sel_dig["sha256"]}
+        body["selection_provenance"] = {"rule_summary": "Affirmative per-document Common Pile v0.1 permissive SPDX + evidence + PII gate with 6-tuple homogeneous shards.", "quarantined_conflict_count": quarantined_conflicts, "review_hours": float(review_hours), "selection_report_sha256": sel_dig["sha256"]}
         body["selection_report_file"] = {
             "relative_path": "meta/selection_report.jsonl", "format": "jsonl", "byte_length": sel_dig["byte_length"], "sha256": sel_dig["sha256"], "blake3": sel_dig["blake3"], "pieces_root": sel_dig["pieces_root"],
             "locators": build_canonical_locators(torrent_name=torrent_name, infohash_v2=bundle_infohash_v2, https_url=f"{base_url}{torrent_name}/meta/selection_report.jsonl", piece_length=DEFAULT_PIECE_LENGTH, is_multi_file=True, mirror_operator=author_pubkey, web_seed_base=base_url, allow_placeholder_locators=allow_placeholder_locators),

@@ -78,7 +78,7 @@ function seedBaseState(domain, records = GOLDEN.public_records.slice(0, 4)) {
   return st;
 }
 
-test("verifies all 16 golden signed public records across all 8 path types, ETags, schemas, and OL9 SPDX", () => {
+test("verifies all 16 golden signed public records across all 8 path types, ETags, schemas, and permissive SPDX", () => {
   const domain = createCommonKnowledgeDomain(), state = domain.createEmptyState();
   assert.equal(COMMON_KNOWLEDGE_PATH_GROUPS.length, 8);
   assert.ok(COMMON_KNOWLEDGE_PATH_GROUPS.some((g) => g.id === "ck_keys"));
@@ -1412,7 +1412,7 @@ test("C6-1: v1.1 key rotation, revocation, scoped delegation, out-of-order repla
   assert.throws(() => domain.reduce(stK2, putEvt(pK2b)), /revoked/); domain.restoreState(stK2, domain.snapshotState(stK2)); assert.throws(() => domain.reduce(stK2, putEvt(pK2b)), /revoked/);
   assert.throws(() => domain.reduce(stK2, putEvt(pK2a, { cursor: 2n, homeserverKey: "hs1" })), (e) => e.code === "CURSOR_ROLLBACK" && e.restoredCursor === 2n); assert.deepEqual([rot1.uri, pK2a.uri, revK1.uri].map((u) => stK2.records.has(u)), [true, true, false]); assert.equal(domain.reduce(stK2, putEvt(pK2b)).action, "indexed_record");
 });
-test("C6-2: DatasetManifest v1.1 dataset_role, eval_oracle_suite, and OL12 Perspective AST filter", () => {
+test("C6-2: DatasetManifest v1.1 dataset_role, eval_oracle_suite, and Perspective AST filter", () => {
   const ds = GOLDEN.public_records.find((r) => r.schema_version === "common-knowledge.dataset.v1"), domain = createCommonKnowledgeDomain(), st = domain.createEmptyState(), suite = { suite_id: "coding-bench-v1", task_count: 50, oracle_manifest_sha256: "a".repeat(64), oracle_manifest_blake3: "b".repeat(64), sealed_pool_digest_sha256: "c".repeat(64), allow_network: false };
   const mkDs = (seed, slug, mut) => resignRecord(ds, seed, (r, pk) => { r.project_slug = slug; mut(r); r.shards_merkle_blake3 = computeBundleMerkleBlake3(r.shards); r.dataset_id = computeDatasetId(pk, slug, r.shards_merkle_blake3); r.dataset_urn = computeDatasetUrn(pk, slug, r.dataset_id); }, (r) => `/pub/common-knowledge/v1/datasets/${r.project_slug}/${r.dataset_id}.json`);
   const dOra = mkDs(0x11, "ora-proj", (r) => { r.dataset_role = "eval_oracle_suite"; r.eval_oracle_suite = suite; }), dDoc = mkDs(0x11, "doc-proj", (r) => { r.dataset_role = "documentation_bundle"; r.shards = [{ ...r.shards[0], relative_path: "docs/readme.md" }]; r.total_shards = 1; }), dDef = mkDs(0x11, "def-proj", () => {});

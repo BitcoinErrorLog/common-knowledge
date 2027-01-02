@@ -235,11 +235,12 @@ export const VERIFIED_PROOFS: VerifiedProofCard[] = [
     metricLabel: "Evaluation tasks (260 sealed)",
     title: "Release gate that blocks slow or overfitted adapters",
     summary:
-      "The two-container release gate blocked every candidate LoRA after fresh unseen holdouts failed to replicate (despite 0.00% decode latency overhead after Q4_0 weight fusion), and shipped the signed 1,182-chunk offline BM25 documentation bundle instead (+4.0 to +8.5 pp across 2k to 8k context).",
+      "The two-container release gate blocked every candidate LoRA after fresh unseen holdouts failed to replicate, and shipped the signed 1,182-chunk offline BM25 documentation bundle instead (+4.0 to +8.5 pp across 2k to 8k context with zero forgetting).",
     facts: [
-      "Blocked: unmerged LoRA latency & unreplicated fused runs",
-      "Fused Q4_0: 0.00% decode latency overhead",
-      "Shipped: signed 1,182-chunk offline BM25 pack (+4.0 to +8.5 pp)",
+      "Unmerged LoRA v1: blocked for 21.64% throughput drop (+27.62% time/token); Q4_0 fusion: 0.00% decode latency overhead",
+      "Fused v2: +5.5 pp (p = 0.13, below promotion bar); v3: -6.0 pp unseen holdout, -20.0 pp general coding",
+      "Fused cffba0c4... replication: -1.5 pp unseen holdout, -25.0 pp general coding (did not replicate)",
+      "Shipped: signed 1,182-chunk offline BM25 pack (+4.0 to +8.5 pp, zero forgetting)",
     ],
     linkLabel: "Read Experiment 2 report",
     href: `${GITHUB_REPO_URL}/blob/main/docs/proofs/experiment-2-qwen3-coding-loop.md`,

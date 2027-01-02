@@ -144,7 +144,7 @@ None currently open.
 
 ### OL27: Post-`v0.1.0` review fixes (`SECURITY.md` fallback, ephemeral proof-key disclosure, plain-language gate labels, and scannable benchmark cards)
 - **Answered:** Jan 2, 2027 (Decision locked)
-- **Disposition:** Approved four targeted post-`v0.1.0` fixes (`v011_scope = ship_4_fixes_only`, `pubky_uri_handling = ephemeral_note_only`) with zero edits to committed `proofs/` and zero Hero copy changes on `ck.tools`:
+- **Disposition:** Approved four targeted post-`v0.1.0` fixes (scoped to these four items only, keeping committed `proofs/` unchanged, documenting ephemeral proof keys without publishing a separate live demo key, and leaving `ck.tools` Hero copy untouched):
   1. **Private security fallback:** Kept GitHub Security Advisories as primary in [`SECURITY.md`](../SECURITY.md) and added `security@synonym.to` as an explicit private fallback email channel if GitHub Private Vulnerability Reporting is unavailable or disabled.
   2. **Ephemeral proof-key disclosure:** Documented in [`docs/VERIFY.md`](VERIFY.md), [`README.md`](../README.md), and the `ck.tools` FAQ and `llms.txt` that committed `proofs/` manifests were signed with ephemeral run-time Ed25519 keys wiped on VM teardown, so their `pubky://` URIs verify offline via `ck verify` rather than resolving on live PKARR relays or homeservers.
   3. **Plain-language CLI, gate, and CI labels:** Replaced internal `OL9`, `OL10`, `OL12`, and `Ring 1..3` jargon in user-facing gate output, CI workflow job and step names, CLI `--help` text, and SPDX/eval validation messages across Python, Rust, and JS while keeping historical references intact in [`docs/decisions.md`](decisions.md), `docs/proofs/`, `docs/spec/`, and JSON Schema property names (`ring3_accel_plugin_isolated`).
