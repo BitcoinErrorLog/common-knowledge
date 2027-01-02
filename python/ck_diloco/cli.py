@@ -146,8 +146,8 @@ def _add_flags(p: argparse.ArgumentParser, specs: Sequence[tuple[str, dict[str, 
 
 
 def register_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    sg = sub.add_parser("spdx-gate", help="Common Pile v0.1 OL9 SPDX gate, ck-bpe-32k-cp01, and .tok16 builder").add_subparsers(dest="spdx_gate_cmd", required=True)
-    _add_flags(sg.add_parser("check-doc", help="Evaluate one Common Pile document under affirmative OL9 rules"), (
+    sg = sub.add_parser("spdx-gate", help="Common Pile v0.1 permissive SPDX gate, ck-bpe-32k-cp01, and .tok16 builder").add_subparsers(dest="spdx_gate_cmd", required=True)
+    _add_flags(sg.add_parser("check-doc", help="Evaluate one Common Pile document under affirmative permissive SPDX rules"), (
         ("--source", {"required": True}), ("--doc-id", {"default": "doc-0"}), ("--license", {"required": True}),
         ("--provenance", {"default": None}), ("--commit-sha", {"default": "a" * 40}), ("--source-url", {"default": "https://huggingface.co/datasets/common-pile/comma_v0.1_training_dataset"}),
         ("--snapshot-id", {"default": "snap-v1"}), ("--copyright-notice", {"default": None}), ("--license-type", {"default": None}),
@@ -164,7 +164,7 @@ def register_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]
         ("--created-at", {"type": int, "default": None}), ("--no-selection-report", {"action": "store_true"}), ("--allow-custom-source", {"action": "store_true"}),
     ), _cmd_spdx_gate_build)
 
-    dl = sub.add_parser("diloco", help="Ring 1 Apache-2.0 150M DiLoCo / SparseLoCo architecture, churn, and runner").add_subparsers(dest="diloco_cmd", required=True)
+    dl = sub.add_parser("diloco", help="Apache-2.0 150M DiLoCo / SparseLoCo architecture, churn, and runner").add_subparsers(dest="diloco_cmd", required=True)
     dl.add_parser("arch-info", help="Print canonical 149,059,584-param / 200-tensor / 24 KiB wire table").set_defaults(func=_cmd_diloco_arch_info)
     _add_flags(dl.add_parser("churn-plan", help="Print exact H=125 or H=500 kill/rejoin and 22/21/21 microbatch plan"), (("--inner-steps-h", {"type": int, "choices": (125, 500), "required": True}),), _cmd_diloco_churn_plan)
     _add_flags(dl.add_parser("run", help="Run DiLoCo / SparseLoCo trainer (canonical 149,059,584-param or smoke profile)"), (

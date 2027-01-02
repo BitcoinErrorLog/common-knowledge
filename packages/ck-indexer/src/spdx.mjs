@@ -110,11 +110,11 @@ function evalCandidates(node, allowset, category) {
 function assertAstAllLeavesAllowed(node, allowset, category, out) {
   if (node.k === "SIMPLE") {
     assertX(!isDenied(node.license), `SPDX expression contains hard-denied license leaf '${node.license}'`);
-    assertX(allowset.has(node.license), `SPDX leaf '${node.license}' is outside OL9 ${category} allowlist`);
+    assertX(allowset.has(node.license), `SPDX leaf '${node.license}' is outside permissive ${category} allowlist`);
     if (node.exception !== null) {
       assertX(
         category !== "first_party" && ALLOWED_WITH.has(`${node.license}|${node.exception}`),
-        `SPDX WITH pair '${node.license} WITH ${node.exception}' is not allowed for OL9 ${category}`,
+        `SPDX WITH pair '${node.license} WITH ${node.exception}' is not allowed for ${category}`,
       );
     }
     out.add(node.license);
@@ -137,12 +137,12 @@ function checkProvenance(leaves, category, prov) {
 
 export function evaluateSpdxWithLeaves(expr, category = "third_party_code", publicDomainProvenance = null) {
   const allowset = ALLOWLISTS[category];
-  assertX(Boolean(allowset), `unknown OL9 category '${category}'`);
+  assertX(Boolean(allowset), `unknown permissive license category '${category}'`);
   if (publicDomainProvenance != null) {
     assertX(category === "dataset_and_base_weights" && PUBLIC_DOMAIN_PROVENANCE.has(publicDomainProvenance), "invalid public_domain_provenance or category");
   }
   const cands = evalCandidates(parseSpdx(tokenize(expr)), allowset, category);
-  assertX(cands.length > 0, "no branch satisfied OL9 allowlist");
+  assertX(cands.length > 0, "no branch satisfied permissive allowlist");
   let lastErr = "no branch satisfied provenance rules";
   for (const [chosen, leaves] of cands) {
     const err = checkProvenance(leaves, category, publicDomainProvenance);
@@ -154,7 +154,7 @@ export function evaluateSpdxWithLeaves(expr, category = "third_party_code", publ
 
 export function evaluateSpdxNoDeniedLeaves(expr, category = "third_party_code", publicDomainProvenance = null) {
   const allowset = ALLOWLISTS[category];
-  assertX(Boolean(allowset), `unknown OL9 category '${category}'`);
+  assertX(Boolean(allowset), `unknown permissive license category '${category}'`);
   if (publicDomainProvenance != null) {
     assertX(category === "dataset_and_base_weights" && PUBLIC_DOMAIN_PROVENANCE.has(publicDomainProvenance), "invalid public_domain_provenance or category");
   }
@@ -210,7 +210,7 @@ export function validateRecordSpdx(rec) {
       evaluateSpdxNoDeniedLeaves(rec.code_repository?.first_party_license_spdx, "first_party", null);
       const pol = rec.license_policy;
       assertX(pol && typeof pol === "object" && !Array.isArray(pol), "ProjectRecord missing license_policy");
-      assertX(pol.allow_non_commercial === false && pol.allow_pickle === false && pol.ring3_accel_plugin_isolated === true, "ProjectRecord license_policy violates OL9 boolean gates");
+      assertX(pol.allow_non_commercial === false && pol.allow_pickle === false && pol.ring3_accel_plugin_isolated === true, "ProjectRecord license_policy violates permissive boolean gates");
       evaluateSpdxNoDeniedLeaves(pol.first_party_code_and_weights_spdx, "first_party", null);
       checkList(pol.third_party_code_spdx, "license_policy.third_party_code_spdx", (x) => evaluateSpdxNoDeniedLeaves(x, "third_party_code", null));
       checkList(pol.dataset_and_base_weights_spdx, "license_policy.dataset_and_base_weights_spdx", evalDsSummary);
@@ -269,6 +269,6 @@ export function validateRecordSpdx(rec) {
     case "common-knowledge.key-rotation.v1.1":
     case "common-knowledge.key-delegation.v1.1":
       return;
-    default: throw new SpdxError(`unsupported schema_version '${rec.schema_version}' for OL9 SPDX check`);
+    default: throw new SpdxError(`unsupported schema_version '${rec.schema_version}' for permissive SPDX check`);
   }
 }

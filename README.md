@@ -33,7 +33,7 @@ Every artifact in the repository and every published dataset or model release mu
 
 ## Signed Benchmarks and Engineering Validation
 
-**Author signatures vs. independent verification:** The Ed25519 signatures and BLAKE3 hashes in [`proofs/`](proofs/) prove tamper-evident authorship and artifact integrity. They do not substitute for independent third-party reproduction. Anyone can re-verify every committed manifest offline in seconds using [`docs/VERIFY.md`](docs/VERIFY.md), or reproduce runs on their own hardware and publish a signed `ReproductionAttestation`.
+**Author signatures vs. independent verification:** The Ed25519 signatures and BLAKE3 hashes in [`proofs/`](proofs/) prove tamper-evident authorship and artifact integrity. They do not substitute for independent third-party reproduction. Committed `proofs/` manifests were signed with ephemeral run-time Ed25519 keys wiped on VM teardown, so their `pubky://` URIs verify offline via `ck verify` rather than resolving on live PKARR relays or Pubky homeservers (see [`docs/VERIFY.md`](docs/VERIFY.md)). Anyone can re-verify every committed manifest offline in seconds using [`docs/VERIFY.md`](docs/VERIFY.md), or reproduce runs on their own hardware and publish a signed `ReproductionAttestation`.
 
 **Scope honesty:** These signed runs benchmark our verifiable release, sealed two-container evaluation and four-node coordinator-disconnect tools at 4B-parameter and 150M-parameter scale, alongside our active experimental `ck diloco` WAN pretraining research track. They are protocol and systems engineering benchmarks, not frontier-scale pretraining proofs.
 

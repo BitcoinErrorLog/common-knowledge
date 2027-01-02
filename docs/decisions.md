@@ -3,12 +3,12 @@
 # Common Knowledge: Decisions Register
 
 - **Project:** Common Knowledge (Synonym's Independent Intelligence pillar, formerly seeded as Pubky Open Lab and briefly Mixup)
-- **Last updated:** Jan 2, 2027, 9:02 AM ET (Jan 2, 2027, 14:02 UTC)
+- **Last updated:** Jan 2, 2027, 10:15 AM ET (Jan 2, 2027, 15:15 UTC)
 - **Rule:** Maintainer-managed decisions register; answered items live at the bottom with date and disposition.
 
 ## Open Summary
 
-None currently open. All 27 decisions (`OL0` through `OL26`) are locked below.
+None currently open. All 28 decisions (`OL0` through `OL27`) are locked below.
 
 ---
 
@@ -141,3 +141,11 @@ None currently open.
 ### OL26: Pre-launch repository polish, release-path gate closure, and `v0.1.0` launch release
 - **Answered:** Jan 2, 2027 (Decision locked)
 - **Disposition:** Confirmed that [PR #49](https://github.com/BitcoinErrorLog/common-knowledge/issues/49) (`OL24`) and [PR #48](https://github.com/BitcoinErrorLog/common-knowledge/issues/48) (`OL23`) closed the external release-path review gate, and approved pre-launch repository polish prior to cutting the `v0.1.0` tag and GitHub Release: restoring verbatim official Apache-2.0 text in [`LICENSE`](../LICENSE) (with matching `APACHE_LICENSE_SHA256`), syncing public [`docs/decisions.md`](decisions.md), updating root [`package.json`](../package.json), adding [`SECURITY.md`](../SECURITY.md) and [`CONTRIBUTING.md`](../CONTRIBUTING.md), adding the Experiment 2 historical non-live mirror disclosure in [`docs/VERIFY.md`](VERIFY.md), trimming unused packages from cold-clone quickstart `pip install` commands, deleting stale merged remote branches, and keeping post-launch public experiment waves held until explicit post-launch go-ahead.
+
+### OL27: Post-`v0.1.0` review fixes (`SECURITY.md` fallback, ephemeral proof-key disclosure, plain-language gate labels, and scannable benchmark cards)
+- **Answered:** Jan 2, 2027 (Decision locked)
+- **Disposition:** Approved four targeted post-`v0.1.0` fixes (scoped to these four items only, keeping committed `proofs/` unchanged, documenting ephemeral proof keys without publishing a separate live demo key, and leaving `ck.tools` Hero copy untouched):
+  1. **Private security fallback:** Kept GitHub Security Advisories as primary in [`SECURITY.md`](../SECURITY.md) and added `security@synonym.to` as an explicit private fallback email channel if GitHub Private Vulnerability Reporting is unavailable or disabled.
+  2. **Ephemeral proof-key disclosure:** Documented in [`docs/VERIFY.md`](VERIFY.md), [`README.md`](../README.md), and the `ck.tools` FAQ and `llms.txt` that committed `proofs/` manifests were signed with ephemeral run-time Ed25519 keys wiped on VM teardown, so their `pubky://` URIs verify offline via `ck verify` rather than resolving on live PKARR relays or homeservers.
+  3. **Plain-language CLI, gate, and CI labels:** Replaced internal `OL9`, `OL10`, `OL12`, and `Ring 1..3` jargon in user-facing gate output, CI workflow job and step names, CLI `--help` text, and SPDX/eval validation messages across Python, Rust, and JS while keeping historical references intact in [`docs/decisions.md`](decisions.md), `docs/proofs/`, `docs/spec/`, and JSON Schema property names (`ring3_accel_plugin_isolated`).
+  4. **Scannable site benchmark cards:** Condensed each of the four `VERIFIED_PROOFS` summaries on `ck.tools` to one plain-English opening sentence backed by concise fact bullets and linked full reports under [`docs/proofs/`](proofs/README.md).

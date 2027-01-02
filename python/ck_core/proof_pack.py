@@ -112,7 +112,7 @@ def validate_record_spdx_any(r: Mapping[str, Any]) -> None:
         elif sv in _TGS: _espdx_strict(r["license_spdx"], category="first_party"); [_dbw(e["license_spdx"]) for e in r["files" if sv == _SVC else "artifacts"]]
         elif sv in {_SVK, _SVF}: _espdx_strict(r["license_spdx"], category="first_party")
         else: raise VerifyValidationError(f"unsupported schema {sv!r}")
-    except (SpdxError, KeyError, TypeError) as e: raise VerifyValidationError(f"OL9 SPDX: {e}") from e
+    except (SpdxError, KeyError, TypeError) as e: raise VerifyValidationError(f"SPDX policy: {e}") from e
 def verify_single_record_object(record: Mapping[str, Any], *, expected_pubkey: str | None = None, expected_storage_path: str | None = None, now_unix_us: int | None = None, authority_graph: KeyAuthorityGraph | None = None, schemas_root: Path | None = None) -> dict[str, Any]:
     _req(isinstance(record, Mapping), "record must be JSON object")
     try:

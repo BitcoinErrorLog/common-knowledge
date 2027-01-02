@@ -1,7 +1,7 @@
 {
   "name": "@common-knowledge/ck-indexer",
   "version": "0.1.0",
-  "description": "Common Knowledge CommonKnowledgeDomain for @synonymdev/pubky-indexer 0.3.0 with fail-closed Ed25519, OL9 SPDX, zero-RCE tags, and untrusted accelerator boundaries",
+  "description": "Common Knowledge CommonKnowledgeDomain for @synonymdev/pubky-indexer 0.3.0 with fail-closed Ed25519, permissive SPDX, zero-RCE tags, and untrusted accelerator boundaries",
   "license": "Apache-2.0",
   "type": "module",
   "exports": {

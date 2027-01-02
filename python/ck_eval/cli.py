@@ -246,18 +246,18 @@ def register_subparsers(sub: argparse._SubParsersAction[Any]) -> None:
         sq.add_argument(fl, **kw)  # type: ignore[arg-type]
     sq.set_defaults(func=_cmd_sandbox_quarantine)
 
-    ev = sub.add_parser("eval", help="OL10 320-task benchmark validation, exact McNemar gate, and OL12 fallback")
+    ev = sub.add_parser("eval", help="320-task benchmark validation, exact McNemar release gate, and documentation-bundle fallback")
     ev_sub = ev.add_subparsers(dest="eval_cmd", required=True)
     ev_val = ev_sub.add_parser("validate-suite", help="Validate 320-task suite against signed PoolSealEnvelope")
     ev_val.add_argument("--suite", required=True); ev_val.add_argument("--expected-seals", required=True); ev_val.add_argument("--trusted-seal-pubkey", action="append", required=True)
     ev_val.set_defaults(func=_cmd_eval_validate)
 
-    ev_sc = ev_sub.add_parser("score", help="Score 4-arm results under OL10 gate and mandatory OL12 fallback")
+    ev_sc = ev_sub.add_parser("score", help="Score 4-arm results under the paired release gate and mandatory documentation-bundle fallback")
     for fl, kw in (("--suite", {"required": True}), ("--results", {"required": True}), ("--expected-seals", {"required": True}), ("--trusted-seal-pubkey", {"action": "append", "required": True}), ("--trusted-verifier-pubkey", {"action": "append", "required": True}), ("--review-hours", {"type": float, "required": True}), ("--bootstrap-draws", {"type": int, "default": MIN_BOOTSTRAP_DRAWS}), ("--bootstrap-seed", {"type": int, "default": 202601}), ("--release-context", {"default": None}), ("--project-record", {"default": None}), ("--bundle-dir", {"default": None}), ("--signing-seed-file", {"default": None}), ("--attestation-seed-file", {"default": None}), ("--out", {"default": None})):
         ev_sc.add_argument(fl, **kw)  # type: ignore[arg-type]
     ev_sc.set_defaults(func=_cmd_eval_score)
 
-    ev_pw = ev_sub.add_parser("power-table", help="Compute exact trinomial OL10 McNemar power and null Type-I table")
+    ev_pw = ev_sub.add_parser("power-table", help="Compute exact trinomial McNemar power and null Type-I table")
     ev_pw.add_argument("--n-tasks", type=int, default=200); ev_pw.add_argument("--discordance-q", type=float, default=0.16); ev_pw.add_argument("--min-net-wins", type=int, default=16)
     ev_pw.set_defaults(func=_cmd_eval_power_table)
 

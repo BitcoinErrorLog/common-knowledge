@@ -517,7 +517,7 @@ def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:
     assert check_runtime_loaded_modules() == []
 
     ok_static, errors_static, _ = run_purity_gate(REPO_ROOT, static_only=True)
-    assert ok_static, f"Repository failed static OL9 purity gate: {errors_static}"
+    assert ok_static, f"Repository failed static license purity gate: {errors_static}"
 
     strict = _is_ci_strict()
     has_pnpm = (REPO_ROOT / "node_modules" / ".pnpm").is_dir()
@@ -530,7 +530,7 @@ def test_ci_workflow_and_repo_full_purity_gate(tmp_path: Path) -> None:
 
     sbom_path = tmp_path / "repo.cdx.json"
     ok, errors, sbom = run_purity_gate(REPO_ROOT, scan_binaries=True, emit_sbom=sbom_path)
-    assert ok, f"Repository failed OL9 purity gate: {errors}"
+    assert ok, f"Repository failed license purity gate: {errors}"
     ok2, errors2, _ = run_purity_gate(REPO_ROOT, check_sbom=sbom_path)
     assert ok2, f"SBOM validation failed: {errors2}"
     assert sbom["specVersion"] == "1.6" and all(c.get("hashes") for c in sbom["components"])

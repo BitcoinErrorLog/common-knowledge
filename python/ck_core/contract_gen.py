@@ -156,7 +156,7 @@ def verify_schema_invariants(schemas: dict[str, dict[str, Any]]) -> None:
         or tuple(cdefs["DatasetAndBaseWeightsSpdx"]["enum"]) != DATASET_AND_BASE_WEIGHTS_SPDX
         or tuple(cdefs["PublicDomainProvenance"]["enum"]) != PUBLIC_DOMAIN_PROVENANCE
     ):
-        raise ContractGenError("common schema OL9 SPDX enums drifted from constants")
+        raise ContractGenError("common schema permissive SPDX enums drifted from constants")
 
     ds_props = schemas["common-knowledge.dataset.v1.schema.json"]["properties"]
     if "selection_provenance" not in ds_props or "selection_report_file" not in ds_props:

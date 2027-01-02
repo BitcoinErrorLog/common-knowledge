@@ -27,7 +27,7 @@ test("shared conformance pack: all 8 v1 positive records match JCS, Ed25519, sch
   for (const k of ["project", "experiment", "dataset", "contribution", "checkpoint", "attestation", "release", "fork"]) assert.ok(byKind.has(k));
   for (const k of ["checkpoint", "release"]) verifyPublisherAuthorization(byKind.get(k), { project: byKind.get("project"), experiment: byKind.get("experiment"), nowUnixUs: nowUs });
 });
-test("shared conformance pack: path buckets and OL9 SPDX matrix", () => {
+test("shared conformance pack: path buckets and permissive SPDX matrix", () => {
   const pack = loadPack();
   for (const sb of pack.path_bucket_vectors.step_buckets) assert.equal(stepBucket(sb.step), sb.expected);
   for (const db of pack.path_bucket_vectors.day_buckets) assert.equal(dayBucket(db.unix_us), db.expected);

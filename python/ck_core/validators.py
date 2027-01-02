@@ -589,7 +589,7 @@ def _validate_gguf_core(
         try:
             evaluate_spdx_no_denied_leaves(lic, category="dataset_and_base_weights")
         except SpdxError as exc:
-            raise ArtifactValidationError(f"GGUF general.license rejected under OL9: {exc}") from exc
+            raise ArtifactValidationError(f"GGUF general.license rejected under permissive license policy: {exc}") from exc
 
     alignment = kv.get("general.alignment", 32)
     if (

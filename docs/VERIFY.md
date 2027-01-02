@@ -94,9 +94,11 @@ PYTHONPATH=python python3 -m ck_core.cli fit qwen3-4b-q4_0 --mode infer-gguf --c
 
 `ck diloco` distributed WAN pretraining is an active experimental research track. Use the full `ck_core.cli parity verify` command below to independently replay a 150M checkpoint bundle on your own GPU and sign a `ReproductionAttestation`, or start an experimental worker against a known research coordinator. Controlled dense/sparse ablations and Byzantine-robust outer aggregation are next on the research roadmap before opening untrusted volunteer pretraining slots.
 
-### Historical non-live mirror locator note
+### Historical non-live mirror locators and proof publisher keys
 
 `proofs/exp1-150m-wan/checkpoint_manifest.json` (and its sibling signed Experiment 1 records) retains its run-time `mirror.example.org` placeholder locator entry **solely to preserve its original Ed25519 signature** so Tier 1 offline verification (`ck_core.cli verify`) remains valid without mutating historical proofs. `mirror.example.org` is **not** a live HTTPS mirror. Likewise, `https://mirror-a.common-knowledge.pubky.org/...` inside `proofs/exp2-qwen3-coding-loop/*.json` is a non-live signature-preserving historical mirror URI (matching the Experiment 1 placeholder and the destroyed ephemeral Track C drill VM mirror noted in `README.md`).
+
+The `pubky://` publisher keys embedded in committed `proofs/` records (such as Experiment 1 publisher `siqi6jbk...`, Experiment 2 publisher `gjzzzjsu...`, and the disconnect-drill signers) were likewise generated from ephemeral run-time Ed25519 seeds wiped on VM teardown. Their Ed25519 signatures and BLAKE3 digests verify completely offline via `ck verify` and `tests/test_published_proof_manifests.py`, and those historical proof keys are **not** hosted on live PKARR relays or live Pubky homeservers.
 
 Newly created manifests reject RFC 2606 placeholder domains (`example.org`, `example.com`, `example.net`) by default in `ck_diloco`, `ck-p2p`, and `ci/check_purity.py`. When running live parity verification, supply real peer and mirror locations via `--bt-peer`, `--https-mirror-url` (alias `--https-url`), and `--checkpoint-dir` (alias `--bundle-dir`).
 

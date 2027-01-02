@@ -524,12 +524,12 @@ def _eval_dataset_spdx_leaves(expr: Any, *, public_domain_provenance: str | None
     except SpdxError as exc:
         raise CheckpointError(f"forbidden or invalid dataset/base-weights SPDX {expr!r}: {exc}") from exc
     if not leaves or not leaves.issubset(DATASET_AND_BASE_WEIGHTS_SPDX):
-        raise CheckpointError(f"dataset/base-weights SPDX leaves {sorted(leaves)!r} outside OL9 allowlist")
+        raise CheckpointError(f"dataset/base-weights SPDX leaves {sorted(leaves)!r} outside permissive allowlist")
     return leaves
 
 
 def validate_cyclonedx_sbom_bytes(sbom_raw: bytes) -> tuple[str, list[str]]:
-    """Validate CycloneDX 1.6 SBOM bytes against OL9 Ring 1 & Ring 2 rules and return (first_party_spdx, third_party_code_spdx_set)."""
+    """Validate CycloneDX 1.6 SBOM bytes against permissive first-party and third-party rules and return (first_party_spdx, third_party_code_spdx_set)."""
     try:
         sbom = loads_strict_ijson(sbom_raw)
     except Exception as exc:
@@ -543,7 +543,7 @@ def validate_cyclonedx_sbom_bytes(sbom_raw: bytes) -> tuple[str, list[str]]:
     if errors:
         raise CheckpointError(errors[0])
     if fp_leaves != {"Apache-2.0"}:
-        raise CheckpointError(f"CycloneDX metadata must satisfy Ring 1 Apache-2.0 (got {sorted(fp_leaves)!r})")
+        raise CheckpointError(f"CycloneDX metadata must satisfy first-party Apache-2.0 (got {sorted(fp_leaves)!r})")
     if not tp_leaves or not tp_leaves.issubset(THIRD_PARTY_CODE_SPDX):
         raise CheckpointError(f"derived third_party_code_spdx_set invalid: {sorted(tp_leaves)!r}")
     return "Apache-2.0", sorted(tp_leaves)
@@ -642,7 +642,7 @@ def derive_transitive_license_closure(
             try:
                 evaluate_spdx_no_denied_leaves(str(lic), category="first_party")
             except SpdxError as exc:
-                raise CheckpointError(f"Ring 1 file {rel!r} ({role!r}) failed Apache-2.0 license gate: {exc}") from exc
+                raise CheckpointError(f"first-party file {rel!r} ({role!r}) failed Apache-2.0 license gate: {exc}") from exc
             if role in {"model_weights", "tokenizer"}:
                 ds_set.add("Apache-2.0")
         else:

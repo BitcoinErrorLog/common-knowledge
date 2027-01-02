@@ -102,7 +102,7 @@ impl LicenseCategory {
             "third_party_code" => Ok(Self::ThirdPartyCode),
             "dataset_and_base_weights" => Ok(Self::DatasetAndBaseWeights),
             _ => Err(SpdxError::new(format!(
-                "unknown OL9 license category '{name}'"
+                "unknown permissive license category '{name}'"
             ))),
         }
     }
@@ -378,7 +378,7 @@ pub fn evaluate_spdx_with_leaves(
     let parsed = Parser::parse(tokenize(expr)?)?;
     let candidates = eval_candidates(&parsed, category);
     if candidates.is_empty() {
-        return Err(SpdxError::new("no branch satisfied OL9 allowlist"));
+        return Err(SpdxError::new("no branch satisfied permissive allowlist"));
     }
     let mut last_err = "no branch satisfied provenance rules";
     for (chosen, leaves) in candidates {
@@ -422,7 +422,7 @@ fn assert_ast_all_leaves_allowed(
             }
             if !cat.allowlist().contains(&license.as_str()) {
                 return Err(SpdxError::new(format!(
-                    "SPDX leaf '{license}' is outside OL9 {cat:?} allowlist"
+                    "SPDX leaf '{license}' is outside permissive {cat:?} allowlist"
                 )));
             }
             if let Some(exc) = exception {
@@ -430,7 +430,7 @@ fn assert_ast_all_leaves_allowed(
                     || !ALLOWED_SPDX_WITH_PAIRS.contains(&(license.as_str(), exc.as_str()))
                 {
                     return Err(SpdxError::new(format!(
-                        "SPDX WITH pair '{license} WITH {exc}' is not allowed for OL9 {cat:?}"
+                        "SPDX WITH pair '{license} WITH {exc}' is not allowed for {cat:?}"
                     )));
                 }
             }

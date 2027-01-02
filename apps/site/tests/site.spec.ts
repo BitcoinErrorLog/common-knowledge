@@ -134,11 +134,13 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   await expect(page.getByTestId("proof-card-churn-and-parity")).toContainText("step-625 rejoin");
   const exp2Card = page.getByTestId("proof-card-fail-closed-eval");
   await expect(exp2Card).toContainText("320");
+  await expect(exp2Card).toContainText("blocked every candidate LoRA");
   await expect(exp2Card).toContainText("21.64%");
   await expect(exp2Card).toContainText("+27.62%");
   await expect(exp2Card).toContainText("0.00%");
   await expect(exp2Card).toContainText("v2");
   await expect(exp2Card).toContainText("+5.5 pp");
+  await expect(exp2Card).toContainText("p = 0.13");
   await expect(exp2Card).toContainText("v3");
   await expect(exp2Card).toContainText("-6.0 pp");
   await expect(exp2Card).toContainText("-20.0 pp");
@@ -147,6 +149,9 @@ test("desktop 1440x900 anchors on free knowledge and open-source AI with zero ex
   await expect(exp2Card).toContainText("-25.0 pp");
   await expect(exp2Card).toContainText("did not replicate");
   await expect(exp2Card).toContainText("1,182-chunk");
+  await expect(exp2Card).toContainText("+4.0 to +8.5 pp");
+  await expect(exp2Card).toContainText("zero forgetting");
+  await expect(exp2Card).toContainText("offline BM25");
   await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7/7");
   await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("7.75 GB 150M");
   await expect(page.getByTestId("proof-card-credible-exit-bundles")).toContainText("834 KB drill checkpoint");

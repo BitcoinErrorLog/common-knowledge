@@ -136,7 +136,7 @@ function isSpdxExpressionAllowed(rawExpr) {
   try {
     const ok = parseOr();
     if (i !== tokens.length) return { allowed: false, reason: `unparsed tokens in "${rawExpr}"` };
-    return ok ? { allowed: true } : { allowed: false, reason: `"${rawExpr}" is outside the OL9 allowlist` };
+    return ok ? { allowed: true } : { allowed: false, reason: `"${rawExpr}" is outside the permissive SPDX allowlist` };
   } catch (err) {
     return { allowed: false, reason: err.message };
   }
@@ -159,7 +159,7 @@ function collectInstalledPackages() {
         const pkg = JSON.parse(fs.readFileSync(pj, "utf8"));
         const name = pkg.name ?? e.name, key = `${name}@${pkg.version ?? "unknown"}`;
         if (!installed.has(key)) {
-          if (isBannedPkg(name)) failures.push(`installed:${key}: banned Ring 1/2 package`);
+          if (isBannedPkg(name)) failures.push(`installed:${key}: banned package`);
           const lic = readLicenseField(pkg);
           installed.set(key, lic);
           const v = isSpdxExpressionAllowed(lic);
@@ -307,7 +307,7 @@ function auditLockfile(installed) {
   });
 
   for (const [key, meta] of pkgs.entries()) {
-    if (isBannedPkg(meta.name)) { failures.push(`pnpm-lock.yaml:${key}: banned Ring 1/2 package`); continue; }
+    if (isBannedPkg(meta.name)) { failures.push(`pnpm-lock.yaml:${key}: banned package`); continue; }
     if (!meta.integrity) { failures.push(`pnpm-lock.yaml:${key}: missing sha256/sha512 resolution.integrity`); continue; }
     if (installed.has(key)) continue;
     const isOpt = meta.optional || optSnaps.has(key);
@@ -357,7 +357,7 @@ function runSelfTest() {
   if (!isPlatformMismatch(["aix"], [], []) || isPlatformMismatch([process.platform], [process.arch], [])) {
     throw new Error("Platform mismatch parity self-test failed");
   }
-  console.log(`OL9 SPDX Self-Test PASSED: verified ${allowed.length} allowed, ${rejected.length} rejected, and ${badSpecs.length} non-registry rejections.`);
+  console.log(`SPDX License Self-Test PASSED: verified ${allowed.length} allowed, ${rejected.length} rejected, and ${badSpecs.length} non-registry rejections.`);
 }
 
 const selfTestOnly = process.argv.includes("--self-test-only");
@@ -369,10 +369,10 @@ const { installed, failures: instFails } = collectInstalledPackages();
 const lf = auditLockfile(installed);
 const violations = [...fp.failures, ...instFails, ...lf.failures];
 
-console.log(`OL9 SPDX Gate: checked ${fp.checked} first-party files, ${lf.checked} lockfile entries, and ${installed.size} installed npm packages.`);
+console.log(`SPDX License Gate: checked ${fp.checked} first-party files, ${lf.checked} lockfile entries, and ${installed.size} installed npm packages.`);
 if (violations.length) {
-  console.error(`OL9 SPDX Gate FAILED (${violations.length} violations):`);
+  console.error(`SPDX License Gate FAILED (${violations.length} violations):`);
   for (const v of violations) console.error(`  - ${v}`);
   process.exit(1);
 }
-console.log(`OL9 SPDX Gate PASSED: 100% Ring 1 Apache-2.0 and Ring 2 OL9 allowlist (${ALLOWLIST.size} approved SPDX identifiers).`);
+console.log(`SPDX License Gate PASSED: 100% first-party Apache-2.0 and permissive third-party allowlist (${ALLOWLIST.size} approved SPDX identifiers).`);

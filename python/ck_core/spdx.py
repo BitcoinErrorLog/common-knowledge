@@ -193,14 +193,14 @@ def evaluate_spdx_with_leaves(expr: str, category: LicenseCategory = "third_part
     if not isinstance(expr, str) or not expr:
         raise SpdxError("SPDX expression must be a non-empty string")
     if category not in _ALLOWLISTS:
-        raise SpdxError(f"unknown OL9 license category {category!r}")
+        raise SpdxError(f"unknown permissive license category {category!r}")
     if public_domain_provenance is not None:
         if category != "dataset_and_base_weights":
             raise SpdxError("public_domain_provenance is only valid for dataset_and_base_weights")
         validate_public_domain_provenance(public_domain_provenance)
     cands = _eval_candidates(_Parser(_tokenize(expr)).parse(), category)
     if not cands:
-        raise SpdxError(f"no branch of {expr!r} satisfied OL9 {category} allowlist")
+        raise SpdxError(f"no branch of {expr!r} satisfied permissive {category} allowlist")
     last_reason = "no branch satisfied public_domain_provenance rules"
     for chosen, leaves in cands:
         ok, reason = _provenance_matches(leaves, category, public_domain_provenance)
@@ -263,16 +263,16 @@ def _assert_ast_all_leaves_allowed(node: _Expr, category: LicenseCategory) -> fr
         if is_hard_denied_spdx(node.license_id):
             raise SpdxError(f"SPDX expression contains a hard-denied license leaf {node.license_id!r}")
         if node.license_id not in _ALLOWLISTS[category]:
-            raise SpdxError(f"SPDX leaf {node.license_id!r} is outside OL9 {category} allowlist")
+            raise SpdxError(f"SPDX leaf {node.license_id!r} is outside permissive {category} allowlist")
         if node.exception is not None:
             if category == "first_party" or (node.license_id, node.exception) not in ALLOWED_SPDX_WITH_PAIRS:
-                raise SpdxError(f"SPDX WITH pair '{node.license_id} WITH {node.exception}' is not allowed for OL9 {category}")
+                raise SpdxError(f"SPDX WITH pair '{node.license_id} WITH {node.exception}' is not allowed for {category}")
         return frozenset({node.license_id})
     return _assert_ast_all_leaves_allowed(node.left, category) | _assert_ast_all_leaves_allowed(node.right, category)
 
 def evaluate_spdx_no_denied_leaves(expr: str, category: LicenseCategory = "third_party_code", public_domain_provenance: str | None = None) -> tuple[str, frozenset[str]]:
     if not isinstance(expr, str) or not expr.strip(): raise SpdxError("SPDX expression must be a non-empty string")
-    if category not in _ALLOWLISTS: raise SpdxError(f"unknown OL9 license category {category!r}")
+    if category not in _ALLOWLISTS: raise SpdxError(f"unknown permissive license category {category!r}")
     ast = _Parser(_tokenize(expr)).parse()
     leaves = _assert_ast_all_leaves_allowed(ast, category)
     return evaluate_spdx_with_leaves(expr, category=category, public_domain_provenance=public_domain_provenance)[0], leaves
@@ -465,7 +465,7 @@ def _collect_cyclonedx_license_entries(
             out_chosen_exprs.append(chosen_expr)
             out_chosen_leaves.update(chosen_leaves)
         except SpdxError as exc:
-            errors.append(f"[sbom] {label}: failed OL9 {category} license gate ({exc})")
+            errors.append(f"[sbom] {label}: failed permissive {category} license gate ({exc})")
 
 
 def validate_cyclonedx_license_entries(

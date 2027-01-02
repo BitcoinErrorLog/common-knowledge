@@ -828,12 +828,12 @@ def _scan_view(
             if is_hdr and eff_cat == "third_party_code" and ln_idx <= 15 and lines[ln_idx - 1].lstrip().startswith(("#", "//", "/*", "*", "--", ";")):
                 has_valid_code_header = True
         except SpdxError:
-            _add("SCRUB-07", "reject", m.start(), m.end(), f"non-OL9 SPDX license declaration rejected for category {eff_cat!r}")
+            _add("SCRUB-07", "reject", m.start(), m.end(), f"disallowed SPDX license declaration rejected for category {eff_cat!r}")
     sfx = Path(rel_file).suffix.lower() if rel_file != "<memory>" else ""
     if view_name == "raw" and rel_file != "<memory>" and text.strip() and not has_valid_code_header:
         if sfx in _CODE_EXTS:
             if not _verify_provenance_digest(provenance, text, rel_file, "third_party_code"):
-                findings.append(ScrubFinding(rel_file, "SCRUB-07", "reject", "raw", 1, "headerless external code missing Ring 1/2 SPDX header and verified provenance digest"))
+                findings.append(ScrubFinding(rel_file, "SCRUB-07", "reject", "raw", 1, "headerless external code missing permissive SPDX header and verified provenance digest"))
         elif sfx not in _DATA_EXTS:
             req_cat = "dataset_and_base_weights" if license_category == "dataset_and_base_weights" else "third_party_code"
             if not _verify_provenance_digest(provenance, text, rel_file, req_cat):
@@ -956,7 +956,7 @@ def scrub_text(
                 except SpdxError:
                     pass
             if not has_spdx_hdr:
-                findings.append(ScrubFinding(rel_file, "SCRUB-07", "reject", "nfkc_stripped", 1, "missing affirmative Ring 2 permissive SPDX provenance header"))
+                findings.append(ScrubFinding(rel_file, "SCRUB-07", "reject", "nfkc_stripped", 1, "missing affirmative permissive SPDX provenance header"))
     except ScrubLimitError as exc:
         limit_hit = True
         findings.append(ScrubFinding(rel_file, "SCRUB-06", "reject", "resource_limit", 1, str(exc)))

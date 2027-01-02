@@ -415,7 +415,7 @@ def scan_python_ast(source: str, filename: str = "<memory>", ban_eval_exec: bool
                     errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: reflective dict/vars.{node.func.attr} on sensitive module")
 
             if ban_eval_exec and (res & {"eval", "exec", "builtins.eval", "builtins.exec"}):
-                errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: eval/exec banned in Ring 1 Python")
+                errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: eval/exec banned in first-party Python")
             for hit in sorted(res & BANNED_CALL_TARGETS):
                 errors.append(f"[zero-pickle-ast] {filename}:{node.lineno}: banned deserializer {hit!r}")
 
@@ -702,7 +702,7 @@ def _collect_python_components(
         pkg_raw, extras, grp_extras = queue.pop(0)
         norm = canonicalize_pep503(pkg_raw)
         if is_banned_package_name(norm):
-            errors.append(f"[python-dep] banned Ring 1/2 package: {pkg_raw!r}")
+            errors.append(f"[python-dep] banned package: {pkg_raw!r}")
             continue
         comb = extras | grp_extras
         if (prev := visited.get(norm)) is not None and comb.issubset(prev):
@@ -727,7 +727,7 @@ def _collect_python_components(
                 queue.append((dn, dex, grp_extras))
             elif grp_extras and (g := _eval_dep_marker(dep, grp_extras))[0] and g[1]:
                 if is_banned_package_name(g[1]):
-                    errors.append(f"[python-dep] banned Ring 1/2 package: {g[1]!r}")
+                    errors.append(f"[python-dep] banned package: {g[1]!r}")
                 else:
                     try:
                         gd = importlib_metadata.distribution(g[1])
@@ -997,7 +997,7 @@ def check_lockfiles_and_node(
             for ln, line in enumerate(_read_bytes_nofollow(req_file, repo_root).decode("utf-8").splitlines(), 1):
                 st = line.split("#", 1)[0].strip()
                 if st and not st.startswith("-") and is_banned_package_name(pn := _req_name(st)):
-                    errors.append(f"[{req_file.name}:{ln}] banned Ring 1/2 package {pn!r}")
+                    errors.append(f"[{req_file.name}:{ln}] banned package {pn!r}")
         except Exception as exc:
             errors.append(f"[{req_file.name}] read error: {exc}")
 
@@ -1007,7 +1007,7 @@ def check_lockfiles_and_node(
             for pkg in uv_data.get("package", []):
                 name, ver = str(pkg.get("name", "")), str(pkg.get("version", ""))
                 if is_banned_package_name(name):
-                    errors.append(f"[uv.lock] banned Ring 1/2 package {name!r}")
+                    errors.append(f"[uv.lock] banned package {name!r}")
                     continue
                 if isinstance(pkg.get("source"), dict) and "editable" in pkg["source"]:
                     continue
@@ -1200,7 +1200,7 @@ def check_lockfiles_and_node(
 
             for (n, v), meta in pnpm_pkgs.items():
                 if is_banned_package_name(n):
-                    errors.append(f"[pnpm-lock.yaml] banned Ring 1/2 package {n!r}")
+                    errors.append(f"[pnpm-lock.yaml] banned package {n!r}")
                     continue
                 sri = meta["sri"]
                 if not sri or sri.get("alg") not in {"SHA-256", "SHA-512"}:
@@ -1342,7 +1342,7 @@ def run_purity_gate(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Common Knowledge OL9 license, SBOM, zero-pickle, and binary gate")
+    p = argparse.ArgumentParser(description="Common Knowledge permissive license, SBOM, zero-pickle, and binary gate")
     p.add_argument("--repo-root", default=str(_REPO_ROOT_DEFAULT))
     p.add_argument("--static-only", action="store_true")
     p.add_argument("--scan-binaries", action="store_true")
@@ -1359,11 +1359,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         artifact_dir=Path(a.artifact_dir).resolve() if a.artifact_dir else None,
     )
     if not ok:
-        print(f"OL9 PURITY GATE FAILED ({len(errors)} violation(s)):", file=sys.stderr)
+        print(f"LICENSE PURITY GATE FAILED ({len(errors)} violation(s)):", file=sys.stderr)
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
-    print(f"OL9 PURITY GATE PASSED: 0 violations, {len(sbom['components'])} Ring 2 component(s) verified in CycloneDX 1.6 SBOM.")
+    print(f"LICENSE PURITY GATE PASSED: 0 violations, {len(sbom['components'])} third-party component(s) verified in CycloneDX 1.6 SBOM.")
     return 0
 
 
