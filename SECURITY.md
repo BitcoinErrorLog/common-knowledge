@@ -40,5 +40,5 @@ Reports are especially welcome in the following areas:
 The following behaviors are known design boundaries rather than vulnerabilities:
 
 - **Network metadata visibility:** BitTorrent v2 and Mainline DHT peers observe participant IP addresses; HTTPS mirrors observe requester IP addresses; encrypted `/priv/` records do not hide payload sizes or request timing.
-- **Test-only helpers:** `ck-p2p seed serve` is a loopback-only test fixture (`127.0.0.1`) and is not intended for production mirroring.
+- **Test-only helpers:** `ck-p2p seed serve` is a loopback-only test fixture and is not intended for production mirroring.
 - **Author signatures vs. independent truth:** Ed25519 signatures and BLAKE3 digests prove tamper-evident authorship and artifact integrity, not independent third-party validation of benchmark claims.
