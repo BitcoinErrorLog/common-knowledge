@@ -38,7 +38,7 @@ export const CLI_COMMANDS: CliCommandSpec[] = [
     label: "Clone & setup",
     title: "Clone and install lightweight verification tools",
     command:
-      'git clone https://github.com/BitcoinErrorLog/common-knowledge.git && cd common-knowledge && python3 -m venv .venv && . .venv/bin/activate && pip install pytest blake3 cryptography jsonschema "numpy>=1.26.0,<2.4" ijson',
+      'git clone https://github.com/BitcoinErrorLog/common-knowledge.git && cd common-knowledge && python3 -m venv .venv && . .venv/bin/activate && pip install pytest blake3 jsonschema "numpy>=1.26.0,<2.4"',
     summary:
       "Start on a fresh checkout with Python 3.12+. No GPU, PyTorch install, pre-existing weights, token, or cloud account is required for offline verification.",
     sourcePath: "README.md",

@@ -2,7 +2,7 @@
   "name": "common-knowledge",
   "version": "0.1.0",
   "private": true,
-  "description": "Common Knowledge monorepo workspace (packages/* planned for Wave 1B-1E; apps/site planned for Wave 1F per OL15)",
+  "description": "Common Knowledge monorepo workspace (packages/ck-indexer and apps/site under Apache-2.0)",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -19,5 +19,6 @@
   "scripts": {
     "check:purity": "python3 ci/check_purity.py",
     "check:specs": "python3 scripts/export_specs.py --check-repo"
-  }
+  },
+  "packageManager": "pnpm@9.15.9+sha512.68046141893c66fad01c079231128e9afb89ef87e2691d69e4d40eee228988295fd4682181bae55b58418c3a253bde65a505ec7c5f9403ece5cc3cd37dcf2531"
 }
